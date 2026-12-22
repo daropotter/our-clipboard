@@ -2,6 +2,9 @@
 //! Explicitly opt in only inside a disposable graphical session.
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+mod bounds;
+
 const SAMPLE: &str = "Our Clipboard synthetic test\nZażółć gęślą jaźń 🦀\n第二行";
 
 #[test]
@@ -52,6 +55,25 @@ fn invalid_writes_leave_existing_clipboard_unchanged() {
             "rejected write changed clipboard (omitted)"
         );
     }
+}
+
+#[test]
+#[cfg(not(target_os = "linux"))]
+#[ignore = "replaces the clipboard; requires a disposable graphical session"]
+fn native_reads_accept_the_exact_limit_and_reject_one_more_byte() {
+    use our_clipboard::text::{MAX_TEXT_BYTES, TextError};
+    let mut clipboard = our_clipboard::clipboard::TextClipboard::new().unwrap();
+    // Bypasses this project's write validation, like any other application.
+    let mut external = arboard::Clipboard::new().unwrap();
+    for text in ["x".repeat(MAX_TEXT_BYTES), "🦀".repeat(MAX_TEXT_BYTES / 4)] {
+        external.set_text(text.as_str()).unwrap();
+        let observed = clipboard.get_text().expect("exact-limit read failed");
+        assert!(observed == text, "contents differ (omitted)");
+        external.set_text(text + "x").unwrap();
+        let result = clipboard.get_text();
+        assert!(result == Err(TextError::TooLarge.message()));
+    }
+    clipboard.set_text(SAMPLE).unwrap();
 }
 
 #[test]

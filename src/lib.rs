@@ -10,6 +10,8 @@ mod logind;
 #[cfg(all(feature = "clipboard", any(target_os = "macos", test)))]
 mod macos_session;
 #[cfg(feature = "clipboard")]
+mod native_read;
+#[cfg(feature = "clipboard")]
 mod origin;
 #[cfg(feature = "os-keyring")]
 pub mod peer_trust;

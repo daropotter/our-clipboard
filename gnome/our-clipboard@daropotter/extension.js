@@ -13,6 +13,14 @@ const INTERFACE = `<node><interface name="org.gnome.Shell.Extensions.OurClipboar
   <method name="ApplyText"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
 </interface></node>`;
 
+const ERRORS = 'org.gnome.Shell.Extensions.OurClipboard1';
+const CLIPBOARD = Meta.SelectionType.SELECTION_CLIPBOARD;
+const MAX_TEXT_BYTES = 10_000_000;
+// Shorter than the client's two-second D-Bus timeout, so it learns the reason.
+const READ_TIMEOUT_MS = 1500;
+// The order in which St.Clipboard selects a text type.
+const TEXT_TYPES = ['text/plain;charset=utf-8', 'UTF8_STRING', 'text/plain', 'STRING'];
+
 export default class OurClipboardAdapter extends Extension {
     enable() {
         this._clipboard = St.Clipboard.get_default();
@@ -21,9 +29,10 @@ export default class OurClipboardAdapter extends Extension {
         this._generation = GLib.uuid_string_random();
         this._marker = '';
         this._ownSource = null;
+        this._reads = new Set();
         this._enabled = true;
         this._changed = this._selection.connect('owner-changed', (_selection, kind, owner) => {
-            if (kind !== Meta.SelectionType.SELECTION_CLIPBOARD)
+            if (kind !== CLIPBOARD)
                 return;
             this._revision++;
             if (this._applying)
@@ -48,24 +57,88 @@ export default class OurClipboardAdapter extends Extension {
     GetTextAsync(_parameters, invocation) {
         const revision = this._revision;
         const generation = this._generation;
-        this._clipboard.get_text(St.ClipboardType.CLIPBOARD, (_clipboard, text) => {
-            if (!this._enabled || revision !== this._revision || generation !== this._generation) {
-                invocation.return_dbus_error('org.gnome.Shell.Extensions.OurClipboard1.Changed',
-                    'Clipboard changed during read.');
+        const reply = value => invocation.return_value(GLib.Variant.new_tuple([
+            value,
+            GLib.Variant.new_uint64(revision),
+            GLib.Variant.new_string(this._marker),
+            GLib.Variant.new_string(generation),
+        ]));
+        const offered = this._selection.get_mimetypes(CLIPBOARD);
+        const mimeType = TEXT_TYPES.find(type => offered.includes(type));
+        if (!mimeType) {
+            reply(GLib.Variant.new_string(''));
+            return;
+        }
+
+        // Unlike St.Clipboard, this transfer stops one byte over the limit and can
+        // be cancelled: the owner may offer any amount of data or never finish.
+        const output = Gio.MemoryOutputStream.new_resizable();
+        const cancellable = new Gio.Cancellable();
+        let timeout = 0;
+        const settle = () => {
+            if (timeout)
+                GLib.source_remove(timeout);
+            timeout = 0;
+            this._reads.delete(abort);
+        };
+        const fail = (name, message) => {
+            settle();
+            invocation.return_dbus_error(`${ERRORS}.${name}`, message);
+        };
+        // Reply first: an owner that has not opened its transfer may delay the
+        // cancelled callback, which then finds this read settled.
+        const abort = (name, message) => {
+            fail(name, message);
+            cancellable.cancel();
+        };
+        timeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, READ_TIMEOUT_MS, () => {
+            timeout = 0;
+            abort('TimedOut', 'Clipboard owner did not finish the transfer.');
+            return GLib.SOURCE_REMOVE;
+        });
+        this._reads.add(abort);
+        this._selection.transfer_async(CLIPBOARD, mimeType, MAX_TEXT_BYTES + 1, output, cancellable, (selection, result) => {
+            let complete = false;
+            try {
+                complete = selection.transfer_finish(result);
+            } catch {
+                // Reported below without the owner's error details.
+            }
+            if (!this._reads.has(abort))
+                return;
+            if (revision !== this._revision) {
+                fail('Changed', 'Clipboard changed during read.');
                 return;
             }
-            const value = text ?? '';
-            if (new TextEncoder().encode(value).length > 10_000_000) {
-                invocation.return_dbus_error('org.gnome.Shell.Extensions.OurClipboard1.TooLarge',
-                    'Clipboard text exceeds the size limit.');
+            if (!complete) {
+                fail('Failed', 'Clipboard read failed.');
                 return;
             }
-            invocation.return_value(new GLib.Variant('(stss)', [value, revision, this._marker, generation]));
+            if (output.get_data_size() > MAX_TEXT_BYTES) {
+                fail('TooLarge', 'Clipboard text exceeds the size limit.');
+                return;
+            }
+            // Build the D-Bus string from the bytes, without decoding them to a JS
+            // string: this keeps every character and makes GLib validate the UTF-8.
+            output.write_all(new Uint8Array([0]), null);
+            output.close(null);
+            const bytes = output.steal_as_bytes();
+            if (bytes.toArray().indexOf(0) !== bytes.get_size() - 1) {
+                fail('ContainsNul', 'Clipboard text contains NUL.');
+                return;
+            }
+            const value = GLib.Variant.new_from_bytes(new GLib.VariantType('s'), bytes, false);
+            if (!value.is_normal_form()) {
+                fail('InvalidUtf8', 'Clipboard text is not valid UTF-8.');
+                return;
+            }
+            settle();
+            reply(value);
         });
     }
 
     SetText(text) {
-        if (!text || text.includes('\0') || new TextEncoder().encode(text).length > 10_000_000)
+        if (!text || text.includes('\0') || new TextEncoder().encode(text).length > MAX_TEXT_BYTES)
             throw new Error('Invalid clipboard text (contents omitted).');
         this._clipboard.set_text(St.ClipboardType.CLIPBOARD, text);
         this._marker = '';
@@ -73,7 +146,7 @@ export default class OurClipboardAdapter extends Extension {
     }
 
     ApplyText(text, marker) {
-        if (!text || text.includes('\0') || new TextEncoder().encode(text).length > 10_000_000)
+        if (!text || text.includes('\0') || new TextEncoder().encode(text).length > MAX_TEXT_BYTES)
             throw new Error('Invalid clipboard text (contents omitted).');
         if (!/^[0-9a-f]{64}$/.test(marker))
             throw new Error('Invalid clipboard origin marker.');
@@ -92,6 +165,8 @@ export default class OurClipboardAdapter extends Extension {
 
     disable() {
         this._enabled = false;
+        for (const abort of [...this._reads])
+            abort('Changed', 'Clipboard adapter was disabled.');
         this._export?.unexport();
         if (this._changed)
             this._selection.disconnect(this._changed);

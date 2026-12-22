@@ -129,10 +129,11 @@ its source branch to its actual merge target (including targets other than
 Already retargeted or closed PRs are skipped, and failed updates fail the workflow
 while allowing other children to be processed. Failed runs can be rerun.
 
-The workflow uses `pull_request_target: closed`, repository code from the trusted
-workflow revision, and `GITHUB_TOKEN` with pull-request write permission. It never
-executes the triggering PR's code. Merged fork heads are ignored because their
-branch names do not identify base branches in this repository.
+The workflow uses `pull_request: closed` (GitHub restricts `pull_request_target` on
+public repositories by default), the script from the branch the PR was merged
+into, and `GITHUB_TOKEN` with pull-request write permission. It runs only for PRs
+whose head is in this repository: fork PRs get a read-only token, and their
+branch names do not identify base branches here.
 
 This automation becomes active after the workflow is merged; it does not replay
 past merges. Retargeting with `GITHUB_TOKEN` does not itself trigger another Actions
@@ -152,15 +153,27 @@ value. Empty strings, embedded NUL, and invalid UTF-8 are rejected. Whitespace,
 line endings, and Unicode composition are preserved. Invalid writes are rejected
 before touching the native clipboard; rejecting a write never clears it.
 
-Wayland pipe reads stop after the limit plus one byte and reject oversize content
-without truncation. The current Windows/macOS/X11 library allocates native reads
-before validation, so its read allocation is not yet bounded by this limit.
-Wayland payload pipes have a fixed two-second read deadline; origin-marker pipes
-have a one-second deadline and a 32-byte limit. A stalled or incomplete transfer
-fails without returning partial text, and progress does not renew the deadline.
-Compositor negotiation before obtaining a pipe and other native blocking calls
-are outside these deadlines. Uniform operation cancellation and native allocation
-limits remain future work. General client synchronization is under development;
+Reads apply the limit before large allocations where the platform allows it.
+Oversized content is always rejected, never truncated:
+
+| Backend | Payload memory in our process | Stalled owner |
+| --- | --- | --- |
+| X11 | Capped: size checked first, then bounded slices or INCR segments | Fixed four-second deadline |
+| Wayland data-control | Capped: the pipe is read to the limit plus one byte | Fixed two-second deadline |
+| GNOME Shell adapter | Capped, also inside GNOME Shell | Fixed 1.5-second deadline in the extension |
+| Windows | Only our copies are capped; Windows supplies the complete value | **No deadline** |
+| macOS | Only our copies are capped; AppKit supplies the complete value | **No deadline** |
+
+On Windows and macOS, the system call that returns the clipboard value offers no
+partial read or cancellation. It materialises the complete value in this process
+and may wait for an owner that supplies its data on demand.
+
+Deadlines cover a whole transfer: progress does not renew them, and a stalled or
+incomplete transfer never returns partial text. Origin-marker reads on X11 and
+Wayland have a one-second deadline and a 32-byte limit. A session skips a stalled
+or oversized selection and keeps observing later copies. Connecting to the display
+server and other compositor calls are outside these deadlines. Uniform cancellation
+remains future work. General client synchronization is under development;
 the supervised SSH pilot provides a limited two-machine path.
 
 

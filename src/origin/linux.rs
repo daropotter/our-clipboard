@@ -1,4 +1,5 @@
 use super::{FAILED, FORMAT};
+use crate::text::TextError;
 use clipboard_rs::{Clipboard, ClipboardContent, ClipboardContext};
 
 pub enum TaggedClipboard {
@@ -49,18 +50,9 @@ impl TaggedClipboard {
     pub fn is_own(&mut self, marker: &[u8; 32]) -> Result<bool, &'static str> {
         match self {
             Self::Gnome(adapter) => adapter.is_own(marker),
-            Self::X11(context) => {
-                if !context
-                    .available_formats()
-                    .map_err(|_| FAILED)?
-                    .iter()
-                    .any(|f| f == FORMAT)
-                {
-                    return Ok(false);
-                }
-                let observed = context.get_buffer(FORMAT).map_err(|_| FAILED)?;
-                Ok(observed.as_slice() == marker)
-            }
+            Self::X11(_) => crate::native_read::x11::read_marker(FORMAT, marker.len())
+                .map(|observed| observed.as_deref() == Some(marker.as_slice()))
+                .map_err(inspection_error),
             Self::Wayland => {
                 use wl_clipboard_rs::paste::{ClipboardType, Error, MimeType, Seat, get_contents};
                 let (pipe, _) = match get_contents(
@@ -78,11 +70,20 @@ impl TaggedClipboard {
                     std::time::Duration::from_secs(1),
                 ) {
                     Ok(bytes) => bytes,
-                    Err(crate::text::TextError::TooLarge) => return Ok(false),
-                    Err(_) => return Err(FAILED),
+                    Err(TextError::TooLarge) => return Ok(false),
+                    Err(error) => return Err(inspection_error(error)),
                 };
                 Ok(observed.as_slice() == marker)
             }
         }
+    }
+}
+
+/// A stalled owner is reported separately: its selection cannot be used, but the
+/// clipboard connection still works.
+fn inspection_error(error: TextError) -> &'static str {
+    match error {
+        TextError::ReadTimedOut => error.message(),
+        _ => FAILED,
     }
 }
