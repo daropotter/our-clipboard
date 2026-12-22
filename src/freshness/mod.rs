@@ -12,6 +12,8 @@ pub use buffer::{BufferError, BufferedDelivery};
 mod durable;
 pub use delivery::{DeliveryDecision, DeliveryError, DeliveryReceiver};
 pub use durable::{DurableAdmission, StateError, probe as durable_probe};
+mod peer_state;
+pub use peer_state::{ADMISSION_CAPACITY, PeerState, PeerStateStatus, pair_group};
 mod exchange;
 mod native_clock;
 pub use admission::{Admission, AdmissionDecision, AdmissionError, LamportClock};
@@ -264,4 +266,4 @@ mod tests;
 
 // Crash helpers briefly inherit open file locks during fork, before exec closes them.
 #[cfg(test)]
-pub(super) static STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
