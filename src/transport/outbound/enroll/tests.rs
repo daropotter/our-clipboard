@@ -254,6 +254,24 @@ fn message_sizes_are_enforced_in_both_directions() {
     }
 }
 #[test]
+fn a_message_in_pieces_is_kept_between_short_waits() {
+    let h = Harness::new();
+    let (mut a, mut b) = meet(&h, &device(), &device(), LIMITS);
+    let wait = Duration::from_millis(50);
+    assert_eq!(b.receive_within(wait), Ok(None));
+    // Every split of a frame, followed at once by a second message.
+    let frame = [0, 5, b'h', b'e', b'l', b'l', b'o'];
+    for split in 1..frame.len() {
+        a.stream.write_all(&frame[..split]).unwrap();
+        a.stream.flush().unwrap();
+        assert_eq!(b.receive_within(wait), Ok(None));
+        a.stream.write_all(&frame[split..]).unwrap();
+        a.send(b"next").unwrap();
+        assert_eq!(b.receive().unwrap(), b"hello");
+        assert_eq!(b.receive().unwrap(), b"next");
+    }
+}
+#[test]
 fn a_lost_partner_is_a_transport_failure() {
     let h = Harness::new();
     let (mut a, b) = meet(&h, &device(), &device(), LIMITS);
@@ -425,4 +443,108 @@ fn a_number_never_leads_to_a_pair_room() {
     let pair = ApprovedPair::new(a, b.public_key()).unwrap();
     assert!(connect_pair(&pair, &h.url, &h.token, h.outer.clone()).is_ok());
     assert!(approved.join().unwrap());
+}
+
+/// The whole dialogue as the commands run it: two users, the relay and real time.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn a_dialogue_over_the_relay_shows_the_code_once_and_nowhere_else() {
+    use crate::{
+        freshness::STATE_TEST_LOCK,
+        pairing::{
+            cli::{Terminal, drive},
+            limits::{Limiter, Policy, SystemClock},
+            session::Role,
+        },
+    };
+    use std::sync::mpsc;
+    use zeroize::Zeroizing;
+
+    #[derive(Clone, Default)]
+    struct Screen(Arc<Mutex<Vec<u8>>>);
+    impl Screen {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+        fn wait_for(&self, text: &str, times: usize) -> String {
+            let until = Instant::now() + Duration::from_secs(20);
+            while self.text().matches(text).count() < times {
+                assert!(Instant::now() < until, "no {text:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
+            self.text()
+        }
+    }
+    impl Write for Screen {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let _serial = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    let (joining, starting) = (device(), device());
+    let limits = (LIMITS.0, CHANNEL_LIFETIME);
+    let (typer, displayer) = meet(&h, &joining, &starting, limits);
+    let user = |mut channel: EnrollmentChannel, role| {
+        let (screen, notes) = (Screen::default(), Screen::default());
+        let (keys, lines) = mpsc::channel();
+        let mut terminal = Terminal::new(screen.clone(), notes.clone(), lines);
+        let dialogue = thread::spawn(move || {
+            let profile = tempfile::tempdir().unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let private = std::fs::Permissions::from_mode(0o700);
+                std::fs::set_permissions(profile.path(), private).unwrap();
+            }
+            let mut limiter = Limiter::open(profile.path(), Policy::DEFAULT, SystemClock).unwrap();
+            drive(&mut channel, &mut limiter, role, &mut terminal)
+        });
+        let enter = move |text: &str| {
+            let line = Zeroizing::new(format!("{text}\n").into_bytes());
+            keys.send(Some(line)).unwrap();
+        };
+        (screen, notes, enter, dialogue)
+    };
+    let (t_screen, t_notes, t_enter, t_dialogue) = user(typer, Role::Typer);
+    let (d_screen, d_notes, d_enter, d_dialogue) = user(displayer, Role::Displayer);
+    for (notes, enter) in [(&t_notes, &t_enter as &dyn Fn(&str)), (&d_notes, &d_enter)] {
+        notes.wait_for("yes or no", 1);
+        enter("yes");
+    }
+    t_notes.wait_for("six-digit", 1);
+    let shown = d_screen.wait_for("\n", 1);
+    let code = shown.trim().rsplit(' ').next().unwrap().to_owned();
+    assert_eq!(shown, format!("Pairing code: {code}\n"));
+    let wrong = format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000);
+    t_enter(&wrong);
+    for notes in [&t_notes, &d_notes] {
+        notes.wait_for("Tries left: 2", 1);
+    }
+    t_notes.wait_for("six-digit", 2);
+    t_enter(&code);
+    let at_t = t_dialogue.join().unwrap().unwrap();
+    let at_d = d_dialogue.join().unwrap().unwrap();
+    assert_eq!(at_t.peer_key(), starting.public_key());
+    assert_eq!(at_d.peer_key(), joining.public_key());
+    assert_eq!(at_t.pairing_binding(), at_d.pairing_binding());
+
+    assert_eq!(d_screen.text(), shown);
+    assert_eq!(t_screen.text(), "");
+    let relayed = h.capture.lock().unwrap();
+    for seen in [
+        t_notes.text().as_bytes(),
+        d_notes.text().as_bytes(),
+        &relayed,
+    ] {
+        assert!(!seen.is_empty());
+        for digits in [&code, &wrong] {
+            assert!(!seen.windows(6).any(|w| w == digits.as_bytes()));
+        }
+    }
 }

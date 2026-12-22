@@ -71,6 +71,7 @@ anti-rollback state. Restoring an old valid approval does not prove it is curren
 These approvals authorize only an explicitly selected local experimental peer
 relationship. They are not group membership, invitation/removal rights, a group
 manifest, relay access credentials or the final six-digit-code enrollment flow.
+The experimental [`pair` commands](PAIRING.md) neither read nor write them.
 Pilots use these records only when explicitly given a name; no automatic peer
 search, enrollment or replacement is performed.
 
