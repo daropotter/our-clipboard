@@ -3,11 +3,12 @@
 //! output; nothing here parses arguments or establishes the first connection.
 use super::super::peer_protocol::{Protocol, Settings};
 use super::link::{self, AttemptError, Link, Reconnector};
+use super::probe::ProbeSchedule;
 use super::status::{Event as StatusEvent, Reporter, State as StatusState};
 use super::*;
 use crate::{
     events::SignedTextEvent,
-    freshness::{ClockEstimate, ClockPolicy, ClockProbe, DeliveryDecision, pair_group},
+    freshness::{ClockEstimate, ClockPolicy, DeliveryDecision, pair_group},
     receipts::DeliveryTracker,
     session::ClipboardSession,
 };
@@ -20,8 +21,6 @@ use std::{
 };
 // Bound network work per iteration so native observation/retries remain serviceable.
 const MAX_FRAMES_PER_TICK: usize = 8;
-pub(super) const PROBE_TIMEOUT_MS: u64 = 1000;
-const PROBE_INTERVAL_MS: u64 = 5000;
 const NATIVE_POLL_MS: u64 = 15;
 // RTT uncertainty (at most 100 ms) plus scheduling slack, without renewing TTL.
 const BASE_SEND_HOLDBACK_MS: u64 = 250;
@@ -167,9 +166,8 @@ pub(super) fn session(
     let mut announced_resume = false;
     let started = wire::now()?;
     let end = started + o.seconds * 1000;
-    let mut next_probe = started;
+    let mut probes = ProbeSchedule::new(started);
     let mut last_verified_clock = started;
-    let mut pending_probe: Option<(ClockProbe, u64)> = None;
     let mut estimate: Option<ClockEstimate> = None;
     let mut peer_ready = false;
     let mut sent_ready = false;
@@ -215,11 +213,10 @@ pub(super) fn session(
                 eprintln!("[{role}] Pilot peer disconnected; session ended, no replay on restart.");
                 return Ok(());
             }
-            pending_probe = None;
+            probes.reset(now);
             sent_ready = false;
             peer_ready = false;
             calibrated = false;
-            next_probe = now;
             next_attempt = now + link::delay_ms(0, 0);
             failures = 0;
             eprintln!(
@@ -238,8 +235,7 @@ pub(super) fn session(
                         (peer, peer_ttl) = (next.peer, next.ttl);
                         link = Some(next);
                         attempt = None;
-                        pending_probe = None;
-                        next_probe = now;
+                        probes.reset(now);
                         sent_ready = false;
                         peer_ready = false;
                         calibrated = false;
@@ -351,16 +347,20 @@ pub(super) fn session(
                         queue(&link, Kind::Reply, reply)?;
                     }
                     Kind::Reply => {
-                        if let Some((probe, _)) = pending_probe.take() {
+                        if let Some(probe) = probes.take() {
                             match protocol.finish_probe(probe, &bytes) {
                                 Ok(e) => {
                                     estimate = Some(e);
                                     calibrated = true;
                                     last_verified_clock = wire::now()?;
+                                    probes.accepted(last_verified_clock);
                                 }
-                                Err(_) => eprintln!(
-                                    "[{role}] Pilot clock sample rejected; no unsafe age fallback."
-                                ),
+                                Err(_) => {
+                                    eprintln!(
+                                        "[{role}] Pilot clock sample rejected; no unsafe age fallback."
+                                    );
+                                    probes.rejected(wire::now()?);
+                                }
                             }
                         }
                     }
@@ -436,18 +436,10 @@ pub(super) fn session(
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
-        if pending_probe
-            .as_ref()
-            .is_some_and(|(_, at)| now.saturating_sub(*at) > PROBE_TIMEOUT_MS)
-        {
-            pending_probe = None;
-            next_probe = now;
-        }
-        if link.is_some() && now >= next_probe && pending_probe.is_none() {
+        if link.is_some() && probes.due(now) {
             let probe = protocol.start_probe()?;
             if queue(&link, Kind::Request, probe.request().to_wire())? {
-                pending_probe = Some((probe, now));
-                next_probe = now + PROBE_INTERVAL_MS;
+                probes.sent(probe, now);
             }
         }
         if !sent_ready && calibrated && protocol.ready()? {
@@ -578,6 +570,7 @@ pub(super) fn session(
 mod tests {
     use super::*;
     use crate::{freshness::Freshness, identity::DeviceIdentity};
+    use std::time::Instant;
 
     /// The same device in a new process: stable key, fresh application session.
     fn process(seed: u8) -> SigningPeer {
@@ -633,6 +626,93 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         let estimate = estimate(to, from);
         to.receive_idle(event, &estimate).unwrap().unwrap()
+    }
+
+    /// The real session loop against an in-memory peer that answers some clock
+    /// probes too late. The Idle marker keeps every native clipboard out of the
+    /// test. Returns when each reply left and whether the session calibrated.
+    fn late_replies(late: fn(usize) -> bool) -> (Vec<Instant>, bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let idle = directory.path().join("idle");
+        let pause = directory.path().join("pause");
+        std::fs::write(&idle, []).unwrap();
+        // Shared with the peer thread, which needs the same settings as the session.
+        let config = Arc::new(Config {
+            role: "test",
+            seconds: 30,
+            ttl: 300,
+            drift: 1000,
+            granularity: 1,
+            reconnect: false,
+            experimental_wayland: false,
+            idle_file: Some(idle.to_str().unwrap().into()),
+            pause_file: Some(pause.to_str().unwrap().into()),
+            #[cfg(target_os = "linux")]
+            logind_idle: false,
+            #[cfg(target_os = "macos")]
+            macos_session_idle: false,
+        });
+        let (input, mut to_engine) = std::io::pipe().unwrap();
+        let (mut from_engine, output) = std::io::pipe().unwrap();
+        let shared = config.clone();
+        let peer = thread::spawn(move || {
+            let hello = Hello::receive(&mut from_engine).unwrap();
+            let own = process(2);
+            Hello {
+                peer: own.public(),
+                ttl: 300,
+                watermark: 0,
+            }
+            .send(&mut to_engine)
+            .unwrap();
+            let settings = settings(own.public(), hello.peer, &shared).unwrap();
+            let protocol = Protocol::with_settings(own, hello.peer, settings, None).unwrap();
+            let started = Instant::now();
+            let mut replies = Vec::new();
+            // Only a calibrated session declares itself ready.
+            let ready = loop {
+                if started.elapsed() >= Duration::from_secs(2) {
+                    break false;
+                }
+                match wire::read_any(&mut from_engine).unwrap() {
+                    (Kind::Request, bytes) => {
+                        let reply = protocol.clock_reply(&bytes).unwrap();
+                        if late(replies.len()) {
+                            // Above the unchanged round-trip bound.
+                            thread::sleep(Duration::from_millis(150));
+                        }
+                        replies.push(Instant::now());
+                        wire::send(&mut to_engine, Kind::Reply, &reply).unwrap();
+                    }
+                    (Kind::Ready, _) => break true,
+                    _ => panic!("unexpected frame"),
+                }
+            };
+            std::fs::write(pause, []).unwrap();
+            (replies, ready)
+        });
+        let mut status = Reporter::new(None);
+        session(input, output, &config, None, None, None, &mut status).unwrap();
+        peer.join().unwrap()
+    }
+
+    #[test]
+    fn a_rejected_first_sample_is_probed_again_long_before_the_regular_interval() {
+        let (replies, ready) = late_replies(|n| n == 0);
+        assert!(ready, "never calibrated");
+        let wait = replies[1] - replies[0];
+        assert!(wait < Duration::from_secs(2), "probed again after {wait:?}");
+    }
+
+    #[test]
+    fn a_session_whose_every_sample_is_late_never_becomes_ready() {
+        let (replies, ready) = late_replies(|_| true);
+        assert!(!ready, "accepted a late sample");
+        // Each rejection costs at least the reply delay plus the short delay.
+        for pair in replies.windows(2) {
+            assert!(pair[1] - pair[0] >= Duration::from_millis(400));
+        }
+        assert!(replies.len() >= 3, "stopped probing: {}", replies.len());
     }
 
     #[test]
