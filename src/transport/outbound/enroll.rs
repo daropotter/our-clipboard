@@ -1,0 +1,355 @@
+//! Encrypted channel between two devices which do **not trust each other yet**.
+//!
+//! Both dial out to the relay and meet in the room of a public [`ConnectionNumber`]. They run
+//! TLS 1.3 with raw device keys, like an approved pair, but any Ed25519 key is accepted. TLS
+//! proves that the peer holds the key it presents. It does **not** prove whose key that is: the
+//! partner may be a stranger or someone sitting between the two devices. Only the pairing code
+//! can decide this later, bound to the three public values of [`EnrollmentChannel`].
+//!
+//! An [`EnrollmentChannel`] is not a session. It shares no type with [`RelayParts`], implements
+//! neither `Read` nor `Write`, and carries only a few small messages for a limited time:
+//!
+//! ```compile_fail,E0308
+//! use our_clipboard::transport::outbound::{RelayParts, enroll::EnrollmentChannel};
+//! fn session(_: RelayParts) {}
+//! fn misuse(channel: EnrollmentChannel) {
+//!     session(channel)
+//! }
+//! ```
+//! ```compile_fail,E0277
+//! use our_clipboard::transport::outbound::enroll::EnrollmentChannel;
+//! fn stream(_: impl std::io::Read) {}
+//! fn misuse(channel: EnrollmentChannel) {
+//!     stream(channel)
+//! }
+//! ```
+//! The same functions accept an approved session, so nothing else stops the examples above:
+//! ```
+//! use our_clipboard::transport::outbound::RelayParts;
+//! fn session(_: RelayParts) {}
+//! fn stream(_: impl std::io::Read) {}
+//! fn use_approved(parts: RelayParts, other: RelayParts) {
+//!     session(parts);
+//!     stream(other.0)
+//! }
+//! ```
+use super::{
+    pair::{Config, DeviceKey, KeyRule, refuse_key, spki},
+    *,
+};
+use crate::identity::DeviceIdentity;
+use rustls::pki_types::SubjectPublicKeyInfoDer;
+use std::result::Result;
+mod number;
+pub use number::ConnectionNumber;
+
+/// Visible to the relay. An approved pair requires another value, so the two never meet.
+const ALPN: &[u8] = b"our-clipboard-enroll/1";
+/// RFC 5705 leaves labels with this prefix to private use.
+const EXPORTER_LABEL: &[u8] = b"EXPERIMENTAL our-clipboard/enrollment-channel/v1";
+/// Below the relay's own limit, so that this device gives up first.
+const MEETING_TIMEOUT: Duration = Duration::from_secs(110);
+/// Hard limit of an established channel, equal to the longest life of a pairing code.
+const CHANNEL_LIFETIME: Duration = Duration::from_secs(120);
+const TCP_WAIT: Duration = Duration::from_secs(5);
+/// Enough for a hello with one group name and one device label, and for the code exchange.
+pub const MAX_MESSAGE: usize = 1024;
+
+/// Contains no number, key, address or received data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrollError {
+    /// The typed text is not a connection number.
+    InvalidNumber,
+    RandomUnavailable,
+    /// Invalid relay address or access settings.
+    Configuration,
+    /// The relay's certificate or this device's access token was refused.
+    RelayAuthentication,
+    Capacity,
+    Transport,
+    /// Nobody came in time, or the channel reached its time limit.
+    Timeout,
+    Cancelled,
+    /// No secure channel with the other end: another protocol, an unusable key, or this device's
+    /// own key.
+    PeerSetup,
+    /// A message has a size that is not allowed, or the protected stream was damaged.
+    InvalidMessage,
+}
+impl EnrollError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::InvalidNumber => "Connection number must be eight letters or digits.",
+            Self::RandomUnavailable => "Secure random numbers are unavailable.",
+            Self::Configuration => "Invalid relay configuration.",
+            Self::RelayAuthentication => "Relay TLS/access authentication failed.",
+            Self::Capacity => "Relay capacity is exhausted.",
+            Self::Transport => "Connection for pairing was lost.",
+            Self::Timeout => "Pairing connection timed out. Start again with a new number.",
+            Self::Cancelled => "Pairing connection was cancelled.",
+            Self::PeerSetup => "No secure connection with the other device.",
+            Self::InvalidMessage => "The other device sent invalid pairing data.",
+        }
+    }
+}
+impl From<RelayError> for EnrollError {
+    fn from(error: RelayError) -> Self {
+        match error {
+            RelayError::Configuration => Self::Configuration,
+            RelayError::Authentication => Self::RelayAuthentication,
+            RelayError::PeerAuthentication => Self::PeerSetup,
+            RelayError::Transport | RelayError::Protocol => Self::Transport,
+            RelayError::Capacity => Self::Capacity,
+            RelayError::Timeout => Self::Timeout,
+        }
+    }
+}
+
+/// Encodings of the points of small order, without the sign bit. For such a key a signature
+/// exists that needs no private key, so it cannot identify a device.
+const SMALL_ORDER: [[u8; 32]; 7] = {
+    let mut p = [0xff; 32];
+    p[31] = 0x7f;
+    let (mut minus_one, mut zero, mut one) = (p, p, p);
+    minus_one[0] = 0xec;
+    zero[0] = 0xed;
+    one[0] = 0xee;
+    let mut canonical_one = [0; 32];
+    canonical_one[0] = 1;
+    [
+        [0; 32],
+        canonical_one,
+        [
+            0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
+            0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
+            0x6d, 0x53, 0xfc, 0x05,
+        ],
+        [
+            0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
+            0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
+            0x92, 0xac, 0x03, 0x7a,
+        ],
+        minus_one,
+        zero,
+        one,
+    ]
+};
+
+/// Accepts every usable device key except this device's own.
+#[derive(Debug)]
+struct AnyOtherDevice {
+    own: [u8; 32],
+}
+impl AnyOtherDevice {
+    fn device_key(&self, presented: &CertificateDer<'_>) -> Option<[u8; 32]> {
+        let key: [u8; 32] = *presented.as_ref().last_chunk()?;
+        let mut unsigned = key;
+        unsigned[31] &= 0x7f;
+        // Only the one canonical encoding of an Ed25519 key, without parameters.
+        (spki(&key).as_ref() == presented.as_ref()
+            && key != self.own
+            && !SMALL_ORDER.contains(&unsigned))
+        .then_some(key)
+    }
+}
+impl KeyRule for AnyOtherDevice {
+    fn accept(
+        &self,
+        presented: &CertificateDer<'_>,
+    ) -> Result<SubjectPublicKeyInfoDer<'_>, rustls::Error> {
+        self.device_key(presented)
+            .map(|key| spki(&key))
+            .ok_or_else(refuse_key)
+    }
+}
+
+/// Relay access, set up on both devices beforehand; pairing does not transfer it.
+pub struct EnrollmentRelay<'a> {
+    pub url: &'a str,
+    pub token: &'a AccessToken,
+    pub outer: Arc<ClientConfig>,
+}
+
+/// Encrypted, but to an **unverified** partner. See the module documentation.
+///
+/// Until the pairing code is confirmed, send nothing about members, relays or addresses.
+pub struct EnrollmentChannel {
+    stream: Secure,
+    guard: RelayLifetime,
+    own_key: [u8; 32],
+    peer_key: [u8; 32],
+    binding: [u8; 32],
+    side: Side,
+    until: Instant,
+    cancel: Arc<AtomicBool>,
+    failed: Option<EnrollError>,
+}
+/// Meet the partner in the room of `number` and set up the channel. Blocks for up to 110 s;
+/// setting `cancel` ends the wait, and later the channel, except during name resolution and up to
+/// 5 s of a TCP connect. Every attempt needs a new number.
+pub fn connect(
+    identity: Arc<DeviceIdentity>,
+    number: ConnectionNumber,
+    relay: EnrollmentRelay<'_>,
+    cancel: Arc<AtomicBool>,
+) -> Result<EnrollmentChannel, EnrollError> {
+    connect_within(
+        identity,
+        number,
+        relay,
+        cancel,
+        (MEETING_TIMEOUT, CHANNEL_LIFETIME),
+    )
+}
+fn connect_within(
+    identity: Arc<DeviceIdentity>,
+    number: ConnectionNumber,
+    EnrollmentRelay { url, token, outer }: EnrollmentRelay<'_>,
+    cancel: Arc<AtomicBool>,
+    (meeting, lifetime): (Duration, Duration),
+) -> Result<EnrollmentChannel, EnrollError> {
+    let (room, side) = (number.room(), number.side());
+    let rule = AnyOtherDevice {
+        own: identity.public_key(),
+    };
+    let handshake =
+        Config::raw_key(DeviceKey::certified(identity.clone()), rule, side, ALPN)?.handshake()?;
+    // Never marked as finished, so that deadline and cancellation stay in force on the socket.
+    let control = SetupControl {
+        until: Instant::now() + meeting,
+        cancel: cancel.clone(),
+        finished: Arc::new(AtomicBool::new(false)),
+    };
+    let established = open_wss_within(url, token, outer, Some(&control), TCP_WAIT)
+        .and_then(|opened| establish(opened, room, handshake, Some(ALPN), Some(&control)));
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EnrollError::Cancelled);
+    }
+    let (stream, guard) = established?;
+    EnrollmentChannel::new(&identity, side, (stream, guard), lifetime, cancel)
+}
+impl EnrollmentChannel {
+    fn new(
+        identity: &DeviceIdentity,
+        side: Side,
+        (mut stream, guard): (Secure, RelayLifetime),
+        lifetime: Duration,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, EnrollError> {
+        let own_key = identity.public_key();
+        let (certificates, binding) = match &stream {
+            Secure::A(s) => (s.conn.peer_certificates(), export(&s.conn)),
+            Secure::B(s) => (s.conn.peer_certificates(), export(&s.conn)),
+        };
+        let Some([presented]) = certificates else {
+            return Err(EnrollError::PeerSetup);
+        };
+        let peer_key = AnyOtherDevice { own: own_key }
+            .device_key(presented)
+            .ok_or(EnrollError::PeerSetup)?;
+        let binding = binding.map_err(|_| EnrollError::PeerSetup)?;
+        let until = Instant::now() + lifetime;
+        stream.network()?.deadline = Some(until);
+        Ok(Self {
+            stream,
+            guard,
+            own_key,
+            peer_key,
+            binding,
+            side,
+            until,
+            cancel,
+            failed: None,
+        })
+    }
+    pub fn own_key(&self) -> [u8; 32] {
+        self.own_key
+    }
+    /// The key whose possession the partner proved. **Nobody has verified whose key it is.**
+    pub fn unverified_peer_key(&self) -> [u8; 32] {
+        self.peer_key
+    }
+    /// TLS exporter value of this connection. Both ends of one TLS connection have the same; with
+    /// someone in between, the two devices have different ones.
+    ///
+    /// By the design of TLS 1.3 it covers the handshake only up to the server's `Finished`, and
+    /// so not the key of side A. Whoever uses it must bind both keys as well.
+    pub fn channel_binding(&self) -> [u8; 32] {
+        self.binding
+    }
+    /// Side B showed the connection number and side A typed it. This orders the two ends; it
+    /// does not say on which device the pairing code is typed.
+    pub fn side(&self) -> Side {
+        self.side
+    }
+    /// Send one message of 1 to [`MAX_MESSAGE`] bytes.
+    pub fn send(&mut self, message: &[u8]) -> Result<(), EnrollError> {
+        if message.is_empty() || message.len() > MAX_MESSAGE {
+            return Err(EnrollError::InvalidMessage);
+        }
+        let mut frame = Vec::with_capacity(2 + message.len());
+        frame.extend((message.len() as u16).to_be_bytes());
+        frame.extend(message);
+        self.exchange(|stream| {
+            stream.write_all(&frame)?;
+            stream.flush()
+        })
+    }
+    /// Wait for one message, at most until the channel expires.
+    pub fn receive(&mut self) -> Result<Vec<u8>, EnrollError> {
+        self.exchange(|stream| {
+            let mut length = [0; 2];
+            stream.read_exact(&mut length)?;
+            let length = usize::from(u16::from_be_bytes(length));
+            if !(1..=MAX_MESSAGE).contains(&length) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut message = vec![0; length];
+            stream.read_exact(&mut message)?;
+            Ok(message)
+        })
+    }
+    /// The first failure is final: the stream may have stopped inside a message.
+    fn exchange<T>(
+        &mut self,
+        step: impl FnOnce(&mut Secure) -> io::Result<T>,
+    ) -> Result<T, EnrollError> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        // Buffered data could otherwise still be used after the deadline.
+        let result = self.in_force().and_then(|()| {
+            let result = step(&mut self.stream);
+            self.in_force()?;
+            result.map_err(stream_error)
+        });
+        if let Err(error) = result {
+            self.failed = Some(error);
+            let _ = self.guard.0.shutdown(Shutdown::Both);
+        }
+        result
+    }
+    fn in_force(&self) -> Result<(), EnrollError> {
+        if self.cancel.load(Ordering::Relaxed) {
+            Err(EnrollError::Cancelled)
+        } else if Instant::now() >= self.until {
+            Err(EnrollError::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+}
+fn stream_error(error: io::Error) -> EnrollError {
+    let tls = error.get_ref().and_then(|e| e.downcast_ref());
+    match (tls, error.kind()) {
+        // Side A finishes its handshake before side B has judged the key of A.
+        (Some(rustls::Error::AlertReceived(_)), _) => EnrollError::PeerSetup,
+        (_, io::ErrorKind::InvalidData) => EnrollError::InvalidMessage,
+        _ => EnrollError::Transport,
+    }
+}
+fn export<D>(conn: &rustls::ConnectionCommon<D>) -> Result<[u8; 32], rustls::Error> {
+    conn.export_keying_material([0; 32], EXPORTER_LABEL, None)
+}
+#[cfg(test)]
+mod tests;

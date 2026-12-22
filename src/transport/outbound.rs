@@ -1,5 +1,6 @@
 //! Both endpoints connect outward to WSS; a second, pinned mutual TLS session protects content.
 use super::*;
+pub mod enroll;
 mod pair;
 mod signed_offer;
 #[cfg(feature = "clipboard")]
@@ -354,6 +355,18 @@ enum Secure {
     A(StreamOwned<ClientConnection, ByteStream>),
     B(StreamOwned<ServerConnection, ByteStream>),
 }
+impl Secure {
+    fn network(&mut self) -> R<&mut Network> {
+        let ws = match self {
+            Self::A(s) => &mut s.sock.ws,
+            Self::B(s) => &mut s.sock.ws,
+        };
+        match ws.get_mut() {
+            MaybeTlsStream::Rustls(s) => Ok(&mut s.sock),
+            _ => Err(RelayError::Configuration),
+        }
+    }
+}
 impl Read for Secure {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         match self {
@@ -535,6 +548,18 @@ fn open_wss_controlled(
     outer: Arc<ClientConfig>,
     control: Option<&SetupControl>,
 ) -> R<(ByteStream, RelayLifetime)> {
+    // A continuing pilot retries, so it prefers prompt cancellation to a slow connect.
+    let tcp_wait = control.map_or(SETUP_TIMEOUT, |_| Duration::from_millis(200));
+    open_wss_within(url, token, outer, control, tcp_wait)
+}
+/// `tcp_wait` bounds each TCP connect, during which cancellation is not noticed.
+fn open_wss_within(
+    url: &str,
+    token: &AccessToken,
+    outer: Arc<ClientConfig>,
+    control: Option<&SetupControl>,
+    tcp_wait: Duration,
+) -> R<(ByteStream, RelayLifetime)> {
     use std::net::ToSocketAddrs;
     let mut request = relay_request(url)?;
     let uri = request.uri();
@@ -558,12 +583,7 @@ fn open_wss_controlled(
         let remaining = until
             .checked_duration_since(Instant::now())
             .ok_or(RelayError::Timeout)?;
-        let wait = if control.is_some() {
-            remaining.min(Duration::from_millis(200))
-        } else {
-            remaining
-        };
-        if let Ok(s) = TcpStream::connect_timeout(&addr, wait) {
+        if let Ok(s) = TcpStream::connect_timeout(&addr, remaining.min(tcp_wait)) {
             socket = Some(s);
             break;
         }
@@ -682,11 +702,34 @@ fn connect_inner(
     protocol: Option<&[u8]>,
     control: Option<&SetupControl>,
 ) -> R<RelayParts> {
+    let opened = open_wss_controlled(url, token, outer, control)?;
+    let (mut secure, guard) = establish(opened, room, handshake, protocol, control)?;
+    let network = secure.network()?;
+    network.paired();
+    if let Some(c) = control {
+        network.cancel = Some(c.cancel.clone());
+        network.setup_finished = Some(c.finished.clone());
+        network.deadline = Some(c.until);
+    }
+    let shared = Arc::new(Shared {
+        stream: Mutex::new(secure),
+        failed: AtomicBool::new(false),
+    });
+    Ok((RelayReader(shared.clone()), RelayWriter(shared), guard))
+}
+/// Join the room and complete the inner handshake. The setup deadline still applies to the
+/// returned stream.
+fn establish(
+    (mut stream, guard): (ByteStream, RelayLifetime),
+    room: Room,
+    handshake: Handshake,
+    protocol: Option<&[u8]>,
+    control: Option<&SetupControl>,
+) -> R<(Secure, RelayLifetime)> {
     let side = match handshake {
         Handshake::A(_) => Side::A,
         Handshake::B(_) => Side::B,
     };
-    let (mut stream, guard) = open_wss_controlled(url, token, outer, control)?;
     // The outer setup cap can be earlier than the controller's total budget.
     let setup_until = match stream.ws.get_ref() {
         MaybeTlsStream::Rustls(s) => s.sock.effective_deadline(),
@@ -730,7 +773,7 @@ fn connect_inner(
             peer_setup_error(e)
         }
     };
-    let mut secure = match handshake {
+    let secure = match handshake {
         Handshake::A(mut conn) => {
             conn.set_buffer_limit(Some(MAX_FRAME * 2));
             while conn.is_handshaking() {
@@ -754,26 +797,7 @@ fn connect_inner(
     if agreed != protocol {
         return Err(RelayError::PeerAuthentication);
     }
-    let ws = match &mut secure {
-        Secure::A(s) => &mut s.sock.ws,
-        Secure::B(s) => &mut s.sock.ws,
-    };
-    match ws.get_mut() {
-        MaybeTlsStream::Rustls(s) => {
-            s.sock.paired();
-            if let Some(c) = control {
-                s.sock.cancel = Some(c.cancel.clone());
-                s.sock.setup_finished = Some(c.finished.clone());
-                s.sock.deadline = Some(c.until);
-            }
-        }
-        _ => return Err(RelayError::Configuration),
-    }
-    let shared = Arc::new(Shared {
-        stream: Mutex::new(secure),
-        failed: AtomicBool::new(false),
-    });
-    Ok((RelayReader(shared.clone()), RelayWriter(shared), guard))
+    Ok((secure, guard))
 }
 type ServerWs = WebSocket<StreamOwned<ServerConnection, Network>>;
 struct Permit(Arc<AtomicUsize>);

@@ -23,7 +23,7 @@ use rustls::{
 const ALPN: &[u8] = b"our-clipboard-pair/1";
 const ROOM_DOMAIN: &[u8] = b"our-clipboard/approved-pair-room/v1\0";
 
-fn spki(public: &[u8; 32]) -> SubjectPublicKeyInfoDer<'static> {
+pub(super) fn spki(public: &[u8; 32]) -> SubjectPublicKeyInfoDer<'static> {
     public_key_to_spki(&alg_id::ED25519, public)
 }
 
@@ -32,7 +32,16 @@ fn spki(public: &[u8; 32]) -> SubjectPublicKeyInfoDer<'static> {
 /// spaces and a TLS context string; every application signature starts with an
 /// `our-clipboard/` domain, so neither can stand in for the other.
 #[derive(Clone)]
-struct DeviceKey(Arc<DeviceIdentity>);
+pub(super) struct DeviceKey(Arc<DeviceIdentity>);
+impl DeviceKey {
+    /// What this device presents: its bare public key and the means to sign with it.
+    pub(super) fn certified(identity: Arc<DeviceIdentity>) -> CertifiedKey {
+        CertifiedKey::new(
+            vec![spki(&identity.public_key()).as_ref().to_vec().into()],
+            Arc::new(Self(identity)),
+        )
+    }
+}
 impl std::fmt::Debug for DeviceKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DeviceKey")
@@ -60,24 +69,53 @@ impl Signer for DeviceKey {
     }
 }
 
+/// Which presented key a handshake accepts. The rule is part of the verifier's type, so a
+/// connection cannot be switched from one rule to another.
+pub(super) trait KeyRule: std::fmt::Debug + Send + Sync + 'static {
+    /// The accepted key, with which the handshake signature must then verify.
+    fn accept(
+        &self,
+        presented: &CertificateDer<'_>,
+    ) -> std::result::Result<SubjectPublicKeyInfoDer<'_>, rustls::Error>;
+}
+pub(super) fn refuse_key() -> rustls::Error {
+    CertificateError::ApplicationVerificationFailure.into()
+}
+
 /// Accepts exactly one public key, in either TLS role. There is no name, chain
 /// or validity period: the owner-signed local approval is the only authority.
 #[derive(Debug)]
-struct PinnedKey {
-    spki: SubjectPublicKeyInfoDer<'static>,
+struct PinnedKey(SubjectPublicKeyInfoDer<'static>);
+impl KeyRule for PinnedKey {
+    /// Returns the pinned key itself, never received key bytes.
+    fn accept(
+        &self,
+        presented: &CertificateDer<'_>,
+    ) -> std::result::Result<SubjectPublicKeyInfoDer<'_>, rustls::Error> {
+        if presented.as_ref() != self.0.as_ref() {
+            return Err(refuse_key());
+        }
+        Ok(self.0.as_ref().into())
+    }
+}
+
+/// Verifies one raw Ed25519 key and its TLS 1.3 handshake signature, in either role.
+#[derive(Debug)]
+struct RawKeyVerifier<K> {
+    rule: K,
     provider: Arc<CryptoProvider>,
 }
-impl PinnedKey {
+impl<K: KeyRule> RawKeyVerifier<K> {
     fn check(
         &self,
         presented: &CertificateDer<'_>,
         rest: &[CertificateDer<'_>],
-    ) -> std::result::Result<(), rustls::Error> {
+    ) -> std::result::Result<SubjectPublicKeyInfoDer<'_>, rustls::Error> {
         // RFC 7250 sends the bare SubjectPublicKeyInfo instead of a certificate.
-        if presented.as_ref() != self.spki.as_ref() || !rest.is_empty() {
-            return Err(CertificateError::ApplicationVerificationFailure.into());
+        if !rest.is_empty() {
+            return Err(refuse_key());
         }
-        Ok(())
+        self.rule.accept(presented)
     }
     fn check_signature(
         &self,
@@ -85,14 +123,13 @@ impl PinnedKey {
         presented: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        self.check(presented, &[])?;
+        let key = self.check(presented, &[])?;
         if signature.scheme != SignatureScheme::ED25519 {
             return Err(PeerIncompatible::NoSignatureSchemesInCommon.into());
         }
-        // Verified with the pinned key itself, never with received key bytes.
         verify_tls13_signature_with_raw_key(
             message,
-            &self.spki,
+            &key,
             signature,
             &self.provider.signature_verification_algorithms,
         )
@@ -101,7 +138,7 @@ impl PinnedKey {
 fn refuse_tls12() -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
     Err(PeerIncompatible::Tls12NotOffered.into())
 }
-impl ServerCertVerifier for PinnedKey {
+impl<K: KeyRule> ServerCertVerifier for RawKeyVerifier<K> {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -111,7 +148,7 @@ impl ServerCertVerifier for PinnedKey {
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         self.check(end_entity, intermediates)
-            .map(|()| ServerCertVerified::assertion())
+            .map(|_| ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
         &self,
@@ -136,7 +173,7 @@ impl ServerCertVerifier for PinnedKey {
         true
     }
 }
-impl ClientCertVerifier for PinnedKey {
+impl<K: KeyRule> ClientCertVerifier for RawKeyVerifier<K> {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         &[]
     }
@@ -150,7 +187,7 @@ impl ClientCertVerifier for PinnedKey {
         _now: UnixTime,
     ) -> std::result::Result<ClientCertVerified, rustls::Error> {
         self.check(end_entity, intermediates)
-            .map(|()| ClientCertVerified::assertion())
+            .map(|_| ClientCertVerified::assertion())
     }
     fn verify_tls12_signature(
         &self,
@@ -200,9 +237,59 @@ fn rendezvous(own: &[u8; 32], peer: &[u8; 32]) -> R<(Room, Side)> {
     Ok((Room(room), side))
 }
 
-enum Config {
+pub(super) enum Config {
     Client(Arc<ClientConfig>),
     Server(Arc<ServerConfig>),
+}
+impl Config {
+    /// TLS 1.3 only, one ALPN protocol, raw keys in both directions, peer judged by `rule`.
+    pub(super) fn raw_key(
+        own: CertifiedKey,
+        rule: impl KeyRule,
+        side: Side,
+        protocol: &[u8],
+    ) -> R<Self> {
+        let own = Arc::new(own);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = Arc::new(RawKeyVerifier {
+            rule,
+            provider: provider.clone(),
+        });
+        // No resumption in either role: every connection proves both keys again.
+        Ok(match side {
+            Side::A => {
+                let mut config = ClientConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(|_| RelayError::Configuration)?
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier)
+                    .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(
+                        own,
+                    )));
+                config.alpn_protocols = vec![protocol.to_vec()];
+                config.resumption = Resumption::disabled();
+                config.enable_sni = false;
+                Self::Client(Arc::new(config))
+            }
+            Side::B => {
+                let mut config = ServerConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(|_| RelayError::Configuration)?
+                    .with_client_cert_verifier(verifier)
+                    .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(own)));
+                config.alpn_protocols = vec![protocol.to_vec()];
+                config.session_storage = Arc::new(NoServerSessionStorage {});
+                config.send_tls13_tickets = 0;
+                Self::Server(Arc::new(config))
+            }
+        })
+    }
+    pub(super) fn handshake(&self) -> R<Handshake> {
+        Ok(match self {
+            Self::Client(config) => Handshake::A(client_connection(config.clone())?),
+            Self::Server(config) => Handshake::B(server_connection(config.clone())?),
+        })
+    }
 }
 /// One end of an explicitly approved pair. The peer key must come from an
 /// authenticated local approval, never from the network.
@@ -214,57 +301,17 @@ pub struct ApprovedPair {
 impl ApprovedPair {
     pub fn new(identity: Arc<DeviceIdentity>, peer: [u8; 32]) -> R<Self> {
         let (room, side) = rendezvous(&identity.public_key(), &peer)?;
-        let own = CertifiedKey::new(
-            vec![spki(&identity.public_key()).as_ref().to_vec().into()],
-            Arc::new(DeviceKey(identity)),
-        );
-        Self::with_role(own, peer, room, side)
+        Self::with_role(DeviceKey::certified(identity), peer, room, side)
     }
     fn with_role(own: CertifiedKey, peer: [u8; 32], room: Room, side: Side) -> R<Self> {
-        let own = Arc::new(own);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let pinned = Arc::new(PinnedKey {
-            spki: spki(&peer),
-            provider: provider.clone(),
-        });
-        // No resumption in either role: every connection proves both keys again.
-        let config = match side {
-            Side::A => {
-                let mut config = ClientConfig::builder_with_provider(provider)
-                    .with_protocol_versions(&[&rustls::version::TLS13])
-                    .map_err(|_| RelayError::Configuration)?
-                    .dangerous()
-                    .with_custom_certificate_verifier(pinned)
-                    .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(
-                        own,
-                    )));
-                config.alpn_protocols = vec![ALPN.to_vec()];
-                config.resumption = Resumption::disabled();
-                config.enable_sni = false;
-                Config::Client(Arc::new(config))
-            }
-            Side::B => {
-                let mut config = ServerConfig::builder_with_provider(provider)
-                    .with_protocol_versions(&[&rustls::version::TLS13])
-                    .map_err(|_| RelayError::Configuration)?
-                    .with_client_cert_verifier(pinned)
-                    .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(own)));
-                config.alpn_protocols = vec![ALPN.to_vec()];
-                config.session_storage = Arc::new(NoServerSessionStorage {});
-                config.send_tls13_tickets = 0;
-                Config::Server(Arc::new(config))
-            }
-        };
+        let config = Config::raw_key(own, PinnedKey(spki(&peer)), side, ALPN)?;
         Ok(Self { room, side, config })
     }
     pub fn side(&self) -> Side {
         self.side
     }
-    fn handshake(&self) -> R<Handshake> {
-        Ok(match &self.config {
-            Config::Client(config) => Handshake::A(client_connection(config.clone())?),
-            Config::Server(config) => Handshake::B(server_connection(config.clone())?),
-        })
+    pub(super) fn handshake(&self) -> R<Handshake> {
+        self.config.handshake()
     }
 }
 /// Join the pair's derived room with the relay's usual access credential and
@@ -293,4 +340,4 @@ pub(crate) fn connect_pair_controlled(
     )
 }
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
