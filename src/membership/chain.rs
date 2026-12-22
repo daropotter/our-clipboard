@@ -1,0 +1,471 @@
+//! Which revisions of one group are allowed, where its history ends and where it has forked.
+//!
+//! [`Chain::evaluate`] is a pure function of the **set** of revisions: arrival order and repeated
+//! copies never change the result. It stores nothing and is re-run when the set changes.
+//!
+//! A revision is accepted only if every named signature verifies, its parent is accepted, and it
+//! applies exactly one change that its signers were allowed to make **in the parent**:
+//!
+//! | Kind | Change to the member list | Signers |
+//! | --- | --- | --- |
+//! | Genesis | Founds the group with its only member | The founder |
+//! | Join | Adds one device | That device, and a parent member that may add |
+//! | Remove | Removes one device | One parent member that may remove, other than the removed one |
+//!
+//! Change-rights, merge and resolve revisions have no rules yet and are refused.
+//!
+//! Two accepted revisions without an ancestor relation are a fork. Neither height, time, length
+//! nor identifier picks a side, and the member lists are never combined.
+//!
+//! **Leave notices are carried, not verified.** Their signature input is not defined yet, so they
+//! authorise nothing: a member disappears only through a removal signed as above.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+mod tests;
+
+/// Most revisions one evaluation takes, repeated and refused copies included.
+pub const MAX_CHAIN_REVISIONS: usize = 1024;
+/// Most bytes of revisions, signatures included, one evaluation takes.
+pub const MAX_CHAIN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Which rights the approver of a join may give to the new device. This is not settled, so every
+/// caller has to choose. Members with different choices can disagree about the same revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinGrants {
+    /// Any combination, including a right the approver does not hold.
+    Any,
+    /// Only rights the approver holds in the parent.
+    HeldByApprover,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainPolicy {
+    pub join_grants: JoinGrants,
+}
+
+/// The input as a whole is refused; nothing was evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainError {
+    TooManyRevisions,
+    TooLarge,
+}
+impl ChainError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::TooManyRevisions => "Membership history has too many revisions.",
+            Self::TooLarge => "Membership history exceeds its size limit.",
+        }
+    }
+}
+
+/// Why one revision is not part of the history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejection {
+    /// No copy of the revision has valid signatures of all its named signers.
+    InvalidSignature,
+    /// It belongs to another group than the trusted one.
+    ForeignGroup,
+    /// There are no rules for this kind of change yet.
+    UnsupportedKind,
+    RejectedParent,
+    /// The height is not one more than the parent's.
+    WrongHeight,
+    /// The group name or the alias list differs from the parent.
+    GroupDetailsChanged,
+    /// Only a join can come from a pairing.
+    UnexpectedPairing,
+    /// A member who stays has other rights or another label than before.
+    MemberAltered,
+    /// The member list does not differ by exactly the one device this kind adds or removes.
+    WrongMemberChange,
+    /// The number or the roles of the signers do not fit this kind of change.
+    WrongSigners,
+    /// The approving signer is not a member in the parent.
+    SignerNotAMember,
+    /// The approving signer does not hold the needed right in the parent.
+    SignerLacksRight,
+    /// The new device gets a right the policy does not let this approver give.
+    RightsNotGrantable,
+}
+impl Rejection {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::InvalidSignature => "Membership revision is not validly signed.",
+            Self::ForeignGroup => "Membership revision belongs to another group.",
+            Self::UnsupportedKind => "This kind of membership change is not supported.",
+            Self::RejectedParent => "Membership revision follows a refused revision.",
+            Self::WrongHeight => "Membership revision has the wrong height.",
+            Self::GroupDetailsChanged => "Membership revision changes the group details.",
+            Self::UnexpectedPairing => "Membership revision names a pairing without a join.",
+            Self::MemberAltered => "Membership revision alters an unaffected member.",
+            Self::WrongMemberChange => "Membership revision makes the wrong member change.",
+            Self::WrongSigners => "Membership revision has the wrong signers.",
+            Self::SignerNotAMember => "Membership revision is approved by a non-member.",
+            Self::SignerLacksRight => "Membership revision is approved without the needed right.",
+            Self::RightsNotGrantable => "Membership revision grants rights it may not grant.",
+        }
+    }
+}
+
+/// Where the accepted history ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status<'a> {
+    /// The trusted group's genesis is not among the accepted revisions.
+    Empty,
+    /// One head, which every accepted revision leads to.
+    Head(RevisionId),
+    /// A fork. A person has to decide; nothing here chooses a side.
+    Conflict {
+        /// The competing heads, ascending.
+        heads: &'a [RevisionId],
+        /// The latest revision all of them share.
+        common_ancestor: RevisionId,
+    },
+}
+
+/// How a peer's head stands to this device's head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadRelation {
+    Same,
+    /// The peer's head is an ancestor of this device's: the peer needs revisions.
+    PeerBehind,
+    /// The peer's head descends from this device's: this device needs to move to it.
+    PeerAhead,
+    /// The two are on different branches.
+    Diverged,
+    /// One of the two is not an accepted revision here.
+    Unknown,
+}
+
+struct Node<'a> {
+    body: &'a RevisionBody,
+    /// The device a removal takes out.
+    removed: Option<[u8; 32]>,
+}
+
+/// The verdict on one set of revisions of one group.
+pub struct Chain<'a> {
+    accepted: BTreeMap<RevisionId, Node<'a>>,
+    rejected: BTreeMap<RevisionId, Rejection>,
+    pending: BTreeSet<RevisionId>,
+    missing: BTreeSet<RevisionId>,
+    heads: Vec<RevisionId>,
+    common_ancestor: Option<RevisionId>,
+}
+
+fn find<'a>(body: &'a RevisionBody, key: &[u8; 32]) -> Option<&'a Member> {
+    body.members
+        .binary_search_by_key(key, |member| member.key)
+        .ok()
+        .map(|index| &body.members[index])
+}
+
+/// Members of `of` which `other` does not have.
+fn only_in<'a>(of: &'a RevisionBody, other: &RevisionBody) -> Vec<&'a Member> {
+    of.members
+        .iter()
+        .filter(|member| find(other, &member.key).is_none())
+        .collect()
+}
+
+/// Judges a join or a removal against its accepted parent, and names the removed device.
+fn judge(
+    child: &RevisionBody,
+    parent: &RevisionBody,
+    policy: ChainPolicy,
+) -> Result<Option<[u8; 32]>, Rejection> {
+    if parent.height.checked_add(1) != Some(child.height) {
+        return Err(Rejection::WrongHeight);
+    }
+    if child.name != parent.name || child.aliases != parent.aliases {
+        return Err(Rejection::GroupDetailsChanged);
+    }
+    let altered = child
+        .members
+        .iter()
+        .any(|member| find(parent, &member.key).is_some_and(|before| before != member));
+    if altered {
+        return Err(Rejection::MemberAltered);
+    }
+    let added = only_in(child, parent);
+    let removed = only_in(parent, child);
+    match child.kind {
+        RevisionKind::Join => {
+            let ([joiner], []) = (added.as_slice(), removed.as_slice()) else {
+                return Err(Rejection::WrongMemberChange);
+            };
+            if child.signers.len() != 2 || !child.signers.contains(&joiner.key) {
+                return Err(Rejection::WrongSigners);
+            }
+            let approver = child
+                .signers
+                .iter()
+                .find(|key| **key != joiner.key)
+                .and_then(|key| find(parent, key))
+                .ok_or(Rejection::SignerNotAMember)?;
+            if !approver.rights.may_add {
+                return Err(Rejection::SignerLacksRight);
+            }
+            let held = approver.rights;
+            if policy.join_grants == JoinGrants::HeldByApprover
+                && ((joiner.rights.may_add && !held.may_add)
+                    || (joiner.rights.may_remove && !held.may_remove))
+            {
+                return Err(Rejection::RightsNotGrantable);
+            }
+            Ok(None)
+        }
+        RevisionKind::Remove => {
+            if child.pairing_request != [0; 16] || child.pairing_binding != [0; 32] {
+                return Err(Rejection::UnexpectedPairing);
+            }
+            let ([], [gone]) = (added.as_slice(), removed.as_slice()) else {
+                return Err(Rejection::WrongMemberChange);
+            };
+            let [signer] = child.signers.as_slice() else {
+                return Err(Rejection::WrongSigners);
+            };
+            if *signer == gone.key {
+                return Err(Rejection::WrongSigners);
+            }
+            let approver = find(parent, signer).ok_or(Rejection::SignerNotAMember)?;
+            if !approver.rights.may_remove {
+                return Err(Rejection::SignerLacksRight);
+            }
+            Ok(Some(gone.key))
+        }
+        // Genesis has no parent and the other kinds are refused before this point.
+        _ => Err(Rejection::UnsupportedKind),
+    }
+}
+
+impl<'a> Chain<'a> {
+    /// Judges `revisions` as the history of `group`, the group this device already trusts.
+    /// Signatures are verified here, so merely decoded revisions may be passed.
+    pub fn evaluate(
+        group: GroupId,
+        revisions: &'a [Revision],
+        policy: ChainPolicy,
+    ) -> Result<Self, ChainError> {
+        if revisions.len() > MAX_CHAIN_REVISIONS {
+            return Err(ChainError::TooManyRevisions);
+        }
+        let mut size = 0;
+        for revision in revisions {
+            size += revision.to_wire().len();
+            if size > MAX_CHAIN_BYTES {
+                return Err(ChainError::TooLarge);
+            }
+        }
+
+        // One verdict per revision ID. A badly signed copy must not hide a good one.
+        let mut bodies: BTreeMap<RevisionId, (&'a RevisionBody, bool)> = BTreeMap::new();
+        for revision in revisions {
+            let id = revision
+                .body()
+                .id()
+                .expect("a Revision holds a validated body");
+            let (_, signed) = bodies.entry(id).or_insert((revision.body(), false));
+            *signed = *signed || revision.verify_signatures().is_ok();
+        }
+
+        let mut chain = Self {
+            accepted: BTreeMap::new(),
+            rejected: BTreeMap::new(),
+            pending: BTreeSet::new(),
+            missing: BTreeSet::new(),
+            heads: Vec::new(),
+            common_ancestor: None,
+        };
+        let mut children: BTreeMap<RevisionId, Vec<RevisionId>> = BTreeMap::new();
+        // Revisions with a verdict whose children still need one.
+        let mut ready = Vec::new();
+        for (&id, &(body, signed)) in &bodies {
+            let own_group = body.group_id().expect("a Revision holds a validated body");
+            let refusal = if !signed {
+                Some(Rejection::InvalidSignature)
+            } else if own_group != group {
+                Some(Rejection::ForeignGroup)
+            } else if !matches!(
+                body.kind,
+                RevisionKind::Genesis | RevisionKind::Join | RevisionKind::Remove
+            ) {
+                Some(Rejection::UnsupportedKind)
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                chain.rejected.insert(id, refusal);
+                ready.push(id);
+            } else if body.kind == RevisionKind::Genesis {
+                if body.pairing_request != [0; 16] || body.pairing_binding != [0; 32] {
+                    chain.rejected.insert(id, Rejection::UnexpectedPairing);
+                } else {
+                    chain.accepted.insert(
+                        id,
+                        Node {
+                            body,
+                            removed: None,
+                        },
+                    );
+                }
+                ready.push(id);
+            } else {
+                children.entry(body.parents[0]).or_default().push(id);
+            }
+        }
+
+        while let Some(parent_id) = ready.pop() {
+            for id in children.remove(&parent_id).unwrap_or_default() {
+                let body = bodies[&id].0;
+                let verdict = chain
+                    .accepted
+                    .get(&parent_id)
+                    .ok_or(Rejection::RejectedParent)
+                    .and_then(|parent| judge(body, parent.body, policy));
+                match verdict {
+                    Ok(removed) => {
+                        chain.accepted.insert(id, Node { body, removed });
+                    }
+                    Err(refusal) => {
+                        chain.rejected.insert(id, refusal);
+                    }
+                }
+                ready.push(id);
+            }
+        }
+
+        // What is left hangs, directly or not, on a revision which is not in the input.
+        for (parent, waiting) in children {
+            if !bodies.contains_key(&parent) {
+                chain.missing.insert(parent);
+            }
+            chain.pending.extend(waiting);
+        }
+
+        let parents: BTreeSet<RevisionId> = chain
+            .accepted
+            .values()
+            .filter_map(|node| node.body.parents.first().copied())
+            .collect();
+        chain.heads = chain
+            .accepted
+            .keys()
+            .filter(|id| !parents.contains(id))
+            .copied()
+            .collect();
+        chain.common_ancestor = chain.shared_by_heads();
+        Ok(chain)
+    }
+
+    /// `from` and its ancestors, newest first; nothing if `from` is not accepted.
+    fn lineage(&self, from: RevisionId) -> impl Iterator<Item = RevisionId> + '_ {
+        std::iter::successors(self.accepted.contains_key(&from).then_some(from), |id| {
+            self.accepted[id].body.parents.first().copied()
+        })
+    }
+
+    /// The latest revision in every head's history. Accepted revisions form a tree, so it is the
+    /// lowest of the points where the other heads leave the first head's history.
+    fn shared_by_heads(&self) -> Option<RevisionId> {
+        let (first, others) = self.heads.split_first()?;
+        let history: BTreeSet<RevisionId> = self.lineage(*first).collect();
+        others
+            .iter()
+            .filter_map(|head| self.lineage(*head).find(|id| history.contains(id)))
+            .chain([*first])
+            .min_by_key(|id| self.accepted[id].body.height)
+    }
+
+    pub fn status(&self) -> Status<'_> {
+        match (self.heads.as_slice(), self.common_ancestor) {
+            ([head], _) => Status::Head(*head),
+            ([_, _, ..], Some(common_ancestor)) => Status::Conflict {
+                heads: &self.heads,
+                common_ancestor,
+            },
+            _ => Status::Empty,
+        }
+    }
+
+    /// The body of an accepted revision.
+    pub fn revision(&self, id: RevisionId) -> Option<&'a RevisionBody> {
+        self.accepted.get(&id).map(|node| node.body)
+    }
+
+    pub fn rejection(&self, id: RevisionId) -> Option<Rejection> {
+        self.rejected.get(&id).copied()
+    }
+
+    /// Revisions with no verdict yet, because an ancestor is not in the input.
+    pub fn pending(&self) -> &BTreeSet<RevisionId> {
+        &self.pending
+    }
+
+    /// The absent parents to ask peers for.
+    pub fn missing(&self) -> &BTreeSet<RevisionId> {
+        &self.missing
+    }
+
+    /// Whether `ancestor` is `of` itself or lies before it. Both have to be accepted.
+    pub fn is_ancestor(&self, ancestor: RevisionId, of: RevisionId) -> bool {
+        self.lineage(of).any(|id| id == ancestor)
+    }
+
+    pub fn relation(&self, own_head: RevisionId, peer_head: RevisionId) -> HeadRelation {
+        if !self.accepted.contains_key(&own_head) || !self.accepted.contains_key(&peer_head) {
+            HeadRelation::Unknown
+        } else if own_head == peer_head {
+            HeadRelation::Same
+        } else if self.is_ancestor(peer_head, own_head) {
+            HeadRelation::PeerBehind
+        } else if self.is_ancestor(own_head, peer_head) {
+            HeadRelation::PeerAhead
+        } else {
+            HeadRelation::Diverged
+        }
+    }
+
+    /// The devices a member standing at `own_head` may still trust: its member list, less every
+    /// device which some accepted removal outside its own history takes out, provided the signer
+    /// of that removal may remove at `own_head`. A removal elsewhere can therefore only narrow
+    /// access; nothing on another branch widens it.
+    pub fn trusted_members(&self, own_head: RevisionId) -> BTreeSet<[u8; 32]> {
+        let Some(own) = self.revision(own_head) else {
+            return BTreeSet::new();
+        };
+        let history: BTreeSet<RevisionId> = self.lineage(own_head).collect();
+        let revoked: BTreeSet<[u8; 32]> = self
+            .accepted
+            .iter()
+            .filter(|(id, _)| !history.contains(id))
+            .filter(|(_, node)| {
+                find(own, &node.body.signers[0]).is_some_and(|signer| signer.rights.may_remove)
+            })
+            .filter_map(|(_, node)| node.removed)
+            .collect();
+        own.members
+            .iter()
+            .map(|member| member.key)
+            .filter(|key| !revoked.contains(key))
+            .collect()
+    }
+
+    /// Whether clipboard text may pass between this device and a peer. Both heads have to be the
+    /// same, so nothing crosses a fork or reaches a device which still has to catch up, and both
+    /// devices have to be trusted at that head.
+    pub fn may_exchange(
+        &self,
+        own_head: RevisionId,
+        own_key: &[u8; 32],
+        peer_head: RevisionId,
+        peer_key: &[u8; 32],
+    ) -> bool {
+        let trusted = self.trusted_members(own_head);
+        self.relation(own_head, peer_head) == HeadRelation::Same
+            && trusted.contains(own_key)
+            && trusted.contains(peer_key)
+    }
+}
