@@ -337,12 +337,13 @@ This links persistent identity to the supervised pilot, with fresh TLS/session k
 and explicit device-fingerprint confirmations. Production group enrollment remains
 under development.
 
-## Six-digit code (experimental)
+## Groups and six-digit pairing (experimental)
 
-`pair start` and `pair join` check with a six-digit code, over the relay, that two
-computers belong together. Success only prints the fingerprint of the confirmed device:
-it saves no approval, changes no group and starts no synchronization. See
-[the pairing guide](docs/PAIRING.md) for use, limits and what is checked.
+`group create` founds a group of trusted devices. `pair start` and `pair join` add a computer to
+it over the relay: a six-digit code confirms the two devices, then both users approve the exact
+member list. `group show` prints it. Clipboard synchronization does not use the group yet, and
+approved peers do not change. See [the guide](docs/PAIRING.md) for use, limits, interrupted
+joins and what is checked.
 
 ## Explicit local peer approvals
 

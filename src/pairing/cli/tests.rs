@@ -1,4 +1,4 @@
-use super::{super::hello::Partner, *};
+use super::*;
 use std::io::Cursor;
 
 fn args(text: &str) -> Vec<String> {
@@ -33,9 +33,66 @@ fn options_are_explicit_and_not_repeated() {
         "start --relay u --token t",
         "start --relay u --code 123456",
         "other --relay u",
+        "start --relay u --manage-members maybe",
+        "join AB1D-0Z34 --relay u --label",
     ] {
         assert!(options(&args(wrong)).is_err(), "{wrong}");
     }
+}
+fn joins() -> Partner {
+    Partner::Joins {
+        label: "laptop".into(),
+    }
+}
+#[test]
+fn only_the_member_decides_rights_and_only_the_joiner_its_label() {
+    use crate::{
+        freshness::STATE_TEST_LOCK,
+        membership::{change::found, store::MembershipStore},
+    };
+    let _serial = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(profile.path(), private).unwrap();
+    }
+    let options = |text: &str| {
+        options(&args(&format!("start --relay u {text}")))
+            .ok()
+            .unwrap()
+    };
+    let identity = DeviceIdentity::from_test_seed(1);
+    let own = identity.public_key();
+    let none = LocalGroup::None;
+    let joining = plan(&none, own, &options("--label laptop")).unwrap();
+    let label = "laptop".to_owned();
+    assert_eq!(joining, Plan::Join { label });
+    assert!(plan(&none, own, &options("--manage-members yes")).is_err());
+    let long = "x".repeat(65);
+    assert!(plan(&none, own, &options(&format!("--label {long}"))).is_err());
+
+    let genesis = found(&identity, "Home", "desk").unwrap();
+    let group = genesis.body().group_id().unwrap();
+    let store = MembershipStore::initialize(profile.path(), own, group, &[genesis]).unwrap();
+    let rights = |text| {
+        let offer = JoinOffer::new(&store, own, text).unwrap();
+        Ok(Plan::Add(offer))
+    };
+    let (all, no) = (rights(MANAGES_MEMBERS), rights(NO_RIGHTS));
+    let member = LocalGroup::Member(store);
+    assert_eq!(plan(&member, own, &options("")), all);
+    assert_eq!(plan(&member, own, &options("--manage-members yes")), all);
+    assert_eq!(plan(&member, own, &options("--manage-members no")), no);
+    assert!(plan(&member, own, &options("--label x")).is_err());
+}
+#[test]
+fn names_from_the_other_device_cannot_disguise_the_screen() {
+    let text = introduction(&Partner::Joins {
+        label: "a\u{202e}b\" (this device)".into(),
+    });
+    assert!(!text.contains('\u{202e}') && text.contains(r#""a\u{202e}b\" (this device)""#));
 }
 #[test]
 fn long_lines_and_the_end_of_input_are_bounded() {
@@ -57,14 +114,14 @@ fn answers_count_only_for_the_question_asked() {
         let line = Zeroizing::new(line.as_bytes().to_vec());
         sender.send(Some(line)).unwrap();
     };
-    terminal.show(&Output::AskApproval(Partner::Confirm));
+    terminal.show(&Output::AskApproval(joins()));
     send("y\n");
     assert!(terminal.event().is_none());
     send(" YES\r\n");
     assert!(matches!(terminal.event(), Some(Event::Approve)));
     send("no\n");
     assert!(terminal.event().is_none());
-    terminal.show(&Output::AskApproval(Partner::Confirm));
+    terminal.show(&Output::AskApproval(joins()));
     send("no\n");
     assert!(matches!(terminal.event(), Some(Event::Refuse)));
     terminal.show(&Output::AskCode);

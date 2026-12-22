@@ -1,16 +1,22 @@
-//! `pair start` and `pair join`: the pairing dialogue in a terminal.
+//! `pair start` and `pair join`: add a device to a group, in a terminal.
 //!
 //! The code is written to standard output only, and both commands refuse to run unless standard
 //! input and output are a terminal. So a redirected or captured output never contains a code.
 //! Everything else except the connection number and the final result goes to standard error.
 use super::{
-    hello::Plan,
+    commit::{Change, Commit, CommitFailure, Outcome, Step},
+    hello::{Partner, Plan},
     limits::{Clock, LimitError, Limiter, Policy, SystemClock},
     pake::PairingCode,
-    session::{Ended, Event, Output, Paired, Role, Session},
+    session::{Ended, Event, Output, Paired, Resumed, Role, Session},
 };
 use crate::{
-    identity::{self, DeviceId},
+    identity::{self, DeviceId, DeviceIdentity},
+    membership::{
+        change::{JoinOffer, MANAGES_MEMBERS, NO_RIGHTS, valid_label},
+        cli::{describe, member_lines},
+        pending::{LocalGroup, PendingJoin},
+    },
     transport::outbound::{
         self, AccessToken,
         enroll::{self, ConnectionNumber, EnrollError, EnrollmentChannel, EnrollmentRelay},
@@ -32,18 +38,27 @@ use zeroize::Zeroizing;
 #[cfg(test)]
 mod tests;
 
-const HELP: &str = "EXPERIMENTAL: check that two computers belong together, with a six-digit code.
+const HELP: &str = "EXPERIMENTAL: add a computer to a group, with a six-digit code.
 
-Usage: our-clipboard pair start --relay URL [--relay-ca FILE] [--profile PROFILE]
-       our-clipboard pair join NUMBER --relay URL [--relay-ca FILE] [--profile PROFILE]
+Usage: our-clipboard pair start --relay URL [--relay-ca FILE] [--profile PROFILE] [OPTION]
+       our-clipboard pair join NUMBER --relay URL [--relay-ca FILE] [--profile PROFILE] [OPTION]
 
+One computer has a group ('our-clipboard group --help'), the other one has none and joins it.
 Run 'pair start' on either computer. It shows a connection number, which is public, for
 'pair join' on the other one. Both ask you to accept the other device; then 'start' shows
-a code to type at 'join'. The code is valid for 120 seconds and three tries.
+a code to type at 'join'. The code is valid for 120 seconds and three tries. After the right
+code both show the exact member list which will result, and both ask you to approve it.
+
+On the computer with the group:
+  --manage-members yes|no   Whether the new device may add and remove members (default: yes)
+On the computer which joins:
+  --label LABEL             Its name in the member list, seen by all members
+
+If a join was interrupted after you had approved it, pair the same two computers again: it is
+finished without a new code.
 
 Requires a terminal, an existing system-store identity and OUR_CLIPBOARD_RELAY_TOKEN.
-Type 'cancel' to stop. Success only prints the fingerprint of the confirmed device: it saves no
-approval, changes no group and starts no synchronization.";
+Type 'cancel' to stop. Clipboard synchronization does not use the group yet.";
 const POLL: Duration = Duration::from_millis(50);
 /// Longest line looked at; every valid answer is far shorter.
 const MAX_LINE: usize = 64;
@@ -54,6 +69,10 @@ struct Options {
     relay: String,
     relay_ca: Option<String>,
     profile: String,
+    /// Only for a device which joins.
+    label: Option<String>,
+    /// Only for a member.
+    manage_members: Option<bool>,
 }
 fn options(args: &[String]) -> Result<Options, &'static str> {
     let (number, rest) = match args {
@@ -65,6 +84,7 @@ fn options(args: &[String]) -> Result<Options, &'static str> {
         _ => return Err("Use pair start or pair join NUMBER; see pair --help."),
     };
     let (mut relay, mut relay_ca, mut profile) = (None, None, "default".to_owned());
+    let (mut label, mut manage_members) = (None, None);
     let mut seen = HashSet::new();
     for pair in rest.chunks(2) {
         let [name, value] = pair else {
@@ -77,6 +97,14 @@ fn options(args: &[String]) -> Result<Options, &'static str> {
             "--relay" => relay = Some(value.clone()),
             "--relay-ca" => relay_ca = Some(value.clone()),
             "--profile" => profile = value.clone(),
+            "--label" => label = Some(value.clone()),
+            "--manage-members" => {
+                manage_members = Some(match value.as_str() {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return Err("Use --manage-members yes or no."),
+                })
+            }
             _ => return Err("Unknown pair option."),
         }
     }
@@ -85,6 +113,8 @@ fn options(args: &[String]) -> Result<Options, &'static str> {
         relay: relay.ok_or("pair requires --relay.")?,
         relay_ca,
         profile,
+        label,
+        manage_members,
     })
 }
 
@@ -150,8 +180,9 @@ impl<S: Write, N: Write> Terminal<S, N> {
     }
     fn show(&mut self, output: &Output) {
         match output {
-            Output::AskApproval(_) => {
+            Output::AskApproval(partner) => {
                 self.question = Question::Approval;
+                self.note(&introduction(partner));
                 self.note("Continue with this device? Type yes or no (60 seconds):");
             }
             Output::ShowCode(code) => {
@@ -171,6 +202,10 @@ impl<S: Write, N: Write> Terminal<S, N> {
             }
             Output::Send(_) | Output::Resumed(_) | Output::Finished(_) => {}
         }
+    }
+    fn ask_change(&mut self, change: &Change, own: &[u8; 32]) {
+        self.question = Question::Approval;
+        self.note(&consequences(change, own));
     }
     /// The next answer to the current question. Anything typed before its question is dropped.
     fn event(&mut self) -> Option<Event> {
@@ -211,20 +246,79 @@ impl<S: Write, N: Write> Terminal<S, N> {
     }
 }
 
+/// What the partner says about itself.
+fn introduction(partner: &Partner) -> String {
+    match partner {
+        Partner::Adds { group, name, label } => format!(
+            "It offers to add THIS device to its group {name:?}, and calls itself {label:?}.\nGroup fingerprint: {}\nNone of this is verified yet.",
+            group.fingerprint()
+        ),
+        Partner::Joins { label } => format!(
+            "It wants to join YOUR group, and calls itself {label:?}. Its name is not verified yet."
+        ),
+    }
+}
+/// The exact change with what it means.
+fn consequences(change: &Change, own: &[u8; 32]) -> String {
+    let Change {
+        body,
+        joiner,
+        earlier,
+    } = change;
+    let group = body.group.map(|group| group.fingerprint());
+    let effect = if joiner == own {
+        "This device joins the group. All its members can later exchange clipboard text with this device, and members who manage members can add further devices without asking you."
+    } else {
+        "The new device joins your group. All members accept it without being asked and can later exchange clipboard text with it."
+    };
+    format!(
+        "\nGroup {:?} after this change (it had {earlier} before):\n{}\n{}\n{effect}\nApprove EXACTLY this member list? Type yes or no (5 minutes):",
+        body.name,
+        group.unwrap_or_default(),
+        member_lines(&body.members, own, Some(joiner)),
+    )
+}
+
+/// How the dialogue can end well.
+#[derive(Debug)]
+pub(crate) enum Met {
+    Paired(Paired),
+    Resumed(Resumed),
+}
+impl Met {
+    pub(crate) fn peer_key(&self) -> [u8; 32] {
+        match self {
+            Self::Paired(paired) => paired.peer_key(),
+            Self::Resumed(resumed) => resumed.peer_key(),
+        }
+    }
+}
+
+/// The user first, then the other device.
+fn next_event(
+    channel: &mut EnrollmentChannel,
+    terminal: &mut Terminal<impl Write, impl Write>,
+) -> Event {
+    match terminal.event() {
+        Some(event) => event,
+        None => match channel.receive_within(POLL) {
+            Ok(Some(message)) => Event::Message(message),
+            Ok(None) => Event::Tick,
+            Err(error) => Event::Lost(error),
+        },
+    }
+}
+
 /// Runs the dialogue on an open channel until it ends.
 pub(crate) fn drive<C: Clock>(
     channel: &mut EnrollmentChannel,
     limiter: &mut Limiter<C>,
     role: Role,
+    plan: Plan,
     terminal: &mut Terminal<impl Write, impl Write>,
-) -> Result<Paired, Ended> {
-    let mut session = Session::start(
-        limiter,
-        role,
-        Plan::Confirm,
-        (&*channel).into(),
-        Instant::now(),
-    );
+) -> Result<Met, Ended> {
+    let facts = (&*channel).into();
+    let mut session = Session::start(limiter, role, plan, facts, Instant::now());
     loop {
         while let Some(output) = session.next_output() {
             terminal.show(&output);
@@ -234,19 +328,103 @@ pub(crate) fn drive<C: Clock>(
                         session.handle(Instant::now(), Event::Lost(error));
                     }
                 }
-                Output::Finished(result) => return result,
+                Output::Resumed(resumed) => return Ok(Met::Resumed(resumed)),
+                Output::Finished(result) => return result.map(Met::Paired),
                 _ => {}
             }
         }
-        let event = match terminal.event() {
-            Some(event) => event,
-            None => match channel.receive_within(POLL) {
-                Ok(Some(message)) => Event::Message(message),
-                Ok(None) => Event::Tick,
-                Err(error) => Event::Lost(error),
-            },
-        };
+        let event = next_event(channel, terminal);
         session.handle(Instant::now(), event);
+    }
+}
+
+fn drive_commit(
+    channel: &mut EnrollmentChannel,
+    mut commit: Commit<'_>,
+    terminal: &mut Terminal<impl Write, impl Write>,
+) -> Result<Outcome, CommitFailure> {
+    loop {
+        while let Some(step) = commit.next_step() {
+            match step {
+                Step::Send(message) => {
+                    if let Err(error) = channel.send(&message) {
+                        commit.handle(Instant::now(), Event::Lost(error));
+                    }
+                }
+                Step::AskChange(change) => terminal.ask_change(&change, &channel.own_key()),
+                Step::Finished(result) => return result,
+            }
+        }
+        let event = next_event(channel, terminal);
+        commit.handle(Instant::now(), event);
+    }
+}
+
+/// What this device brings: its group, a pending join, or the wish to join.
+fn plan(group: &LocalGroup, own: [u8; 32], options: &Options) -> Result<Plan, &'static str> {
+    match group {
+        LocalGroup::Member(store) => {
+            if options.label.is_some() {
+                return Err("--label is for a device which joins; this one has a group.");
+            }
+            let rights = if options.manage_members.unwrap_or(true) {
+                MANAGES_MEMBERS
+            } else {
+                NO_RIGHTS
+            };
+            let offer = JoinOffer::new(store, own, rights).map_err(|e| e.message())?;
+            Ok(Plan::Add(offer))
+        }
+        _ if options.manage_members.is_some() => {
+            Err("--manage-members is decided on the device with the group.")
+        }
+        LocalGroup::Pending(pending) => Ok(Plan::Finish {
+            approver: pending.approver(),
+            group: pending.group(),
+            revision: pending.id(),
+        }),
+        LocalGroup::None => {
+            let label = options.label.clone().unwrap_or_default();
+            if !valid_label(&label) {
+                return Err("A label has at most 64 bytes and no control characters.");
+            }
+            Ok(Plan::Join { label })
+        }
+    }
+}
+
+/// The membership change which follows the dialogue.
+pub(crate) fn change_group(
+    channel: &mut EnrollmentChannel,
+    (identity, profile): (&DeviceIdentity, &Path),
+    (group, offer): (LocalGroup, Option<JoinOffer>),
+    met: Met,
+    terminal: &mut Terminal<impl Write, impl Write>,
+) -> Result<Outcome, CommitFailure> {
+    let verified = met.peer_key();
+    channel
+        .authenticated(verified)
+        .map_err(CommitFailure::Channel)?;
+    let now = Instant::now();
+    match (group, met) {
+        (LocalGroup::Member(mut store), Met::Paired(paired)) => {
+            let offer = offer.ok_or(CommitFailure::InvalidMessage)?;
+            let commit = Commit::add(&mut store, identity, offer, paired, now);
+            drive_commit(channel, commit, terminal)
+        }
+        (LocalGroup::Member(mut store), Met::Resumed(resumed)) => {
+            let commit = Commit::deliver(&mut store, identity, resumed, now);
+            drive_commit(channel, commit, terminal)
+        }
+        (LocalGroup::None, Met::Paired(paired)) => {
+            let commit = Commit::join(profile, identity, paired, now);
+            drive_commit(channel, commit, terminal)
+        }
+        (LocalGroup::Pending(pending), Met::Resumed(resumed)) => {
+            let commit = Commit::resume(profile, identity, pending, resumed, now);
+            drive_commit(channel, commit, terminal)
+        }
+        _ => Err(CommitFailure::InvalidMessage),
     }
 }
 
@@ -289,8 +467,16 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
         .map_err(|e| e.message())?;
     let identity = Arc::new(identity::open_existing(&options.profile).map_err(|e| e.message())?);
     let profile = identity::profile_directory(&options.profile).map_err(|e| e.message())?;
+    // Held until the end, so that nothing else changes this profile's group meanwhile.
     let mut limiter =
         Limiter::open(&profile, Policy::DEFAULT, SystemClock).map_err(|e| e.message())?;
+    let own = identity.public_key();
+    let group = LocalGroup::open(&profile, own).map_err(|e| e.message())?;
+    let plan = plan(&group, own, &options)?;
+    let offer = match &plan {
+        Plan::Add(offer) => Some(offer.clone()),
+        _ => None,
+    };
 
     let (sender, lines) = mpsc::channel();
     thread::spawn(move || {
@@ -299,7 +485,7 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
     let mut terminal = Terminal::new(io::stdout(), io::stderr(), lines);
     // The partner is not known yet, but the delay for everybody is. This device never meets
     // itself, so its own key has no other delay.
-    if let Err(error) = limiter.check(identity.public_key()) {
+    if let Err(error) = limiter.check(own) {
         if let Some(note) = delay_note(error) {
             terminal.note(&note);
             return Err("Pairing cannot start now.");
@@ -308,6 +494,9 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
     }
 
     terminal.note("EXPERIMENTAL pairing. Type cancel to stop.");
+    if matches!(plan, Plan::Finish { .. }) {
+        terminal.note("A join is pending; this will only finish it.");
+    }
     let (role, number) = match options.number {
         Some(number) => (Role::Typer, number),
         None => {
@@ -332,16 +521,39 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
         fingerprint(&channel.own_key()),
         fingerprint(&channel.unverified_peer_key())
     ));
-    match drive(&mut channel, &mut limiter, role, &mut terminal) {
-        Ok(paired) => Ok(format!(
-            "Pairing code matched.\nVerified peer device: {}\nNothing was saved: no approval, group change or synchronization follows from this yet.",
-            fingerprint(&paired.peer_key())
-        )),
+    let met = match drive(&mut channel, &mut limiter, role, plan, &mut terminal) {
+        Ok(met) => met,
         Err(ended) => {
             if let Some(note) = ended.delay.and_then(delay_note) {
                 terminal.note(&note);
             }
-            Err(ended.failure.message())
+            return Err(ended.failure.message());
         }
+    };
+    if matches!(met, Met::Paired(_)) {
+        terminal.note("Pairing code matched. Nothing has changed yet.");
     }
+    let device = (&*identity, &*profile);
+    let outcome = change_group(&mut channel, device, (group, offer), met, &mut terminal);
+    let head = match outcome {
+        Ok(Outcome::Joined) => "This device joined the group.",
+        Ok(Outcome::Added { confirmed: true }) => {
+            "The other device is a member, and has confirmed it."
+        }
+        Ok(Outcome::Added { confirmed: false }) => {
+            "The other device is in this device's member list, but did NOT confirm it. If its 'group show' says pending, pair the two again."
+        }
+        Err(failure) => {
+            let pending = matches!(PendingJoin::load(&profile, own), Ok(Some(_)));
+            if pending && failure != CommitFailure::Undecided {
+                terminal.note(CommitFailure::Undecided.message());
+            }
+            return Err(failure.message());
+        }
+    };
+    let group = LocalGroup::open(&profile, own).map_err(|e| e.message())?;
+    let group = describe(&group, &own).map_err(|e| e.message())?;
+    Ok(format!(
+        "{head}\n{group}\nNo clipboard synchronization uses the group yet."
+    ))
 }

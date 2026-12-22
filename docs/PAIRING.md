@@ -1,44 +1,89 @@
-# Pairing with a six-digit code (experimental)
+# Groups and pairing (experimental)
 
-`pair start` and `pair join` check that two computers belong together: that the
-person who reads a code on one of them can type it on the other. Both computers
+A **group** is a signed list of devices which trust each other. `group create` founds one.
+`pair start` and `pair join` add a second computer to it with a six-digit code. Both computers
 only connect out to your [relay](RELAY-HOSTING.md).
 
-**This is the first half of pairing.** Success prints the fingerprint of the
-confirmed device and stops. It saves no approval, creates or changes no group and
-starts no synchronization. To synchronize today, use [local approvals](PEER-TRUST.md).
-The protocol has not been reviewed by anyone outside the project.
+**No clipboard synchronization uses the group yet.** Joining a group saves no peer approval and
+changes none; to synchronize today, use [local approvals](PEER-TRUST.md). The protocol has not been
+reviewed by anyone outside the project.
 
 ## Use
 
 Each computer needs an identity (`our-clipboard identity init`), the address of the
 same relay, and its access token in `OUR_CLIPBOARD_RELAY_TOKEN`. Pairing does not
-transfer these. Either computer can start.
+transfer these.
 
 ```sh
-# First computer: shows a connection number such as AB1D-0Z34
+# Once, on the first computer
+our-clipboard group create --name Home --label Desk
+# Either computer: shows a connection number such as AB1D-0Z34
 our-clipboard pair start --relay wss://HOST/our-clipboard/v1
-# Second computer, within 110 seconds
-our-clipboard pair join AB1D-0Z34 --relay wss://HOST/our-clipboard/v1
+# The other one, within 110 seconds
+our-clipboard pair join AB1D-0Z34 --label Laptop --relay wss://HOST/our-clipboard/v1
+# Afterwards, on both
+our-clipboard group show
 ```
 
-`--relay-ca FILE` adds a private relay CA, and `--profile PROFILE` selects another
-identity profile.
+One computer must have a group and the other one none; which of them runs `start` does not matter.
+`--label` is this device's name in the member list. In `pair`, only the computer which joins takes
+it. The computer with the group takes `--manage-members no` to add a device that may not add
+or remove members. `--relay-ca FILE` adds a private relay CA, and `--profile PROFILE` selects another
+identity profile. A profile has at most one group.
 
-1. Both computers show the fingerprint of the other one, not yet verified. Compare it
-   with `our-clipboard identity show` if you can, and answer `yes` or `no`. A `no` ends the request.
-2. The first computer shows a six-digit code. Type it on the second one. If another
+1. Both computers show the fingerprint of the other one, not yet verified, and the group in
+   question. Compare the fingerprint with `our-clipboard identity show` if you can, and answer
+   `yes` or `no`. A `no` ends the request.
+2. The computer which ran `start` shows a six-digit code. Type it on the other one. If another
    person sits there, tell them the code in person or by phone.
-3. Both computers report the result.
+3. Both computers show the **exact member list** after the change, with full key fingerprints. Answer
+   `yes` on both, or `no` to change nothing.
+4. Both computers report the result. `group show` prints the same head and members on both.
 
 Type `cancel` at any time. Ctrl+C also stops, but the other computer then only sees a
 lost connection.
 
 The **connection number** is public. It only lets the two computers find each other,
 and gives no trust to whoever knows it. The **code** is the secret. It appears once, on
-the terminal of the first computer; the commands refuse to run when their input or output is
+the terminal of the computer which ran `start`; the commands refuse to run when their input or output is
 not a terminal. The terminal itself may keep it in its scrollback, where it is
 worthless after the session.
+
+A member list is sent only after the right code, together with the group's history, which also names
+devices that have been removed. Before that the other computer sees the group's name and
+fingerprint and one device label.
+
+## What joining means
+
+- Every member accepts the new device without being asked. Unless it was added with
+  `--manage-members no`, it can later add and remove members itself.
+- Rights cannot be changed, members cannot be removed, and a device cannot leave yet.
+- Two groups cannot be merged; a device in a group cannot join another one.
+- Without a connection to the others, two members can add devices at the same time. `group show`
+  then reports a conflict, and neither list is chosen automatically. Nobody can be added
+  until it is resolved, which is not possible yet.
+
+## If a join is interrupted
+
+The computer with the group decides: the new device is a member from the moment that computer
+has stored the change. The new device stores its approval before it signs, and keeps the join
+**pending** until it has the finished change.
+
+| Interrupted | Computer with the group | New device | What to do |
+| --- | --- | --- | --- |
+| Before the new device's `yes` | Unchanged | No group | Pair again |
+| After it, before the other `yes` was stored | Unchanged | Pending | Pair the same two again: the pending join is discarded. Then pair with a new code |
+| After it was stored | New member list | Pending | Pair the same two again: the join is finished, without a code |
+| At the very end | New member list | Same list | Nothing |
+
+`group show` on the new device says `Join: PENDING` and that it is not a member. While a join is
+pending, the device pairs with no other one. It accepts only the exact list you approved, from the
+device whose key was confirmed with the code, together with later changes by members. If one of the
+two says that it did **not** see a confirmation, look at `group show` on the other one.
+
+`group cancel-join` forgets a pending join. Prefer pairing the two again: if the other computer had
+stored the join, its list keeps naming this device, and joining that group again is refused until
+members can be removed.
 
 ## Limits
 
@@ -49,7 +94,9 @@ worthless after the session.
 | Both users accept the other device | 60 s |
 | Code | 120 s from the moment it is shown, and 3 tries |
 | Every other answer between the devices | 10 s |
-| Whole connection after the meeting | 220 s |
+| Connection up to the right code | 220 s |
+| Sending the group's history | 60 s |
+| Both users approve the member list | 5 min |
 
 - The third wrong code ends the session and the code.
 - A session which ends without success after at least one wrong or unanswered try has
@@ -66,9 +113,15 @@ is stored before the computer reveals whether the code was right.
 The computers exchange no code. They run CPace, a password-authenticated key exchange,
 inside a TLS 1.3 connection between their device keys. Each proves to the other that it
 used the same code **and** saw the same device keys in the same roles, protocol
-version, request and TLS connection. Someone between the computers, including the relay, has
-different values on each side, so passing on the right code does not help them. They can guess at most
-three codes per session against each computer, and can always block or delay pairing.
+version, request, TLS connection and group change. A code confirmed for one change is worthless
+for any other: another group, member list, set of rights, device or label. Someone between the
+computers, including the relay, has different values on each side, so passing on the right code
+does not help them. They can guess at most three codes per session against each computer, and can
+always block or delay pairing.
 
 If you read both the number and the code to an attacker, the attacker can take part as
 the other device. Compare the fingerprints to exclude this.
+
+The member list is a chain of signed changes. Each names its predecessor and carries the full
+list. A join is signed by both devices, over the exact list and the values of this pairing. Each
+computer computes that list itself and refuses any other, and checks the whole chain on every start.
