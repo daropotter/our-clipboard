@@ -278,9 +278,10 @@ fn session_facts() {
         if first == second { "same" } else { "different" },
     );
 
-    // What must hold on any Windows host. The values above are observations.
+    // Later work relies on these queries. The reported values are observations.
     assert_ne!(station, "query_failed");
     assert!(session.is_some(), "process session id unavailable");
+    assert!(first.is_ok(), "session information query failed");
 }
 
 fn read_class(clipboard: &mut TextClipboard) -> &'static str {
@@ -558,7 +559,7 @@ fn two_window_stations_have_separate_clipboards() {
         Err((step, category)) => {
             fact(step, category);
             fact("isolation", "not_tested");
-            return;
+            panic!("the second window station could not be set up");
         }
     };
     fact("station_create", "ok");
@@ -582,7 +583,7 @@ fn two_window_stations_have_separate_clipboards() {
     let Some(child) = Child::spawn(&name, directory.path()) else {
         fact("child_start", "failed");
         fact("isolation", "not_tested");
-        return;
+        panic!("no process could be started in the second window station");
     };
     fact("child_start", "ok");
 
@@ -635,18 +636,24 @@ fn two_window_stations_have_separate_clipboards() {
     let complete = observed("child_done") == Some("yes");
     fact("isolation", if complete { "tested" } else { "not_tested" });
 
-    // Whatever was observed must never show one station's clipboard in the other.
-    assert_ne!(observed("child_initial_read"), Some("first_station_text"));
-    if let Some(value) = first_read {
-        assert_eq!(value, "first_station_text");
-        assert_eq!(first_listener, Some("silent"));
-        // Without this the silence above would prove nothing.
-        assert_eq!(own_listener, Some("notified"));
+    // Everything above is printed first. Observed on the hosted runner and required
+    // from now on, because a second production client there depends on it.
+    assert!(complete, "the second station did not finish the experiment");
+    for (key, expected) in [
+        ("child_initial_read", "empty"),
+        ("child_read_own", "second_station_text"),
+        ("child_listener_own_write", "notified"),
+        ("child_listener_on_first_station_write", "silent"),
+        (
+            "child_read_after_first_station_write",
+            "second_station_text",
+        ),
+        ("child_session_adapter", "works"),
+    ] {
+        assert_eq!(observed(key), Some(expected), "{key}");
     }
-    if let Some(value) = observed("child_read_after_first_station_write") {
-        assert_eq!(value, "second_station_text");
-    }
-    if let Some(value) = observed("child_listener_on_first_station_write") {
-        assert_eq!(value, "silent");
-    }
+    assert_eq!(first_listener, Some("silent"));
+    assert_eq!(first_read, Some("first_station_text"));
+    // Without this the silence above would prove nothing.
+    assert_eq!(own_listener, Some("notified"));
 }
