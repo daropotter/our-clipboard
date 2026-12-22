@@ -254,6 +254,24 @@ fn message_sizes_are_enforced_in_both_directions() {
     }
 }
 #[test]
+fn a_message_in_pieces_is_kept_between_short_waits() {
+    let h = Harness::new();
+    let (mut a, mut b) = meet(&h, &device(), &device(), LIMITS);
+    let wait = Duration::from_millis(50);
+    assert_eq!(b.receive_within(wait), Ok(None));
+    // Every split of a frame, followed at once by a second message.
+    let frame = [0, 5, b'h', b'e', b'l', b'l', b'o'];
+    for split in 1..frame.len() {
+        a.stream.write_all(&frame[..split]).unwrap();
+        a.stream.flush().unwrap();
+        assert_eq!(b.receive_within(wait), Ok(None));
+        a.stream.write_all(&frame[split..]).unwrap();
+        a.send(b"next").unwrap();
+        assert_eq!(b.receive().unwrap(), b"hello");
+        assert_eq!(b.receive().unwrap(), b"next");
+    }
+}
+#[test]
 fn a_lost_partner_is_a_transport_failure() {
     let h = Harness::new();
     let (mut a, b) = meet(&h, &device(), &device(), LIMITS);

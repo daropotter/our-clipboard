@@ -1,6 +1,8 @@
 //! Pairing two computers with a six-digit code.
 //!
-//! Only the password-authenticated key exchange and the durable attempt limits exist so far.
-//! Nothing in the application calls them yet: there is no network exchange or command for pairing.
+//! [`session`] is the dialogue; it uses [`pake`] to compare the code and [`limits`] to count the
+//! attempts. It ends with the proof that both users share the code. Nothing here approves a
+//! device, changes a group or starts synchronization.
 pub mod limits;
 pub mod pake;
+pub mod session;
