@@ -43,6 +43,9 @@ approved signed peer. Fresh offer exchange is still required.
 Optional [structured relay pilot status](docs/PILOT-STATUS.md) exports content-free
 JSON Lines for monitoring via `--status-json` or a launch file’s `status_json` field.
 
+A [foreground client](docs/CLIENT.md) keeps one approved pair connected until
+it is interrupted, retrying the first connection and lost transport.
+
 ## Direction
 
 - Plain text first, including Unicode and multiple lines.
