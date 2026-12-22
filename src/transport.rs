@@ -143,6 +143,9 @@ impl DeadlineStream {
     }
     fn with_timeout(socket: TcpStream, timeout: Duration) -> Result<Self> {
         socket.set_nonblocking(true).map_err(io_error)?;
+        // Frames are several small writes: Nagle plus a delayed ACK would hold each
+        // one for about 40 ms, on loopback too, and distort timed clock requests.
+        socket.set_nodelay(true).map_err(io_error)?;
         Ok(Self {
             socket,
             deadline: Instant::now() + timeout,
@@ -436,6 +439,13 @@ mod tests {
             !matches!(client.read(&mut byte), Ok(1)),
             "stalled socket returned data"
         );
+    }
+    #[test]
+    fn small_frames_are_not_held_back_for_a_delayed_ack() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = DeadlineStream::new(client).unwrap();
+        assert!(client.socket.nodelay().unwrap());
     }
     #[test]
     fn framing_rejects_oversize_and_empty_before_payload_read() {
