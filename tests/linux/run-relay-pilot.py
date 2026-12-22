@@ -301,6 +301,72 @@ with tempfile.TemporaryDirectory() as directory:
             assert records[0]["state"] == "active" and records[1]["event"] == "ended"
             assert inspect(":91", "inspect-request"), "Session watch changed clipboard"
             print("Session watch passed: Active/Idle/Active transitions, pinned owner loss without rebinding, bounded exit")
+            # Scripted login1 reads: the service, not timing, decides which read of an
+            # observation sees which session state. No run may report Active unless
+            # the scripted session really was usable.
+            READS = ("session", "manager", "session")  # One observation in src/logind.rs.
+            def observation(*states):
+                states = states if len(states) > 1 else states * len(READS)
+                return [{"read": read, **(state if isinstance(state, dict) else {"state": state})}
+                        for read, state in zip(READS, states)]
+            locked, active = observation("locked"), observation("active")
+            # A change between two unusable states lands between the reads...
+            sleep_to_locked = observation("sleep", "locked", "locked")
+            # ...or inside one reply: Active from the old state, LockedHint from the new.
+            locked_to_inactive = observation({"state": "inactive", "mix": {"Active": "locked"}}, "inactive", "inactive")
+            slow = {"state": "active", "delay_ms": 120}
+            scenarios = [
+                # (name, calls before the repeated tail, tail, exact transitions)
+                ("one change in every observation", locked, sleep_to_locked, ["Idle"]),
+                ("one change in every observation after Active", active * 8, sleep_to_locked, ["Active", "Idle"]),
+                ("one change inside every session reply", locked, locked_to_inactive, ["Idle"]),
+                # The interleaving which matches the log of CI job 123204597051.
+                ("sleep to unknown", observation("sleep") * 8 + observation("sleep", "unknown", "unknown"),
+                 observation("unknown"), ["Idle", "Unknown reason=unverified"]),
+                # Two changes inside one observation look Active; confirmation holds it back.
+                ("isolated double change", locked * 8 + observation("sleep", "locked", "sleep"), locked, ["Idle"]),
+                ("read error after a usable session reply",
+                 active * 8 + observation("active", {"state": "active", "fail": "error"}, "active")[:2], active,
+                 ["Active", "Unknown reason=query_failed", "Active"]),
+                # The cached Active expires before the 200 ms method timeout is reported.
+                ("reply after the method timeout",
+                 active * 8 + observation(slow, {"state": "locked", "delay_ms": 300}, "locked")[:2], locked,
+                 ["Active", "Unknown reason=stale", "Unknown reason=query_failed", "Idle"]),
+                ("complete but older than the cache age", active * 8, observation(slow), ["Active", "Unknown reason=stale"]),
+                ("owner replaced inside an observation",
+                 active * 8 + observation("active", {"state": "active", "fail": "exit"}, "active")[:2], active,
+                 ["Active", "Unknown reason=binding_lost"]),
+            ]
+            script = root / "script.json"
+            (root / "script.pid").write_text(str(display_workers[":91"].pid))
+            system_state("a", "active")
+            for number, (name, prefix, tail, expected) in enumerate(scenarios):
+                system_workers["a"].terminate()
+                system_workers["a"].wait(timeout=3)
+                script.write_text(json.dumps({"calls": prefix + tail, "repeat_from": len(prefix)}))
+                ready = root / f"script-{number}.ready"
+                system_workers["a"] = spawn([logind_fixture, "--script", str(script), str(ready)], env=system_env["a"])
+                wait_for(ready.exists)
+                replaced = prefix[-1].get("fail") == "exit"
+                log = root / f"script-{number}.log"
+                watch = spawn([binary, "doctor", "--session", "--watch", "--duration", "3"], env=watch_env, json_log=log)
+                if replaced:
+                    assert system_workers["a"].wait(timeout=5) == 0, f"Scripted login1 failed: {name}"
+                    start_system("a")
+                assert watch.wait(timeout=8) == 0, f"Scripted session watch failed: {name}"
+                lines = watch_lines(log)
+                assert lines == [f"state {line}" for line in expected] + ["ended"], f"{name}: {lines}"
+                served = [int(line) for line in (root / "script.served").read_text().split()]
+                if replaced:
+                    assert served == list(range(len(prefix))), f"Replacement login1 was queried: {name}"
+                else:
+                    assert system_workers["a"].poll() is None, f"Scripted login1 failed: {name}"
+                    assert served.count(len(prefix)) >= 2, f"Script did not reach its tail: {name}"
+            system_workers["a"].terminate()
+            system_workers["a"].wait(timeout=3)
+            start_system("a")
+            assert inspect(":91", "inspect-request"), "Scripted session watch changed clipboard"
+            print(f"Scripted login1 passed: {len(scenarios)} exact read sequences, no Active without a usable session")
             system_state("a", "locked")
         room = secrets.token_hex(32)  # Public routing ID, not a credential.
         def pause_client(side):
