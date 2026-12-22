@@ -2,6 +2,8 @@
 use super::*;
 mod pair;
 mod signed_offer;
+#[cfg(feature = "clipboard")]
+pub(crate) use pair::connect_pair_controlled;
 pub use pair::{ApprovedPair, connect_pair};
 use rustls::pki_types::pem::PemObject;
 pub use signed_offer::SignedRelayOffer;

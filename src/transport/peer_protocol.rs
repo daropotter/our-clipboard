@@ -101,6 +101,22 @@ pub(super) struct PublicPeer {
     pub key: [u8; 32],
     pub session: SessionId,
 }
+/// What is known about a peer before its hello.
+#[derive(Clone, Copy)]
+pub(super) struct ExpectedPeer {
+    pub key: [u8; 32],
+    /// Unknown only for the first contact of an approved pair, whose inner TLS
+    /// already proved the key. Reconnects always require the same session.
+    pub session: Option<SessionId>,
+}
+impl From<PublicPeer> for ExpectedPeer {
+    fn from(peer: PublicPeer) -> Self {
+        Self {
+            key: peer.key,
+            session: Some(peer.session),
+        }
+    }
+}
 /// First message on every transport generation, inside the pinned inner TLS.
 /// Wire: magic, version, flags, TTL, key, session, watermark; integers big-endian.
 #[derive(Clone, Copy)]
@@ -156,7 +172,8 @@ impl Hello {
     }
 }
 pub(super) struct SigningPeer {
-    pub(super) identity: DeviceIdentity,
+    /// Shared, never copied: an approved-pair transport signs with the same key.
+    pub(super) identity: Arc<DeviceIdentity>,
     public: PublicPeer,
 }
 impl SigningPeer {
@@ -168,7 +185,10 @@ impl SigningPeer {
             key: identity.public_key(),
             session: SessionId::random().map_err(|_| Error::Setup)?,
         };
-        Ok(Self { identity, public })
+        Ok(Self {
+            identity: Arc::new(identity),
+            public,
+        })
     }
     pub fn public(&self) -> PublicPeer {
         self.public

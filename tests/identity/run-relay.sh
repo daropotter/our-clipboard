@@ -39,6 +39,12 @@ done
 python3 /peer_pin_scenario.py reset a
 OUR_CLIPBOARD_TEST_NAMED_PEERS=1 python3 /run-relay-pilot.py "$1" "$2"
 python3 /peer_pin_scenario.py after-reset "$counters"
+# Two further process pairs start from the saved approvals alone: no offers, room
+# or side. The second one restarts both sides and also survives relay outages.
+OUR_CLIPBOARD_TEST_APPROVED_PAIR=1 OUR_CLIPBOARD_TEST_NAMED_PEERS=1 python3 /run-relay-pilot.py "$1" "$2"
+python3 /peer_pin_scenario.py approved-pair "$counters"
+OUR_CLIPBOARD_TEST_APPROVED_PAIR=1 OUR_CLIPBOARD_TEST_LAUNCH_CONFIG=1 OUR_CLIPBOARD_TEST_NAMED_PEERS=1 OUR_CLIPBOARD_TEST_RECONNECT=1 python3 /run-relay-pilot.py "$1" "$2"
+python3 /peer_pin_scenario.py approved-pair-restart "$counters"
 # Kill the unlocked daemon on purpose: opening an identity must then fail closed,
 # without replacing a key or changing saved trust, and the probe must say why.
 python3 - "$1" <<'PY'
