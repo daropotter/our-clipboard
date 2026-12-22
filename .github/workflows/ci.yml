@@ -295,6 +295,9 @@ jobs:
       - run: docker build -t our-clipboard-relay -f deploy/relay.Dockerfile .
       - name: Packaged non-root relay and native outbound clients
         run: python3 tests/linux/run-relay-container.py
+      - run: docker build -t our-clipboard-signed-relay-tests -f tests/identity/Dockerfile.relay .
+      - name: Pairing dialogue between two outbound-only containers
+        run: python3 tests/identity/run-pairing.py
   native-identity:
     strategy:
       fail-fast: false

@@ -49,8 +49,12 @@ const ALPN: &[u8] = b"our-clipboard-enroll/1";
 const EXPORTER_LABEL: &[u8] = b"EXPERIMENTAL our-clipboard/enrollment-channel/v1";
 /// Below the relay's own limit, so that this device gives up first.
 const MEETING_TIMEOUT: Duration = Duration::from_secs(110);
-/// Hard limit of an established channel, equal to the longest life of a pairing code.
-const CHANNEL_LIFETIME: Duration = Duration::from_secs(120);
+/// Hard limit of an established channel, whatever the dialogue on it does. It is longer than the
+/// 120 s life of a pairing code, which starts only after both users have approved the partner;
+/// `pairing::session` checks at compile time that its steps fit.
+pub const CHANNEL_LIFETIME: Duration = Duration::from_secs(220);
+/// How often a waiting read looks for new data.
+const READ_INTERVAL: Duration = Duration::from_millis(2);
 const TCP_WAIT: Duration = Duration::from_secs(5);
 /// Enough for a hello with one group name and one device label, and for the code exchange.
 pub const MAX_MESSAGE: usize = 1024;
@@ -183,6 +187,8 @@ pub struct EnrollmentChannel {
     until: Instant,
     cancel: Arc<AtomicBool>,
     failed: Option<EnrollError>,
+    /// The start of a message, with its length, whose rest has not arrived yet.
+    partial: Vec<u8>,
 }
 /// Meet the partner in the room of `number` and set up the channel. Blocks for up to 110 s;
 /// setting `cancel` ends the wait, and later the channel, except during name resolution and up to
@@ -249,7 +255,9 @@ impl EnrollmentChannel {
             .ok_or(EnrollError::PeerSetup)?;
         let binding = binding.map_err(|_| EnrollError::PeerSetup)?;
         let until = Instant::now() + lifetime;
-        stream.network()?.deadline = Some(until);
+        let network = stream.network()?;
+        network.deadline = Some(until);
+        network.poll = true;
         Ok(Self {
             stream,
             guard,
@@ -260,6 +268,7 @@ impl EnrollmentChannel {
             until,
             cancel,
             failed: None,
+            partial: Vec::new(),
         })
     }
     pub fn own_key(&self) -> [u8; 32] {
@@ -290,36 +299,74 @@ impl EnrollmentChannel {
         let mut frame = Vec::with_capacity(2 + message.len());
         frame.extend((message.len() as u16).to_be_bytes());
         frame.extend(message);
-        self.exchange(|stream| {
+        self.exchange(|stream, _| {
             stream.write_all(&frame)?;
             stream.flush()
         })
     }
     /// Wait for one message, at most until the channel expires.
     pub fn receive(&mut self) -> Result<Vec<u8>, EnrollError> {
-        self.exchange(|stream| {
-            let mut length = [0; 2];
-            stream.read_exact(&mut length)?;
-            let length = usize::from(u16::from_be_bytes(length));
-            if !(1..=MAX_MESSAGE).contains(&length) {
-                return Err(io::ErrorKind::InvalidData.into());
+        loop {
+            if let Some(message) = self.receive_within(Duration::from_secs(1))? {
+                return Ok(message);
             }
-            let mut message = vec![0; length];
-            stream.read_exact(&mut message)?;
-            Ok(message)
+        }
+    }
+    /// Wait at most about `wait` for one message. `None` means that it has not arrived
+    /// completely; what has is kept for the next call.
+    pub fn receive_within(&mut self, wait: Duration) -> Result<Option<Vec<u8>>, EnrollError> {
+        let until = Instant::now() + wait;
+        self.exchange(|stream, partial| {
+            loop {
+                let missing = match partial.as_slice() {
+                    [high, low, body @ ..] => {
+                        let length = usize::from(u16::from_be_bytes([*high, *low]));
+                        if !(1..=MAX_MESSAGE).contains(&length) {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                        length - body.len()
+                    }
+                    length => 2 - length.len(),
+                };
+                if missing == 0 {
+                    let message = partial.split_off(2);
+                    partial.clear();
+                    return Ok(Some(message));
+                }
+                // Never reads beyond this message.
+                let mut buffer = [0; 256];
+                let end = missing.min(buffer.len());
+                match stream.read(&mut buffer[..end]) {
+                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Ok(read) => {
+                        partial.extend(&buffer[..read]);
+                        continue;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+                if Instant::now() >= until {
+                    return Ok(None);
+                }
+                thread::sleep(READ_INTERVAL);
+            }
         })
     }
     /// The first failure is final: the stream may have stopped inside a message.
     fn exchange<T>(
         &mut self,
-        step: impl FnOnce(&mut Secure) -> io::Result<T>,
+        step: impl FnOnce(&mut Secure, &mut Vec<u8>) -> io::Result<T>,
     ) -> Result<T, EnrollError> {
         if let Some(error) = self.failed {
             return Err(error);
         }
         // Buffered data could otherwise still be used after the deadline.
         let result = self.in_force().and_then(|()| {
-            let result = step(&mut self.stream);
+            let result = step(&mut self.stream, &mut self.partial);
             self.in_force()?;
             result.map_err(stream_error)
         });
