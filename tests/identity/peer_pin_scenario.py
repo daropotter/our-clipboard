@@ -67,18 +67,18 @@ def reject_unapproved_pair(root, binary, env, port, cert, spawn, status, wait_fo
     decoy, unused = root / "decoy.offer", root / "decoy-peer.offer"
     maker = pilot("decoy", "--room", "1" * 64, "--side", "a", "--offer", str(decoy), "--peer-offer", str(unused), trace=False)
     unsigned = lambda b: len(b) > 9 and len(b) == 9 + int.from_bytes(b[5:9], "big")
-    wait_for(lambda: decoy.exists() and unsigned(decoy.read_bytes()))
+    wait_for(lambda: decoy.exists() and unsigned(decoy.read_bytes()), name="decoy-offer")
     unused.write_bytes(b"invalid")
     assert maker.wait(timeout=5) == 2, "Decoy helper did not stop before transport"
     # The third device derives a room of its own, so it never meets side a.
     stranger = pair("pair-stranger", "pilot-other", "target", trace=False)
-    wait_for(lambda: "Approved pair selected" in status(root / "pair-stranger.log"))
+    wait_for(lambda: "Approved pair selected" in status(root / "pair-stranger.log"), name="stranger-pair-selected")
     # Whoever knows both public keys and the relay credential can join the room.
     # Without the approved private key it gets no session, in either TLS role.
     for own, peer in (("a", "b"), ("b", "a")):
         case = "pair-victim-" + own
         victim = pair(case, "pilot-" + own, "remote")
-        wait_for(lambda: "Approved pair selected" in status(root / f"{case}.log"))
+        wait_for(lambda: "Approved pair selected" in status(root / f"{case}.log"), name="victim-pair-" + own)
         time.sleep(2)
         assert victim.poll() is None and stranger.poll() is None, "Pair did not keep waiting for its own peer"
         room, side = rendezvous(config, "pilot-" + peer, "pilot-" + own)
@@ -141,7 +141,7 @@ def reject_changed_or_unusable_trust(root, binary, env, room, bad_args, spawn, s
         other_args[other_args.index(option) + 1] = str(value)
     other = spawn(other_args, env=dict(env, DISPLAY=":91"), stdin=subprocess.DEVNULL, log=root / "other.log")
     try:
-        wait_for(lambda: offer_ready(other_offer))
+        wait_for(lambda: offer_ready(other_offer), name="other-peer-offer")
         # The signature/room/side are valid; only the approved stable key differs.
         reject("changed-key", "Saved peer key differs", peer_offer=other_offer, before_offer=False)
         assert pin.read_bytes() == original, "Changed peer replaced approval"
