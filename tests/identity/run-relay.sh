@@ -24,9 +24,21 @@ export OUR_CLIPBOARD_KEYRING_OWNER_FILE="$XDG_RUNTIME_DIR/keyring-owner"
 python3 /credential_probe.py --record-owner
 export OUR_CLIPBOARD_TEST_SIGNED_OFFERS=1
 OUR_CLIPBOARD_TEST_ENROLL_PEERS=1 python3 /run-relay-pilot.py "$1" "$2"
+counters="$XDG_RUNTIME_DIR/admission-counters.json"
+python3 /peer_pin_scenario.py no-state "$counters"
 # A second pair of processes reloads the same profiles, uses fresh public offers,
 # then survives actual relay outages in the same live session.
-OUR_CLIPBOARD_TEST_LAUNCH_CONFIG=1 OUR_CLIPBOARD_TEST_NAMED_PEERS=1 OUR_CLIPBOARD_TEST_RECONNECT=1 python3 /run-relay-pilot.py "$1" "$2"
+# Named peers keep admission state: the third pair restarts both sides and must
+# keep counting while still delivering fresh copies and replaying nothing.
+for step in first restart; do
+    OUR_CLIPBOARD_TEST_LAUNCH_CONFIG=1 OUR_CLIPBOARD_TEST_NAMED_PEERS=1 OUR_CLIPBOARD_TEST_RECONNECT=1 python3 /run-relay-pilot.py "$1" "$2"
+    python3 /peer_pin_scenario.py "$step" "$counters"
+done
+# Only one side loses its state deliberately; the peer's hello watermark lets
+# the pair continue without rejecting or misordering events.
+python3 /peer_pin_scenario.py reset a
+OUR_CLIPBOARD_TEST_NAMED_PEERS=1 python3 /run-relay-pilot.py "$1" "$2"
+python3 /peer_pin_scenario.py after-reset "$counters"
 # Kill the unlocked daemon on purpose: opening an identity must then fail closed,
 # without replacing a key or changing saved trust, and the probe must say why.
 python3 - "$1" <<'PY'

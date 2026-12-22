@@ -163,6 +163,9 @@ or implement the final six-digit pairing-code protocol. Initial new-session
 quiet periods and original-TTL/Idle/Pause/ACK rules are unchanged. `--reconnect`
 can be combined with signed offers; it resumes only the same live session, not a
 process that restarted. Pause/restart still requires fresh processes and offers.
+With `--peer-name`, sequence, Lamport clock and replay watermarks
+[persist across restarts](PEER-TRUST.md#admission-state-of-a-named-peer); buffered
+text never does.
 
 Only the OS credential service stores the private device key. TLS private keys
 remain in memory. The relay still sees opaque inner TLS; no signer key is sent to
@@ -206,7 +209,8 @@ Every connection starts, inside the pinned inner TLS, with a versioned hello:
 magic and version, capability flags (none defined yet), session TTL, application
 public key, session and the sender's Lamport clock. Unknown versions or flags and
 malformed input end the connection. Each side raises its own clock to the peer's
-value, never lowers it, so a copy made after the hello is ordered after copies
+value, never lowers it (for a named peer it starts from the stored clock and the
+raised value is saved), so a copy made after the hello is ordered after copies
 the peer selected but could not deliver before they expired. A copy made while
 still disconnected is concurrent with those and may be ordered before them. The
 hello is not wire compatible with earlier revisions: update both computers.

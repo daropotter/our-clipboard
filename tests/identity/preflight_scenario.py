@@ -5,8 +5,11 @@ import subprocess
 
 def check(root, binary, env, settings, side, fingerprints):
     config = Path(env["OUR_CLIPBOARD_CONFIG_DIR"])
+    other = "pilot-b" if side == "a" else "pilot-a"
     def snapshot():
-        return {str(p.relative_to(config)): p.read_bytes() for p in config.rglob("*") if p.is_file()}
+        # The other side's pilot may already be running and locking its own state.
+        return {str(p.relative_to(config)): p.read_bytes() for p in config.rglob("*")
+                if p.is_file() and p.relative_to(config).parts[0] != other}
     before = snapshot()
     number = 0
     def call(data, expected, *, override_env=None, success=False):
@@ -27,7 +30,20 @@ def check(root, binary, env, settings, side, fingerprints):
         assert not (root / settings["offer"]).exists(), "Preflight published an offer"
         assert not (root / settings["peer_offer"]).exists(), "Preflight created a received offer"
         return result
+    present = (config / f"pilot-{side}/state").exists()
     ok = call(settings, "LOCAL PREFLIGHT PASSED", success=True)
+    state = b"Admission state: present" if present else b"Admission state: absent"
+    assert state in ok.stdout, "Wrong admission state report"
+    assert (config / f"pilot-{side}/state").exists() == present, "Preflight created admission state"
+    if present:
+        database, = (config / f"pilot-{side}/state").glob("*/admission.sqlite3")
+        saved = database.read_bytes()
+        database.write_bytes(b"not a database")
+        try:
+            call(settings, "Admission state unusable")
+            assert database.read_bytes() == b"not a database", "Preflight repaired admission state"
+        finally:
+            database.write_bytes(saved)
     for fingerprint in fingerprints.values():
         assert fingerprint.encode() in ok.stdout, "Wrong local/approved identity reported"
     missing = dict(settings, peer_name="absent")

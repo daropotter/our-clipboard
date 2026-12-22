@@ -8,9 +8,9 @@ use crate::session::ClipboardSession;
 use crate::{
     events::{EventContext, SessionBinding, SessionId, SignedTextEvent, TEXT_EVENT_WIRE_OVERHEAD},
     freshness::{
-        BootClock, ClockBinding, ClockEstimate, ClockPolicy, ClockProbe, ClockReply, ClockRequest,
-        DeliveryDecision, DeliveryError, DeliveryReceiver, DurableAdmission, ReceiverBinding,
-        ReceiverSession, SystemBootClock,
+        ADMISSION_CAPACITY, BootClock, ClockBinding, ClockEstimate, ClockPolicy, ClockProbe,
+        ClockReply, ClockRequest, DeliveryDecision, DeliveryError, DeliveryReceiver,
+        DurableAdmission, PeerState, ReceiverBinding, ReceiverSession, StateError, SystemBootClock,
     },
     identity::{DeviceId, DeviceIdentity},
 };
@@ -187,7 +187,8 @@ pub(super) struct Protocol {
     delivery: BufferedDelivery,
     settings: Settings,
     ready_at: u64,
-    _directory: tempfile::TempDir,
+    /// Ephemeral state lives and dies with the session; durable state has none.
+    _directory: Option<tempfile::TempDir>,
 }
 impl Protocol {
     pub fn new(signing: SigningPeer, peer: PublicPeer) -> Result<Self> {
@@ -206,20 +207,15 @@ impl Protocol {
                 )
                 .map_err(|_| Error::Setup)?,
             },
+            None,
         )
     }
     pub fn with_settings(
         signing: SigningPeer,
         peer: PublicPeer,
         settings: Settings,
+        durable: Option<PeerState>,
     ) -> Result<Self> {
-        let directory = tempfile::tempdir().map_err(io_error)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-                .map_err(io_error)?;
-        }
         let now = now()?;
         let gate = ReceiverSession::after_authenticated_handshake(
             ReceiverBinding {
@@ -232,8 +228,19 @@ impl Protocol {
             settings.ttl,
         )
         .map_err(|_| Error::Frame)?;
-        let state =
-            DurableAdmission::initialize(directory.path(), gate, 1).map_err(|_| Error::Worker)?;
+        let (state, directory) = match durable {
+            Some(durable) => {
+                let state = durable.open(gate).map_err(|error| {
+                    eprintln!("{}", state_message(error));
+                    Error::Worker
+                })?;
+                (state, None)
+            }
+            None => {
+                let (state, directory) = ephemeral_state(gate)?;
+                (state, Some(directory))
+            }
+        };
         let mut delivery = BufferedDelivery::new(
             DeliveryReceiver::new(state),
             crate::text::MAX_TEXT_BYTES + TEXT_EVENT_WIRE_OVERHEAD,
@@ -553,6 +560,35 @@ impl Protocol {
         }
     }
 }
+fn ephemeral_state(gate: ReceiverSession) -> Result<(DurableAdmission, tempfile::TempDir)> {
+    let directory = tempfile::tempdir().map_err(io_error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(io_error)?;
+    }
+    let state = DurableAdmission::initialize(directory.path(), gate, ADMISSION_CAPACITY)
+        .map_err(|_| Error::Worker)?;
+    Ok((state, directory))
+}
+/// Content-free and specific enough to act on; see docs/PEER-TRUST.md.
+pub(super) fn state_message(error: StateError) -> &'static str {
+    match error {
+        StateError::Missing => {
+            "Admission state unusable: missing although it was created for this peer; counters were not reset. Restore it or reset it deliberately (docs/PEER-TRUST.md)."
+        }
+        StateError::Busy => {
+            "Admission state unusable: in use by another pilot with this profile and peer."
+        }
+        StateError::WrongScope => {
+            "Admission state unusable: it belongs to another device pair; it was not reset. See docs/PEER-TRUST.md."
+        }
+        _ => {
+            "Admission state unusable: corrupt, unsupported, inaccessible or not private; it was not reset. See docs/PEER-TRUST.md."
+        }
+    }
+}
 pub(super) fn now() -> Result<u64> {
     SystemBootClock.now_ms().map_err(|_| Error::Setup)
 }
@@ -718,5 +754,87 @@ mod tests {
                 envelope_hash: fresh.envelope_hash()
             })
         );
+    }
+    fn durable(root: &std::path::Path, signing: SigningPeer, peer: PublicPeer) -> Protocol {
+        let state = PeerState::acquire(root, signing.public().key, peer.key).unwrap();
+        let settings = Settings {
+            group: crate::freshness::pair_group(signing.public().key, peer.key),
+            membership: MEMBERSHIP,
+            ttl: TTL,
+            policy: ClockPolicy::new(
+                CLOCK_MAX_RTT_MS,
+                CLOCK_SAMPLE_LIFETIME_MS,
+                Some(1000),
+                Some(1),
+            )
+            .unwrap(),
+        };
+        Protocol::with_settings(signing, peer, settings, Some(state)).unwrap()
+    }
+    fn profile() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        directory
+    }
+    /// One process pair: fresh sessions, hello watermarks, one delivered copy each way.
+    /// Returns the publication counters each side reserved.
+    fn run_pair(roots: [&std::path::Path; 2]) -> [(u64, u64); 2] {
+        let side = |seed| SigningPeer::with_identity(DeviceIdentity::from_test_seed(seed)).unwrap();
+        let (a, b) = (side(1), side(2));
+        let (a_public, b_public) = (a.public(), b.public());
+        let mut sides = [
+            durable(roots[0], a, b_public),
+            durable(roots[1], b, a_public),
+        ];
+        let watermarks = [sides[0].watermark(), sides[1].watermark()];
+        sides[0].observe_watermark(watermarks[1]).unwrap();
+        sides[1].observe_watermark(watermarks[0]).unwrap();
+        sides[0].wait_ready().unwrap();
+        sides[1].wait_ready().unwrap();
+        let mut counters = [(0, 0); 2];
+        for from in [0, 1] {
+            let to = 1 - from;
+            let event = sides[from].sign("fresh copy after restart").unwrap();
+            sides[from].record_local(&event).unwrap();
+            counters[from] = (event.context().sequence, event.context().lamport);
+            thread::sleep(Duration::from_millis(100));
+            sides[to].set_idle(true).unwrap();
+            let estimate = estimate(&sides[to], &sides[from]);
+            assert_eq!(
+                sides[to].receive_idle(&event, &estimate).unwrap(),
+                Some(DeliveryDecision::BufferedIdle {
+                    envelope_hash: event.envelope_hash()
+                })
+            );
+            sides[to].set_idle(false).unwrap();
+        }
+        counters
+    }
+    #[test]
+    fn durable_restarts_keep_counting_and_a_reset_side_recovers_through_the_hello() {
+        let _serial = crate::freshness::STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (a, b) = (profile(), profile());
+        let roots = [a.path(), b.path()];
+        let first = run_pair(roots);
+        let second = run_pair(roots);
+        for side in [0, 1] {
+            assert!(second[side].0 > first[side].0, "sequence restarted");
+            assert!(second[side].1 > first[side].1, "Lamport clock restarted");
+        }
+        // Deliberate reset of one side: its sequence restarts in a new session,
+        // and the other side's hello raises its clock above everything it sent.
+        std::fs::remove_dir_all(a.path().join("state")).unwrap();
+        std::fs::remove_dir_all(a.path().join("peers")).unwrap();
+        let reset = run_pair(roots);
+        assert_eq!(reset[0].0, 1);
+        assert!(reset[0].1 > second[0].1);
+        assert!(reset[1].0 > second[1].0);
     }
 }

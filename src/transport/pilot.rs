@@ -13,7 +13,7 @@ use super::peer_protocol::{
 use super::*;
 use crate::{
     events::SignedTextEvent,
-    freshness::{ClockEstimate, ClockPolicy, ClockProbe, DeliveryDecision, pair_group},
+    freshness::{ClockEstimate, ClockPolicy, ClockProbe, DeliveryDecision, PeerState, pair_group},
     receipts::DeliveryTracker,
     session::ClipboardSession,
 };
@@ -338,6 +338,13 @@ struct Outgoing {
     send_after: u64,
     last_sent: Option<u64>,
 }
+/// Signed mode: the identity, the peer its offer bound and, for a named peer,
+/// the durable admission state.
+struct Enrollment {
+    signing: SigningPeer,
+    peer: PublicPeer,
+    durable: Option<PeerState>,
+}
 fn settings(own: PublicPeer, peer: PublicPeer, o: &Options) -> Result<Settings> {
     if own.key == peer.key {
         return Err(Error::Authentication);
@@ -391,7 +398,7 @@ fn session(
     o: &Options,
     guard: Option<outbound::RelayLifetime>,
     reconnect: Option<Arc<Reconnector>>,
-    enrollment: Option<(SigningPeer, PublicPeer)>,
+    enrollment: Option<Enrollment>,
     status: &mut Reporter,
 ) -> Result<()> {
     let role = if o.relay.is_some() {
@@ -401,20 +408,20 @@ fn session(
     } else {
         "local"
     };
-    let (signing, expected) = match enrollment {
-        Some((signing, peer)) => (signing, Some(peer)),
-        None => (SigningPeer::new()?, None),
+    let (signing, expected, durable) = match enrollment {
+        Some(e) => (e.signing, Some(e.peer), e.durable),
+        None => (SigningPeer::new()?, None, None),
     };
     let own = signing.public();
-    // Fresh in-memory state: nothing has been published under this session yet.
+    // Nothing was published under this session yet; only durable state has a clock.
     let hello = Hello {
         peer: own,
         ttl: o.ttl,
-        watermark: 0,
+        watermark: durable.as_ref().map_or(0, PeerState::watermark),
     };
     let (initial, hello) = Link::open(input, output, hello, expected, guard, None)?;
     let (peer, peer_ttl) = (hello.peer, hello.ttl);
-    let mut protocol = Protocol::with_settings(signing, peer, settings(own, peer, o)?)?;
+    let mut protocol = Protocol::with_settings(signing, peer, settings(own, peer, o)?, durable)?;
     protocol.observe_watermark(initial.watermark)?;
     let mut link = Some(initial);
     // Shared with reconnect attempts, which send their hello from another thread.
@@ -934,6 +941,24 @@ fn named_peer(
         Err("Named peers require the os-keyring feature; no automatic enrollment fallback.")
     }
 }
+/// Named peers keep counters and watermarks across restarts. Fails before an
+/// offer is published if the state is lost, unusable or already in use.
+fn durable_state(
+    profile: &str,
+    owner: [u8; 32],
+    peer: [u8; 32],
+) -> std::result::Result<PeerState, &'static str> {
+    #[cfg(feature = "os-keyring")]
+    {
+        let directory = crate::identity::profile_directory(profile).map_err(|e| e.message())?;
+        PeerState::acquire(&directory, owner, peer).map_err(wire::state_message)
+    }
+    #[cfg(not(feature = "os-keyring"))]
+    {
+        let _ = (profile, owner, peer);
+        Err("Named peers require the os-keyring feature; no automatic enrollment fallback.")
+    }
+}
 fn relay_pilot(o: &Options, status: &mut Reporter) -> std::result::Result<(), &'static str> {
     let token = AccessToken::from_env().map_err(|e| e.message())?;
     let outer =
@@ -948,6 +973,9 @@ fn relay_pilot(o: &Options, status: &mut Reporter) -> std::result::Result<(), &'
             .map(|name| named_peer(profile, name, &signing.identity))
             .transpose()?;
         let public = signing.public();
+        let durable = pinned
+            .map(|peer| durable_state(profile, public.key, peer))
+            .transpose()?;
         let own = SignedRelayOffer::new(
             &signing.identity,
             public.session,
@@ -1005,7 +1033,12 @@ fn relay_pilot(o: &Options, status: &mut Reporter) -> std::result::Result<(), &'
             key: peer.public_key(),
             session: peer.session(),
         };
-        (peer.into_transport_offer(), Some((signing, expected)))
+        let enrollment = Enrollment {
+            signing,
+            peer: expected,
+            durable,
+        };
+        (peer.into_transport_offer(), Some(enrollment))
     } else {
         save_offer(Path::new(o.offer.as_ref().unwrap()), &offer)?;
         status

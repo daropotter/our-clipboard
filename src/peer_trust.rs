@@ -1,5 +1,6 @@
 //! Explicit local approval commands; no network/clipboard/group enrollment.
 use crate::{
+    freshness::PeerState,
     identity::{self, DeviceId},
     transport::outbound::{Room, Side, SignedRelayOffer},
 };
@@ -123,9 +124,10 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
         identity::load_peer(&o.profile, &o.name, &owner).map_err(|e| e.message())?
     };
     Ok(format!(
-        "Local peer approval: {}\nPeer device: {}\nScope: this local identity and peer name; no group authority.",
+        "Local peer approval: {}\nPeer device: {}\nAdmission state ID: {}\nScope: this local identity and peer name; no group authority.",
         o.name,
-        DeviceId::from_public_key(&peer).fingerprint()
+        DeviceId::from_public_key(&peer).fingerprint(),
+        PeerState::identifier(owner.public_key(), peer)
     ))
 }
 #[cfg(test)]

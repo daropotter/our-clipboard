@@ -1,5 +1,7 @@
 //! Local preflight only: no transport, offer generation or clipboard backend.
 use super::*;
+#[cfg(feature = "os-keyring")]
+use crate::freshness::PeerStateStatus;
 fn check(path: &Path) -> std::result::Result<String, &'static str> {
     let mut args = config::load(path)?;
     // Pure option validation is not consent to run; this function never calls run/session.
@@ -37,8 +39,18 @@ fn check(path: &Path) -> std::result::Result<String, &'static str> {
         let owner = crate::identity::open_existing(profile).map_err(|e| e.message())?;
         let peer = crate::identity::load_peer(profile, o.peer_name.as_deref().unwrap(), &owner)
             .map_err(|e| e.message())?;
+        let directory = crate::identity::profile_directory(profile).map_err(|e| e.message())?;
+        let state = match PeerState::inspect(&directory, owner.public_key(), peer)
+            .map_err(wire::state_message)?
+        {
+            PeerStateStatus::Absent => "absent; the first authenticated session creates it",
+            PeerStateStatus::Present => "present",
+            PeerStateStatus::RecoveryPending => {
+                "present; an interrupted write will be recovered at launch, content not verified"
+            }
+        };
         Ok(format!(
-            "LOCAL PREFLIGHT PASSED\nLocal device: {}\nApproved peer: {}\nLocal Idle marker: {}\nRelay credential format and CA configuration accepted locally.\nNo relay contacted, offers published/consumed or clipboard accessed. Platform/backend state, peer reachability, current sessions and delivery were not verified; this is not READY.",
+            "LOCAL PREFLIGHT PASSED\nLocal device: {}\nApproved peer: {}\nAdmission state: {state}\nLocal Idle marker: {}\nRelay credential format and CA configuration accepted locally.\nNo relay contacted, offers published/consumed or clipboard accessed. Platform/backend state, peer reachability, current sessions and delivery were not verified; this is not READY.",
             owner.id().fingerprint(),
             crate::identity::DeviceId::from_public_key(&peer).fingerprint(),
             if idle {
