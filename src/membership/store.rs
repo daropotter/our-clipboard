@@ -20,9 +20,10 @@
 //! detected. The device trusts that older state until a peer shows it newer revisions. Deleting
 //! both the record and the database looks like a profile which never had a group.
 //!
-//! One group per profile. Leave notices and pending joins are not stored yet. Pairing limits have
-//! their own database beside this one ([`crate::pairing::limits`]): a device which is only asking
-//! to join has no group, and so no database of this store.
+//! One group per profile. Leave notices are not stored yet. Pairing limits have their own database
+//! beside this one ([`crate::pairing::limits`]), and a pending join its own file
+//! ([`super::pending`]): a device which is only asking to join has no group, and so no database of
+//! this store.
 use super::{
     chain::{Chain, ChainError, ChainPolicy, JoinGrants, MAX_CHAIN_BYTES, Rejection, Status},
     *,
@@ -41,7 +42,7 @@ mod tests;
 
 /// A new member never gets a right its approver lacks. The product has one member-management
 /// right (adding and removing together), so this refuses nothing it creates.
-const POLICY: ChainPolicy = ChainPolicy {
+pub(crate) const POLICY: ChainPolicy = ChainPolicy {
     join_grants: JoinGrants::HeldByApprover,
 };
 /// Most competing heads kept.
@@ -284,6 +285,11 @@ fn judge(group: GroupId, revisions: &[Revision]) -> Result<Chain<'_>, StoreError
     Chain::evaluate(group, revisions, POLICY).map_err(|error| match error {
         ChainError::TooManyRevisions | ChainError::TooLarge => StoreError::Full,
     })
+}
+
+/// Judges an unsigned join as the store will judge it once it is signed.
+pub(super) fn check_join(body: &RevisionBody, parent: &RevisionBody) -> Result<(), Rejection> {
+    super::chain::judge(body, parent, POLICY).map(|_| ())
 }
 
 /// The fork limits, for a history in which every revision is accepted.
@@ -623,6 +629,12 @@ impl MembershipStore {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_writes_for_test(&self) {
+        let blocked = self.connection.execute_batch("PRAGMA query_only=ON;");
+        blocked.expect("a test database");
+    }
+
     fn healthy(&self) -> Result<(), StoreError> {
         if self.poisoned {
             Err(StoreError::Poisoned)
@@ -646,6 +658,19 @@ impl MembershipStore {
     pub fn revisions(&self) -> Result<&[Revision], StoreError> {
         self.healthy()?;
         Ok(&self.revisions)
+    }
+
+    /// The history of this device's head, oldest first. Other branches are left out.
+    pub fn history(&self) -> Result<Vec<&Revision>, StoreError> {
+        let chain = self.chain()?;
+        let own: BTreeSet<RevisionId> = chain.lineage(self.head).collect();
+        let mut history: Vec<&Revision> = self
+            .revisions
+            .iter()
+            .filter(|revision| own.contains(&id_of(revision)))
+            .collect();
+        history.sort_by_key(|revision| revision.body().height);
+        Ok(history)
     }
 
     /// The stored history: heads, conflicts, members and trust. Signatures are verified again on

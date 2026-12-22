@@ -235,6 +235,10 @@ pub struct Confirmed {
     binding: [u8; 32],
 }
 impl Confirmed {
+    #[cfg(test)]
+    pub(super) fn for_test(binding: [u8; 32]) -> Self {
+        Self { binding }
+    }
     /// Public hash of the request, the context and both shares, equal on both devices. It ties a
     /// later signed statement to this pairing and is not a key.
     pub fn pairing_binding(&self) -> [u8; 32] {
