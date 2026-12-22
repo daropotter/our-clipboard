@@ -129,10 +129,11 @@ its source branch to its actual merge target (including targets other than
 Already retargeted or closed PRs are skipped, and failed updates fail the workflow
 while allowing other children to be processed. Failed runs can be rerun.
 
-The workflow uses `pull_request_target: closed`, repository code from the trusted
-workflow revision, and `GITHUB_TOKEN` with pull-request write permission. It never
-executes the triggering PR's code. Merged fork heads are ignored because their
-branch names do not identify base branches in this repository.
+The workflow uses `pull_request: closed` (GitHub restricts `pull_request_target` on
+public repositories by default), the script from the branch the PR was merged
+into, and `GITHUB_TOKEN` with pull-request write permission. It runs only for PRs
+whose head is in this repository: fork PRs get a read-only token, and their
+branch names do not identify base branches here.
 
 This automation becomes active after the workflow is merged; it does not replay
 past merges. Retargeting with `GITHUB_TOKEN` does not itself trigger another Actions
