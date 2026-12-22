@@ -8,9 +8,10 @@ license = "MIT OR Apache-2.0"
 name = "pake-cpace"
 repository = "https://github.com/1password/cpace"
 version = "0.1.0"
+publish = false
 
 [dependencies]
-curve25519-dalek = { version = "4.0.0", default-features = false, features = [
+curve25519-dalek = { version = "5.1", default-features = false, features = [
   "precomputed-tables",
   "zeroize",
 ] }
@@ -20,3 +21,7 @@ subtle = "2.4"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tarpaulin_include)'] }
+
+# Local addition, see VENDORED.md: style lints must not force edits of audited source.
+[lints.clippy]
+all = "allow"

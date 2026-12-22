@@ -6,6 +6,11 @@ license = "MIT"
 description = "Clipboard sharing between trusted computers"
 repository = "https://github.com/daropotter/our-clipboard"
 
+# The vendored crate is a default member so that plain `cargo test` and `cargo clippy` cover it.
+[workspace]
+members = ["vendor/cpace"]
+default-members = [".", "vendor/cpace"]
+
 [features]
 default = ["clipboard", "os-keyring"]
 clipboard = ["dep:serde", "dep:serde_json", "dep:arboard", "dep:clipboard-rs", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "dep:wl-clipboard-rs", "dep:x11rb", "dep:zbus", "dep:clipboard-win", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
@@ -17,6 +22,8 @@ serde_json = { version = "1", optional = true }
 arboard = { version = "3.7.0", default-features = false, optional = true }
 directories = "6"
 getrandom = "0.3"
+# Vendored 1Password code; not the unrelated `pake-cpace` on crates.io. See vendor/cpace/VENDORED.md.
+cpace = { package = "pake-cpace", path = "vendor/cpace" }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 ring = "0.17.14"
 rusqlite = { version = "0.40", features = ["bundled"] }

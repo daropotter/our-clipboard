@@ -10,6 +10,8 @@ use core::marker::PhantomData;
 use subtle::ConstantTimeEq;
 
 pub use encoding::SessionAD;
+#[cfg(test)]
+mod draft21_tests;
 mod errors;
 mod formatting;
 mod keys;
