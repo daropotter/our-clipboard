@@ -3,6 +3,7 @@ use zbus::blocking::{Connection, Proxy};
 const DEST: &str = "org.gnome.Shell";
 const PATH: &str = "/org/gnome/Shell/Extensions/OurClipboard";
 const INTERFACE: &str = "org.gnome.Shell.Extensions.OurClipboard1";
+const READ_FAILED: &str = "GNOME clipboard read failed or changed during transfer.";
 const FAILED: &str = "GNOME clipboard adapter unavailable. Install and enable the compatible Our Clipboard GNOME Shell extension.";
 
 pub struct Adapter {
@@ -61,13 +62,9 @@ impl Adapter {
         let (text, _, _, generation): (String, u64, String, String) = self
             .proxy()?
             .call("GetText", &())
-            .map_err(|error| match error {
-                zbus::Error::MethodError(ref name, _, _)
-                    if name.as_str().ends_with(".TooLarge") =>
-                {
-                    crate::text::TextError::TooLarge.message()
-                }
-                _ => "GNOME clipboard read failed or changed during transfer.",
+            .map_err(|error| match &error {
+                zbus::Error::MethodError(name, _, _) => read_error(name.as_str()),
+                _ => READ_FAILED,
             })?;
         if generation != self.generation {
             return Err("GNOME clipboard adapter restarted; create a new session.");
@@ -91,6 +88,17 @@ impl Adapter {
         Ok(self.state()?.1 == encode_marker(marker))
     }
 }
+/// Error names are part of the extension's interface; their text is never shown.
+fn read_error(name: &str) -> &'static str {
+    use crate::text::TextError;
+    match name.strip_prefix(INTERFACE) {
+        Some(".TooLarge") => TextError::TooLarge.message(),
+        Some(".TimedOut") => TextError::ReadTimedOut.message(),
+        Some(".ContainsNul") => TextError::ContainsNul.message(),
+        Some(".InvalidUtf8") => TextError::InvalidUtf8.message(),
+        _ => READ_FAILED,
+    }
+}
 fn encode_marker(marker: &[u8; 32]) -> String {
     use std::fmt::Write;
     let mut encoded = String::with_capacity(64);
@@ -98,4 +106,25 @@ fn encode_marker(marker: &[u8; 32]) -> String {
         write!(encoded, "{byte:02x}").expect("writing to String cannot fail");
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_known_errors_of_this_interface_are_distinguished() {
+        use crate::text::TextError;
+        let known = [
+            (".TooLarge", TextError::TooLarge),
+            (".TimedOut", TextError::ReadTimedOut),
+            (".ContainsNul", TextError::ContainsNul),
+            (".InvalidUtf8", TextError::InvalidUtf8),
+        ];
+        for (suffix, error) in known {
+            assert_eq!(read_error(&format!("{INTERFACE}{suffix}")), error.message());
+            assert_eq!(read_error(&format!("org.example{suffix}")), READ_FAILED);
+        }
+        assert_eq!(read_error(&format!("{INTERFACE}.Changed")), READ_FAILED);
+    }
 }
