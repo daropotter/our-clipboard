@@ -90,14 +90,55 @@ offer with the right room/role, its full public key must match the pin. A change
 key stops before transport with no interactive override or implicit replacement.
 `SAVED PEER VERIFIED` reports this local key match; it is not clipboard delivery.
 
-A valid match skips the interactive fingerprint prompt. This reuses prior explicit
+A valid match skips the interactive fingerprint prompt. A named peer also keeps
+[admission state](#admission-state-of-a-named-peer) across restarts. This reuses prior explicit
 local approval, not trust based on first contact. Fresh offer exchange, exact
 signed application hello, TLS authentication, session quiet period, startup-copy
 suppression and original-TTL/signed-ACK rules still apply. Restart/Pause does not
-restore an old session or buffered text. `--reconnect` remains limited to the same
-live session. Pin selection is a startup snapshot, not live revocation handling.
+restore an old session or buffered text; only the counters and watermarks described
+below persist. `--reconnect` remains limited to the same live session. Pin selection is a startup snapshot, not live revocation handling.
 The existing relay needs no update. Physical X11↔macOS pin-selected pilot tests
 remain manual; native store tests and the isolated Linux path are CI coverage.
+
+## Admission state of a named peer
+
+A signed pilot run with `--peer-name` keeps its replay protection and ordering
+across restarts. Runs without a peer name, SSH/stdio and unsigned pilots keep it
+in a temporary directory which is deleted at exit.
+
+Stored: the own publication sequence and Lamport clock, the peer's session and
+sequence/Lamport watermarks, and the order and envelope hash of the selected
+copy, together with the two public device identifiers and the latest application
+session ID. No clipboard text, private key, credential or TTL is stored. A
+restarted pilot is a new session with a new quiet period: nothing buffered is
+replayed.
+
+The scope is the pair of device keys, which is what an approval binds; the local
+peer name is not part of it, so a second name for the same key shares the same
+counters. `peer show` prints the pair's `Admission state ID`:
+
+- `PROFILE/state/ID/admission.sqlite3` (and its lock file): the SQLite database.
+- `PROFILE/peers/ID.state`: a record, beside the approval, that it was created.
+
+The first authenticated session creates both. On Unix the directories are 0700
+and the files 0600. One pilot at a time may use a pair's state. The database has
+room for 64 replay sources, a fixed format value.
+
+The pilot stops before publishing an offer, and changes nothing, if the record
+exists without the database, if the state belongs to another device pair, or if
+it is corrupt, unsupported, not private or in use (`Admission state unusable`).
+A database without its record, as after an interrupted first run, is used as it
+is and recorded again.
+
+To reset deliberately, stop the pilot and delete **both** `PROFILE/state/ID` and
+`PROFILE/peers/ID.state`. Only this computer needs the reset. Its sequence starts
+again, which is accepted because every run is a new session, and the peer's
+watermark in the authenticated hello raises its Lamport clock above everything it
+sent before. A lost database is deliberately not repaired this way on its own, so
+that loss or tampering is noticed. Restoring an older copy of the state is not
+detected. The approved peer is trusted not to advertise an absurd clock: a
+watermark near the maximum is persisted and would exhaust this pair's clock until
+both sides reset.
 
 CI tests authenticated reload, byte tampering, wrong owner/name, immutable names,
 missing/corrupt records, locks, path validation, symlinks and exposed directories.
