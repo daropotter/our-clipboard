@@ -9,6 +9,7 @@ pub mod identity;
 mod logind;
 #[cfg(all(feature = "clipboard", any(target_os = "macos", test)))]
 mod macos_session;
+pub mod membership;
 #[cfg(feature = "clipboard")]
 mod native_read;
 #[cfg(feature = "clipboard")]

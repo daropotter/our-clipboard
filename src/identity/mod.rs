@@ -90,7 +90,7 @@ impl DeviceIdentity {
         Self::from_seed(&seed)
     }
     /// Synthetic identity which a test can load again to simulate a restart.
-    #[cfg(all(test, feature = "clipboard"))]
+    #[cfg(test)]
     pub(crate) fn from_test_seed(byte: u8) -> Self {
         Self::from_seed(&[byte; 32]).unwrap()
     }
