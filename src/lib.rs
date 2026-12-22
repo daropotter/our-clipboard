@@ -14,6 +14,7 @@ pub mod membership;
 mod native_read;
 #[cfg(feature = "clipboard")]
 mod origin;
+pub mod pairing;
 #[cfg(feature = "os-keyring")]
 pub mod peer_trust;
 pub mod receipts;
