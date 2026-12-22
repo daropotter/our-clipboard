@@ -100,6 +100,27 @@ fn state(
         },
     )
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    Session,
+    Manager,
+}
+/// One observation from separate, non-atomic property reads. The session is read on
+/// both sides of the manager: if at most one change happened in between, one of the
+/// two pairs is entirely before or after it, so two unusable states cannot combine
+/// into Active. Two or more changes inside one observation can still go unnoticed.
+fn observe(
+    mut read: impl FnMut(Read) -> Result<HashMap<String, OwnedValue>, Reason>,
+) -> Result<State, Reason> {
+    let before = read(Read::Session)?;
+    let manager = read(Read::Manager)?;
+    let after = read(Read::Session)?;
+    match (state(&before, &manager), state(&after, &manager)) {
+        (Some(State::Active), Some(State::Active)) => Ok(State::Active),
+        (Some(_), Some(_)) => Ok(State::Idle),
+        _ => Err(Reason::Unverified),
+    }
+}
 struct Source {
     connection: Connection,
     owner: String,
@@ -189,11 +210,13 @@ impl Source {
             use x11rb::connection::Connection as _;
             display.poll_for_event().map_err(|_| Reason::BindingLost)?;
         }
-        let session = self
-            .properties(self.session.as_str(), SESSION)
-            .map_err(|_| self.lost())?;
-        let manager = self.properties(PATH, MANAGER).map_err(|_| self.lost())?;
-        state(&session, &manager).ok_or(Reason::Unverified)
+        observe(|read| {
+            match read {
+                Read::Session => self.properties(self.session.as_str(), SESSION),
+                Read::Manager => self.properties(PATH, MANAGER),
+            }
+            .map_err(|_| self.lost())
+        })
     }
 }
 pub(crate) struct Monitor {
@@ -333,6 +356,131 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(state(&s, &m), None);
+    }
+    /// Session/manager facts which can change while a session is observed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Truth {
+        active: bool,
+        locked: bool,
+        remote: bool,
+        sleeping: bool,
+    }
+    const SLEEPING: Truth = Truth {
+        active: true,
+        locked: false,
+        remote: false,
+        sleeping: true,
+    };
+    const LOCKED: Truth = Truth {
+        active: true,
+        locked: true,
+        remote: false,
+        sleeping: false,
+    };
+    fn truths() -> impl Iterator<Item = Truth> {
+        (0..16u8).map(|bits| Truth {
+            active: bits & 1 != 0,
+            locked: bits & 2 != 0,
+            remote: bits & 4 != 0,
+            sleeping: bits & 8 != 0,
+        })
+    }
+    fn usable(truth: Truth) -> bool {
+        truth.active && !truth.locked && !truth.remote && !truth.sleeping
+    }
+    /// Run one observation with a scripted truth for each read, in call order.
+    fn observe_reads(script: impl Fn(usize) -> Truth) -> State {
+        let mut calls = 0;
+        observe(|read| {
+            let truth = script(calls);
+            calls += 1;
+            let (mut s, mut m) = properties();
+            s.insert("Active".into(), truth.active.into());
+            s.insert("LockedHint".into(), truth.locked.into());
+            s.insert("Remote".into(), truth.remote.into());
+            m.insert("PreparingForSleep".into(), truth.sleeping.into());
+            Ok(match read {
+                Read::Session => s,
+                Read::Manager => m,
+            })
+        })
+        .unwrap()
+    }
+    #[test]
+    fn one_change_between_unusable_states_is_never_observed_as_active() {
+        for old in truths().filter(|t| !usable(*t)) {
+            for new in truths().filter(|t| !usable(*t)) {
+                // The change lands before, inside or after each read. Inside a read,
+                // any subset of its properties may already have the new value.
+                for changing in 0..4 {
+                    for mask in 0..16u8 {
+                        let mixed = Truth {
+                            active: if mask & 1 != 0 {
+                                new.active
+                            } else {
+                                old.active
+                            },
+                            locked: if mask & 2 != 0 {
+                                new.locked
+                            } else {
+                                old.locked
+                            },
+                            remote: if mask & 4 != 0 {
+                                new.remote
+                            } else {
+                                old.remote
+                            },
+                            sleeping: if mask & 8 != 0 {
+                                new.sleeping
+                            } else {
+                                old.sleeping
+                            },
+                        };
+                        let observed = observe_reads(|call| match call.cmp(&changing) {
+                            std::cmp::Ordering::Less => old,
+                            std::cmp::Ordering::Equal => mixed,
+                            std::cmp::Ordering::Greater => new,
+                        });
+                        assert_eq!(
+                            observed,
+                            State::Idle,
+                            "{old:?} -> {new:?} at read {changing}, mask {mask}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn two_changes_inside_one_observation_are_a_known_limit() {
+        // Not a desired property: polling cannot see sleeping -> locked -> sleeping
+        // when each read lands on its harmless side. One such observation stays
+        // unconfirmed; an unbroken run of them would be reported as Active.
+        let flapping = || observe_reads(|call| if call == 1 { LOCKED } else { SLEEPING });
+        let mut snapshot = Snapshot::default();
+        snapshot.record(Some((State::Idle, 100)), 100);
+        snapshot.record(Some((flapping(), 175)), 175);
+        assert_eq!(snapshot.state(175), State::Unknown);
+        snapshot.record(Some((observe_reads(|_| LOCKED), 250)), 250);
+        assert_eq!(snapshot.state(250), State::Idle);
+        snapshot.record(Some((flapping(), 325)), 325);
+        snapshot.record(Some((flapping(), 400)), 400);
+        assert_eq!(snapshot.state(400), State::Active);
+    }
+    #[test]
+    fn a_failed_read_at_any_position_fails_the_observation() {
+        for failing in 0..3 {
+            let mut calls = 0;
+            let observed = observe(|read| {
+                calls += 1;
+                if calls == failing + 1 {
+                    return Err(Reason::QueryFailed);
+                }
+                let (s, m) = properties();
+                Ok(if read == Read::Session { s } else { m })
+            });
+            assert_eq!(observed, Err(Reason::QueryFailed));
+        }
     }
     #[test]
     #[ignore = "Reads actual login1/local X11 state without clipboard access"]
