@@ -549,14 +549,11 @@ impl Drop for Child {
 fn two_window_stations_have_separate_clipboards() {
     println!();
     let mut clipboard = TextClipboard::new().expect("clipboard backend unavailable");
-    clipboard
-        .set_text(PARENT_TEXT)
-        .expect("clipboard write failed");
-    let mut watcher = Watcher::new().expect("clipboard listener unavailable");
-    drain(&mut watcher).expect("clipboard listener failed");
+    let mut early = Watcher::new().expect("clipboard listener unavailable");
+    drain(&mut early).expect("clipboard listener failed");
 
     let name = format!("our-clipboard-probe-{}", std::process::id());
-    let station = match create_station(&name) {
+    let _station = match create_station(&name) {
         Ok(station) => station,
         Err((step, category)) => {
             fact(step, category);
@@ -566,6 +563,19 @@ fn two_window_stations_have_separate_clipboards() {
     };
     fact("station_create", "ok");
     fact("desktop_create", "ok");
+
+    // Creating the desktop switched this process to the new station and back.
+    clipboard
+        .set_text(PARENT_TEXT)
+        .expect("clipboard write failed");
+    fact(
+        "listener_kept_across_station_switch",
+        notified(&mut early, Duration::from_secs(2)),
+    );
+    drop(early);
+    // Observe with a listener registered after the switch.
+    let mut watcher = Watcher::new().expect("clipboard listener unavailable");
+    drain(&mut watcher).expect("clipboard listener failed");
 
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join(CONFIG), &name).unwrap();
@@ -583,6 +593,7 @@ fn two_window_stations_have_separate_clipboards() {
 
     let mut first_read = None;
     let mut first_listener = None;
+    let mut own_listener = None;
     if ready.exists() {
         // The second station has written by now; this one must be untouched.
         first_listener = Some(notified(&mut watcher, Duration::from_secs(1)));
@@ -591,9 +602,7 @@ fn two_window_stations_have_separate_clipboards() {
         clipboard
             .set_text(PARENT_TEXT)
             .expect("clipboard write failed");
-        let own = notified(&mut watcher, Duration::from_secs(2));
-        fact("first_listener_own_write", own);
-        assert_eq!(own, "notified", "listener in the original station failed");
+        own_listener = Some(notified(&mut watcher, Duration::from_secs(2)));
         std::fs::write(directory.path().join(GO), []).unwrap();
     }
     if !child.exited(Duration::from_secs(30)) {
@@ -613,6 +622,9 @@ fn two_window_stations_have_separate_clipboards() {
             .filter_map(|line| line.split_once('='))
             .find_map(|(found, value)| (found == key).then_some(value))
     };
+    if let Some(value) = own_listener {
+        fact("first_listener_own_write", value);
+    }
     if let Some(value) = first_listener {
         fact("first_listener_on_second_station_write", value);
     }
@@ -628,6 +640,8 @@ fn two_window_stations_have_separate_clipboards() {
     if let Some(value) = first_read {
         assert_eq!(value, "first_station_text");
         assert_eq!(first_listener, Some("silent"));
+        // Without this the silence above would prove nothing.
+        assert_eq!(own_listener, Some("notified"));
     }
     if let Some(value) = observed("child_read_after_first_station_write") {
         assert_eq!(value, "second_station_text");
