@@ -34,6 +34,12 @@ impl DeliveryReceiver {
     ) -> Result<(), StateError> {
         self.state.activate_authenticated_source(binding)
     }
+    pub fn observe_watermark(&mut self, watermark: u64) -> Result<(), StateError> {
+        self.state.observe_watermark(watermark)
+    }
+    pub fn clock(&self) -> u64 {
+        self.state.clock()
+    }
     pub fn reserve_publication(&mut self) -> Result<(u64, u64), StateError> {
         self.state.reserve_publication()
     }

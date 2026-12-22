@@ -199,8 +199,17 @@ signing key **and** application session must exactly match the established peer.
 Then fresh signed clock calibration and readiness are exchanged. This reconnect
 uses the existing application session/quiet-period boundary; it does not create
 a new session, reset Lamport/sequence/replay state or renew the TTL. A restarted
-peer, changed certificate/key/session, malformed protocol or observed authentication
+peer, changed certificate/key/session/TTL, malformed protocol or observed authentication
 rejection stops the pilot rather than silently enrolling/retrying it.
+
+Every connection starts, inside the pinned inner TLS, with a versioned hello:
+magic and version, capability flags (none defined yet), session TTL, application
+public key, session and the sender's Lamport clock. Unknown versions or flags and
+malformed input end the connection. Each side raises its own clock to the peer's
+value, never lowers it, so a copy made after the hello is ordered after copies
+the peer selected but could not deliver before they expired. A copy made while
+still disconnected is concurrent with those and may be ordered before them. The
+hello is not wire compatible with earlier revisions: update both computers.
 
 Clock estimates are not assumed fresh after reconnect. Native writes/pending
 retries wait for refreshed readiness; maintenance during disconnection retains
@@ -232,7 +241,7 @@ offers and the usual new-session quiet period.
 
 CI restarts an isolated real WSS relay between native copies, verifies fresh
 offline delivery, expired-text rejection, new copies of identical text after
-recovery, no echo, unchanged application session and responsive Pause while the
+recovery, delivery of the other side's copy after one side's copies expired offline, no echo, unchanged application session and responsive Pause while the
 peer is absent. A separate case changes the relay credential and requires a
 terminal authentication error. A long-outage case buffers an Idle event with a
 30-second TTL, disconnects for 22 seconds, verifies stale calibration discards the

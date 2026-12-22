@@ -624,3 +624,23 @@ fn interleaved_remote_admission_requires_explicit_local_reservation_and_resignin
     assert_eq!(state.clock(), 12);
     assert_eq!(state.winner_source(), Some(own.id()));
 }
+
+#[test]
+fn observed_watermark_survives_restart_and_never_moves_back() {
+    let _serial = SERIAL.lock().unwrap();
+    let directory = private_directory();
+    let mut fixture = Fixture::new();
+    let mut state = DurableAdmission::initialize(directory.path(), fixture.gate(), 1).unwrap();
+    state.observe_watermark(7).unwrap();
+    state.observe_watermark(2).unwrap();
+    assert_eq!(state.clock(), 7);
+    assert_eq!(
+        state.observe_watermark(u64::MAX),
+        Err(StateError::Admission(AdmissionError::LogicalClockExhausted))
+    );
+    drop(state);
+    fixture.restart();
+    let mut state = DurableAdmission::open(directory.path(), fixture.gate(), 1).unwrap();
+    assert_eq!(state.clock(), 7);
+    assert_eq!(state.reserve_publication(), Ok((1, 8)));
+}

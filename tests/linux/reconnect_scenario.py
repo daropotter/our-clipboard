@@ -76,9 +76,26 @@ def run(root, clients, *, mode, stop_relay, restart_relay, seed, inspect, status
     seed(":91", "seed-response")
     wait_for(lambda: inspect(":92", "inspect-response"), 5)
     wait_for(lambda: count("a", "Peer confirmed application.") == 3)
-    # Pause must remain responsive while reconnect attempts are outstanding.
+    # A moves its Lamport clock three copies ahead while nothing reaches B. B must
+    # learn that from the reconnect hello, or A would rank B's next copy as older.
     stop_relay()
     disconnected(3)
+    expired = count("a", "Latest local event expired")
+    for mode_name in ("seed-request", "seed-response", "seed-request"):
+        before = count("a", "New local copy selected.")
+        seed(":91", mode_name)
+        wait_for(lambda: count("a", "New local copy selected.") > before)
+    wait_for(lambda: count("a", "Latest local event expired") > expired, 5)
+    restart_relay()
+    resumed(3)
+    time.sleep(0.3)
+    assert inspect(":91", "inspect-request"), "Resuming changed A's clipboard"
+    seed(":92", "seed-response")
+    wait_for(lambda: inspect(":91", "inspect-response"), 5)
+    wait_for(lambda: count("b", "Peer confirmed application.") == 2)
+    # Pause must remain responsive while reconnect attempts are outstanding.
+    stop_relay()
+    disconnected(4)
     pause("b")
     assert clients["b"].wait(timeout=2) == 0, "Offline Pause was blocked"
     attempts_before = count("a", "RECONNECTING:")
@@ -91,4 +108,4 @@ def run(root, clients, *, mode, stop_relay, restart_relay, seed, inspect, status
     assert time.monotonic() - started < 2, "Pause was blocked by reconnect"
     for side in clients:
         assert "PAUSED: session ended" in status(root / f"{side}.log")
-    return 4, 0, 0
+    return 5, 0, 0

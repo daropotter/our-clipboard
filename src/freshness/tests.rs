@@ -398,3 +398,28 @@ fn duplicate_remains_duplicate_when_local_lamport_is_exhausted() {
         Ok(AdmissionDecision::Duplicate)
     );
 }
+
+#[test]
+fn watermark_only_moves_the_clock_forward_and_orders_the_next_tick_after_it() {
+    let mut clock = LamportClock::from_watermark(5);
+    clock.observe_watermark(3).unwrap();
+    assert_eq!(clock.current(), 5);
+    clock.observe_watermark(5).unwrap();
+    assert_eq!(clock.current(), 5);
+    clock.observe_watermark(9).unwrap();
+    clock.observe_watermark(0).unwrap();
+    assert_eq!(clock.tick(), Ok(10));
+}
+
+#[test]
+fn exhausted_watermark_is_rejected_without_moving_the_clock() {
+    let mut clock = LamportClock::from_watermark(5);
+    assert_eq!(
+        clock.observe_watermark(u64::MAX),
+        Err(AdmissionError::LogicalClockExhausted)
+    );
+    assert_eq!(clock.current(), 5);
+    clock.observe_watermark(u64::MAX - 1).unwrap();
+    assert_eq!(clock.tick(), Ok(u64::MAX));
+    assert_eq!(clock.tick(), Err(AdmissionError::LogicalClockExhausted));
+}

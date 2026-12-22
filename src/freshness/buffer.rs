@@ -88,6 +88,16 @@ impl BufferedDelivery {
         }
         Ok(())
     }
+    /// Ordering metadata only, so this is allowed while Idle.
+    pub fn observe_watermark(&mut self, watermark: u64) -> Result<(), BufferError> {
+        self.healthy()?;
+        self.delivery
+            .observe_watermark(watermark)
+            .map_err(|e| BufferError::Delivery(DeliveryError::State(e)))
+    }
+    pub fn clock(&self) -> u64 {
+        self.delivery.clock()
+    }
     pub fn reserve_publication(&mut self) -> Result<(u64, u64), BufferError> {
         self.healthy()?;
         if self.idle {

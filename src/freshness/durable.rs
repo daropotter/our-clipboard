@@ -315,6 +315,17 @@ impl DurableAdmission {
             .map_err(StateError::Admission)?;
         self.commit(next, self.sequence)
     }
+    /// Persist an authenticated peer's handshake watermark before later reservations.
+    pub fn observe_watermark(&mut self, watermark: u64) -> Result<(), StateError> {
+        self.healthy()?;
+        let mut next = self.state.clone();
+        next.observe_watermark(watermark)
+            .map_err(StateError::Admission)?;
+        if next.clock() == self.state.clock() {
+            return Ok(());
+        }
+        self.commit(next, self.sequence)
+    }
     pub fn admit(
         &mut self,
         event: &VerifiedTextEvent<'_>,

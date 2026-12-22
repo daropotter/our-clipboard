@@ -7,7 +7,9 @@ mod status;
 use super::outbound::{
     self, AccessToken, PublicOffer, RelayIdentity, Room, Side, SignedRelayOffer,
 };
-use super::peer_protocol::{self as wire, Kind, Protocol, PublicPeer, Settings, SigningPeer};
+use super::peer_protocol::{
+    self as wire, Hello, Kind, Protocol, PublicPeer, Settings, SigningPeer,
+};
 use super::*;
 use crate::{
     events::SignedTextEvent,
@@ -25,7 +27,10 @@ use std::{
 use std::{
     io::IsTerminal,
     process::{Child, Command, Stdio},
-    sync::{atomic::AtomicBool, mpsc},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
 };
 // Bound network work per iteration so native observation/retries remain serviceable.
 const MAX_FRAMES_PER_TICK: usize = 8;
@@ -413,9 +418,19 @@ fn session(
         None => (SigningPeer::new()?, None),
     };
     let own = signing.public();
-    let (initial, peer) = Link::open(input, output, own, expected, guard, None)?;
-    let mut link = Some(initial);
+    // Fresh in-memory state: nothing has been published under this session yet.
+    let hello = Hello {
+        peer: own,
+        ttl: o.ttl,
+        watermark: 0,
+    };
+    let (initial, hello) = Link::open(input, output, hello, expected, guard, None)?;
+    let (peer, peer_ttl) = (hello.peer, hello.ttl);
     let mut protocol = Protocol::with_settings(signing, peer, settings(own, peer, o)?)?;
+    protocol.observe_watermark(initial.watermark)?;
+    let mut link = Some(initial);
+    // Shared with reconnect attempts, which send their hello from another thread.
+    let watermark = Arc::new(AtomicU64::new(protocol.watermark()));
     let mut attempt: Option<mpsc::Receiver<std::result::Result<Link, AttemptError>>> = None;
     let mut failures = 0u32;
     let mut next_attempt = 0u64;
@@ -490,6 +505,7 @@ fn session(
                 match receiver.try_recv() {
                     Ok(Ok(next)) => {
                         status.state(StatusState::Synchronizing)?;
+                        protocol.observe_watermark(next.watermark)?;
                         link = Some(next);
                         attempt = None;
                         pending_probe = None;
@@ -518,8 +534,14 @@ fn session(
             }
             if link.is_none() && attempt.is_none() && now >= next_attempt {
                 eprintln!("[{role}] RECONNECTING: checking the pinned peer on a new transport.");
-                attempt =
-                    Some(config.spawn(own, peer, Duration::from_millis(end.saturating_sub(now))));
+                attempt = Some(config.spawn(
+                    own,
+                    o.ttl,
+                    watermark.clone(),
+                    peer,
+                    peer_ttl,
+                    Duration::from_millis(end.saturating_sub(now)),
+                ));
             }
         }
         let marker_idle = idle_requested(o.idle_file.as_deref()).inspect_err(|_| {
@@ -571,6 +593,8 @@ fn session(
                 );
             }
         }
+        // Admissions, local copies and peer watermarks all move the clock.
+        watermark.store(protocol.watermark(), Ordering::Relaxed);
         // Publish control changes before processing any resulting clipboard application.
         status.state(StatusState::session(
             link.is_some(),
@@ -734,6 +758,7 @@ fn session(
                 protocol.record_local(&event).inspect_err(|_e| {
                     eprintln!("[{role}] Local order commit failed.");
                 })?;
+                watermark.store(protocol.watermark(), Ordering::Relaxed);
                 let tracker = protocol.tracker(&event)?;
                 let send_after = event.context().created_boot_ms
                     + BASE_SEND_HOLDBACK_MS

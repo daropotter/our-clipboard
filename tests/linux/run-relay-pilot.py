@@ -303,7 +303,7 @@ with tempfile.TemporaryDirectory() as directory:
                     binary, "pilot", "--replace-clipboard", "--status-json", "--relay", f"wss://localhost:{relay_port}/our-clipboard/v1",
                     "--relay-ca", str(cert), "--room", room, "--side", side,
                     "--offer", str(root / f"{side}.offer"), "--peer-offer", str(root / f"{peer}-for-{side}.offer"),
-                    "--seconds", "90" if reconnect_mode == "stale" else "30" if reconnect_mode else "14", "--ttl-ms", "30000" if reconnect_mode == "stale" else "3000" if reconnect_mode else "1000", "--idle-file", str(root / f"{side}.idle"), "--pause-file", str(root / f"{side}.pause"), "--max-drift-ppm", "1000",
+                    "--seconds", "90" if reconnect_mode == "stale" else "45" if reconnect_mode else "14", "--ttl-ms", "30000" if reconnect_mode == "stale" else "3000" if reconnect_mode else "1000", "--idle-file", str(root / f"{side}.idle"), "--pause-file", str(root / f"{side}.pause"), "--max-drift-ppm", "1000",
                     "--clock-granularity-ms", "1"]
             if wayland_mode and side == "a":
                 args.append("--experimental-wayland")
@@ -320,7 +320,7 @@ with tempfile.TemporaryDirectory() as directory:
                     "version": 1, "relay": f"wss://localhost:{relay_port}/our-clipboard/v1",
                     "room": room, "side": side, "identity_profile": "pilot-" + side, "peer_name": "remote",
                     "offer": f"{side}.offer", "peer_offer": f"{peer}-for-{side}.offer", "relay_ca": "relay.pem",
-                    "idle_file": f"{side}.idle", "pause_file": f"{side}.pause", "seconds": 30,
+                    "idle_file": f"{side}.idle", "pause_file": f"{side}.pause", "seconds": 45,
                     "ttl_ms": 3000, "max_drift_ppm": 1000, "clock_granularity_ms": 1,
                     "reconnect": bool(reconnect_mode), "status_json": True,
                     "experimental_wayland": wayland_mode and side == "a",
