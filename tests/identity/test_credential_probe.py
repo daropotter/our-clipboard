@@ -1,9 +1,11 @@
 import os
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from credential_probe import BUS, SERVICE, _call, snapshot
+from credential_probe import BUS, OWNER_FILE, SERVICE, _call, record_owner, snapshot
 
 
 class CredentialProbeTests(unittest.TestCase):
@@ -41,7 +43,8 @@ class CredentialProbeTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 call, queries = self.fixture(locked, alias, changed)
                 self.assertEqual(snapshot(call), {"private_fixture": True, "service": "present",
-                                                 "collection": expected, "owner_changed": changed})
+                                                 "collection": expected, "owner_changed": changed,
+                                                 "unlock_owner": "unknown"})
                 for destination, method in queries:
                     if destination != BUS:
                         self.assertTrue(destination.startswith(":"))
@@ -67,6 +70,73 @@ class CredentialProbeTests(unittest.TestCase):
                 call = Mock(side_effect=AssertionError("Unexpected bus access"))
                 self.assertFalse(snapshot(call)["private_fixture"])
                 call.assert_not_called()
+
+    def owner_file(self, content=None):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "keyring-owner"
+        if content is not None:
+            path.write_bytes(content)
+        os.environ[OWNER_FILE] = str(path)
+        return path
+
+    def test_owner_since_unlock_is_same_replaced_or_unknown(self):
+        for recorded, changed, expected in [(b":1.2", False, "same"), (b":1.9", False, "replaced"),
+                                            (b":1.2", True, "replaced"), (b"", False, "unknown"),
+                                            (b"SECRET-DO-NOT-ECHO", False, "unknown"),
+                                            (b":1.2\n", False, "unknown"), (b"\xff", False, "unknown"),
+                                            (b":1." + b"2" * 80, False, "unknown")]:
+            with self.subTest(recorded=recorded, changed=changed):
+                self.owner_file(recorded)
+                result = snapshot(self.fixture(changed=changed)[0])
+                self.assertEqual(result["unlock_owner"], expected)
+                self.assertNotIn("SECRET", str(result))
+                self.assertNotIn(":1.", str(result))
+
+    def test_vanished_owner_is_missing_only_with_a_record(self):
+        self.owner_file(b":1.2")
+        absent = Mock(return_value="(false,)")
+        self.assertEqual(snapshot(absent)["unlock_owner"], "missing")
+        absent.assert_called_once()
+        self.assertEqual(snapshot(Mock(return_value=None))["unlock_owner"], "unknown")
+        path = self.owner_file()
+        self.assertEqual(snapshot(Mock(return_value="(false,)"))["unlock_owner"], "unknown")
+        os.mkfifo(path)
+        self.assertEqual(snapshot(Mock(return_value="(false,)"))["unlock_owner"], "unknown")
+
+    def test_owner_is_recorded_privately_once_the_name_is_owned(self):
+        path = self.owner_file()
+        replies = iter(["(false,)", "(true,)", None, "(true,)", "(':1.2',)"])
+        methods = []
+        def call(destination, object_path, method, *args):
+            self.assertEqual(destination, BUS)  # Never a call that could activate the service.
+            methods.append(method)
+            return next(replies)
+        self.assertTrue(record_owner(call, sleep=lambda seconds: None))
+        self.assertEqual(path.read_text(), ":1.2")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(methods), 5)
+        replacement = iter(["(true,)", "(':1.3',)"])
+        self.assertFalse(record_owner(lambda *args: next(replacement)))
+        self.assertEqual(path.read_text(), ":1.2")
+
+    def test_recording_fails_closed_after_a_bounded_wait(self):
+        for response in ["(false,)", None, "SECRET-DO-NOT-ECHO"]:
+            with self.subTest(response=response):
+                path = self.owner_file()
+                clock = iter([0.0, 1.0, 5.0])
+                self.assertFalse(record_owner(Mock(return_value=response), clock=lambda: next(clock),
+                                              sleep=lambda seconds: None))
+                self.assertFalse(path.exists())
+
+    def test_recording_requires_a_private_bus_and_a_target(self):
+        call = Mock(side_effect=AssertionError("Unexpected bus access"))
+        self.assertFalse(record_owner(call))
+        path = self.owner_file()
+        with patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": "tcp:host=localhost"}):
+            self.assertFalse(record_owner(call))
+        call.assert_not_called()
+        self.assertFalse(path.exists())
 
     def test_subprocess_is_bounded_and_does_not_forward_output_on_failure(self):
         for effect in [OSError(), subprocess.TimeoutExpired("gdbus", 3)]:
