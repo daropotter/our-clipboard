@@ -1,7 +1,57 @@
 # Windows pilot
 
-There is no Windows relay pilot yet. This page records what the CI runner
-provides, for the work that will add one.
+The relay pilot starts on Windows in a limited, experimental form. It has not
+run on desktop Windows, and no exchange between two real Windows clipboards has
+been tested.
+
+**The pilot does not detect screen lock or session changes on Windows.** It keeps
+reading and replacing the clipboard of its session while the computer is locked.
+Use it only while you watch it, and end it (`--pause-file`, or stop the process)
+before leaving the computer. A console warning at start says the same.
+
+## What works
+
+`our-clipboard pilot --replace-clipboard --relay ...` with fresh unsigned public
+offers, exactly as in [the outbound pilot](OUTBOUND-PILOT.md): `--room`, `--side`,
+`--offer`, `--peer-offer`, and the fingerprint typed on both computers. Also
+`--relay-ca`, `--reconnect`, `--status-json` (stdout carries status records
+only), `--idle-file`, `--pause-file`, `--seconds` and `--ttl-ms`.
+
+The clipboard adapter is used by the same session code as on the other systems.
+A clipboard that another program holds open can still end the session.
+
+## What is refused
+
+| Request | Reason |
+| --- | --- |
+| `--identity-profile`, `--peer-name`, `--approved-pair` | The profile directory, peer approvals and admission counters rely on Unix owner and mode checks. No Windows ACL check exists yet. |
+| `pilot --config` | A launch file always selects an identity profile, and its ownership is not verified on Windows. |
+| `--ssh`, `--stdio` | SSH mode supports Linux and macOS only. |
+| `--logind-idle`, `--macos-session-idle` | Other systems' session gates. There is no Windows gate and no substitute. |
+
+The commands that never start a pilot keep working: `pilot config-check`
+validates a launch file's schema, `pilot pause` and `pilot controls` handle
+markers, and `pilot preflight` reads the local identity and peer approval. A
+passed preflight does not mean the Windows pilot can run that configuration, and
+its output says so. The `relay` command does not check the permissions of its TLS
+key on Windows: restrict access to that file yourself.
+
+## What CI checks
+
+The `test (windows-2025)` job runs `tests/pilot_relay.rs`: a relay process and two
+pilot processes on loopback exchange offers, confirm fingerprints, connect,
+calibrate both clocks, report status and exit. Both hold an Idle marker from the
+start, so **neither opens a clipboard**. `tests/cli.rs` checks the refusals.
+
+## Still open
+
+| Step | Content |
+| --- | --- |
+| W3 | Two pilots with two real clipboards, in two window stations. |
+| W4, W5 | Lock-state observer and an opt-in session gate. |
+| W6 | Bounded retry when another program holds the clipboard. |
+| W8 | ACL checks, then identity profiles, saved peers and launch files. |
+| Physical testing | Lock, sleep, user switching, RDP and real applications on Windows 11 x64. |
 
 ## Hosted runner facts as of 2026-12-22, commit 656824a
 

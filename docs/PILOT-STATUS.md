@@ -91,4 +91,4 @@ stdout is isolated from the stream using the existing preserved-output mechanism
 CI exercises opt-in streams with real private WSS, native X11 clipboard writes,
 signed application ACKs, Idle, Pause and reconnect; native builds validate the
 serializer/options on macOS and Windows. Physical X11↔macOS validation remains
-separate; this change does not add Windows pilot support.
+separate. For the limited Windows pilot, see [WINDOWS-PILOT.md](WINDOWS-PILOT.md).
