@@ -6,6 +6,7 @@ use std::{
     path::Path,
 };
 const MAX_SOURCES: usize = 1024;
+pub(super) const DATABASE: &str = "admission.sqlite3";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateError {
     Storage,
@@ -59,11 +60,19 @@ impl DurableAdmission {
         receiver: ReceiverSession,
         capacity: usize,
     ) -> Result<Self, StateError> {
+        Self::initialize_locked(lock(directory)?, directory, receiver, capacity)
+    }
+    /// `lock` must be the value returned by [`lock`] for this same directory.
+    pub(super) fn initialize_locked(
+        lock: File,
+        directory: &Path,
+        receiver: ReceiverSession,
+        capacity: usize,
+    ) -> Result<Self, StateError> {
         if capacity == 0 || capacity > MAX_SOURCES {
             return Err(StateError::InvalidState);
         }
-        let lock = lock(directory)?;
-        let path = directory.join("admission.sqlite3");
+        let path = directory.join(DATABASE);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -114,113 +123,30 @@ impl DurableAdmission {
         receiver: ReceiverSession,
         capacity: usize,
     ) -> Result<Self, StateError> {
-        if capacity == 0 || capacity > MAX_SOURCES {
-            return Err(StateError::InvalidState);
-        }
-        let lock = lock(directory)?;
-        let path = directory.join("admission.sqlite3");
-        match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(StateError::Missing),
-            Ok(m) if m.file_type().is_file() => {}
-            _ => return Err(StateError::InvalidState),
-        }
-        let connection = connect(&path)?;
-        let integrity: String = connection
-            .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
-            .map_err(|_| StateError::InvalidState)?;
-        if integrity != "ok" {
-            return Err(StateError::InvalidState);
-        }
-        let mut statement = connection
-            .prepare(
-                "SELECT version,group_id,receiver,receiver_session,capacity,sequence,clock,
-                    winner_clock,winner_source,winner_hash FROM local WHERE id=1",
-            )
-            .map_err(|_| StateError::InvalidState)?;
-        let mut rows = statement.query([]).map_err(|_| StateError::InvalidState)?;
-        let row = rows
-            .next()
-            .map_err(|_| StateError::InvalidState)?
-            .ok_or(StateError::InvalidState)?;
-        let version: i64 = row.get(0).map_err(|_| StateError::InvalidState)?;
-        let group = blob::<32>(row, 1)?;
-        let device = blob::<32>(row, 2)?;
-        let previous_session = blob::<16>(row, 3)?;
-        let saved_capacity: u32 = row.get(4).map_err(|_| StateError::InvalidState)?;
-        if version != 1 || saved_capacity as usize != capacity {
-            return Err(StateError::InvalidState);
-        }
-        if group != receiver.binding.group
-            || device != receiver.binding.receiver.0
-            || previous_session == receiver.binding.session.0
-        {
+        Self::open_locked(lock(directory)?, directory, receiver, capacity)
+    }
+    /// `lock` must be the value returned by [`lock`] for this same directory.
+    pub(super) fn open_locked(
+        lock: File,
+        directory: &Path,
+        receiver: ReceiverSession,
+        capacity: usize,
+    ) -> Result<Self, StateError> {
+        let connection = connect(&existing_database(directory)?)?;
+        let binding = receiver.binding;
+        let saved = load(&connection, receiver, capacity)?;
+        if saved.previous_session == binding.session.0 {
             return Err(StateError::WrongScope);
         }
-        let sequence = u64::from_be_bytes(blob(row, 5)?);
-        let clock = u64::from_be_bytes(blob(row, 6)?);
-        let mut state = Admission::new(receiver, capacity, LamportClock::from_watermark(clock));
-        let winner_clock = optional_blob::<8>(row, 7)?;
-        let winner_source = optional_blob::<32>(row, 8)?;
-        let winner_hash = optional_blob::<32>(row, 9)?;
-        match (winner_clock, winner_source, winner_hash) {
-            (None, None, None) => {}
-            (Some(c), Some(source), Some(hash)) => {
-                let c = u64::from_be_bytes(c);
-                // A local copy is selected at its reserved clock; remote admission
-                // increments beyond the remote winner. Both equal and lower are valid.
-                if c == 0 || c > clock {
-                    return Err(StateError::InvalidState);
-                }
-                state.winner = Some(admission::Winner {
-                    order: (c, DeviceId(source)),
-                    hash,
-                });
-            }
-            _ => return Err(StateError::InvalidState),
-        }
-        drop(rows);
-        drop(statement);
-        if sequence > clock {
-            return Err(StateError::InvalidState);
-        }
-        let mut statement = connection
-            .prepare("SELECT source,membership,session,sequence,lamport FROM sources LIMIT 1025")
-            .map_err(|_| StateError::InvalidState)?;
-        let mut rows = statement.query([]).map_err(|_| StateError::InvalidState)?;
-        while let Some(row) = rows.next().map_err(|_| StateError::InvalidState)? {
-            let source = DeviceId(blob(row, 0)?);
-            let membership = blob(row, 1)?;
-            let session = SessionId(blob(row, 2)?);
-            let seq = u64::from_be_bytes(blob(row, 3)?);
-            let lamport = u64::from_be_bytes(blob(row, 4)?);
-            if (lamport >= clock && lamport != 0) || (seq != 0 && lamport == 0) {
-                return Err(StateError::InvalidState);
-            }
-            state
-                .replay
-                .restore_watermark(
-                    SessionBinding {
-                        group,
-                        membership,
-                        source,
-                        session,
-                    },
-                    seq,
-                    lamport,
-                )
-                .map_err(|_| StateError::InvalidState)?;
-        }
-        drop(rows);
-        drop(statement);
         let mut store = Self {
             connection,
             _lock: lock,
-            state,
-            sequence,
+            state: saved.state,
+            sequence: saved.sequence,
             capacity,
             poisoned: false,
         };
-        store.save(&store.state.clone(), sequence, capacity)?;
+        store.save(&store.state.clone(), store.sequence, capacity)?;
         Ok(store)
     }
     #[cfg(test)]
@@ -408,6 +334,143 @@ impl DurableAdmission {
         Ok(())
     }
 }
+struct Saved {
+    state: Admission,
+    sequence: u64,
+    previous_session: [u8; 16],
+}
+/// Validate every stored value without writing anything.
+fn load(
+    connection: &Connection,
+    receiver: ReceiverSession,
+    capacity: usize,
+) -> Result<Saved, StateError> {
+    if capacity == 0 || capacity > MAX_SOURCES {
+        return Err(StateError::InvalidState);
+    }
+    let integrity: String = connection
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .map_err(|_| StateError::InvalidState)?;
+    if integrity != "ok" {
+        return Err(StateError::InvalidState);
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT version,group_id,receiver,receiver_session,capacity,sequence,clock,
+                winner_clock,winner_source,winner_hash FROM local WHERE id=1",
+        )
+        .map_err(|_| StateError::InvalidState)?;
+    let mut rows = statement.query([]).map_err(|_| StateError::InvalidState)?;
+    let row = rows
+        .next()
+        .map_err(|_| StateError::InvalidState)?
+        .ok_or(StateError::InvalidState)?;
+    let version: i64 = row.get(0).map_err(|_| StateError::InvalidState)?;
+    let group = blob::<32>(row, 1)?;
+    let device = blob::<32>(row, 2)?;
+    let previous_session = blob::<16>(row, 3)?;
+    let saved_capacity: u32 = row.get(4).map_err(|_| StateError::InvalidState)?;
+    if version != 1 || saved_capacity as usize != capacity {
+        return Err(StateError::InvalidState);
+    }
+    if group != receiver.binding.group || device != receiver.binding.receiver.0 {
+        return Err(StateError::WrongScope);
+    }
+    let sequence = u64::from_be_bytes(blob(row, 5)?);
+    let clock = u64::from_be_bytes(blob(row, 6)?);
+    let mut state = Admission::new(receiver, capacity, LamportClock::from_watermark(clock));
+    let winner_clock = optional_blob::<8>(row, 7)?;
+    let winner_source = optional_blob::<32>(row, 8)?;
+    let winner_hash = optional_blob::<32>(row, 9)?;
+    match (winner_clock, winner_source, winner_hash) {
+        (None, None, None) => {}
+        (Some(c), Some(source), Some(hash)) => {
+            let c = u64::from_be_bytes(c);
+            // A local copy is selected at its reserved clock; remote admission
+            // increments beyond the remote winner. Both equal and lower are valid.
+            if c == 0 || c > clock {
+                return Err(StateError::InvalidState);
+            }
+            state.winner = Some(admission::Winner {
+                order: (c, DeviceId(source)),
+                hash,
+            });
+        }
+        _ => return Err(StateError::InvalidState),
+    }
+    drop(rows);
+    drop(statement);
+    if sequence > clock {
+        return Err(StateError::InvalidState);
+    }
+    let mut statement = connection
+        .prepare("SELECT source,membership,session,sequence,lamport FROM sources LIMIT 1025")
+        .map_err(|_| StateError::InvalidState)?;
+    let mut rows = statement.query([]).map_err(|_| StateError::InvalidState)?;
+    while let Some(row) = rows.next().map_err(|_| StateError::InvalidState)? {
+        let source = DeviceId(blob(row, 0)?);
+        let membership = blob(row, 1)?;
+        let session = SessionId(blob(row, 2)?);
+        let seq = u64::from_be_bytes(blob(row, 3)?);
+        let lamport = u64::from_be_bytes(blob(row, 4)?);
+        if (lamport >= clock && lamport != 0) || (seq != 0 && lamport == 0) {
+            return Err(StateError::InvalidState);
+        }
+        state
+            .replay
+            .restore_watermark(
+                SessionBinding {
+                    group,
+                    membership,
+                    source,
+                    session,
+                },
+                seq,
+                lamport,
+            )
+            .map_err(|_| StateError::InvalidState)?;
+    }
+    drop(rows);
+    drop(statement);
+    Ok(Saved {
+        state,
+        sequence,
+        previous_session,
+    })
+}
+/// The database must already be a regular file; it is never created here.
+fn existing_database(directory: &Path) -> Result<std::path::PathBuf, StateError> {
+    let path = directory.join(DATABASE);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StateError::Missing),
+        Ok(m) if m.file_type().is_file() => Ok(path),
+        _ => Err(StateError::InvalidState),
+    }
+}
+/// Stored Lamport clock after full validation. A writable connection rolls back an
+/// interrupted transaction; a read-only one never changes the directory.
+pub(super) fn stored_clock(
+    directory: &Path,
+    receiver: ReceiverSession,
+    capacity: usize,
+    read_only: bool,
+) -> Result<u64, StateError> {
+    let path = existing_database(directory)?;
+    let connection = if read_only {
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|_| StateError::Storage)?;
+        connection
+            .execute_batch("PRAGMA trusted_schema=OFF;")
+            .map_err(|_| StateError::Storage)?;
+        connection
+    } else {
+        connect(&path)?
+    };
+    Ok(load(&connection, receiver, capacity)?.state.clock())
+}
 fn array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], StateError> {
     bytes.try_into().map_err(|_| StateError::InvalidState)
 }
@@ -438,7 +501,8 @@ fn connect(path: &Path) -> Result<Connection, StateError> {
         .map_err(|_| StateError::Storage)?;
     Ok(connection)
 }
-fn lock(directory: &Path) -> Result<File, StateError> {
+/// Owner-only, non-symlink directory.
+pub(super) fn private_directory(directory: &Path) -> Result<(), StateError> {
     let metadata = fs::symlink_metadata(directory).map_err(|_| StateError::InvalidDirectory)?;
     if !metadata.file_type().is_dir() {
         return Err(StateError::InvalidDirectory);
@@ -450,7 +514,12 @@ fn lock(directory: &Path) -> Result<File, StateError> {
             return Err(StateError::InvalidDirectory);
         }
     }
-    let path = directory.join("admission.lock");
+    Ok(())
+}
+pub(super) const LOCK_FILE: &str = "admission.lock";
+pub(super) fn lock(directory: &Path) -> Result<File, StateError> {
+    private_directory(directory)?;
+    let path = directory.join(LOCK_FILE);
     if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_file()) {
         return Err(StateError::InvalidDirectory);
     }
