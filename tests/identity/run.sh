@@ -17,6 +17,10 @@ result = subprocess.run(
 if result.returncode:
     raise SystemExit('Could not initialize the disposable credential service')
 PY
+# The unlock command can return before the daemon owns its name. Remember that
+# owner, so a later daemon death is reported as such and not only as "locked".
+export OUR_CLIPBOARD_KEYRING_OWNER_FILE="$XDG_RUNTIME_DIR/keyring-owner"
+python3 /credential_probe.py --record-owner
 if "$1" --ignored --test-threads=1; then
     exit 0
 else
