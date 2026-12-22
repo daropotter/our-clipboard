@@ -13,7 +13,7 @@ use super::peer_protocol::{
 use super::*;
 use crate::{
     events::SignedTextEvent,
-    freshness::{ClockEstimate, ClockPolicy, ClockProbe, DeliveryDecision},
+    freshness::{ClockEstimate, ClockPolicy, ClockProbe, DeliveryDecision, pair_group},
     receipts::DeliveryTracker,
     session::ClipboardSession,
 };
@@ -342,18 +342,6 @@ fn settings(own: PublicPeer, peer: PublicPeer, o: &Options) -> Result<Settings> 
     if own.key == peer.key {
         return Err(Error::Authentication);
     }
-    let mut keys = [own.key, peer.key];
-    keys.sort();
-    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-    digest.update(b"our-clipboard/ssh-pilot-pair/v1\0");
-    for k in keys {
-        digest.update(&k)
-    }
-    let group = digest
-        .finish()
-        .as_ref()
-        .try_into()
-        .map_err(|_| Error::Setup)?;
     let membership = ring::digest::digest(
         &ring::digest::SHA256,
         b"our-clipboard/ssh-pilot-two-active-peers/v1\0",
@@ -362,7 +350,7 @@ fn settings(own: PublicPeer, peer: PublicPeer, o: &Options) -> Result<Settings> 
     .try_into()
     .map_err(|_| Error::Setup)?;
     Ok(Settings {
-        group,
+        group: pair_group(own.key, peer.key),
         membership,
         ttl: o.ttl,
         policy: ClockPolicy::new(
