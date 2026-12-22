@@ -19,7 +19,14 @@ pub(super) const CLOCK_SAMPLE_LIFETIME_MS: u64 = 20_000;
 // Avoid creating the first event exactly on the uncertain quiet-period boundary.
 // Every candidate still undergoes the full interval-based freshness check.
 const QUIET_BOUNDARY_MARGIN_MS: u64 = 100;
-const TTL: u32 = 2000;
+pub(super) const TTL: u32 = 2000;
+const MAX_HELLO_TTL: u32 = 30_000;
+const HELLO_MAGIC: &[u8; 4] = b"OChl";
+const HELLO_VERSION: u8 = 1;
+// No capability is defined yet; an unknown bit is never silently ignored.
+const HELLO_FLAGS: u8 = 0;
+/// flags, TTL, public key, session and Lamport watermark after magic/version.
+const HELLO_BODY_BYTES: usize = 1 + 4 + 32 + 16 + 8;
 const GROUP: [u8; 32] = [1; 32];
 const MEMBERSHIP: [u8; 32] = [2; 32];
 const FRAME_MAGIC: &[u8; 5] = b"OCdf\x01";
@@ -94,20 +101,57 @@ pub(super) struct PublicPeer {
     pub key: [u8; 32],
     pub session: SessionId,
 }
-impl PublicPeer {
+/// First message on every transport generation, inside the pinned inner TLS.
+/// Wire: magic, version, flags, TTL, key, session, watermark; integers big-endian.
+#[derive(Clone, Copy)]
+pub(super) struct Hello {
+    pub peer: PublicPeer,
+    /// Sender's session TTL; it must not change when the session reconnects.
+    pub ttl: u32,
+    /// Sender's Lamport clock, so copies the receiver never saw still order first.
+    pub watermark: u64,
+}
+impl Hello {
     pub fn send(&self, out: &mut impl Write) -> Result<()> {
-        out.write_all(&self.key).map_err(io_error)?;
-        out.write_all(&self.session.0).map_err(io_error)?;
+        let mut bytes = Vec::with_capacity(HELLO_MAGIC.len() + 1 + HELLO_BODY_BYTES);
+        bytes.extend_from_slice(HELLO_MAGIC);
+        bytes.push(HELLO_VERSION);
+        bytes.push(HELLO_FLAGS);
+        bytes.extend(self.ttl.to_be_bytes());
+        bytes.extend_from_slice(&self.peer.key);
+        bytes.extend_from_slice(&self.peer.session.0);
+        bytes.extend(self.watermark.to_be_bytes());
+        out.write_all(&bytes).map_err(io_error)?;
         out.flush().map_err(io_error)
     }
     pub fn receive(input: &mut impl Read) -> Result<Self> {
+        // Reject another protocol or version before waiting for a body of this layout.
+        let mut prefix = [0; 5];
+        input.read_exact(&mut prefix).map_err(io_error)?;
+        if &prefix[..4] != HELLO_MAGIC || prefix[4] != HELLO_VERSION {
+            return Err(Error::Frame);
+        }
+        let mut flags = [0; 1];
+        let mut ttl = [0; 4];
         let mut key = [0; 32];
         let mut session = [0; 16];
+        let mut watermark = [0; 8];
+        input.read_exact(&mut flags).map_err(io_error)?;
+        input.read_exact(&mut ttl).map_err(io_error)?;
         input.read_exact(&mut key).map_err(io_error)?;
         input.read_exact(&mut session).map_err(io_error)?;
+        input.read_exact(&mut watermark).map_err(io_error)?;
+        let ttl = u32::from_be_bytes(ttl);
+        if flags[0] != HELLO_FLAGS || !(1..=MAX_HELLO_TTL).contains(&ttl) {
+            return Err(Error::Frame);
+        }
         Ok(Self {
-            key,
-            session: SessionId(session),
+            peer: PublicPeer {
+                key,
+                session: SessionId(session),
+            },
+            ttl,
+            watermark: u64::from_be_bytes(watermark),
         })
     }
 }
@@ -256,6 +300,16 @@ impl Protocol {
             thread::sleep(Duration::from_millis(5));
         }
         Ok(())
+    }
+    /// Apply the watermark from a verified hello before any later local copy.
+    pub fn observe_watermark(&mut self, watermark: u64) -> Result<()> {
+        self.delivery
+            .observe_watermark(watermark)
+            .map_err(|_| Error::Frame)
+    }
+    /// Current Lamport clock, advertised in the next hello.
+    pub fn watermark(&self) -> u64 {
+        self.delivery.clock()
     }
     pub fn sign(&mut self, text: &str) -> Result<SignedTextEvent> {
         let (sequence, lamport) = self
@@ -557,5 +611,112 @@ mod tests {
         let mut bytes = vec![];
         send(&mut bytes, Kind::Retry, &[0; 32]).unwrap();
         assert!(receive(&mut bytes.as_slice(), Kind::Applied).is_err());
+    }
+    fn hello_bytes(ttl: u32, watermark: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        Hello {
+            peer: PublicPeer {
+                key: [7; 32],
+                session: SessionId([9; 16]),
+            },
+            ttl,
+            watermark,
+        }
+        .send(&mut bytes)
+        .unwrap();
+        bytes
+    }
+    #[test]
+    fn hello_has_a_fixed_versioned_layout_and_leaves_following_frames_unread() {
+        let mut bytes = hello_bytes(30_000, 0x0102_0304_0506_0708);
+        assert_eq!(bytes.len(), 66);
+        assert_eq!(&bytes[..10], b"OChl\x01\x00\x00\x00\x75\x30");
+        assert_eq!(&bytes[58..], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        bytes.push(42);
+        let mut input = bytes.as_slice();
+        let hello = Hello::receive(&mut input).unwrap();
+        assert_eq!(hello.peer.key, [7; 32]);
+        assert_eq!(hello.peer.session, SessionId([9; 16]));
+        assert_eq!(hello.ttl, 30_000);
+        assert_eq!(hello.watermark, 0x0102_0304_0506_0708);
+        assert_eq!(input, [42]);
+    }
+    #[test]
+    fn hello_rejects_unknown_magic_version_flags_and_ttl() {
+        let valid = hello_bytes(1, 0);
+        assert!(Hello::receive(&mut valid.as_slice()).is_ok());
+        for (index, value) in [(0, b'X'), (4, 0), (4, 2), (5, 1), (5, 0x80)] {
+            let mut bytes = valid.clone();
+            bytes[index] = value;
+            assert!(matches!(
+                Hello::receive(&mut bytes.as_slice()),
+                Err(Error::Frame)
+            ));
+        }
+        for ttl in [0, MAX_HELLO_TTL + 1, u32::MAX] {
+            assert!(matches!(
+                Hello::receive(&mut hello_bytes(ttl, 0).as_slice()),
+                Err(Error::Frame)
+            ));
+        }
+        // The unversioned 48-byte hello of earlier revisions: key then session.
+        assert!(matches!(
+            Hello::receive(&mut [7; 48].as_slice()),
+            Err(Error::Frame)
+        ));
+    }
+    #[test]
+    fn truncated_hello_is_an_io_failure_and_never_partially_accepted() {
+        let valid = hello_bytes(2000, 5);
+        for length in 0..valid.len() {
+            assert!(matches!(
+                Hello::receive(&mut &valid[..length]),
+                Err(Error::Io)
+            ));
+        }
+    }
+    /// Both clock probes travel through memory: no socket or clipboard is involved.
+    fn estimate(receiver: &Protocol, source: &Protocol) -> ClockEstimate {
+        let probe = receiver.start_probe().unwrap();
+        let reply = source.clock_reply(&probe.request().to_wire()).unwrap();
+        receiver.finish_probe(probe, &reply).unwrap()
+    }
+    #[test]
+    fn fresh_copy_after_peer_copies_expired_offline_is_still_selected() {
+        let a = SigningPeer::new().unwrap();
+        let b = SigningPeer::new().unwrap();
+        let (a_public, b_public) = (a.public(), b.public());
+        let mut a = Protocol::new(a, b_public).unwrap();
+        let mut b = Protocol::new(b, a_public).unwrap();
+        a.wait_ready().unwrap();
+        b.wait_ready().unwrap();
+        // A selects three local copies which never reach B and expire.
+        for _ in 0..3 {
+            let lost = a.sign("expired while disconnected").unwrap();
+            a.record_local(&lost).unwrap();
+        }
+        thread::sleep(Duration::from_millis(u64::from(TTL) + 100));
+        // The reconnect hello is all B learns about the lost copies.
+        let mut wire = Vec::new();
+        Hello {
+            peer: a_public,
+            ttl: TTL,
+            watermark: a.watermark(),
+        }
+        .send(&mut wire)
+        .unwrap();
+        b.observe_watermark(Hello::receive(&mut wire.as_slice()).unwrap().watermark)
+            .unwrap();
+        let fresh = b.sign("fresh copy").unwrap();
+        b.record_local(&fresh).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        a.set_idle(true).unwrap();
+        let estimate = estimate(&a, &b);
+        assert_eq!(
+            a.receive_idle(&fresh, &estimate).unwrap(),
+            Some(DeliveryDecision::BufferedIdle {
+                envelope_hash: fresh.envelope_hash()
+            })
+        );
     }
 }

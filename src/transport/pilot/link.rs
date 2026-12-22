@@ -2,7 +2,7 @@
 use super::*;
 use outbound::{RelayError, RelayLifetime, RelayParts};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     mpsc::{Receiver, SyncSender, TrySendError},
 };
 fn code(error: Error) -> u8 {
@@ -17,16 +17,18 @@ pub(super) struct Link {
     writer: SyncSender<(Kind, Vec<u8>)>,
     fault: Arc<AtomicU8>,
     _guard: Option<RelayLifetime>,
+    /// Peer's Lamport clock from this transport generation's hello.
+    pub watermark: u64,
 }
 impl Link {
     pub fn open(
         input: impl Read + Send + 'static,
         mut output: impl Write + Send + 'static,
-        own: PublicPeer,
+        own: Hello,
         expected: Option<PublicPeer>,
         guard: Option<RelayLifetime>,
         control: Option<&outbound::SetupControl>,
-    ) -> Result<(Self, PublicPeer)> {
+    ) -> Result<(Self, Hello)> {
         own.send(&mut output)?;
         let (hello_tx, hello_rx) = mpsc::sync_channel(1);
         let (incoming_tx, incoming) = mpsc::sync_channel(1);
@@ -34,7 +36,7 @@ impl Link {
         let failed = fault.clone();
         thread::spawn(move || {
             let mut input = input;
-            let peer = PublicPeer::receive(&mut input);
+            let peer = Hello::receive(&mut input);
             let valid = peer.is_ok();
             if hello_tx.send(peer).is_err() || !valid {
                 return;
@@ -53,18 +55,18 @@ impl Link {
         let until = control.map_or(Instant::now() + Duration::from_secs(15), |c| {
             c.until.min(Instant::now() + Duration::from_secs(15))
         });
-        let peer = loop {
+        let hello = loop {
             if control.is_some_and(|c| c.cancel.load(Ordering::Relaxed)) || Instant::now() >= until
             {
                 return Err(Error::Io);
             }
             match hello_rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(peer) => break peer?,
+                Ok(hello) => break hello?,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Io),
             }
         };
-        if expected.is_some_and(|e| !same_peer(e, peer)) {
+        if expected.is_some_and(|e| !same_peer(e, hello.peer)) {
             return Err(Error::Authentication);
         }
         let (writer, write_rx) = mpsc::sync_channel::<(Kind, Vec<u8>)>(1);
@@ -83,8 +85,9 @@ impl Link {
                 writer,
                 fault,
                 _guard: guard,
+                watermark: hello.watermark,
             },
-            peer,
+            hello,
         ))
     }
     pub fn failure(&self) -> Option<Error> {
@@ -118,6 +121,14 @@ impl Link {
 }
 fn same_peer(expected: PublicPeer, actual: PublicPeer) -> bool {
     expected.key == actual.key && expected.session == actual.session
+}
+/// The TTL is immutable for a session; only the watermark may move on reconnect.
+fn check_resumed(expected_ttl: u32, actual: u32) -> Result<()> {
+    if expected_ttl == actual {
+        Ok(())
+    } else {
+        Err(Error::Frame)
+    }
 }
 pub(super) struct Reconnector {
     pub identity: RelayIdentity,
@@ -159,7 +170,10 @@ impl Reconnector {
     pub fn spawn(
         self: &Arc<Self>,
         own: PublicPeer,
+        ttl: u32,
+        watermark: Arc<AtomicU64>,
         peer: PublicPeer,
+        peer_ttl: u32,
         budget: Duration,
     ) -> Receiver<std::result::Result<Link, AttemptError>> {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -177,10 +191,17 @@ impl Reconnector {
                     Some(&control),
                 )
                 .map_err(attempt_error)?;
+                // Read the clock after pairing: copies can be selected while waiting.
+                let own = Hello {
+                    peer: own,
+                    ttl,
+                    watermark: watermark.load(Ordering::Relaxed),
+                };
                 Link::open(input, output, own, Some(peer), Some(guard), Some(&control))
-                    .map(|(link, _)| {
+                    .and_then(|(link, hello)| {
+                        check_resumed(peer_ttl, hello.ttl)?;
                         control.finished.store(true, Ordering::Relaxed);
-                        link
+                        Ok(link)
                     })
                     .map_err(|e| {
                         if e == Error::Io {
@@ -252,18 +273,44 @@ mod tests {
             session: own.session,
         };
         let mut hello = Vec::new();
-        changed.send(&mut hello).unwrap();
+        hello_for(changed, 9).send(&mut hello).unwrap();
         assert!(matches!(
             Link::open(
                 std::io::Cursor::new(hello),
                 Vec::new(),
-                own,
+                hello_for(own, 0),
                 Some(expected),
                 None,
                 None
             ),
             Err(Error::Authentication)
         ));
+    }
+    fn hello_for(peer: PublicPeer, watermark: u64) -> Hello {
+        Hello {
+            peer,
+            ttl: 2000,
+            watermark,
+        }
+    }
+    #[test]
+    fn resume_accepts_a_moved_watermark_but_not_a_changed_ttl() {
+        let own = SigningPeer::new().unwrap().public();
+        let peer = SigningPeer::new().unwrap().public();
+        let mut bytes = Vec::new();
+        hello_for(peer, 9).send(&mut bytes).unwrap();
+        let (link, hello) = Link::open(
+            std::io::Cursor::new(bytes),
+            Vec::new(),
+            hello_for(own, 0),
+            Some(peer),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(link.watermark, 9);
+        assert_eq!(check_resumed(2000, hello.ttl), Ok(()));
+        assert_eq!(check_resumed(3000, hello.ttl), Err(Error::Frame));
     }
     #[test]
     fn retry_never_masks_auth_or_protocol_errors_and_backoff_is_bounded() {

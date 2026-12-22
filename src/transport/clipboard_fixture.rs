@@ -8,7 +8,7 @@ use std::{
 const RESPONSE: &str = "Synthetic reply from the second clipboard 🦀\nWith another line";
 const TARGET_VERIFIED: &str = "synthetic target independently verified";
 use super::peer_protocol as protocol;
-use protocol::{Kind, Protocol, PublicPeer, SigningPeer};
+use protocol::{Hello, Kind, Protocol, SigningPeer};
 
 struct ChildGuard(Child);
 impl Drop for ChildGuard {
@@ -79,10 +79,18 @@ fn receive_certificate(input: &mut impl Read) -> Result<CertificateDer<'static>>
     input.read_exact(&mut bytes).map_err(io_error)?;
     Ok(bytes.into())
 }
+// Public setup for one fresh fixture session.
+fn hello(signing: &SigningPeer) -> Hello {
+    Hello {
+        peer: signing.public(),
+        ttl: protocol::TTL,
+        watermark: 0,
+    }
+}
 fn receiver() -> Result<()> {
     // Only public certificates travel through the trusted parent/child test pipes.
     let peer = receive_certificate(&mut std::io::stdin())?;
-    let peer_signing = PublicPeer::receive(&mut std::io::stdin())?;
+    let peer_signing = Hello::receive(&mut std::io::stdin())?.peer;
     let signing = SigningPeer::new()?;
     let identity = Identity::new()?;
     let config = server_config(&identity, &peer)?;
@@ -108,7 +116,7 @@ fn receiver() -> Result<()> {
         )
         .map_err(io_error)?;
     send_certificate(&mut std::io::stdout(), &identity.cert)?;
-    signing.public().send(&mut std::io::stdout())?;
+    hello(&signing).send(&mut std::io::stdout())?;
     let mut socket = DeadlineStream::with_timeout(accept(&listener)?, Duration::from_secs(10))?;
     let mut connection = ServerConnection::new(config).map_err(|_| Error::Setup)?;
     while connection.is_handshaking() {
@@ -238,7 +246,7 @@ fn controller() -> Result<()> {
     );
     let mut input = child.0.stdin.take().ok_or(Error::Worker)?;
     send_certificate(&mut input, &identity.cert)?;
-    signing.public().send(&mut input)?;
+    hello(&signing).send(&mut input)?;
     let mut output = child.0.stdout.take().ok_or(Error::Worker)?;
     let (send, receive) = mpsc::channel();
     let reader = thread::Builder::new()
@@ -251,7 +259,7 @@ fn controller() -> Result<()> {
                 Ok((
                     u16::from_be_bytes(port),
                     certificate,
-                    PublicPeer::receive(&mut output)?,
+                    Hello::receive(&mut output)?.peer,
                 ))
             };
             let _ = send.send(read());

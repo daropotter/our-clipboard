@@ -26,6 +26,17 @@ impl LamportClock {
         self.value = next;
         Ok(next)
     }
+    /// Raise the clock to an authenticated peer's watermark, so that the next
+    /// local tick orders after everything that peer may still hold as its winner.
+    /// A lower watermark is ignored. Like an event clock, `u64::MAX` is rejected
+    /// because no later value would exist.
+    pub fn observe_watermark(&mut self, watermark: u64) -> Result<(), AdmissionError> {
+        if watermark == u64::MAX {
+            return Err(AdmissionError::LogicalClockExhausted);
+        }
+        self.value = self.value.max(watermark);
+        Ok(())
+    }
     fn next_for(&self, event: &VerifiedTextEvent<'_>) -> Result<u64, AdmissionError> {
         self.value
             .max(event.context().lamport)
@@ -86,6 +97,11 @@ impl Admission {
     }
     pub fn clock(&self) -> u64 {
         self.clock.current()
+    }
+    /// Only the authenticated handshake may call this, never an event.
+    /// Winner selection and replay watermarks are unaffected.
+    pub fn observe_watermark(&mut self, watermark: u64) -> Result<(), AdmissionError> {
+        self.clock.observe_watermark(watermark)
     }
     pub fn winner_source(&self) -> Option<DeviceId> {
         self.winner.as_ref().map(|w| w.order.1)
