@@ -140,7 +140,9 @@ fn run(args: &[String]) -> Result<String, &'static str> {
             "OS: {}\nArchitecture: {}\nSynchronization: {}",
             std::env::consts::OS,
             std::env::consts::ARCH,
-            if cfg!(feature = "clipboard") {
+            if cfg!(all(feature = "clipboard", windows)) {
+                "supervised relay pilot available"
+            } else if cfg!(feature = "clipboard") {
                 "supervised relay/SSH pilot available"
             } else {
                 "clipboard integration disabled"

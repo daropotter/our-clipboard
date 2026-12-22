@@ -511,12 +511,17 @@ fn launch_check_is_read_only_and_runtime_consent_cannot_come_from_json() {
             .unwrap()
             .contains("No credentials")
     );
+    // Past option checks, Windows stops at its refusal of identity profiles.
+    let launch_error = |windows: &'static str, other: &'static str| {
+        if cfg!(windows) { windows } else { other }
+    };
+    let refused = "not supported by the Windows pilot yet";
     let preflight = call(&["pilot", "preflight", "--file", path.to_str().unwrap()]);
     assert_eq!(preflight.status.code(), Some(2));
     assert!(
         String::from_utf8(preflight.stderr)
             .unwrap()
-            .contains("Relay credential missing or invalid")
+            .contains(launch_error(refused, "Relay credential missing or invalid"))
     );
     let existing_offer = config_dir.path().join("own.offer");
     std::fs::write(&existing_offer, b"unchanged").unwrap();
@@ -525,7 +530,10 @@ fn launch_check_is_read_only_and_runtime_consent_cannot_come_from_json() {
     assert!(
         String::from_utf8(blocked.stderr)
             .unwrap()
-            .contains("Own public offer path already exists")
+            .contains(launch_error(
+                refused,
+                "Own public offer path already exists"
+            ))
     );
     assert_eq!(std::fs::read(&existing_offer).unwrap(), b"unchanged");
     std::fs::remove_file(existing_offer).unwrap();
@@ -569,7 +577,7 @@ fn launch_check_is_read_only_and_runtime_consent_cannot_come_from_json() {
     assert!(
         String::from_utf8(preflight.stderr)
             .unwrap()
-            .contains("Relay credential missing or invalid")
+            .contains(launch_error(refused, "Relay credential missing or invalid"))
     );
     let missing_consent = call(&["pilot", "--config", path.to_str().unwrap()]);
     assert_eq!(missing_consent.status.code(), Some(2));
@@ -583,15 +591,24 @@ fn launch_check_is_read_only_and_runtime_consent_cannot_come_from_json() {
         path.to_str().unwrap(),
         "--replace-clipboard",
     ]);
-    assert!(paused.status.success());
-    assert!(String::from_utf8(paused.stdout).unwrap().contains("PAUSED"));
     let paused_preflight = call(&["pilot", "preflight", "--file", path.to_str().unwrap()]);
-    assert!(paused_preflight.status.success());
-    assert!(
-        String::from_utf8(paused_preflight.stdout)
-            .unwrap()
-            .contains("PAUSED")
-    );
+    #[cfg(not(windows))]
+    {
+        assert!(paused.status.success());
+        assert!(String::from_utf8(paused.stdout).unwrap().contains("PAUSED"));
+        assert!(paused_preflight.status.success());
+        assert!(
+            String::from_utf8(paused_preflight.stdout)
+                .unwrap()
+                .contains("PAUSED")
+        );
+    }
+    #[cfg(windows)]
+    for output in [paused, paused_preflight] {
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr).unwrap().contains(refused));
+    }
     for root in [config_dir.path(), elsewhere.path()] {
         assert!(!root.join("own.offer").exists());
         assert!(!root.join("peer.offer").exists());
@@ -600,7 +617,7 @@ fn launch_check_is_read_only_and_runtime_consent_cannot_come_from_json() {
 }
 
 #[test]
-#[cfg(all(feature = "clipboard", unix))]
+#[cfg(feature = "clipboard")]
 fn relay_structured_status_is_content_free_on_pause_and_setup_failure() {
     let root = tempfile::tempdir().unwrap();
     let pause = root.path().join("pause");
@@ -650,6 +667,81 @@ fn relay_structured_status_is_content_free_on_pause_and_setup_failure() {
         b"{\"version\":1,\"state\":\"starting\"}\n{\"version\":1,\"state\":\"failed\"}\n"
     );
     assert!(!own.exists() && !peer.exists());
+}
+
+#[test]
+#[cfg(all(feature = "clipboard", windows))]
+fn windows_pilot_refuses_what_it_cannot_protect_before_creating_anything() {
+    let root = tempfile::tempdir().unwrap();
+    let own = root.path().join("own.offer");
+    let peer = root.path().join("peer.offer");
+    let identities = root.path().join("identities");
+    let room = "1".repeat(64);
+    let offers = [
+        "--room",
+        &room,
+        "--side",
+        "a",
+        "--offer",
+        own.to_str().unwrap(),
+        "--peer-offer",
+        peer.to_str().unwrap(),
+    ];
+    let relay = ["--relay", "wss://relay.invalid/our-clipboard/v1"];
+    let signed = ["--identity-profile", "workstation"];
+    let named = [signed.as_slice(), &["--peer-name", "remote"]].concat();
+    let approved = [named.as_slice(), &["--approved-pair"]].concat();
+    let ssh = [
+        "--ssh",
+        "user@example.invalid",
+        "--remote-program",
+        "/bin/true",
+    ];
+    let refused = [
+        (
+            [&relay[..], &offers, &signed].concat(),
+            "Identity profiles, saved peers",
+        ),
+        (
+            [&relay[..], &offers, &named].concat(),
+            "Identity profiles, saved peers",
+        ),
+        (
+            [&relay[..], &approved].concat(),
+            "Identity profiles, saved peers",
+        ),
+        (ssh.to_vec(), "on Windows use --relay"),
+        (vec!["--stdio"], "on Windows use --relay"),
+        (
+            [&relay[..], &offers, &["--logind-idle"]].concat(),
+            "requires Linux/X11",
+        ),
+        (
+            [&relay[..], &offers, &["--macos-session-idle"]].concat(),
+            "requires macOS",
+        ),
+    ];
+    for (args, expected) in refused {
+        let output = Command::new(env!("CARGO_BIN_EXE_our-clipboard"))
+            .args([
+                "pilot",
+                "--replace-clipboard",
+                "--max-drift-ppm",
+                "1000",
+                "--clock-granularity-ms",
+                "1",
+            ])
+            .args(&args)
+            .env("OUR_CLIPBOARD_RELAY_TOKEN", "a".repeat(64))
+            .env("OUR_CLIPBOARD_CONFIG_DIR", &identities)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        assert!(diagnostic.contains(expected), "{args:?}: {diagnostic}");
+    }
+    assert!(!own.exists() && !peer.exists() && !identities.exists());
 }
 
 #[test]

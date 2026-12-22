@@ -20,6 +20,8 @@ ACKs remain active. Wait for both READY statuses before copying.
 An [experimental native Wayland data-control pilot](docs/WAYLAND-PILOT.md) is
 available by explicit opt-in, with Sway↔X11 and KWin↔X11 WSS fixtures.
 The optional [SSH pilot](docs/PILOT.md) is available only where policy allows it.
+A limited [Windows relay pilot](docs/WINDOWS-PILOT.md) starts with fresh unsigned
+offers only. It has no screen-lock detection and has not run on desktop Windows.
 This is supervised testing. Relay pilots support an explicit local `--idle-file`
 Idle gate and a separate `--pause-file` session-ending action. Experimental
 session observation is opt-in: `--logind-idle` on Linux/X11 and

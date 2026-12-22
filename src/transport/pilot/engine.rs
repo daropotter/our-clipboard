@@ -164,6 +164,7 @@ pub(super) fn session(
     let mut calibrated = false;
     let mut resumed = false;
     let mut announced_resume = false;
+    let mut announced_sync = false;
     let started = wire::now()?;
     let end = started + o.seconds * 1000;
     let mut probes = ProbeSchedule::new(started);
@@ -446,6 +447,12 @@ pub(super) fn session(
             sent_ready = queue(&link, Kind::Ready, vec![1])?;
         }
         let transport_ready = link.is_some() && calibrated && sent_ready && peer_ready;
+        if transport_ready && !announced_sync {
+            eprintln!(
+                "[{role}] SYNCHRONIZED: clock calibrated and both endpoints past the quiet period."
+            );
+            announced_sync = true;
+        }
         if resumed && transport_ready && !announced_resume {
             eprintln!("[{role}] RECONNECTED: existing session ready; original TTL unchanged.");
             announced_resume = true;
