@@ -423,3 +423,69 @@ fn exhausted_watermark_is_rejected_without_moving_the_clock() {
     assert_eq!(clock.tick(), Ok(u64::MAX));
     assert_eq!(clock.tick(), Err(AdmissionError::LogicalClockExhausted));
 }
+
+fn documented_sample(f: &Fixture, sent: u64, received: u64, remote: u64) -> ClockEstimate {
+    let probe = ClockProbe::start(f.binding, sent).unwrap();
+    let reply = ClockReply::sign(probe.request(), &f.source, remote, remote).unwrap();
+    // The bounds in docs/PILOT.md: 100 ms, 20 s, 1000 ppm and 1 ms.
+    let policy = ClockPolicy::new(100, 20_000, Some(1000), Some(1)).unwrap();
+    probe
+        .finish(&reply, &f.source.public_key(), received, policy)
+        .unwrap()
+}
+
+#[test]
+fn a_round_trip_exactly_at_the_bound_is_accepted_and_one_above_is_not() {
+    let f = Fixture::new();
+    for (received, accepted) in [(40_100, true), (40_101, false)] {
+        let probe = ClockProbe::start(f.binding, 40_000).unwrap();
+        let reply = ClockReply::sign(probe.request(), &f.source, 50_000, 50_000).unwrap();
+        let result = probe.finish(&reply, &f.source.public_key(), received, Fixture::policy());
+        assert_eq!(result.is_ok(), accepted, "{received}");
+    }
+}
+
+#[test]
+fn drift_allowance_grows_over_the_calibration_lifetime() {
+    let f = Fixture::new();
+    let estimate = documented_sample(&f, 60_000, 60_000, 70_000);
+    let receiver = f.receiver(0);
+    // Copied 20 s of source time before the sample, expiring 10 s after it.
+    let event = f.event(1, 1, 50_000, 1);
+    let v = event
+        .verify_with_trusted_key(&f.source.public_key())
+        .unwrap();
+    // Without drift and granularity the edge would be 70 000. At that horizon
+    // 1000 ppm adds 31 ms and granularity, sample and reading, 4 ms.
+    for (now, expected) in [
+        (69_965, Freshness::Fresh),
+        (69_966, Freshness::Uncertain),
+        (70_034, Freshness::Uncertain),
+        (70_035, Freshness::Expired),
+    ] {
+        assert_eq!(estimate.assess(&v, &receiver, now), Ok(expected), "{now}");
+    }
+}
+
+#[test]
+fn a_calibration_ends_with_its_lifetime_and_a_suspend_counts_against_it() {
+    let f = Fixture::new();
+    let estimate = documented_sample(&f, 40_000, 40_000, 50_000);
+    let receiver = f.receiver(0);
+    let event = f.event(1, 1, 60_000, 1);
+    let v = event
+        .verify_with_trusted_key(&f.source.public_key())
+        .unwrap();
+    assert_eq!(estimate.assess(&v, &receiver, 60_000), Ok(Freshness::Fresh));
+    // The boot clock includes suspend, so waking later is just a large step.
+    for now in [60_001, 3_660_000] {
+        assert_eq!(
+            estimate.assess(&v, &receiver, now),
+            Err(ClockError::StaleCalibration)
+        );
+    }
+    assert_eq!(
+        estimate.assess(&v, &receiver, 39_999),
+        Err(ClockError::ClockRegressed)
+    );
+}

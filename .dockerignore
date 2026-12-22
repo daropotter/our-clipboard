@@ -10,6 +10,8 @@
 !Cargo.lock
 !src/
 !src/**
+!vendor/
+!vendor/**
 !deploy/
 !deploy/relay.Dockerfile
 !deploy/relay.Dockerfile.dockerignore
