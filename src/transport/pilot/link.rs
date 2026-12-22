@@ -19,6 +19,9 @@ pub(super) struct Link {
     _guard: Option<RelayLifetime>,
     /// Peer's Lamport clock from this transport generation's hello.
     pub watermark: u64,
+    /// Peer session and TTL from the same hello.
+    pub peer: PublicPeer,
+    pub ttl: u32,
 }
 impl Link {
     pub fn open(
@@ -86,6 +89,8 @@ impl Link {
                 fault,
                 _guard: guard,
                 watermark: hello.watermark,
+                peer: hello.peer,
+                ttl: hello.ttl,
             },
             hello,
         ))
@@ -123,8 +128,9 @@ fn same_peer(expected: ExpectedPeer, actual: PublicPeer) -> bool {
     expected.key == actual.key && expected.session.is_none_or(|s| s == actual.session)
 }
 /// The TTL is immutable for a session; only the watermark may move on reconnect.
-fn check_resumed(expected_ttl: u32, actual: u32) -> Result<()> {
-    if expected_ttl == actual {
+/// A new session, where one is accepted at all, states its own TTL.
+fn check_resumed(current: (PublicPeer, u32), hello: &Hello) -> Result<()> {
+    if current.0.session != hello.peer.session || current.1 == hello.ttl {
         Ok(())
     } else {
         Err(Error::Frame)
@@ -139,6 +145,19 @@ pub(super) enum PeerTls {
         side: Side,
     },
     Approved(ApprovedPair),
+}
+impl PeerTls {
+    /// What a replacement transport must present. Offers bind one peer session.
+    /// An approval binds the device key only, so a restarted peer may return.
+    fn resume_expectation(&self, peer: PublicPeer) -> ExpectedPeer {
+        match self {
+            Self::Offers { .. } => peer.into(),
+            Self::Approved(_) => ExpectedPeer {
+                key: peer.key,
+                session: None,
+            },
+        }
+    }
 }
 pub(super) struct Reconnector {
     pub tls: PeerTls,
@@ -203,6 +222,7 @@ impl Reconnector {
     ) -> Receiver<std::result::Result<Link, AttemptError>> {
         let (tx, rx) = mpsc::sync_channel(1);
         let config = self.clone();
+        let expected = self.tls.resume_expectation(peer);
         thread::spawn(move || {
             let result = (|| {
                 let control = outbound::SetupControl {
@@ -222,12 +242,12 @@ impl Reconnector {
                     input,
                     output,
                     own,
-                    Some(peer.into()),
+                    Some(expected),
                     Some(guard),
                     Some(&control),
                 )
                 .and_then(|(link, hello)| {
-                    check_resumed(peer_ttl, hello.ttl)?;
+                    check_resumed((peer, peer_ttl), &hello)?;
                     control.finished.store(true, Ordering::Relaxed);
                     Ok(link)
                 })
@@ -332,6 +352,31 @@ mod tests {
         }
     }
     #[test]
+    fn only_an_approval_lets_a_new_peer_session_resume() {
+        let identity = |seed| Arc::new(crate::identity::DeviceIdentity::from_test_seed(seed));
+        let key = identity(2).public_key();
+        let peer = PublicPeer {
+            key,
+            session: SigningPeer::new().unwrap().public().session,
+        };
+        let restarted = PublicPeer {
+            key,
+            session: SigningPeer::new().unwrap().public().session,
+        };
+        let stranger = SigningPeer::new().unwrap().public();
+        let approved = PeerTls::Approved(ApprovedPair::new(identity(1), key).unwrap());
+        assert!(same_peer(approved.resume_expectation(peer), restarted));
+        assert!(!same_peer(approved.resume_expectation(peer), stranger));
+        let offers = PeerTls::Offers {
+            identity: RelayIdentity::generate().unwrap(),
+            peer: RelayIdentity::generate().unwrap().public_offer(),
+            room: Room::parse(&"1".repeat(64)).unwrap(),
+            side: Side::A,
+        };
+        assert!(same_peer(offers.resume_expectation(peer), peer));
+        assert!(!same_peer(offers.resume_expectation(peer), restarted));
+    }
+    #[test]
     fn resume_accepts_a_moved_watermark_but_not_a_changed_ttl() {
         let own = SigningPeer::new().unwrap().public();
         let peer = SigningPeer::new().unwrap().public();
@@ -347,8 +392,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(link.watermark, 9);
-        assert_eq!(check_resumed(2000, hello.ttl), Ok(()));
-        assert_eq!(check_resumed(3000, hello.ttl), Err(Error::Frame));
+        assert_eq!(check_resumed((peer, 2000), &hello), Ok(()));
+        assert_eq!(check_resumed((peer, 3000), &hello), Err(Error::Frame));
+        // A different session has no earlier TTL to keep.
+        assert_eq!(check_resumed((own, 3000), &hello), Ok(()));
     }
     #[test]
     fn retry_never_masks_auth_or_protocol_errors_and_backoff_is_bounded() {

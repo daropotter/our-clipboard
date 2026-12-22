@@ -3,11 +3,14 @@
 //! Every revision carries the full resulting member list and names its parent revisions. This
 //! module defines only the data, its single byte encoding, its identifiers and its signatures.
 //! It does **not** decide whether a revision is allowed: the signers' rights in the parent, the
-//! difference between parent and child, ancestry and forks need the chain and are not checked here.
-//! A revision with valid signatures is therefore not yet a trusted one.
+//! difference between parent and child, ancestry and forks need the history and are judged by
+//! [`chain`]. A revision with valid signatures is therefore not yet a trusted one. [`store`]
+//! keeps the accepted revisions of this device's group on disk.
 use crate::identity::{DeviceId, DeviceIdentity};
 use ring::digest;
+pub mod chain;
 mod codec;
+pub mod store;
 #[cfg(test)]
 mod tests;
 

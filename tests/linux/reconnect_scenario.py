@@ -1,13 +1,47 @@
 """Fault injection for the private WSS/native fixture; never targets external services."""
 import time
 
-def run(root, clients, *, mode, stop_relay, restart_relay, seed, inspect, status, wait_for, step, pause):
+def run(root, clients, *, mode, stop_relay, restart_relay, seed, inspect, status, wait_for, step, pause,
+        kill_client, start_client):
     def count(side, label):
         return status(root / f"{side}.log").count(label)
     def disconnected(number):
         wait_for(lambda: all(count(s, "DISCONNECTED:") >= number for s in clients), 5, name=f"outage-{number}-noticed")
     def resumed(number):
         wait_for(lambda: all(count(s, "RECONNECTED:") >= number for s in clients), 10, name=f"reconnect-{number}")
+    if mode == "restart":
+        # Only B crashes and starts again; A keeps its process and session.
+        kill_client("b")
+        wait_for(lambda: count("a", "DISCONNECTED:") >= 1, 5, name="restart-outage-noticed")
+        wait_for(lambda: count("a", "RECONNECTING:") >= 1, 5, name="restart-survivor-waiting")
+        # One copy expires while B is away, a second is still valid when B returns.
+        # A starts waiting at the relay for ten seconds: B must return within them.
+        for expired in (True, False):
+            before = count("a", "New local copy selected.")
+            seed(":91", "seed-request")
+            wait_for(lambda: count("a", "New local copy selected.") > before, name="restart-offline-copy")
+            if expired:
+                wait_for(lambda: count("a", "Latest local event expired") >= 1, 5, name="restart-offline-copy-expired")
+        start_client("b")
+        wait_for(lambda: count("a", "PEER SESSION REPLACED:") == 1, 10, name="restart-session-replaced")
+        resumed_a = lambda: count("a", "RECONNECTED:") >= 1 and "READY:" in status(root / "b.log")
+        wait_for(resumed_a, 10, name="restart-both-ready")
+        time.sleep(0.5)
+        assert inspect(":92", "inspect-response"), "Pre-restart text reached the restarted peer"
+        assert not count("b", "Applied peer event.") and not count("b", "Peer event"), "Backlog was resent"
+        # Fresh copies, both ways, without any restart of A.
+        seed(":92", "seed-response")
+        wait_for(lambda: inspect(":91", "inspect-response"), 5, name="restart-fresh-from-b")
+        wait_for(lambda: count("b", "Peer confirmed application.") == 1, name="restart-receipt-b")
+        seed(":91", "seed-request")
+        wait_for(lambda: inspect(":92", "inspect-request"), 5, name="restart-fresh-from-a")
+        wait_for(lambda: count("a", "Peer confirmed application.") == 2, name="restart-receipt-a")
+        assert count("a", "Authenticated pilot connected.") == 1, "Survivor recreated its session"
+        step("restart-pause")
+        for side, process in clients.items():
+            pause(side)
+            assert process.wait(timeout=2) == 0
+        return 3, 0, 0
     if mode == "auth":
         stop_relay()
         disconnected(1)

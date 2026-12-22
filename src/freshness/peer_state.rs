@@ -125,7 +125,7 @@ impl Scope {
     }
 }
 
-fn sync(directory: &Path) -> Result<(), StateError> {
+pub(crate) fn sync(directory: &Path) -> Result<(), StateError> {
     #[cfg(unix)]
     File::open(directory)
         .and_then(|d| d.sync_all())
@@ -134,7 +134,7 @@ fn sync(directory: &Path) -> Result<(), StateError> {
     let _ = directory;
     Ok(())
 }
-fn create_private(directory: &Path) -> Result<(), StateError> {
+pub(crate) fn create_private(directory: &Path) -> Result<(), StateError> {
     let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     let builder = {
