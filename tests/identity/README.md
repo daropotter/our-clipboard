@@ -39,9 +39,35 @@ Pure probe tests need no bus or credentials:
 python3 -m unittest discover -s tests/identity -p 'test_credential_probe.py' -v
 ```
 
-An intermittent unavailable/locked-store failure seen in CI has been traced to a
+## The `gnome-keyring-daemon` registration race
+
+An intermittent unavailable/locked-store failure seen in CI was traced to a
 client-registration race in `gnome-keyring-daemon`: it can abort in
 `OpenSession`, and D-Bus then activates a locked replacement (upstream
 gnome-keyring issues 190, 196, 206 and 211). The CI incident left no signal or
-core, so the match is inferred. This diagnostic does not fix that failure or
-justify automatic CI retries.
+core, so the match is inferred. The Linux store therefore completes a `ReadAlias`
+round trip on each connection before `OpenSession`. The daemon bug remains: other
+applications can still crash it, and opening an identity then fails closed.
+Nothing here justifies automatic CI retries.
+
+`linux_store.rs` (part of the `identity_store` test, run by `linux-identity` and
+`device-signed-pilot`) checks the call order against a fake service on a second
+private bus, and checks that items keep the layout `keyring` 4 wrote.
+
+Two checks are manual. Build Linux binaries, then run them in the signed fixture
+image (`our-clipboard-signed-relay-tests`) with `--network none`:
+
+```sh
+# Identities created by an older build open with a newer one, and the reverse.
+docker run --rm --network none -v OLD_CLI:/old:ro -v NEW_CLI:/new:ro \
+  -v "$PWD/tests/identity/compat.sh:/compat.sh:ro" \
+  our-clipboard-signed-relay-tests bash /compat.sh /old /new
+# Stress the race: 1500 pairs of concurrent clients on one unlocked daemon.
+docker run --rm --network none -v CLI:/pilot:ro \
+  -v "$PWD/tests/identity/stress.py:/stress.py:ro" \
+  our-clipboard-signed-relay-tests python3 /stress.py /pilot 1500
+```
+
+A single stress run is too short to show the absence of a crash that occurred
+about once in 4,000 clients before the fix; repeat it at least a dozen times and
+compare against a build without the fix.

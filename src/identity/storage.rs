@@ -8,6 +8,8 @@ const SECRET_MAGIC: &[u8; 5] = b"OCSK\x01";
 const PIN_MAGIC: &[u8; 5] = b"OCIP\x01";
 #[cfg(feature = "os-keyring")]
 const SERVICE: &str = "org.daropotter.our-clipboard";
+#[cfg(all(feature = "os-keyring", target_os = "linux"))]
+mod linux;
 
 trait SecretStore {
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, IdentityError>;
@@ -182,9 +184,9 @@ fn load(
     Ok(identity)
 }
 
-#[cfg(feature = "os-keyring")]
+#[cfg(all(feature = "os-keyring", not(target_os = "linux")))]
 struct PlatformStore(keyring::Entry);
-#[cfg(feature = "os-keyring")]
+#[cfg(all(feature = "os-keyring", not(target_os = "linux")))]
 impl SecretStore for PlatformStore {
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, IdentityError> {
         match self.0.get_secret() {
@@ -223,9 +225,18 @@ pub fn open_existing(profile: &str) -> Result<DeviceIdentity, IdentityError> {
 fn platform_identity(profile: &str, initialize: bool) -> Result<DeviceIdentity, IdentityError> {
     validate_profile(profile)?;
     let root = configuration_root()?;
-    let entry = keyring::Entry::new(SERVICE, &format!("client-v1:{profile}"))
-        .map_err(|_| IdentityError::Unavailable)?;
-    load(&PlatformStore(entry), &root, profile, initialize)
+    let store = platform_store(format!("client-v1:{profile}"))?;
+    load(&store, &root, profile, initialize)
+}
+#[cfg(all(feature = "os-keyring", target_os = "linux"))]
+fn platform_store(user: String) -> Result<linux::Store, IdentityError> {
+    linux::Store::open(user)
+}
+#[cfg(all(feature = "os-keyring", not(target_os = "linux")))]
+fn platform_store(user: String) -> Result<PlatformStore, IdentityError> {
+    keyring::Entry::new(SERVICE, &user)
+        .map(PlatformStore)
+        .map_err(|_| IdentityError::Unavailable)
 }
 
 #[cfg(feature = "os-keyring")]

@@ -1,6 +1,41 @@
 #![cfg(feature = "os-keyring")]
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+#[path = "identity/linux_store.rs"]
+mod linux_store;
+
+fn unique_profile() -> String {
+    let mut nonce = [0; 12];
+    getrandom::fill(&mut nonce).unwrap();
+    format!(
+        "fixture-{:x}",
+        u128::from_le_bytes({
+            let mut n = [0; 16];
+            n[..12].copy_from_slice(&nonce);
+            n
+        })
+    )
+}
+
+fn executable() -> std::ffi::OsString {
+    std::env::var_os("OUR_CLIPBOARD_TEST_CLI")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_our-clipboard").into())
+}
+
+struct Cleanup(String);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let user = format!("client-v1:{}", self.0);
+        #[cfg(target_os = "linux")]
+        linux_store::delete(&user);
+        #[cfg(not(target_os = "linux"))]
+        if let Ok(entry) = keyring::Entry::new("org.daropotter.our-clipboard", &user) {
+            let _ = entry.delete_credential();
+        }
+    }
+}
+
 #[test]
 #[ignore = "writes an ephemeral credential; use disposable OS/Secret Service stores"]
 fn client_identity_survives_process_restarts() {
@@ -17,30 +52,9 @@ fn native_preflight_reads_persistent_identity_and_peer_trust() {
 fn check_native_identity(check_preflight: bool) {
     #[cfg(not(feature = "clipboard"))]
     assert!(!check_preflight);
-    let mut nonce = [0; 12];
-    getrandom::fill(&mut nonce).unwrap();
-    let profile = format!(
-        "fixture-{:x}",
-        u128::from_le_bytes({
-            let mut n = [0; 16];
-            n[..12].copy_from_slice(&nonce);
-            n
-        })
-    );
+    let profile = unique_profile();
     let config = tempfile::tempdir().unwrap();
-    let executable = std::env::var_os("OUR_CLIPBOARD_TEST_CLI")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_our-clipboard").into());
-    struct Cleanup(String);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            if let Ok(entry) = keyring::Entry::new(
-                "org.daropotter.our-clipboard",
-                &format!("client-v1:{}", self.0),
-            ) {
-                let _ = entry.delete_credential();
-            }
-        }
-    }
+    let executable = executable();
     let _cleanup = Cleanup(profile.clone());
     let call = |action| {
         Command::new(&executable)

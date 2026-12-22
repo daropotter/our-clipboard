@@ -9,7 +9,7 @@ repository = "https://github.com/daropotter/our-clipboard"
 [features]
 default = ["clipboard", "os-keyring"]
 clipboard = ["dep:serde", "dep:serde_json", "dep:arboard", "dep:clipboard-rs", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "dep:wl-clipboard-rs", "dep:x11rb", "dep:zbus", "dep:clipboard-win", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
-os-keyring = ["dep:keyring"]
+os-keyring = ["dep:keyring", "dep:secret-service", "dep:zbus"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"], optional = true }
@@ -17,7 +17,6 @@ serde_json = { version = "1", optional = true }
 arboard = { version = "3.7.0", default-features = false, optional = true }
 directories = "6"
 getrandom = "0.3"
-keyring = { version = "4", optional = true }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 ring = "0.17.14"
 rusqlite = { version = "0.40", features = ["bundled"] }
@@ -34,12 +33,16 @@ rustix = { version = "1.1.5", features = ["stdio", "process"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 clipboard-rs = { version = "0.3.5", default-features = false, optional = true }
 rustix = { version = "1.1.5", features = ["event", "time", "net", "process"] }
+secret-service = { version = "5", features = ["crypto-rust"], optional = true }
 wayland-client = { version = "0.31.15", optional = true }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"], optional = true }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"], optional = true }
 wl-clipboard-rs = { version = "0.9.4", optional = true }
 x11rb = { version = "0.13.2", features = ["xfixes"], optional = true }
 zbus = { version = "5", features = ["blocking-api"], optional = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+keyring = { version = "4", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 clipboard-win = { version = "5.4.3", features = ["monitor"], optional = true }
