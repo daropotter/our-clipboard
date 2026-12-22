@@ -478,22 +478,25 @@ pub use pilot::run as run_pilot;
 
 pub mod outbound;
 
+#[cfg(all(feature = "clipboard", target_os = "macos"))]
+const SESSION_UNKNOWN: &str = "macOS session state is Unknown; clipboard access would remain Idle.";
+#[cfg(all(feature = "clipboard", target_os = "linux"))]
+const SESSION_UNKNOWN: &str =
+    "Linux/X11 session state is Unknown; clipboard access would remain Idle.";
+
 /// Read only macOS session metadata; never initializes the clipboard or transport.
 #[cfg(all(feature = "clipboard", target_os = "macos"))]
 pub fn macos_session_probe() -> std::result::Result<String, &'static str> {
     match crate::macos_session::probe() {
-        crate::macos_session::State::Unknown => {
-            Err("macOS session state is Unknown; clipboard access would remain Idle.")
-        }
+        crate::macos_session::State::Unknown => Err(SESSION_UNKNOWN),
         state => Ok(format!(
             "macOS session state: {state:?}. No clipboard data accessed."
         )),
     }
 }
 
-/// Read Linux/X11 login1 metadata using the pilot's fail-closed monitor.
 #[cfg(all(feature = "clipboard", target_os = "linux"))]
-pub fn logind_session_probe() -> std::result::Result<String, &'static str> {
+fn reject_wayland_session() -> std::result::Result<(), &'static str> {
     if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
         || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s == "wayland")
     {
@@ -501,12 +504,68 @@ pub fn logind_session_probe() -> std::result::Result<String, &'static str> {
             "Linux/X11 session state is Unknown; Wayland session observation is unsupported.",
         );
     }
+    Ok(())
+}
+
+/// Read Linux/X11 login1 metadata using the pilot's fail-closed monitor.
+#[cfg(all(feature = "clipboard", target_os = "linux"))]
+pub fn logind_session_probe() -> std::result::Result<String, &'static str> {
+    reject_wayland_session()?;
     match crate::logind::probe() {
-        crate::logind::State::Unknown => {
-            Err("Linux/X11 session state is Unknown; clipboard access would remain Idle.")
-        }
+        crate::logind::State::Unknown => Err(SESSION_UNKNOWN),
         state => Ok(format!(
             "Linux/X11 session state: {state:?}. No clipboard data accessed."
         )),
     }
+}
+
+/// Keep one pilot session monitor and print its transitions for a bounded time.
+/// Never initializes the clipboard, the credential store or a network transport.
+#[cfg(all(feature = "clipboard", any(target_os = "linux", target_os = "macos")))]
+pub fn session_watch(args: &[String]) -> std::result::Result<String, &'static str> {
+    use crate::session_watch::{self, Failure};
+    let (seconds, json) = watch_options(args)?;
+    #[cfg(target_os = "linux")]
+    let monitor = {
+        reject_wayland_session()?;
+        crate::logind::Monitor::new()
+    };
+    #[cfg(target_os = "macos")]
+    let monitor = crate::macos_session::Monitor::new();
+    let mut environment = session_watch::System::new(|| monitor.observe());
+    session_watch::run(
+        &mut environment,
+        seconds,
+        json,
+        &mut std::io::stdout().lock(),
+    )
+    .map_err(|failure| match failure {
+        Failure::Unavailable => SESSION_UNKNOWN,
+        Failure::Clock => "Session watch stopped: the system clock is unavailable.",
+        Failure::Output => "Session watch stopped: could not write output.",
+    })?;
+    Ok(String::new())
+}
+
+#[cfg(all(feature = "clipboard", any(target_os = "linux", target_os = "macos")))]
+fn watch_options(args: &[String]) -> std::result::Result<(u64, bool), &'static str> {
+    const USAGE: &str = "Usage: our-clipboard doctor --session --watch --duration SECONDS [--json] (1-3600 seconds).";
+    let (mut seconds, mut json) = (None, false);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" if !json => json = true,
+            "--duration" if seconds.is_none() => {
+                seconds = Some(
+                    args.next()
+                        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .filter(|v| (1..=crate::session_watch::MAX_SECONDS).contains(v))
+                        .ok_or(USAGE)?,
+                );
+            }
+            _ => return Err(USAGE),
+        }
+    }
+    Ok((seconds.ok_or(USAGE)?, json))
 }

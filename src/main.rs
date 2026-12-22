@@ -60,6 +60,7 @@ fn help() -> String {
         any(target_os = "macos", target_os = "linux")
     )) {
         text.push_str("\n  doctor --session  Read local session state without clipboard access");
+        text.push_str("\n  doctor --session --watch --duration SECONDS [--json]\n              Print session state transitions for 1-3600 seconds");
     }
     if cfg!(feature = "clipboard") {
         text.push_str("\n  pilot --config FILE --replace-clipboard  Run trusted launch settings\n  pilot config-check --file FILE           Validate settings without starting a pilot\n  pilot preflight --file FILE              Check local credentials/trust without transport or clipboard");
@@ -114,6 +115,10 @@ fn run(args: &[String]) -> Result<String, &'static str> {
         ["doctor", "--session"] => our_clipboard::transport::macos_session_probe(),
         #[cfg(all(feature = "clipboard", target_os = "linux"))]
         ["doctor", "--session"] => our_clipboard::transport::logind_session_probe(),
+        #[cfg(all(feature = "clipboard", any(target_os = "macos", target_os = "linux")))]
+        ["doctor", "--session", "--watch", rest @ ..] => our_clipboard::transport::session_watch(
+            &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        ),
         ["state-probe"] => {
             our_clipboard::freshness::durable_probe().map_err(|error| error.message())
         }

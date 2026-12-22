@@ -494,6 +494,78 @@ connection before a rejected fingerprint confirmation. macOS builds and native
 adapter tests run separately; a physical X11↔Mac pair remains a manual validation.
 
 
+## Watching session state across lock and sleep
+
+`doctor --session` answers once and each run starts a new process, so it cannot
+show whether one observer keeps its binding, expires its cache and recovers
+after suspend. The watch command keeps a single monitor, the same object with the
+same binding, polling, cache age and confirmation rules as the pilot:
+
+```sh
+./target/debug/our-clipboard doctor --session --watch --duration 600
+```
+
+macOS and Linux/X11 only. `--duration` is required (1–3600 seconds); the command
+exits 0 when it elapses. It never reads or writes the clipboard, opens a network
+connection or uses the credential store. It prints no session data, names, paths
+or audit identifiers. An unsupported or unavailable session fails with the same
+error as `doctor --session` and prints no lines.
+
+One line is printed per transition: seconds since start (including time asleep),
+UTC wall clock, then the event.
+
+```text
++0.025s 2026-12-22T10:00:00.025Z state Active
++41.300s 2026-12-22T10:00:41.300Z state Idle
++75.900s 2026-12-22T10:01:15.900Z gap gap_ms=22010 suspended_ms=21800
++75.900s 2026-12-22T10:01:15.900Z state Unknown reason=stale
++76.050s 2026-12-22T10:01:16.050Z state Idle
++600.000s 2026-12-22T10:10:00.000Z ended
+```
+
+- `state` is `Active`, `Idle` or `Unknown`. Only Unknown has a `reason`:
+  `binding_lost` (the pinned login1 owner/session or audit session is gone),
+  `query_failed`, `unverified` (incomplete, foreign or inconsistent data),
+  `source_unavailable`, `starting`, `stale` (cache expired) or `confirming`
+  (Linux: an interrupted Active is waiting for a second sample). A lost binding
+  is never replaced; restart the command to bind again.
+- `gap` means the watch itself did not run for more than one second:
+  `suspended_ms` is the part the machine spent asleep (0 is a stall or a stopped
+  process). The current state is printed again after every gap.
+- `ended` marks a complete run. Without it the run was interrupted.
+
+`--json` prints the same transitions as JSON Lines with `"version":1`,
+`elapsed_ms` and `time`, plus either `"state"` (`active`, `idle`, `unknown`,
+with `"reason"` only for unknown) or `"event"` (`gap` with `gap_ms` and
+`suspended_ms`, or `ended`). This is a separate stream from the
+[pilot status](PILOT-STATUS.md); consumers must tolerate new values and fields.
+
+Limits: the properties are queried one after another and are not an atomic lock
+snapshot. Changes shorter than the sampling interval can be missed. A gap is
+inconclusive: nothing is known about the state during it. Unknown is conservative
+gating (the pilot stays Idle), not proof that the screen is locked. A clean run
+certifies only that run on that machine and locker.
+
+### Physical test
+
+Keep clipboard pilots stopped. On each computer (macOS, then Linux/X11), from an
+unlocked local desktop, run the command above with `--duration 600`. Note the
+wall-clock time of each action you take.
+
+1. Expect `state Active`.
+2. Lock the screen, wait 10 s, unlock. Repeat once. Expect `Idle` (or `Unknown`)
+   while locked and `Active` only after each unlock.
+3. Lock, put the computer to sleep for at least 30 s, wake it, and stay at the
+   lock screen for about 20 s before unlocking. Expect a `gap` line, then
+   `Unknown`/`Idle` for the whole locked period and `Active` after unlocking.
+4. Let it finish and check for `ended` and exit status 0.
+
+Failure: any `state Active` timestamped while the screen was physically locked
+(including just after wake), no return to `Active` after unlocking, a missing
+`gap` after real sleep, or `binding_lost` without a logout or session switch.
+Send back only the printed lines, with OS version, desktop/locker, tested commit
+and your action times.
+
 ## Supervised X11 ↔ macOS smoke-test record
 
 Run this check locally on both unlocked desktops using the outbound commands
