@@ -334,8 +334,15 @@ the host keyring is not touched by the container test. The synthetic transport
 fixtures use ephemeral test identities. Relay pilots can explicitly use an initialized
 profile with `--identity-profile PROFILE`; see the [signed-offer guide](docs/OUTBOUND-PILOT.md#optional-stable-device-identity-signed-offers).
 This links persistent identity to the supervised pilot, with fresh TLS/session keys
-and explicit device-fingerprint confirmations. Saved peer trust, production group
-enrollment and six-digit code pairing remain under development.
+and explicit device-fingerprint confirmations. Production group enrollment remains
+under development.
+
+## Six-digit code (experimental)
+
+`pair start` and `pair join` check with a six-digit code, over the relay, that two
+computers belong together. Success only prints the fingerprint of the confirmed device:
+it saves no approval, changes no group and starts no synchronization. See
+[the pairing guide](docs/PAIRING.md) for use, limits and what is checked.
 
 ## Explicit local peer approvals
 

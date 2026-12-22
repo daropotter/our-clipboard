@@ -1037,3 +1037,23 @@ fn linux_session_diagnostic_fails_closed_without_a_private_bus() {
         }
     }
 }
+
+#[test]
+#[cfg(feature = "os-keyring")]
+fn pairing_refuses_a_captured_terminal_before_anything_else() {
+    let relay = ["--relay", "wss://relay.invalid/our-clipboard/v1"];
+    for action in [vec!["start"], vec!["join", "AB1D-0Z34"]] {
+        let output = cli(&[["pair"].as_slice(), &action, &relay].concat());
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.contains("interactive terminal"), "{message}");
+    }
+    let help = cli(&["pair", "--help"]);
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8(help.stdout)
+            .unwrap()
+            .contains("EXPERIMENTAL")
+    );
+}

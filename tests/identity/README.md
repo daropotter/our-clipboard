@@ -39,6 +39,24 @@ Pure probe tests need no bus or credentials:
 python3 -m unittest discover -s tests/identity -p 'test_credential_probe.py' -v
 ```
 
+## Pairing fixture
+
+`run-pairing.py` runs on the host and plays both users of `pair start` and `pair join`.
+Each command runs in a client container (`pairing_client.py`) with its own credential
+store and terminal; both containers share only the network of the packaged relay. It
+covers wrong and right codes, refusal, a killed process, delays and the lockout after
+restarts, and an expired number, and takes about four minutes because the delays are real. It never
+prints a code. Client containers use no log driver, because their output carries the
+terminal contents to the script.
+
+```sh
+python3 tests/identity/run-pairing.py
+```
+
+It needs the images of the `relay-container` CI job and `target/debug/our-clipboard` for
+Linux. `OUR_CLIPBOARD_TEST_CLI`, `OUR_CLIPBOARD_TEST_RELAY_IMAGE` and
+`OUR_CLIPBOARD_TEST_CLIENT_IMAGE` select others.
+
 ## The `gnome-keyring-daemon` registration race
 
 An intermittent unavailable/locked-store failure seen in CI was traced to a
