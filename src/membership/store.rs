@@ -20,7 +20,9 @@
 //! detected. The device trusts that older state until a peer shows it newer revisions. Deleting
 //! both the record and the database looks like a profile which never had a group.
 //!
-//! One group per profile. Leave notices, pending joins and pairing limits are not stored yet.
+//! One group per profile. Leave notices and pending joins are not stored yet. Pairing limits have
+//! their own database beside this one ([`crate::pairing::limits`]): a device which is only asking
+//! to join has no group, and so no database of this store.
 use super::{
     chain::{Chain, ChainError, ChainPolicy, JoinGrants, MAX_CHAIN_BYTES, Rejection, Status},
     *,
@@ -50,7 +52,7 @@ const MAX_REVISIONS: usize = super::chain::MAX_CHAIN_REVISIONS;
 /// Far above what a full chain needs; a larger file is not read.
 const MAX_DATABASE_BYTES: u64 = 16 * 1024 * 1024;
 const SCHEMA_VERSION: i64 = 1;
-const DIRECTORY: &str = "membership";
+pub(crate) const DIRECTORY: &str = "membership";
 const DATABASE: &str = "membership.sqlite3";
 const LOCK: &str = "membership.lock";
 const RECORD: &str = "membership.state";
@@ -161,7 +163,7 @@ impl Paths {
 }
 
 /// Whether an owner-only regular file is there. Anything else at the path is refused.
-fn private_file(path: &Path) -> Result<bool, StoreError> {
+pub(crate) fn private_file(path: &Path) -> Result<bool, StoreError> {
     let metadata = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err(StoreError::Storage),
@@ -238,7 +240,7 @@ fn number(connection: &Connection, sql: &str) -> Result<i64, StoreError> {
 }
 
 /// Whether the creating transaction never committed, so that nothing was ever trusted here.
-fn never_created(connection: &Connection) -> Result<bool, StoreError> {
+pub(crate) fn never_created(connection: &Connection) -> Result<bool, StoreError> {
     Ok(number(connection, "PRAGMA user_version")? == 0
         && number(connection, "SELECT count(*) FROM sqlite_schema")? == 0)
 }
