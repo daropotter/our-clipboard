@@ -25,13 +25,15 @@ A clipboard that another program holds open can still end the session.
 | Request | Reason |
 | --- | --- |
 | `--identity-profile`, `--peer-name`, `--approved-pair` | The profile directory, peer approvals and admission counters rely on Unix owner and mode checks. No Windows ACL check exists yet. |
-| `pilot --config`, `pilot preflight` | A launch file always selects an identity profile, and its ownership is not verified on Windows. |
+| `pilot --config` | A launch file always selects an identity profile, and its ownership is not verified on Windows. |
 | `--ssh`, `--stdio` | SSH mode supports Linux and macOS only. |
 | `--logind-idle`, `--macos-session-idle` | Other systems' session gates. There is no Windows gate and no substitute. |
 
-`pilot config-check` still validates a launch file's schema, and `pilot pause`
-and `pilot controls` still handle markers; none of them starts a pilot or opens a
-credential store. The `relay` command does not check the permissions of its TLS
+The commands that never start a pilot keep working: `pilot config-check`
+validates a launch file's schema, `pilot pause` and `pilot controls` handle
+markers, and `pilot preflight` reads the local identity and peer approval. A
+passed preflight does not mean the Windows pilot can run that configuration, and
+its output says so. The `relay` command does not check the permissions of its TLS
 key on Windows: restrict access to that file yourself.
 
 ## What CI checks

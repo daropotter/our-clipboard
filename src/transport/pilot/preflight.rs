@@ -58,8 +58,13 @@ fn check(path: &Path) -> std::result::Result<String, &'static str> {
                 "present; an interrupted write will be recovered at launch, content not verified"
             }
         };
+        let platform = if cfg!(windows) {
+            "\nWindows: the pilot does not run identity or saved-peer configurations yet."
+        } else {
+            ""
+        };
         Ok(format!(
-            "LOCAL PREFLIGHT PASSED\nLocal device: {}\nApproved peer: {}\nAdmission state: {state}\nSession setup: {session}\nLocal Idle marker: {}\nRelay credential format and CA configuration accepted locally.\nNo relay contacted, offers published/consumed or clipboard accessed. Platform/backend state, peer reachability, current sessions and delivery were not verified; this is not READY.",
+            "LOCAL PREFLIGHT PASSED\nLocal device: {}\nApproved peer: {}\nAdmission state: {state}\nSession setup: {session}\nLocal Idle marker: {}\nRelay credential format and CA configuration accepted locally.\nNo relay contacted, offers published/consumed or clipboard accessed. Platform/backend state, peer reachability, current sessions and delivery were not verified; this is not READY.{platform}",
             id.fingerprint(),
             crate::identity::DeviceId::from_public_key(&peer).fingerprint(),
             if idle {

@@ -511,17 +511,12 @@ fn launch_check_is_read_only_and_runtime_consent_cannot_come_from_json() {
             .unwrap()
             .contains("No credentials")
     );
-    // Past option checks, Windows stops at its refusal of identity profiles.
-    let launch_error = |windows: &'static str, other: &'static str| {
-        if cfg!(windows) { windows } else { other }
-    };
-    let refused = "not supported by the Windows pilot yet";
     let preflight = call(&["pilot", "preflight", "--file", path.to_str().unwrap()]);
     assert_eq!(preflight.status.code(), Some(2));
     assert!(
         String::from_utf8(preflight.stderr)
             .unwrap()
-            .contains(launch_error(refused, "Relay credential missing or invalid"))
+            .contains("Relay credential missing or invalid")
     );
     let existing_offer = config_dir.path().join("own.offer");
     std::fs::write(&existing_offer, b"unchanged").unwrap();
@@ -530,10 +525,7 @@ fn launch_check_is_read_only_and_runtime_consent_cannot_come_from_json() {
     assert!(
         String::from_utf8(blocked.stderr)
             .unwrap()
-            .contains(launch_error(
-                refused,
-                "Own public offer path already exists"
-            ))
+            .contains("Own public offer path already exists")
     );
     assert_eq!(std::fs::read(&existing_offer).unwrap(), b"unchanged");
     std::fs::remove_file(existing_offer).unwrap();
@@ -577,7 +569,7 @@ fn launch_check_is_read_only_and_runtime_consent_cannot_come_from_json() {
     assert!(
         String::from_utf8(preflight.stderr)
             .unwrap()
-            .contains(launch_error(refused, "Relay credential missing or invalid"))
+            .contains("Relay credential missing or invalid")
     );
     let missing_consent = call(&["pilot", "--config", path.to_str().unwrap()]);
     assert_eq!(missing_consent.status.code(), Some(2));
@@ -591,24 +583,26 @@ fn launch_check_is_read_only_and_runtime_consent_cannot_come_from_json() {
         path.to_str().unwrap(),
         "--replace-clipboard",
     ]);
-    let paused_preflight = call(&["pilot", "preflight", "--file", path.to_str().unwrap()]);
-    #[cfg(not(windows))]
-    {
+    // Windows refuses to run a launch file at all; preflight still inspects it.
+    if cfg!(windows) {
+        assert_eq!(paused.status.code(), Some(2));
+        assert!(paused.stdout.is_empty());
+        assert!(
+            String::from_utf8(paused.stderr)
+                .unwrap()
+                .contains("not supported by the Windows pilot yet")
+        );
+    } else {
         assert!(paused.status.success());
         assert!(String::from_utf8(paused.stdout).unwrap().contains("PAUSED"));
-        assert!(paused_preflight.status.success());
-        assert!(
-            String::from_utf8(paused_preflight.stdout)
-                .unwrap()
-                .contains("PAUSED")
-        );
     }
-    #[cfg(windows)]
-    for output in [paused, paused_preflight] {
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
-        assert!(String::from_utf8(output.stderr).unwrap().contains(refused));
-    }
+    let paused_preflight = call(&["pilot", "preflight", "--file", path.to_str().unwrap()]);
+    assert!(paused_preflight.status.success());
+    assert!(
+        String::from_utf8(paused_preflight.stdout)
+            .unwrap()
+            .contains("PAUSED")
+    );
     for root in [config_dir.path(), elsewhere.path()] {
         assert!(!root.join("own.offer").exists());
         assert!(!root.join("peer.offer").exists());

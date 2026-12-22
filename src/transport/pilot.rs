@@ -702,14 +702,6 @@ fn platform_options(o: &Options) -> std::result::Result<(), &'static str> {
                 "SSH/stdio pilot modes require Linux or macOS endpoints; on Windows use --relay.",
             );
         }
-        // Launch files, peer approvals and admission counters are protected by
-        // owner and mode checks that have no Windows equivalent here yet. Every
-        // one of those paths needs an identity profile.
-        if o.identity_profile.is_some() {
-            return Err(
-                "Identity profiles, saved peers, approved pairs and launch files are not supported by the Windows pilot yet: owner-only access to their local files is not verified. Use fresh public offers and compare both fingerprints.",
-            );
-        }
     }
     #[cfg(not(target_os = "linux"))]
     if o.experimental_wayland {
@@ -735,6 +727,12 @@ fn platform_options(o: &Options) -> std::result::Result<(), &'static str> {
     let _ = o;
     Ok(())
 }
+/// Launch files, peer approvals and admission counters are protected by owner
+/// and mode checks that have no Windows equivalent here yet, and every one of
+/// those paths needs an identity profile. Applies to running a pilot; the
+/// read-only preflight still inspects the local identity and approval.
+#[cfg(windows)]
+const NO_IDENTITY_PILOT: &str = "Identity profiles, saved peers, approved pairs and launch files are not supported by the Windows pilot yet: owner-only access to their local files is not verified. Use fresh public offers and compare both fingerprints.";
 // Environment selection only; no native connection or clipboard access.
 fn backend_options(o: &Options) -> std::result::Result<(), &'static str> {
     #[cfg(target_os = "linux")]
@@ -771,6 +769,10 @@ pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
     let expanded = config::expand(args)?;
     let mut o = options(expanded.as_deref().unwrap_or(args))?;
     platform_options(&o)?;
+    #[cfg(windows)]
+    if o.identity_profile.is_some() {
+        return Err(NO_IDENTITY_PILOT);
+    }
     if idle_requested(o.pause_file.as_deref())
         .map_err(|_| "Pause marker unavailable; pilot not started.")?
     {
