@@ -21,13 +21,13 @@ fn dial(
     )
 }
 
-struct Harness {
-    url: String,
-    outer: Arc<ClientConfig>,
-    token: Arc<AccessToken>,
+pub(super) struct Harness {
+    pub(super) url: String,
+    pub(super) outer: Arc<ClientConfig>,
+    pub(super) token: Arc<AccessToken>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<R<()>>>,
-    capture: Arc<Mutex<Vec<u8>>>,
+    pub(super) capture: Arc<Mutex<Vec<u8>>>,
 }
 fn token() -> Arc<AccessToken> {
     let mut random = [0; 32];
@@ -39,7 +39,7 @@ fn token() -> Arc<AccessToken> {
     AccessToken::from_bytes(text.as_bytes()).unwrap()
 }
 impl Harness {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let identity = Identity::new().unwrap();
         let outer = outer_client_config(roots(&identity.cert).unwrap()).unwrap();
         let tls = outer_server_config(vec![identity.cert], identity.key.into()).unwrap();
