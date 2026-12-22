@@ -62,7 +62,7 @@ def reject_changed_or_unusable_trust(root, binary, env, room, bad_args, spawn, s
         other_args[other_args.index(option) + 1] = str(value)
     other = spawn(other_args, env=dict(env, DISPLAY=":91"), stdin=subprocess.DEVNULL, log=root / "other.log")
     try:
-        wait_for(lambda: offer_ready(other_offer))
+        wait_for(lambda: offer_ready(other_offer), name="other-peer-offer")
         # The signature/room/side are valid; only the approved stable key differs.
         reject("changed-key", "Saved peer key differs", peer_offer=other_offer, before_offer=False)
         assert pin.read_bytes() == original, "Changed peer replaced approval"

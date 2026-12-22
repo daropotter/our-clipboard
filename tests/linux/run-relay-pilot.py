@@ -50,13 +50,39 @@ def spawn(args, *, env=None, log=None, stdin=None, json_log=None):
     children.append(child)
     return child
 
-def wait_for(check, seconds=10):
+fixture_started = time.monotonic()
+steps = []  # [fixed step name, start, end or None while unfinished]
+named_processes = {}
+
+def step(name):
+    """Name the next part of the scenario; call sites pass literals, never observed data."""
+    now = time.monotonic()
+    if steps and steps[-1][2] is None:
+        steps[-1][2] = now
+    steps.append([name, now, None])
+
+def wait_for(check, seconds=10, name=None):
+    if name:
+        step(name)
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if check():
             return
         time.sleep(0.05)
     raise AssertionError("Timed out; clipboard content and credentials omitted")
+
+def report_failure(error):
+    """Step names, durations and process exit codes only: no content, keys or addresses."""
+    now = time.monotonic()
+    current = steps[-1] if steps else ["fixture-setup", fixture_started, None]
+    ended = {name: "running" if (code := process.poll()) is None else f"exit-{code}" if code >= 0 else f"signal-{-code}"
+             for name, process in named_processes.items()}
+    print("Pilot fixture failure: " + json.dumps({
+        "step": current[0], "step_ms": round((now - current[1]) * 1000),
+        "elapsed_ms": round((now - fixture_started) * 1000), "error": type(error).__name__,
+        "processes": ended,
+        "previous_steps_ms": [[name, round((end - start) * 1000)] for name, start, end in steps[:-1][-8:]],
+    }), file=sys.stderr, flush=True)
 
 def display_environment(display, base=None):
     env = dict(os.environ if base is None else base)
@@ -108,15 +134,18 @@ with tempfile.TemporaryDirectory() as directory:
                 version = subprocess.run(version_command, env=native, capture_output=True, timeout=5, check=True)
                 print("Native compositor fixture: " + version.stdout.decode().strip(), flush=True)
                 display_workers[display] = spawn(command, env=native, log=root / "compositor.log")
-                wait_for(lambda: any(p.is_socket() for p in runtime.glob("wayland-*")))
+                named_processes["compositor"] = display_workers[display]
+                wait_for(lambda: any(p.is_socket() for p in runtime.glob("wayland-*")), name="compositor-socket")
                 wayland_socket = next(p.name for p in runtime.glob("wayland-*") if p.is_socket())
                 # A valid X11 display deliberately remains reachable: fallback must not use it.
                 backend_env[display] = {k: native[k] for k in ("XDG_RUNTIME_DIR", "XDG_SESSION_TYPE")}
                 backend_env[display].update(WAYLAND_DISPLAY=wayland_socket, DISPLAY=":92")
             else:
                 display_workers[display] = spawn(["Xvfb", display, "-screen", "0", "1280x720x24", "-nolisten", "tcp"])
-            wait_for(lambda: inspect(display, "check-display"))
+                named_processes["xvfb-" + display[1:]] = display_workers[display]
+            wait_for(lambda: inspect(display, "check-display"), name="display-ready")
         if wayland_mode:
+            step("wayland-backend-selection")
             doctor = subprocess.run([binary, "doctor", "--clipboard"], env=display_environment(":91"), capture_output=True, timeout=5)
             assert doctor.returncode == 0 and b"Wayland data-control" in doctor.stdout, "Fixture did not select native Wayland"
             missing_env = display_environment(":91")
@@ -124,6 +153,7 @@ with tempfile.TemporaryDirectory() as directory:
             refused = subprocess.run([helper, "--replace-clipboard", "check-data-control"],
                                      env=missing_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
             assert refused.returncode == 2, "Unavailable Wayland backend fell back to reachable X11"
+        step("relay-certificate")
         cert, key = root / "relay.pem", root / "relay.key"
         if external:
             cert = Path("/tls/fullchain.pem")
@@ -142,6 +172,7 @@ with tempfile.TemporaryDirectory() as directory:
         if not external:
             server = spawn([binary, "relay", "--listen", f"127.0.0.1:{relay_port}", "--tls-cert", str(cert),
                             "--tls-key", str(key)], env=env, log=root / "relay.log")
+            named_processes["relay"] = server
         def listening():
             if server is not None and server.poll() is not None:
                 raise AssertionError("Relay exited")
@@ -150,7 +181,7 @@ with tempfile.TemporaryDirectory() as directory:
                     return True
             except OSError:
                 return False
-        wait_for(listening)
+        wait_for(listening, name="relay-listening")
         def stop_relay():
             assert server is not None and not external, "Fault injection must stay private"
             server.terminate()
@@ -163,10 +194,12 @@ with tempfile.TemporaryDirectory() as directory:
                 server_env["OUR_CLIPBOARD_RELAY_TOKEN"] = secrets.token_hex(32)
             server = spawn([binary, "relay", "--listen", f"127.0.0.1:{relay_port}", "--tls-cert", str(cert),
                             "--tls-key", str(key)], env=server_env, log=root / "relay.log")
-            wait_for(listening)
+            named_processes["relay"] = server
+            wait_for(listening, name="relay-relistening")
         check_env = dict(env)
         for variable in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_SESSION_TYPE"):
             check_env.pop(variable, None)
+        step("relay-preflight")
         check_args = ["strace", "-f", "-qq", "-e", "trace=listen", "-o", str(root / "check.trace"),
                       binary, "relay-check", "--relay", f"wss://localhost:{relay_port}/our-clipboard/v1",
                       "--relay-ca", str(cert)]
@@ -178,7 +211,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert rejected.returncode != 0 and not rejected.stdout, "Preflight accepted wrong transport credential"
         seed(":91", "seed-request")
         seed(":92", "seed-response")
-        wait_for(lambda: inspect(":91", "inspect-request") and inspect(":92", "inspect-response"))
+        wait_for(lambda: inspect(":91", "inspect-request") and inspect(":92", "inspect-response"), name="seed-startup-clipboards")
         system_env = {}
         system_workers = {}
         def system_state(side, state):
@@ -199,15 +232,16 @@ with tempfile.TemporaryDirectory() as directory:
                 system_state(side, "locked")
             else:
                 (root / f"{side}.idle").touch()
-            wait_for(lambda: status(root / f"{side}.log").count("IDLE:") > before)
+            wait_for(lambda: status(root / f"{side}.log").count("IDLE:") > before, name="enter-idle")
         def leave_idle(side):
             before = status(root / f"{side}.log").count("ACTIVE:")
             if logind_fixture:
                 system_state(side, "active")
             else:
                 (root / f"{side}.idle").unlink()
-            wait_for(lambda: status(root / f"{side}.log").count("ACTIVE:") > before)
+            wait_for(lambda: status(root / f"{side}.log").count("ACTIVE:") > before, name="leave-idle")
         if logind_fixture:
+            step("logind-diagnostics")
             for side in ("a", "b"):
                 bus_path = root / f"{side}.bus"
                 address = "unix:path=" + str(bus_path)
@@ -368,6 +402,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert inspect(":91", "inspect-request"), "Scripted session watch changed clipboard"
             print(f"Scripted login1 passed: {len(scenarios)} exact read sequences, no Active without a usable session")
             system_state("a", "locked")
+        step("start-pilots")
         room = secrets.token_hex(32)  # Public routing ID, not a credential.
         def pause_client(side):
             # Control commands need only syntactically valid local settings, not
@@ -443,6 +478,7 @@ with tempfile.TemporaryDirectory() as directory:
             clients[side] = spawn(args, env=display_environment(display, system_env.get(side, env)),
                                   stdin=subprocess.PIPE, log=root / f"{side}.log",
                                   json_log=root / f"{side}.jsonl")
+            named_processes["pilot-" + side] = clients[side]
         if wayland_mode:
             denied_env = display_environment(":91", env)
             denied_env.pop("OUR_CLIPBOARD_RELAY_TOKEN", None)
@@ -452,7 +488,7 @@ with tempfile.TemporaryDirectory() as directory:
                                     env=denied_env, capture_output=True, timeout=5)
             assert denied.returncode == 2 and b"explicit --experimental-wayland" in denied.stderr, "Wayland opt-in was not required"
             assert not (root / "denied.offer").exists(), "Rejected Wayland request published an offer"
-        wait_for(lambda: offer_ready(root / "a.offer") and offer_ready(root / "b.offer"))
+        wait_for(lambda: offer_ready(root / "a.offer") and offer_ready(root / "b.offer"), name="exchange-offers")
         for side, peer in (("a", "b"), ("b", "a")):
             data = (root / f"{peer}.offer").read_bytes()
             temp = root / f"{peer}-for-{side}.tmp"
@@ -469,26 +505,26 @@ with tempfile.TemporaryDirectory() as directory:
             # EOF in named mode proves it never falls back to an interactive prompt.
             clients[side].stdin.close()
         wait_for(lambda: "IDLE:" in status(root / "a.log") and "READY:" in status(root / "b.log"),
-                 40 if reconnect_mode == "stale" else 10)
+                 40 if reconnect_mode == "stale" else 10, name="idle-startup")
         assert "READY:" not in status(root / "a.log"), "Paused startup initialized the observer"
         (root / "a.idle").unlink()
         if logind_fixture:
             time.sleep(0.2)
             assert "READY:" not in status(root / "a.log"), "Manual marker bypassed locked system session"
             leave_idle("a")
-        wait_for(lambda: all("READY:" in status(root / f"{s}.log") for s in ("a", "b")))
+        wait_for(lambda: all("READY:" in status(root / f"{s}.log") for s in ("a", "b")), name="both-ready")
         assert inspect(":91", "inspect-request") and inspect(":92", "inspect-response"), "Startup contents propagated"
         seed(":91", "seed-request")  # Same text, new local copy.
-        wait_for(lambda: inspect(":92", "inspect-request"), 5)
-        wait_for(lambda: "Peer confirmed application." in status(root / "a.log"), 5)
+        wait_for(lambda: inspect(":92", "inspect-request"), 5, name="first-copy-a-to-b")
+        wait_for(lambda: "Peer confirmed application." in status(root / "a.log"), 5, name="first-receipt-a")
         seed(":92", "seed-response")
-        wait_for(lambda: inspect(":91", "inspect-response"), 5)
-        wait_for(lambda: "Peer confirmed application." in status(root / "b.log"), 5)
+        wait_for(lambda: inspect(":91", "inspect-response"), 5, name="first-copy-b-to-a")
+        wait_for(lambda: "Peer confirmed application." in status(root / "b.log"), 5, name="first-receipt-b")
         if reconnect_mode:
             from reconnect_scenario import run
             expected_apps, expected_pending, expected_exit = run(
                 root, clients, mode=reconnect_mode, stop_relay=stop_relay, restart_relay=restart_relay,
-                seed=seed, inspect=inspect, status=status, wait_for=wait_for, pause=pause_client)
+                seed=seed, inspect=inspect, status=status, wait_for=wait_for, step=step, pause=pause_client)
         else:
             expected_apps, expected_pending, expected_exit = 3, 1, 0
             idle_receiver, active_sender = ("a", "b") if wayland_mode else ("b", "a")
@@ -501,38 +537,38 @@ with tempfile.TemporaryDirectory() as directory:
             time.sleep(0.2)
             assert inspect(source_display, "inspect-response"), "Idle local copy was published"
             seed(source_display, "seed-response")
-            wait_for(lambda: "Peer event buffered while Idle" in status(root / f"{idle_receiver}.log"))
+            wait_for(lambda: "Peer event buffered while Idle" in status(root / f"{idle_receiver}.log"), name="idle-event-buffered")
             assert inspect(idle_display, "inspect-request"), "Idle remote event wrote clipboard"
             time.sleep(1.4)
             leave_idle(idle_receiver)
-            wait_for(lambda: "ACTIVE:" in status(root / f"{idle_receiver}.log"))
+            wait_for(lambda: "ACTIVE:" in status(root / f"{idle_receiver}.log"), name="idle-resumed")
             time.sleep(0.4)
             assert inspect(idle_display, "inspect-request"), "Expired Idle event was applied"
             assert inspect(source_display, "inspect-response"), "Paused copy was replayed on resume"
             assert status(root / f"{idle_receiver}.log").count("New local copy selected.") == local_before, "Observer replayed an Idle change"
             # A new copy after resuming is observable, even with the same payload.
             seed(idle_display, "seed-response")
-            wait_for(lambda: status(root / f"{idle_receiver}.log").count("Peer confirmed application.") == 2)
+            wait_for(lambda: status(root / f"{idle_receiver}.log").count("Peer confirmed application.") == 2, name="new-copy-after-idle")
             # A fresh pending value is applied once after resume, without TTL renewal.
             enter_idle(idle_receiver)
             buffered_before = status(root / f"{idle_receiver}.log").count("Peer event buffered while Idle")
             seed(source_display, "seed-request")
-            wait_for(lambda: status(root / f"{idle_receiver}.log").count("Peer event buffered while Idle") > buffered_before)
+            wait_for(lambda: status(root / f"{idle_receiver}.log").count("Peer event buffered while Idle") > buffered_before, name="fresh-idle-event-buffered")
             assert inspect(idle_display, "inspect-response"), "Idle buffer wrote before resume"
             leave_idle(idle_receiver)
-            wait_for(lambda: inspect(idle_display, "inspect-request"))
-            wait_for(lambda: status(root / f"{active_sender}.log").count("Peer confirmed application.") == 2)
+            wait_for(lambda: inspect(idle_display, "inspect-request"), name="fresh-idle-event-applied")
+            wait_for(lambda: status(root / f"{active_sender}.log").count("Peer confirmed application.") == 2, name="fresh-idle-event-receipt")
             # Manual Pause ends the authenticated session; unlike Idle it cannot resume.
             enter_idle("a")
             seed(":92", "seed-response")
-            wait_for(lambda: "Peer event buffered while Idle" in status(root / "a.log"))
+            wait_for(lambda: "Peer event buffered while Idle" in status(root / "a.log"), name="idle-event-before-pause")
             assert inspect(":91", "inspect-request"), "Idle value applied before manual Pause"
             if logind_fixture:
                 for state in ("inactive", "sleep", "unknown"):
                     system_state("a", state)
                     time.sleep(0.2)
                     expected = "Unknown" if state == "unknown" else "Idle"
-                    wait_for(lambda: f"System session: {expected}" in status(root / "a.log"))
+                    wait_for(lambda: f"System session: {expected}" in status(root / "a.log"), name="system-idle-state")
                     assert inspect(":91", "inspect-request"), "System Idle wrote native clipboard"
                 # A replacement well-known service must not unlock the pinned monitor.
                 system_workers["a"].terminate()
@@ -544,7 +580,8 @@ with tempfile.TemporaryDirectory() as directory:
                 assert status(root / "a.log").count("ACTIVE:") == active_before, "Replacement login1 unlocked session"
                 assert inspect(":91", "inspect-request"), "Unknown system state wrote clipboard"
             pause_client("a")
-            wait_for(lambda: "PAUSED: session ended" in status(root / "a.log"))
+            wait_for(lambda: "PAUSED: session ended" in status(root / "a.log"), name="manual-pause")
+        step("pilots-exit")
         for side, process in clients.items():
             assert process.wait(timeout=35) == expected_exit, "Pilot exited unsuccessfully"
             assert "listen(" not in (root / f"{side}.trace").read_text(), "Endpoint tried to listen"
@@ -552,6 +589,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert "X11-unix" not in (root / "a.trace").read_text(), "Wayland pilot connected to X11"
             assert "Experimental native Wayland data-control session initialized." in status(root / "a.log"), "No native data-control session"
             print("Experimental Wayland/X11 pilot passed with data-control, a reachable unused X11 display and no XWayland fallback")
+        step("untrusted-peer-rejected")
         bad_args = ["strace", "-f", "-qq", "-e", "trace=listen,connect", "-o", str(root / "bad.trace"),
                      binary, "pilot", "--replace-clipboard", "--relay", f"wss://localhost:{relay_port}/our-clipboard/v1",
                      "--relay-ca", str(cert), "--room", room, "--side", "a", "--offer", str(root / "bad.offer"),
@@ -586,6 +624,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert all("AF_UNIX" in line for line in trace.splitlines() if "connect(" in line), "Downgrade reached relay"
             assert "listen(" not in trace, "Downgrade rejection opened a listener"
         if enroll_peers:
+            step("enroll-peers")
             from peer_pin_scenario import enroll
             enroll(root, binary, env, room, device_fingerprints)
         if launch_config:
@@ -594,9 +633,11 @@ with tempfile.TemporaryDirectory() as directory:
             for side in clients:
                 assert "SAVED PEER VERIFIED:" in status(root / f"{side}.log"), "No explicit pin verification"
                 assert "then type that full fingerprint" not in status(root / f"{side}.log"), "Named peer prompted"
+            step("changed-trust-rejected")
             from peer_pin_scenario import reject_changed_or_unusable_trust
             reject_changed_or_unusable_trust(root, binary, env, room, bad_args,
                                             spawn, status, wait_for, offer_ready)
+        step("structured-status")
         # Completed subprocess streams must contain JSON only, with fixed content-free fields.
         for side in clients:
             records = [json.loads(line) for line in (root / f"{side}.jsonl").read_text().splitlines()]
@@ -621,6 +662,7 @@ with tempfile.TemporaryDirectory() as directory:
                     disconnected = states.index("disconnected")
                     assert "synchronizing" in states[disconnected + 1:] and "ready" in states[disconnected + 1:], "Reconnect skipped readiness checks"
         print("Structured status passed: JSON-only output, readiness/Idle/reconnect/terminal states and verified application receipts")
+        step("application-counts")
         logs = status(root / "a.log") + status(root / "b.log")
         assert logs.count("Applied peer event.") == expected_apps, "Unexpected repeated application/echo"
         assert logs.count("Applied pending peer event.") == expected_pending, "Buffered value was not applied exactly once"
@@ -633,7 +675,8 @@ with tempfile.TemporaryDirectory() as directory:
         if reconnect_mode:
             print("Reconnect fault injection passed: " + reconnect_mode)
         print("Outbound WSS pilot passed: Idle startup/pause/resume/TTL, real HTTPS, pinned peer TLS, independent confirmations, startup isolation, bidirectional writes/ACKs and no client listen syscall.")
-    except Exception:
+    except Exception as error:
+        report_failure(error)
         if signed_offers:
             try:
                 from credential_probe import snapshot
