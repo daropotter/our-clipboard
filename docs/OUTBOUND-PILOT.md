@@ -373,6 +373,17 @@ silently leave an indefinitely Active cache. Entering/re-entering Active require
 at least two consecutive fresh Active observations spanning at least 75 ms;
 confirmation is discarded after Idle, Unknown, missing/late data, a stale interval
 or clock regression. Idle/Unknown still take effect immediately when observed.
+
+These property reads are not an atomic lock snapshot. Consecutive confirmation holds
+back one isolated false Active observation after Idle/Unknown; on its own it neither
+rejects false observations that repeat nor protects a session that is already
+Active. Each observation therefore reads the session before and after the manager and
+requires both to agree on Active, so a single change between two ineligible states
+(for example, sleeping to locked) cannot be combined into Active, even inside one
+reply. Two or more changes within one observation can still be missed, and an
+unbroken run of such observations would be reported as Active. A state change after
+the last read stays unseen until the next observation or the 300 ms cache expiry.
+CI replays exact read sequences for these cases against a scripted login1 service.
 A single Active pulse between non-active observations cannot resume clipboard
 work. This adds a conservative confirmation delay, not atomicity across separate
 D-Bus property queries or a guarantee about the physical lock state.
