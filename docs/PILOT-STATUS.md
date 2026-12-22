@@ -69,6 +69,10 @@ Events are independent of readiness transitions:
   receipt completed the tracker for the latest outstanding local event.
 - `local_event_expired`: the outstanding local event reached its original TTL
   without a confirmed peer application. This does not prove it was never applied.
+- `peer_session_replaced`: the approved peer of an approved-pair session
+  reconnected with a new application session, normally after a restart. The old
+  session is retired and any unconfirmed local copy is discarded without a
+  `local_event_expired` record. Readiness is checked again.
 
 The schema carries no text, text length/hash, event/device/session IDs, names,
 paths, URLs, fingerprints, credentials or backend error strings. It is operational

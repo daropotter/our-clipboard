@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -397,7 +398,7 @@ with tempfile.TemporaryDirectory() as directory:
                                       env=control_env, capture_output=True, timeout=5)
             assert observed.returncode == 0 and b"Local Pause marker: present" in observed.stdout, "Pause marker not observable"
 
-        clients = {}
+        clients, launches = {}, {}
         device_fingerprints = {}
         if signed_offers:
             assert os.environ.get("OUR_CLIPBOARD_PRIVATE_KEYRING_BUS") == "1", "Private keyring required"
@@ -453,9 +454,25 @@ with tempfile.TemporaryDirectory() as directory:
                 check_local_preflight(root, binary, display_environment(display, env), settings, side, device_fingerprints)
                 # The fixture cwd is /tmp, not the configuration's temporary directory.
                 args = args[:args.index("pilot") + 1] + ["--config", str(launch), "--replace-clipboard"]
-            clients[side] = spawn(args, env=display_environment(display, system_env.get(side, env)),
-                                  stdin=subprocess.PIPE, log=root / f"{side}.log",
-                                  json_log=root / f"{side}.jsonl")
+            launches[side] = (args, display_environment(display, system_env.get(side, env)))
+            clients[side] = spawn(args, env=launches[side][1], stdin=subprocess.PIPE,
+                                  log=root / f"{side}.log", json_log=root / f"{side}.jsonl")
+        def kill_client(side):
+            """Crash one pilot and keep what its first process wrote."""
+            tracer = clients[side].pid
+            # SIGKILL the pilot itself: killing strace would only detach from it.
+            pilots = [int(stat.parent.name) for stat in Path("/proc").glob("[0-9]*/stat")
+                      if stat.read_text().rsplit(")", 1)[1].split()[1] == str(tracer)]
+            assert len(pilots) == 1, "Traced pilot not found"
+            os.kill(pilots[0], signal.SIGKILL)
+            clients[side].wait(timeout=5)
+            assert "listen(" not in (root / f"{side}.trace").read_text(), "Endpoint tried to listen"
+            for suffix in ("log", "jsonl"):
+                (root / f"{side}.{suffix}").rename(root / f"{side}-first.{suffix}")
+        def start_client(side):
+            args, client_env = launches[side]
+            clients[side] = spawn(args, env=client_env, stdin=subprocess.DEVNULL,
+                                  log=root / f"{side}.log", json_log=root / f"{side}.jsonl")
         if wayland_mode:
             denied_env = display_environment(":91", env)
             denied_env.pop("OUR_CLIPBOARD_RELAY_TOKEN", None)
@@ -505,7 +522,8 @@ with tempfile.TemporaryDirectory() as directory:
             from reconnect_scenario import run
             expected_apps, expected_pending, expected_exit = run(
                 root, clients, mode=reconnect_mode, stop_relay=stop_relay, restart_relay=restart_relay,
-                seed=seed, inspect=inspect, status=status, wait_for=wait_for, pause=pause_client)
+                seed=seed, inspect=inspect, status=status, wait_for=wait_for, pause=pause_client,
+                kill_client=kill_client, start_client=start_client)
         else:
             expected_apps, expected_pending, expected_exit = 3, 1, 0
             idle_receiver, active_sender = ("a", "b") if wayland_mode else ("b", "a")
@@ -636,7 +654,7 @@ with tempfile.TemporaryDirectory() as directory:
                 if "state" in record:
                     assert record["state"] in {"starting", "waiting_for_peer_offer", "connecting", "synchronizing", "disconnected", "idle", "ready", "paused", "ended", "failed"}, "Unexpected state"
                 else:
-                    assert record["event"] in {"local_copy_selected", "local_applied", "peer_buffered_idle", "peer_application_confirmed", "local_event_expired"}, "Unexpected event"
+                    assert record["event"] in {"local_copy_selected", "local_applied", "peer_buffered_idle", "peer_application_confirmed", "local_event_expired", "peer_session_replaced"}, "Unexpected event"
             states = [r["state"] for r in records if "state" in r]
             assert "ready" in states, "No structured readiness"
             assert ("waiting_for_peer_offer" in states) != approved_pair, "Unexpected offer exchange state"
@@ -646,7 +664,10 @@ with tempfile.TemporaryDirectory() as directory:
             assert states[-1] == expected_end, "Incorrect terminal status"
             confirmed = sum(r.get("event") == "peer_application_confirmed" for r in records)
             assert confirmed == status(root / f"{side}.log").count("Peer confirmed application."), "Structured ACK differs from verified receipt"
-            if reconnect_mode:
+            replaced = sum(r.get("event") == "peer_session_replaced" for r in records)
+            assert replaced == int(reconnect_mode == "restart" and side == "a"), "Unexpected session replacement"
+            # A restarted pilot is a new process which never saw the outage.
+            if reconnect_mode and not (reconnect_mode == "restart" and side == "b"):
                 assert "disconnected" in states, "No structured outage state"
                 if not expected_exit:
                     disconnected = states.index("disconnected")

@@ -1,13 +1,46 @@
 """Fault injection for the private WSS/native fixture; never targets external services."""
 import time
 
-def run(root, clients, *, mode, stop_relay, restart_relay, seed, inspect, status, wait_for, pause):
+def run(root, clients, *, mode, stop_relay, restart_relay, seed, inspect, status, wait_for, pause,
+        kill_client, start_client):
     def count(side, label):
         return status(root / f"{side}.log").count(label)
     def disconnected(number):
         wait_for(lambda: all(count(s, "DISCONNECTED:") >= number for s in clients), 5)
     def resumed(number):
         wait_for(lambda: all(count(s, "RECONNECTED:") >= number for s in clients), 10)
+    if mode == "restart":
+        # Only B crashes and starts again; A keeps its process and session.
+        kill_client("b")
+        wait_for(lambda: count("a", "DISCONNECTED:") >= 1, 5)
+        wait_for(lambda: count("a", "RECONNECTING:") >= 1, 5)
+        # One copy expires while B is away, a second is still valid when B returns.
+        # A starts waiting at the relay for ten seconds: B must return within them.
+        for expired in (True, False):
+            before = count("a", "New local copy selected.")
+            seed(":91", "seed-request")
+            wait_for(lambda: count("a", "New local copy selected.") > before)
+            if expired:
+                wait_for(lambda: count("a", "Latest local event expired") >= 1, 5)
+        start_client("b")
+        wait_for(lambda: count("a", "PEER SESSION REPLACED:") == 1, 10)
+        resumed_a = lambda: count("a", "RECONNECTED:") >= 1 and "READY:" in status(root / "b.log")
+        wait_for(resumed_a, 10)
+        time.sleep(0.5)
+        assert inspect(":92", "inspect-response"), "Pre-restart text reached the restarted peer"
+        assert not count("b", "Applied peer event.") and not count("b", "Peer event"), "Backlog was resent"
+        # Fresh copies, both ways, without any restart of A.
+        seed(":92", "seed-response")
+        wait_for(lambda: inspect(":91", "inspect-response"), 5)
+        wait_for(lambda: count("b", "Peer confirmed application.") == 1)
+        seed(":91", "seed-request")
+        wait_for(lambda: inspect(":92", "inspect-request"), 5)
+        wait_for(lambda: count("a", "Peer confirmed application.") == 2)
+        assert count("a", "Authenticated pilot connected.") == 1, "Survivor recreated its session"
+        for side, process in clients.items():
+            pause(side)
+            assert process.wait(timeout=2) == 0
+        return 3, 0, 0
     if mode == "auth":
         stop_relay()
         disconnected(1)
