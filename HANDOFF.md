@@ -15,7 +15,7 @@ Repository baseline verified before opening the handoff PR:
 - Latest merge: [#56](https://github.com/daropotter/our-clipboard/pull/56), implementation `12f28f819adb6ed541eab5a5b04f134a759ae7f0`.
 - #56 has 24 successful checks including post-merge retargeting. The earlier pre-merge report was 23/23. No tests were rerun merely to write this handoff.
 - Corax's final #56 verdict was **no blockers, with a parser-test suggestion**, not an unconditional LGTM. See the first work item below.
-- This handoff is published as a documentation-only PR on `docs/development-handoff`; the implementation baseline above remains the reference for the evidence below.
+- PR #57 on `docs/development-handoff` is a temporary context-transfer container only. **DO NOT MERGE this PR into `main`.** Including these files on this branch is not a decision to include them in the maintained repository documentation. Start implementation branches from the current `origin/main`, not this handoff branch; read or copy the context without merging the handoff files.
 
 Refresh GitHub, branches and CI on resumption. Historical temporary directories, artifacts and Docker images are conveniences, not durable dependencies.
 
@@ -25,7 +25,7 @@ Use the `second-brain` MCP server at session startup: `list_vaults_tool`, `get_v
 
 Write durable updates only to `00 Inbox/`, as `type: capture`, `status: inbox`, preserving `created` and updating Warsaw-local timestamps. Check duplicates; use fresh revisions for edits. Never access `99 Private/`. Do not use the known-broken frontmatter/tag mutation helpers; use text patches for metadata. If MCP is unavailable, state that explicitly rather than inventing remembered facts.
 
-[ZALOZENIA.md](ZALOZENIA.md) is the original Polish working-requirements document. On 2026-12-22, Daro explicitly requested including it in this PR, superseding the earlier instruction to keep it uncommitted. Preserve its working status: distinguish established choices from recommendations and items marked for clarification. Publication does not approve every proposal or turn pending decisions into implemented behavior. Keep the assumptions excluded from Docker build contexts.
+[ZALOZENIA.md](ZALOZENIA.md) is the original Polish working-requirements document, attached only for context transfer in the non-merging handoff PR. Daro clarified on 2026-12-22 that there is **no decision to publish either handoff file as maintained repository content or merge this PR into `main`**. The instruction to keep working assumptions out of implementation commits and `main` remains in force; this temporary handoff branch is a scoped exception for transfer only. Preserve its working status: distinguish established choices from recommendations and items marked for clarification. Attachment does not approve proposals or turn pending decisions into implemented behavior. Keep the Git ignore entry and Docker build-context exclusion.
 
 Execution conventions:
 
