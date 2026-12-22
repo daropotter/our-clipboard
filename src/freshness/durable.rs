@@ -488,7 +488,7 @@ fn optional_blob<const N: usize>(
         _ => Err(StateError::InvalidState),
     }
 }
-fn connect(path: &Path) -> Result<Connection, StateError> {
+pub(crate) fn connect(path: &Path) -> Result<Connection, StateError> {
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -502,7 +502,7 @@ fn connect(path: &Path) -> Result<Connection, StateError> {
     Ok(connection)
 }
 /// Owner-only, non-symlink directory.
-pub(super) fn private_directory(directory: &Path) -> Result<(), StateError> {
+pub(crate) fn private_directory(directory: &Path) -> Result<(), StateError> {
     let metadata = fs::symlink_metadata(directory).map_err(|_| StateError::InvalidDirectory)?;
     if !metadata.file_type().is_dir() {
         return Err(StateError::InvalidDirectory);
@@ -518,8 +518,12 @@ pub(super) fn private_directory(directory: &Path) -> Result<(), StateError> {
 }
 pub(super) const LOCK_FILE: &str = "admission.lock";
 pub(super) fn lock(directory: &Path) -> Result<File, StateError> {
+    lock_file(directory, LOCK_FILE)
+}
+/// Exclusive advisory lock on `name` in a private directory, held until the file is dropped.
+pub(crate) fn lock_file(directory: &Path, name: &str) -> Result<File, StateError> {
     private_directory(directory)?;
-    let path = directory.join(LOCK_FILE);
+    let path = directory.join(name);
     if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_file()) {
         return Err(StateError::InvalidDirectory);
     }
