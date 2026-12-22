@@ -4,6 +4,7 @@ mod controls;
 mod engine;
 mod link;
 mod preflight;
+mod probe;
 mod status;
 use super::outbound::{
     self, AccessToken, ApprovedPair, PublicOffer, RelayIdentity, Room, Side, SignedRelayOffer,
@@ -11,8 +12,9 @@ use super::outbound::{
 use super::peer_protocol::{self as wire, ExpectedPeer, Hello, Kind, PublicPeer, SigningPeer};
 use super::*;
 use crate::freshness::PeerState;
-use engine::{Enrollment, PROBE_TIMEOUT_MS, idle_requested, session};
+use engine::{Enrollment, idle_requested, session};
 use link::{PeerTls, Reconnector};
+use probe::PROBE_TIMEOUT_MS;
 use status::{Reporter, State as StatusState};
 use std::{
     fs::{File, OpenOptions},

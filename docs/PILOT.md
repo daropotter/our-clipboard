@@ -50,7 +50,11 @@ stderr, without clipboard text or private key material.
 The clock bounds above are **explicit test assumptions**, not validated universal
 Linux/macOS guarantees. The pilot requires RTT ≤100 ms, refreshes signed samples
 every five seconds and stops rather than falling back to UTC if safe age
-assessment fails. A small bounded delay before sending keeps messages away from
+assessment fails. While a side has no usable calibration (first contact, after a
+reconnect or peer replacement, or after the 20-second lifetime ran out) a rejected
+sample is instead followed by a new probe after 250 ms, judged by the same bounds;
+an unanswered probe is still repeated after one second. A link that never passes
+therefore stays unusable and carries at most four probes a second from each side. A small bounded delay before sending keeps messages away from
 clock uncertainty boundaries; it does not renew TTL.
 
 The example's 1000 ppm means a 0.1% bound on relative clock-rate difference;
