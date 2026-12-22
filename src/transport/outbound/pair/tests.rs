@@ -1,11 +1,11 @@
 use super::{super::tests::Harness, *};
 use rustls::{Connection, HandshakeKind, ProtocolVersion};
 
-fn device() -> Arc<DeviceIdentity> {
+pub(in super::super) fn device() -> Arc<DeviceIdentity> {
     Arc::new(DeviceIdentity::generate().unwrap())
 }
 /// Two devices ordered so that the first one is side A.
-fn devices() -> (Arc<DeviceIdentity>, Arc<DeviceIdentity>) {
+pub(in super::super) fn devices() -> (Arc<DeviceIdentity>, Arc<DeviceIdentity>) {
     let (a, b) = (device(), device());
     if a.public_key() < b.public_key() {
         (a, b)
@@ -13,25 +13,25 @@ fn devices() -> (Arc<DeviceIdentity>, Arc<DeviceIdentity>) {
         (b, a)
     }
 }
-fn certified(identity: &Arc<DeviceIdentity>) -> CertifiedKey {
-    CertifiedKey::new(
-        vec![spki(&identity.public_key()).as_ref().to_vec().into()],
-        Arc::new(DeviceKey(identity.clone())),
-    )
+pub(in super::super) fn certified(identity: &Arc<DeviceIdentity>) -> CertifiedKey {
+    DeviceKey::certified(identity.clone())
 }
 /// Chosen role and room, unlike the derived ones of `ApprovedPair::new`.
 fn end(own: CertifiedKey, peer: &DeviceIdentity, side: Side) -> ApprovedPair {
     ApprovedPair::with_role(own, peer.public_key(), Room([5; 32]), side).unwrap()
 }
 fn connection(end: &ApprovedPair) -> Connection {
-    match end.handshake().unwrap() {
+    started(end.handshake().unwrap())
+}
+pub(in super::super) fn started(handshake: Handshake) -> Connection {
+    match handshake {
         Handshake::A(c) => c.into(),
         Handshake::B(c) => c.into(),
     }
 }
-type Outcome = std::result::Result<(), rustls::Error>;
+pub(in super::super) type Outcome = std::result::Result<(), rustls::Error>;
 /// Exchange TLS records in memory until both ends stop; no sockets.
-fn run(a: &mut Connection, b: &mut Connection) -> (Outcome, Outcome, Vec<u8>) {
+pub(in super::super) fn run(a: &mut Connection, b: &mut Connection) -> (Outcome, Outcome, Vec<u8>) {
     fn flight(from: &mut Connection, to: &mut Connection, wire: &mut Vec<u8>) -> (bool, Outcome) {
         let mut bytes = Vec::new();
         while from.wants_write() {
