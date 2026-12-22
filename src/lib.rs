@@ -1,4 +1,6 @@
 #[cfg(feature = "clipboard")]
+pub mod client;
+#[cfg(feature = "clipboard")]
 pub mod clipboard;
 pub mod events;
 pub mod freshness;

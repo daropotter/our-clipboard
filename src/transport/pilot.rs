@@ -2,6 +2,7 @@
 mod config;
 mod controls;
 mod engine;
+pub(crate) mod host;
 mod link;
 mod preflight;
 mod probe;
@@ -26,6 +27,9 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{atomic::AtomicBool, mpsc},
 };
+// A continuing pilot retries, so it prefers prompt cancellation to a slow connect.
+const RECONNECT_WINDOW: Duration = Duration::from_secs(10);
+const RECONNECT_TCP_WAIT: Duration = Duration::from_millis(200);
 const NOT_ANOTHER_DEVICE: &str = "An approved pair requires two different device keys.";
 struct Options {
     stdio: bool,
@@ -295,7 +299,7 @@ fn session_config(o: &Options) -> engine::Config {
     };
     engine::Config {
         role,
-        seconds: o.seconds,
+        seconds: Some(o.seconds),
         ttl: o.ttl,
         drift: o.drift,
         granularity: o.granularity,
@@ -498,6 +502,8 @@ fn relay_pilot(o: &mut Options, status: &mut Reporter) -> std::result::Result<()
         token,
         outer,
         cancel: Arc::new(AtomicBool::new(false)),
+        window: RECONNECT_WINDOW,
+        tcp_wait: RECONNECT_TCP_WAIT,
     });
     let _cancel = config.cancel_on_drop();
     let (reader, writer, guard) = config.initial().map_err(|e| e.message())?;
@@ -530,7 +536,7 @@ fn approved_pair(
     let durable = durable_state(profile, signing.public().key, key)?;
     o.side = Some(pair.side());
     eprintln!(
-        "Approved pair selected; own device: {}\nWaiting up to two minutes for the approved peer: {}",
+        "Approved pair selected; own device: {}\nApproved peer to meet: {}",
         signing.identity.id().fingerprint(),
         crate::identity::DeviceId::from_public_key(&key).fingerprint()
     );

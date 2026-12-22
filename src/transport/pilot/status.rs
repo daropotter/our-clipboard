@@ -4,10 +4,18 @@ use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum State {
+pub(crate) enum State {
     Starting,
     WaitingForPeerOffer,
     Connecting,
+    /// Client only: inside the relay room, the approved peer has not arrived.
+    WaitingForPeer,
+    /// Client only: relay TLS or access credential refused.
+    RelayAccessDenied,
+    /// Client only: what reached the room did not authenticate as the approved peer.
+    PeerRejected,
+    /// Client only: the relay or transport failed.
+    Backoff,
     Synchronizing,
     Disconnected,
     Idle,
@@ -47,18 +55,28 @@ pub(super) enum Event {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Record {
-    State { version: u8, state: State },
-    Event { version: u8, event: Event },
+    State {
+        version: u8,
+        state: State,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry_in_ms: Option<u64>,
+    },
+    Event {
+        version: u8,
+        event: Event,
+    },
 }
 pub(super) struct Reporter<W: Write = File> {
     output: Option<W>,
     last_state: Option<State>,
+    last_retry: Option<u64>,
 }
 impl<W: Write> Reporter<W> {
     pub(super) fn new(output: Option<W>) -> Self {
         Self {
             output,
             last_state: None,
+            last_retry: None,
         }
     }
     fn write(&mut self, record: Record) -> Result<()> {
@@ -70,9 +88,18 @@ impl<W: Write> Reporter<W> {
         Ok(())
     }
     pub(super) fn state(&mut self, state: State) -> Result<()> {
-        if self.last_state != Some(state) {
-            self.write(Record::State { version: 1, state })?;
+        self.retrying(state, None)
+    }
+    /// A state which announces the delay before the next attempt.
+    pub(super) fn retrying(&mut self, state: State, retry_in_ms: Option<u64>) -> Result<()> {
+        if self.last_state != Some(state) || self.last_retry != retry_in_ms {
+            self.write(Record::State {
+                version: 1,
+                state,
+                retry_in_ms,
+            })?;
             self.last_state = Some(state);
+            self.last_retry = retry_in_ms;
         }
         Ok(())
     }

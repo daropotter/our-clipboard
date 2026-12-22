@@ -2,7 +2,7 @@
 //! Idle/Pause and reconnect. The runner supplies the streams, settings and status
 //! output; nothing here parses arguments or establishes the first connection.
 use super::super::peer_protocol::{Protocol, Settings};
-use super::link::{self, AttemptError, Link, Reconnector};
+use super::link::{self, Attempt, Link, Reconnector, Supervision};
 use super::probe::ProbeSchedule;
 use super::status::{Event as StatusEvent, Reporter, State as StatusState};
 use super::*;
@@ -34,7 +34,8 @@ const SEND_RETRY_INTERVAL_MS: u64 = 500;
 pub(super) struct Config {
     /// Diagnostic prefix only.
     pub role: &'static str,
-    pub seconds: u64,
+    /// None runs until Pause, an error or process exit.
+    pub seconds: Option<u64>,
     pub ttl: u32,
     pub drift: u32,
     pub granularity: u64,
@@ -130,6 +131,22 @@ pub(super) fn idle_requested(path: Option<&str>) -> Result<bool> {
         }
     }
 }
+fn report(
+    status: &mut Reporter,
+    supervision: &dyn Supervision,
+    joined: bool,
+    connected: bool,
+    synchronized: bool,
+    idle: bool,
+    clipboard: bool,
+) -> Result<()> {
+    if connected {
+        status.state(StatusState::session(true, synchronized, idle, clipboard))
+    } else {
+        let (state, retry_in_ms) = supervision.status(joined);
+        status.retrying(state, retry_in_ms)
+    }
+}
 pub(super) fn session(
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
@@ -139,7 +156,6 @@ pub(super) fn session(
     enrollment: Option<Enrollment>,
     status: &mut Reporter,
 ) -> Result<()> {
-    let role = o.role;
     let (signing, expected, durable) = match enrollment {
         Some(e) => (e.signing, Some(e.peer), e.durable),
         None => (SigningPeer::new()?, None, None),
@@ -151,22 +167,48 @@ pub(super) fn session(
         ttl: o.ttl,
         watermark: durable.as_ref().map_or(0, PeerState::watermark),
     };
-    let (initial, hello) = Link::open(input, output, hello, expected, guard, None)?;
-    let (mut peer, mut peer_ttl) = (hello.peer, hello.ttl);
+    let (initial, _) = Link::open(input, output, hello, expected, guard, None)?;
+    run_linked(
+        initial,
+        signing,
+        durable,
+        o,
+        reconnect,
+        &mut link::PilotRetry::default(),
+        status,
+    )
+}
+/// The session from its first authenticated link on. The new-session quiet period starts here.
+pub(super) fn run_linked(
+    initial: Link,
+    signing: SigningPeer,
+    durable: Option<PeerState>,
+    o: &Config,
+    reconnect: Option<Arc<Reconnector>>,
+    supervision: &mut dyn Supervision,
+    status: &mut Reporter,
+) -> Result<()> {
+    let role = o.role;
+    let own = signing.public();
+    let (mut peer, mut peer_ttl) = (initial.peer, initial.ttl);
     let mut protocol = Protocol::with_settings(signing, peer, settings(own, peer, o)?, durable)?;
     protocol.observe_watermark(initial.watermark)?;
     let mut link = Some(initial);
     // Shared with reconnect attempts, which send their hello from another thread.
     let watermark = Arc::new(AtomicU64::new(protocol.watermark()));
-    let mut attempt: Option<mpsc::Receiver<std::result::Result<Link, AttemptError>>> = None;
-    let mut failures = 0u32;
+    let mut attempt: Option<Attempt> = None;
+    // Whether the latest attempt reached the relay room.
+    let mut joined = false;
+    supervision.connected();
     let mut next_attempt = 0u64;
     let mut calibrated = false;
     let mut resumed = false;
     let mut announced_resume = false;
     let mut announced_sync = false;
     let started = wire::now()?;
-    let end = started + o.seconds * 1000;
+    let end = o
+        .seconds
+        .map_or(u64::MAX, |seconds| started + seconds * 1000);
     let mut probes = ProbeSchedule::new(started);
     let mut last_verified_clock = started;
     let mut estimate: Option<ClockEstimate> = None;
@@ -209,6 +251,7 @@ pub(super) fn session(
                 return Err(error);
             }
             link = None;
+            joined = false;
             status.state(StatusState::Disconnected)?;
             if reconnect.is_none() {
                 eprintln!("[{role}] Pilot peer disconnected; session ended, no replay on restart.");
@@ -219,7 +262,7 @@ pub(super) fn session(
             peer_ready = false;
             calibrated = false;
             next_attempt = now + link::delay_ms(0, 0);
-            failures = 0;
+            supervision.connected();
             eprintln!(
                 "[{role}] DISCONNECTED: retaining the existing session; original TTL keeps running."
             );
@@ -227,9 +270,15 @@ pub(super) fn session(
         if link.is_none()
             && let Some(config) = &reconnect
         {
-            if let Some(receiver) = &attempt {
-                match receiver.try_recv() {
-                    Ok(Ok(next)) => {
+            if let Some(pending) = &attempt {
+                joined = pending.joined.load(Ordering::Relaxed);
+                let outcome = match pending.result.try_recv() {
+                    Ok(outcome) => Some(outcome),
+                    Err(mpsc::TryRecvError::Disconnected) => Some(Err(link::Failure::Transport)),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                };
+                match outcome {
+                    Some(Ok(next)) => {
                         status.state(StatusState::Synchronizing)?;
                         let replaced =
                             resume_peer(&mut protocol, &next, &mut estimate, &mut outgoing)?;
@@ -243,7 +292,7 @@ pub(super) fn session(
                         last_verified_clock = now;
                         resumed = true;
                         announced_resume = false;
-                        failures = 0;
+                        supervision.connected();
                         if replaced {
                             status.event(StatusEvent::PeerSessionReplaced)?;
                             eprintln!(
@@ -255,25 +304,27 @@ pub(super) fn session(
                             );
                         }
                     }
-                    Ok(Err(AttemptError::Terminal(error))) => return Err(error),
-                    Ok(Err(AttemptError::Retry)) | Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(failure)) => {
                         attempt = None;
-                        let mut jitter = [0];
-                        getrandom::fill(&mut jitter).map_err(|_| Error::Setup)?;
-                        next_attempt = now + link::delay_ms(failures, jitter[0]);
-                        failures = failures.saturating_add(1);
+                        let jitter = getrandom::u32().map_err(|_| Error::Setup)?;
+                        let delay = supervision
+                            .failed(failure, joined, jitter)
+                            .ok_or(failure.error())?;
+                        next_attempt = now + delay;
                     }
-                    Err(mpsc::TryRecvError::Empty) => {}
+                    None => {}
                 }
             }
             if link.is_none() && attempt.is_none() && now >= next_attempt {
                 eprintln!("[{role}] RECONNECTING: checking the pinned peer on a new transport.");
+                supervision.attempting();
+                joined = false;
                 attempt = Some(config.spawn(
                     own,
                     o.ttl,
                     watermark.clone(),
-                    peer,
-                    peer_ttl,
+                    config.tls.resume_expectation(peer),
+                    Some((peer, peer_ttl)),
                     Duration::from_millis(end.saturating_sub(now)),
                 ));
             }
@@ -330,12 +381,15 @@ pub(super) fn session(
         // Admissions, local copies and peer watermarks all move the clock.
         watermark.store(protocol.watermark(), Ordering::Relaxed);
         // Publish control changes before processing any resulting clipboard application.
-        status.state(StatusState::session(
+        report(
+            status,
+            supervision,
+            joined,
             link.is_some(),
             calibrated && sent_ready && peer_ready,
             idle,
             clipboard.is_some(),
-        ))?;
+        )?;
         // Reader/writer queues each hold one bounded frame; backpressure never blocks the event loop.
         for _ in 0..MAX_FRAMES_PER_TICK {
             let Some(current) = &link else {
@@ -473,12 +527,15 @@ pub(super) fn session(
                 "[{role}] READY: copy new text now. Pilot changes the peer clipboard; contents are never logged."
             );
         }
-        status.state(StatusState::session(
+        report(
+            status,
+            supervision,
+            joined,
             link.is_some(),
             transport_ready,
             idle,
             clipboard.is_some(),
-        ))?;
+        )?;
         if !idle && let Some(session) = &mut clipboard {
             // Poll native local changes before retrying remote state, preserving local-copy order.
             if let Some(text) = session
@@ -646,7 +703,7 @@ mod tests {
         // Shared with the peer thread, which needs the same settings as the session.
         let config = Arc::new(Config {
             role: "test",
-            seconds: 30,
+            seconds: Some(30),
             ttl: 300,
             drift: 1000,
             granularity: 1,

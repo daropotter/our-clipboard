@@ -17,6 +17,8 @@ Commands:
               Count native clipboard notifications without reading text (1-60 seconds)
   pilot --replace-clipboard --relay wss://HOST/our-clipboard/v1 ...
               Outbound-only interactive pilot; see docs/OUTBOUND-PILOT.md
+  client run --replace-clipboard --config FILE
+              Keep one approved pair connected in the foreground; see docs/CLIENT.md
   pilot --replace-clipboard --ssh <user@host> --remote-program <absolute-path>
               Optional SSH pilot; requires explicit clock bounds (see README)
   state-probe      Check temporary durable counters across restart
@@ -93,6 +95,10 @@ fn run(args: &[String]) -> Result<String, &'static str> {
         ["--version"] | ["-V"] => Ok(format!("our-clipboard {}", env!("CARGO_PKG_VERSION"))),
         #[cfg(feature = "clipboard")]
         ["pilot", rest @ ..] => our_clipboard::transport::run_pilot(
+            &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        ),
+        #[cfg(feature = "clipboard")]
+        ["client", rest @ ..] => our_clipboard::client::run(
             &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         ),
         #[cfg(feature = "clipboard")]
