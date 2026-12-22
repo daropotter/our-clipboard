@@ -5,10 +5,10 @@ mod link;
 mod preflight;
 mod status;
 use super::outbound::{
-    self, AccessToken, PublicOffer, RelayIdentity, Room, Side, SignedRelayOffer,
+    self, AccessToken, ApprovedPair, PublicOffer, RelayIdentity, Room, Side, SignedRelayOffer,
 };
 use super::peer_protocol::{
-    self as wire, Hello, Kind, Protocol, PublicPeer, Settings, SigningPeer,
+    self as wire, ExpectedPeer, Hello, Kind, Protocol, PublicPeer, Settings, SigningPeer,
 };
 use super::*;
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
     receipts::DeliveryTracker,
     session::ClipboardSession,
 };
-use link::{AttemptError, Link, Reconnector};
+use link::{AttemptError, Link, PeerTls, Reconnector};
 use status::{Event as StatusEvent, Reporter, State as StatusState};
 use std::{
     fs::{File, OpenOptions},
@@ -45,6 +45,7 @@ const DRIFT_HORIZON_MS: u64 = 2 * wire::CLOCK_SAMPLE_LIFETIME_MS;
 const GRANULARITY_MARGIN_MULTIPLIER: u64 = 8;
 const APPLY_RETRY_INTERVAL_MS: u64 = 250;
 const SEND_RETRY_INTERVAL_MS: u64 = 500;
+const NOT_ANOTHER_DEVICE: &str = "An approved pair requires two different device keys.";
 struct Options {
     stdio: bool,
     status_json: bool,
@@ -64,6 +65,8 @@ struct Options {
     reconnect: bool,
     identity_profile: Option<String>,
     peer_name: Option<String>,
+    /// Inner TLS uses the two approved device keys; no offers, room or side.
+    approved_pair: bool,
     seconds: u64,
     ttl: u32,
     drift: u32,
@@ -89,6 +92,7 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
         reconnect: false,
         identity_profile: None,
         peer_name: None,
+        approved_pair: false,
         seconds: 300,
         ttl: 30_000,
         drift: 0,
@@ -115,6 +119,10 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
         }
         if name == "--status-json" {
             o.status_json = true;
+            continue;
+        }
+        if name == "--approved-pair" {
+            o.approved_pair = true;
             continue;
         }
         if name == "--reconnect" {
@@ -232,7 +240,20 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
         if o.stdio || o.host.is_some() || o.program.is_some() {
             return Err("Do not mix relay and SSH/stdio options.");
         }
-        if o.room.is_none() || o.side.is_none() || o.offer.is_none() || o.peer_offer.is_none() {
+        if o.approved_pair {
+            if o.room.is_some() || o.side.is_some() || o.offer.is_some() || o.peer_offer.is_some() {
+                return Err(
+                    "An approved-pair session derives room and side and uses no offers; remove those options.",
+                );
+            }
+            if o.identity_profile.is_none() || o.peer_name.is_none() {
+                return Err("--approved-pair requires --identity-profile and --peer-name.");
+            }
+        } else if o.room.is_none()
+            || o.side.is_none()
+            || o.offer.is_none()
+            || o.peer_offer.is_none()
+        {
             return Err("Relay pilot requires --room, --side, --offer and --peer-offer.");
         }
         if o.peer_name.is_some() && o.identity_profile.is_none() {
@@ -244,7 +265,7 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
         if let Some(name) = &o.peer_name {
             crate::identity::validate_peer_name(name).map_err(|e| e.message())?;
         }
-        if o.offer == o.peer_offer {
+        if !o.approved_pair && o.offer == o.peer_offer {
             return Err("Own and peer public offer paths must differ.");
         }
     } else {
@@ -266,6 +287,7 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
             || o.reconnect
             || o.identity_profile.is_some()
             || o.peer_name.is_some()
+            || o.approved_pair
         {
             return Err("Relay options require --relay.");
         }
@@ -338,11 +360,11 @@ struct Outgoing {
     send_after: u64,
     last_sent: Option<u64>,
 }
-/// Signed mode: the identity, the peer its offer bound and, for a named peer,
+/// Signed mode: the identity, the peer its offer or approval bound and, for a named peer,
 /// the durable admission state.
 struct Enrollment {
     signing: SigningPeer,
-    peer: PublicPeer,
+    peer: ExpectedPeer,
     durable: Option<PeerState>,
 }
 fn settings(own: PublicPeer, peer: PublicPeer, o: &Options) -> Result<Settings> {
@@ -462,7 +484,7 @@ fn session(
             protocol.close();
             status.state(StatusState::Paused)?;
             eprintln!(
-                "[{role}] PAUSED: session ended and pending text discarded; restart with fresh offers."
+                "[{role}] PAUSED: session ended and pending text discarded; a restart begins a new session."
             );
             return Ok(());
         }
@@ -959,10 +981,71 @@ fn durable_state(
         Err("Named peers require the os-keyring feature; no automatic enrollment fallback.")
     }
 }
-fn relay_pilot(o: &Options, status: &mut Reporter) -> std::result::Result<(), &'static str> {
+fn relay_pilot(o: &mut Options, status: &mut Reporter) -> std::result::Result<(), &'static str> {
     let token = AccessToken::from_env().map_err(|e| e.message())?;
     let outer =
         outbound::relay_roots(o.relay_ca.as_deref().map(Path::new)).map_err(|e| e.message())?;
+    let (tls, enrollment) = if o.approved_pair {
+        approved_pair(o)?
+    } else {
+        exchange_offers(o, status)?
+    };
+    status
+        .state(StatusState::Connecting)
+        .map_err(|_| "Pilot status output failed.")?;
+    let config = Arc::new(Reconnector {
+        tls,
+        url: o.relay.as_ref().unwrap().clone(),
+        token,
+        outer,
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+    let _cancel = config.cancel_on_drop();
+    let (reader, writer, guard) = config.initial().map_err(|e| e.message())?;
+    if o.approved_pair {
+        eprintln!("SAVED PEER VERIFIED: inner TLS was authenticated by the approved device key.");
+    }
+    session(
+        reader,
+        writer,
+        o,
+        Some(guard),
+        o.reconnect.then_some(config),
+        enrollment,
+        status,
+    )
+    .map_err(relay_session_error)
+}
+/// Everything follows from the local identity and the saved approval. Nothing is
+/// published, and no part of a failure falls back to offers or a prompt.
+fn approved_pair(
+    o: &mut Options,
+) -> std::result::Result<(PeerTls, Option<Enrollment>), &'static str> {
+    let (profile, name) = (
+        o.identity_profile.as_deref().unwrap(),
+        o.peer_name.as_deref().unwrap(),
+    );
+    let signing = persistent_signing(profile)?;
+    let key = named_peer(profile, name, &signing.identity)?;
+    let pair = ApprovedPair::new(signing.identity.clone(), key).map_err(|_| NOT_ANOTHER_DEVICE)?;
+    let durable = durable_state(profile, signing.public().key, key)?;
+    o.side = Some(pair.side());
+    eprintln!(
+        "Approved pair selected; own device: {}\nWaiting up to two minutes for the approved peer: {}",
+        signing.identity.id().fingerprint(),
+        crate::identity::DeviceId::from_public_key(&key).fingerprint()
+    );
+    let enrollment = Enrollment {
+        signing,
+        peer: ExpectedPeer { key, session: None },
+        durable: Some(durable),
+    };
+    Ok((PeerTls::Approved(pair), Some(enrollment)))
+}
+fn exchange_offers(
+    o: &Options,
+    status: &mut Reporter,
+) -> std::result::Result<(PeerTls, Option<Enrollment>), &'static str> {
     let identity = RelayIdentity::generate().map_err(|e| e.message())?;
     let offer = identity.public_offer();
     let (peer, enrollment) = if let Some(profile) = &o.identity_profile {
@@ -1029,9 +1112,9 @@ fn relay_pilot(o: &Options, status: &mut Reporter) -> std::result::Result<(), &'
             );
             confirm_peer(&mut BufReader::new(std::io::stdin().lock()), &fingerprint)?;
         }
-        let expected = PublicPeer {
+        let expected = ExpectedPeer {
             key: peer.public_key(),
-            session: peer.session(),
+            session: Some(peer.session()),
         };
         let enrollment = Enrollment {
             signing,
@@ -1062,31 +1145,13 @@ fn relay_pilot(o: &Options, status: &mut Reporter) -> std::result::Result<(), &'
         )?;
         (peer, None)
     };
-    status
-        .state(StatusState::Connecting)
-        .map_err(|_| "Pilot status output failed.")?;
-    let config = Arc::new(Reconnector {
+    let tls = PeerTls::Offers {
         identity,
         peer,
-        url: o.relay.as_ref().unwrap().clone(),
         room: o.room.unwrap(),
         side: o.side.unwrap(),
-        token,
-        outer,
-        cancel: Arc::new(AtomicBool::new(false)),
-    });
-    let _cancel = config.cancel_on_drop();
-    let (reader, writer, guard) = config.initial().map_err(|e| e.message())?;
-    session(
-        reader,
-        writer,
-        o,
-        Some(guard),
-        o.reconnect.then_some(config),
-        enrollment,
-        status,
-    )
-    .map_err(relay_session_error)
+    };
+    Ok((tls, enrollment))
 }
 // clipboard-rs emits unstructured stdout diagnostics on X11 ownership changes.
 // A pilot exclusively owns this process: preserve its binary output pipe, then
@@ -1155,7 +1220,7 @@ fn backend_options(o: &Options) -> std::result::Result<(), &'static str> {
 }
 pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
     if matches!(args,[arg] if arg=="--help"||arg=="-h") {
-        return Ok("Usage: our-clipboard pilot --config FILE --replace-clipboard\n       our-clipboard pilot config-check --file FILE\n       our-clipboard pilot preflight --file FILE\n       our-clipboard pilot pause --file FILE\n       our-clipboard pilot controls --file FILE\nOr: our-clipboard pilot --replace-clipboard --relay wss://HOST/our-clipboard/v1 --room HEX --side a|b --offer FILE --peer-offer FILE --max-drift-ppm N --clock-granularity-ms N\nOr: our-clipboard pilot --replace-clipboard --ssh USER@HOST --remote-program /absolute/binary --max-drift-ppm N --clock-granularity-ms N [--seconds 300] [--ttl-ms 30000]\n\nOptional --experimental-wayland opts into the Linux native data-control relay pilot (not GNOME, no XWayland fallback); see docs/WAYLAND-PILOT.md. Optional --status-json emits versioned content-free JSON Lines on stdout in relay mode; human diagnostics remain on stderr. See docs/PILOT-STATUS.md. Optional --identity-profile PROFILE uses an explicitly initialized system-store identity to sign fresh offers; BOTH sides must use signed mode and confirm device fingerprints. Optional --peer-name NAME selects an existing local peer approval and verifies the signed offer without a prompt; requires --identity-profile. Missing/corrupt/changed trust stops, never enrolls or replaces. Optional --reconnect retries transport loss within the same live authenticated session, without renewing TTL. Relay mode requires OUR_CLIPBOARD_RELAY_TOKEN and independent public-offer fingerprint confirmation, with no SSH or listener on either client. Optional --macos-session-idle observes the macOS caller/console state (experimental registry schema; unknown/stale means Idle). Optional --logind-idle observes the Linux/X11 logind session (unknown/stale means Idle). Optional --idle-file FILE pauses while the marker exists; metadata errors stop the pilot. This injects Idle state, not automatic screen-lock detection. Optional --pause-file FILE ends the session and discards pending text when present; resuming requires fresh pilots/offers. SSH mode requires an existing trusted SSH connection. Wait for both READY statuses. Linux/macOS supervised testing; see docs/OUTBOUND-PILOT.md (relay) or docs/PILOT.md (SSH).".into());
+        return Ok("Usage: our-clipboard pilot --config FILE --replace-clipboard\n       our-clipboard pilot config-check --file FILE\n       our-clipboard pilot preflight --file FILE\n       our-clipboard pilot pause --file FILE\n       our-clipboard pilot controls --file FILE\nOr: our-clipboard pilot --replace-clipboard --relay wss://HOST/our-clipboard/v1 --room HEX --side a|b --offer FILE --peer-offer FILE --max-drift-ppm N --clock-granularity-ms N\nOr: our-clipboard pilot --replace-clipboard --approved-pair --relay wss://HOST/our-clipboard/v1 --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N\nOr: our-clipboard pilot --replace-clipboard --ssh USER@HOST --remote-program /absolute/binary --max-drift-ppm N --clock-granularity-ms N [--seconds 300] [--ttl-ms 30000]\n\nOptional --experimental-wayland opts into the Linux native data-control relay pilot (not GNOME, no XWayland fallback); see docs/WAYLAND-PILOT.md. Optional --status-json emits versioned content-free JSON Lines on stdout in relay mode; human diagnostics remain on stderr. See docs/PILOT-STATUS.md. Optional --identity-profile PROFILE uses an explicitly initialized system-store identity to sign fresh offers; BOTH sides must use signed mode and confirm device fingerprints. Optional --peer-name NAME selects an existing local peer approval and verifies the signed offer without a prompt; requires --identity-profile. Missing/corrupt/changed trust stops, never enrolls or replaces. Optional --approved-pair, with both of these and instead of --room/--side/--offer/--peer-offer, authenticates the inner TLS session directly with the two approved device keys, without any offer exchange or fallback; BOTH sides must select it. Optional --reconnect retries transport loss within the same live authenticated session, without renewing TTL. Relay mode requires OUR_CLIPBOARD_RELAY_TOKEN and independent public-offer fingerprint confirmation, with no SSH or listener on either client. Optional --macos-session-idle observes the macOS caller/console state (experimental registry schema; unknown/stale means Idle). Optional --logind-idle observes the Linux/X11 logind session (unknown/stale means Idle). Optional --idle-file FILE pauses while the marker exists; metadata errors stop the pilot. This injects Idle state, not automatic screen-lock detection. Optional --pause-file FILE ends the session and discards pending text when present; resuming requires fresh pilots (and offers, if used). SSH mode requires an existing trusted SSH connection. Wait for both READY statuses. Linux/macOS supervised testing; see docs/OUTBOUND-PILOT.md (relay) or docs/PILOT.md (SSH).".into());
     }
     if let Some(result) = controls::command(args) {
         return result;
@@ -1167,7 +1232,7 @@ pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
         return result;
     }
     let expanded = config::expand(args)?;
-    let o = options(expanded.as_deref().unwrap_or(args))?;
+    let mut o = options(expanded.as_deref().unwrap_or(args))?;
     platform_options(&o)?;
     if idle_requested(o.pause_file.as_deref())
         .map_err(|_| "Pause marker unavailable; pilot not started.")?
@@ -1194,7 +1259,7 @@ pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
         status
             .state(StatusState::Starting)
             .map_err(|_| "Pilot status output failed.")?;
-        let result = relay_pilot(&o, &mut status);
+        let result = relay_pilot(&mut o, &mut status);
         status
             .finish(result.is_ok())
             .map_err(|_| "Pilot status output failed.")?;
@@ -1307,6 +1372,29 @@ mod relay_tests {
         let mut named = signed.clone();
         named.extend(["--peer-name".into(), "remote".into()]);
         assert!(options(&named).is_ok());
+        let mut mixed_pair = named.clone();
+        mixed_pair.push("--approved-pair".into());
+        assert!(options(&mixed_pair).is_err());
+        // The same named run without --room, --side and both offers.
+        let mut pair = mixed_pair.clone();
+        pair.drain(3..11);
+        assert!(options(&pair).is_ok_and(|o| o.approved_pair));
+        for option in [
+            "--replace-clipboard",
+            "--relay",
+            "--identity-profile",
+            "--peer-name",
+        ] {
+            let mut incomplete = pair.clone();
+            let at = incomplete.iter().position(|s| s == option).unwrap();
+            let values = if option == "--replace-clipboard" {
+                1
+            } else {
+                2
+            };
+            incomplete.drain(at..at + values);
+            assert!(options(&incomplete).is_err(), "accepted without {option}");
+        }
         let mut missing_identity = base.clone();
         missing_identity.extend(["--peer-name".into(), "remote".into()]);
         assert!(options(&missing_identity).is_err());
@@ -1330,6 +1418,9 @@ mod relay_tests {
         let mut wayland_ssh = ssh_named.clone();
         wayland_ssh.push("--experimental-wayland".into());
         assert!(options(&wayland_ssh).is_err());
+        let mut ssh_pair = ssh_named.clone();
+        ssh_pair.push("--approved-pair".into());
+        assert!(options(&ssh_pair).is_err());
         ssh_named.extend(["--peer-name".into(), "remote".into()]);
         assert!(options(&ssh_named).is_err());
         let ssh_signed = [

@@ -1,6 +1,10 @@
 //! Both endpoints connect outward to WSS; a second, pinned mutual TLS session protects content.
 use super::*;
+mod pair;
 mod signed_offer;
+#[cfg(feature = "clipboard")]
+pub(crate) use pair::connect_pair_controlled;
+pub use pair::{ApprovedPair, connect_pair};
 use rustls::pki_types::pem::PemObject;
 pub use signed_offer::SignedRelayOffer;
 use std::{
@@ -40,7 +44,7 @@ impl RelayError {
                 "Relay TLS/access authentication failed; check the relay CA and access credential."
             }
             Self::PeerAuthentication => {
-                "Peer end-to-end TLS setup failed: offer/role mismatch or rendezvous timeout."
+                "Peer end-to-end TLS setup failed: offer, approved key or role mismatch, or rendezvous timeout."
             }
             Self::Transport => "Outbound relay transport failed.",
             Self::Protocol => "Relay protocol rejected invalid data.",
@@ -646,6 +650,42 @@ pub(crate) fn connect_controlled(
         peer,
         outer,
     } = options;
+    let handshake = match side {
+        Side::A => Handshake::A(client_connection(
+            client_config(&identity.0, &peer.0).map_err(|_| RelayError::Configuration)?,
+        )?),
+        Side::B => Handshake::B(server_connection(
+            server_config(&identity.0, &peer.0).map_err(|_| RelayError::Configuration)?,
+        )?),
+    };
+    connect_inner((url, token, outer), room, handshake, None, control)
+}
+/// Inner TLS endpoint which has not exchanged anything yet; side A is the client.
+enum Handshake {
+    A(ClientConnection),
+    B(ServerConnection),
+}
+fn client_connection(config: Arc<ClientConfig>) -> R<ClientConnection> {
+    let name = "localhost"
+        .try_into()
+        .map_err(|_| RelayError::Configuration)?;
+    ClientConnection::new(config, name).map_err(|_| RelayError::Configuration)
+}
+fn server_connection(config: Arc<ServerConfig>) -> R<ServerConnection> {
+    ServerConnection::new(config).map_err(|_| RelayError::Configuration)
+}
+/// `protocol` is the ALPN value the peer must have agreed to, if the mode has one.
+fn connect_inner(
+    (url, token, outer): (&str, &AccessToken, Arc<ClientConfig>),
+    room: Room,
+    handshake: Handshake,
+    protocol: Option<&[u8]>,
+    control: Option<&SetupControl>,
+) -> R<RelayParts> {
+    let side = match handshake {
+        Handshake::A(_) => Side::A,
+        Handshake::B(_) => Side::B,
+    };
     let (mut stream, guard) = open_wss_controlled(url, token, outer, control)?;
     // The outer setup cap can be earlier than the controller's total budget.
     let setup_until = match stream.ws.get_ref() {
@@ -675,61 +715,45 @@ pub(crate) fn connect_controlled(
         }
         _ => return Err(RelayError::Configuration),
     }
-    let mut secure = match side {
-        Side::A => {
-            let mut conn = ClientConnection::new(
-                client_config(&identity.0, &peer.0).map_err(|_| RelayError::Configuration)?,
-                "localhost"
-                    .try_into()
-                    .map_err(|_| RelayError::Configuration)?,
-            )
-            .map_err(|_| RelayError::Configuration)?;
+    let failed = |e: io::Error| {
+        if e.kind() == io::ErrorKind::InvalidData
+            || e.get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>())
+                .is_some()
+        {
+            RelayError::PeerAuthentication
+        } else if control
+            .is_some_and(|c| Instant::now() >= c.until || c.cancel.load(Ordering::Relaxed))
+        {
+            RelayError::Timeout
+        } else {
+            peer_setup_error(e)
+        }
+    };
+    let mut secure = match handshake {
+        Handshake::A(mut conn) => {
             conn.set_buffer_limit(Some(MAX_FRAME * 2));
             while conn.is_handshaking() {
-                conn.complete_io(&mut stream).map_err(|e| {
-                    if e.kind() == io::ErrorKind::InvalidData
-                        || e.get_ref()
-                            .and_then(|e| e.downcast_ref::<rustls::Error>())
-                            .is_some()
-                    {
-                        RelayError::PeerAuthentication
-                    } else if control.is_some_and(|c| {
-                        Instant::now() >= c.until || c.cancel.load(Ordering::Relaxed)
-                    }) {
-                        RelayError::Timeout
-                    } else {
-                        peer_setup_error(e)
-                    }
-                })?;
+                conn.complete_io(&mut stream).map_err(failed)?;
             }
             Secure::A(StreamOwned::new(conn, stream))
         }
-        Side::B => {
-            let mut conn = ServerConnection::new(
-                server_config(&identity.0, &peer.0).map_err(|_| RelayError::Configuration)?,
-            )
-            .map_err(|_| RelayError::Configuration)?;
+        Handshake::B(mut conn) => {
             conn.set_buffer_limit(Some(MAX_FRAME * 2));
             while conn.is_handshaking() {
-                conn.complete_io(&mut stream).map_err(|e| {
-                    if e.kind() == io::ErrorKind::InvalidData
-                        || e.get_ref()
-                            .and_then(|e| e.downcast_ref::<rustls::Error>())
-                            .is_some()
-                    {
-                        RelayError::PeerAuthentication
-                    } else if control.is_some_and(|c| {
-                        Instant::now() >= c.until || c.cancel.load(Ordering::Relaxed)
-                    }) {
-                        RelayError::Timeout
-                    } else {
-                        peer_setup_error(e)
-                    }
-                })?;
+                conn.complete_io(&mut stream).map_err(failed)?;
             }
             Secure::B(StreamOwned::new(conn, stream))
         }
     };
+    // TLS itself continues when one end offers no ALPN at all.
+    let agreed = match &secure {
+        Secure::A(s) => s.conn.alpn_protocol(),
+        Secure::B(s) => s.conn.alpn_protocol(),
+    };
+    if agreed != protocol {
+        return Err(RelayError::PeerAuthentication);
+    }
     let ws = match &mut secure {
         Secure::A(s) => &mut s.sock.ws,
         Secure::B(s) => &mut s.sock.ws,

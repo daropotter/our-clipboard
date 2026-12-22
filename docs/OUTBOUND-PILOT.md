@@ -181,10 +181,61 @@ These tests do not touch the host keyring or stage service. Real Mac Keychain an
 cross-machine signed-offer pilot validation remain manual in addition to native
 identity-store CI on macOS/Windows.
 
+## Approved-pair sessions without offers
+
+Once both computers have [approved each other](PEER-TRUST.md), later runs need no
+offer exchange. Replace `--room`, `--side`, `--offer` and `--peer-offer` with
+`--approved-pair` on **both** computers:
+
+```sh
+./target/debug/our-clipboard pilot --replace-clipboard --approved-pair \
+  --relay wss://RELAY_HOST/our-clipboard/v1 \
+  --identity-profile workstation --peer-name mac \
+  --max-drift-ppm 1000 --clock-granularity-ms 1 --seconds 300
+```
+
+Start both within two minutes. Mixing the flag with any offer option is an error.
+There is no prompt, first-contact trust or fallback to offers; any failure ends
+the run. The offer-based modes are unchanged.
+
+- **Authentication.** The inner session is TLS 1.3 only. Each side presents its
+  device key as an RFC 7250 raw public key and must sign the handshake with it.
+  Each side accepts only the exact key in its saved approval, and only Ed25519.
+  Raw keys have no name, chain or expiry: an approval is valid until its local
+  record is removed. Both sides also require the ALPN value
+  `our-clipboard-pair/1`. There is no session resumption, so every reconnect
+  proves both keys again.
+- **Key handling.** The device key signs in memory through the already loaded
+  identity. It is not copied, exported or written to disk.
+- **Room and side.** The room is
+  `SHA-256("our-clipboard/approved-pair-room/v1" || 0x00 || low key || high key)`
+  over the two raw 32-byte public keys in byte order. The device with the lower
+  key takes side `a`, the TLS client. Both still only dial out.
+
+The relay needs no update and still cannot read traffic. Device keys are encrypted
+in the handshake, so a passive relay does not see them. As in any TLS session the
+server identifies itself first: someone who actively joins the room as side `a`
+learns side `b`'s public key, but gets no session.
+
+The room contains no names, but it is not secret and **never changes for a pair**:
+the relay can link all runs of the same pair, where fresh rooms only showed one
+run. Anyone with the relay credential and both public keys can compute the room
+and occupy it. That can block or disconnect the pair, not impersonate a device.
+
+A process stopped while it was waiting for its peer or reconnecting leaves a dead
+entry at the relay for up to two minutes. Until then a new run of the same pair
+can fail with `Relay capacity is exhausted` or `Outbound relay transport failed`;
+run it again. The first connection is not retried automatically. A refused peer
+can also be reported as a transport failure if it hangs up first.
+
+Both computers must run the same revision. `--reconnect` still resumes only the
+same live session; after a restart of one side, restart the other as well.
+
 ## Optional reconnect within the same running session
 
 Add `--reconnect` to **both** relay pilot commands to recover from transport loss.
-First pairing still requires fresh offers and independent fingerprint confirmation;
+First pairing still requires fresh offers and independent fingerprint confirmation,
+or an [approved pair](#approved-pair-sessions-without-offers);
 this flag does not retry failed initial enrollment or authorize a different peer.
 SSH/stdio pilots reject the option. Default relay behavior still ends on disconnect.
 
@@ -197,7 +248,7 @@ connection returned. Idle still suppresses local observation and application.
 Manual Pause ends the session and releases pending text, including during setup.
 
 Every replacement transport validates the configured WSS hostname/CA/access
-credential and the same independently pinned inner peer certificate. Its public
+credential and the same independently pinned inner peer certificate or device key. Its public
 signing key **and** application session must exactly match the established peer.
 Then fresh signed clock calibration and readiness are exchanged. This reconnect
 uses the existing application session/quiet-period boundary; it does not create
@@ -240,8 +291,8 @@ for the receiver-signed application confirmation separately.
 This still uses one explicitly configured relay. It does not discover services,
 switch providers, restore a crashed process or persist text. Relay waiting-room,
 capacity and session-lifetime limits remain in effect; recovery is not an
-availability guarantee. A new process or a manual Pause still requires fresh
-offers and the usual new-session quiet period.
+availability guarantee. A new process or a manual Pause still requires the usual
+new-session quiet period and, except for an approved pair, fresh offers.
 
 CI restarts an isolated real WSS relay between native copies, verifies fresh
 offline delivery, expired-text rejection, new copies of identical text after

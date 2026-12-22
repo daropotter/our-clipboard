@@ -18,6 +18,8 @@ reconnect_mode = os.environ.get("OUR_CLIPBOARD_TEST_RECONNECT", "")
 launch_config = os.environ.get("OUR_CLIPBOARD_TEST_LAUNCH_CONFIG") == "1"
 named_peers = os.environ.get("OUR_CLIPBOARD_TEST_NAMED_PEERS") == "1"
 enroll_peers = os.environ.get("OUR_CLIPBOARD_TEST_ENROLL_PEERS") == "1"
+# Both approved device keys authenticate inner TLS; no offer files exist at all.
+approved_pair = os.environ.get("OUR_CLIPBOARD_TEST_APPROVED_PAIR") == "1"
 signed_offers = os.environ.get("OUR_CLIPBOARD_TEST_SIGNED_OFFERS") == "1"
 compositor = os.environ.get("OUR_CLIPBOARD_TEST_COMPOSITOR", "sway")
 wayland_mode = os.environ.get("OUR_CLIPBOARD_TEST_WAYLAND") == "1"
@@ -26,6 +28,8 @@ if launch_config and not named_peers:
     raise SystemExit("Launch fixture requires explicitly approved named peers")
 if (named_peers or enroll_peers) and not signed_offers:
     raise SystemExit("Named peer fixture requires signed offers")
+if approved_pair and not named_peers:
+    raise SystemExit("Approved-pair fixture requires explicitly approved named peers")
 if signed_offers and external:
     raise SystemExit("Signed-offer fixtures require a private disposable keyring and relay")
 if wayland_mode and (external or logind_fixture or os.geteuid() == 0):
@@ -445,6 +449,11 @@ with tempfile.TemporaryDirectory() as directory:
                     "--offer", str(root / f"{side}.offer"), "--peer-offer", str(root / f"{peer}-for-{side}.offer"),
                     "--seconds", "90" if reconnect_mode == "stale" else "45" if reconnect_mode else "14", "--ttl-ms", "30000" if reconnect_mode == "stale" else "3000" if reconnect_mode else "1000", "--idle-file", str(root / f"{side}.idle"), "--pause-file", str(root / f"{side}.pause"), "--max-drift-ppm", "1000",
                     "--clock-granularity-ms", "1"]
+            if approved_pair:
+                for option in ("--room", "--side", "--offer", "--peer-offer"):
+                    at = args.index(option)
+                    del args[at:at + 2]
+                args.append("--approved-pair")
             if wayland_mode and side == "a":
                 args.append("--experimental-wayland")
             if signed_offers:
@@ -465,6 +474,10 @@ with tempfile.TemporaryDirectory() as directory:
                     "reconnect": bool(reconnect_mode), "status_json": True,
                     "experimental_wayland": wayland_mode and side == "a",
                 }
+                if approved_pair:
+                    for field in ("room", "side", "offer", "peer_offer"):
+                        del settings[field]
+                    settings["approved_pair"] = True
                 launch = root / f"{side}.json"
                 launch.write_text(json.dumps(settings))
                 launch.chmod(0o600)
@@ -488,8 +501,12 @@ with tempfile.TemporaryDirectory() as directory:
                                     env=denied_env, capture_output=True, timeout=5)
             assert denied.returncode == 2 and b"explicit --experimental-wayland" in denied.stderr, "Wayland opt-in was not required"
             assert not (root / "denied.offer").exists(), "Rejected Wayland request published an offer"
-        wait_for(lambda: offer_ready(root / "a.offer") and offer_ready(root / "b.offer"), name="exchange-offers")
-        for side, peer in (("a", "b"), ("b", "a")):
+        if approved_pair:
+            for client in clients.values():
+                client.stdin.close()  # Neither a prompt nor any exchanged file.
+        else:
+            wait_for(lambda: offer_ready(root / "a.offer") and offer_ready(root / "b.offer"), name="exchange-offers")
+        for side, peer in () if approved_pair else (("a", "b"), ("b", "a")):
             data = (root / f"{peer}.offer").read_bytes()
             temp = root / f"{peer}-for-{side}.tmp"
             shutil.copyfile(root / f"{peer}.offer", temp)
@@ -597,17 +614,30 @@ with tempfile.TemporaryDirectory() as directory:
                      "--max-drift-ppm", "1000", "--clock-granularity-ms", "1"]
         if signed_offers:
             bad_args.extend(["--identity-profile", "pilot-a"])
-        bad = spawn(bad_args, env=dict(env, DISPLAY=":91"), stdin=subprocess.PIPE, log=root / "bad.log")
-        bad.stdin.write(b"yes\n")
-        bad.stdin.close()
-        assert bad.wait(timeout=5) == 2, "Unverified fingerprint was accepted"
-        assert "Peer fingerprint confirmation failed" in status(root / "bad.log"), "Expected trust rejection diagnostic"
-        connections = [line for line in (root / "bad.trace").read_text().splitlines() if "connect(" in line]
-        # Signing reloads Secret Service over local Unix IPC before the prompt.
-        # No Internet/TCP connection may precede fingerprint confirmation.
-        assert not connections or (signed_offers and all("AF_UNIX" in line for line in connections)), "Transport connected before fingerprint confirmation"
-        assert "listen(" not in (root / "bad.trace").read_text(), "Rejected endpoint tried to listen"
-        if signed_offers:
+        if approved_pair:
+            assert not list(root.glob("*.offer")), "Approved pair created an offer"
+            from peer_pin_scenario import reject_unapproved_pair
+            # The derived room never changes, and the reconnect scenario leaves a
+            # dead waiter in it, which the relay would keep for two minutes.
+            stop_relay()
+            restart_relay()
+            seed(":91", "seed-request")
+            wait_for(lambda: inspect(":91", "inspect-request"), name="approved-pair-reseed")
+            step("unapproved-pair-rejected")
+            reject_unapproved_pair(root, binary, env, relay_port, cert, spawn, status, wait_for)
+            assert inspect(":91", "inspect-request"), "Rejected pair changed the clipboard"
+        else:
+            bad = spawn(bad_args, env=dict(env, DISPLAY=":91"), stdin=subprocess.PIPE, log=root / "bad.log")
+            bad.stdin.write(b"yes\n")
+            bad.stdin.close()
+            assert bad.wait(timeout=5) == 2, "Unverified fingerprint was accepted"
+            assert "Peer fingerprint confirmation failed" in status(root / "bad.log"), "Expected trust rejection diagnostic"
+            connections = [line for line in (root / "bad.trace").read_text().splitlines() if "connect(" in line]
+            # Signing reloads Secret Service over local Unix IPC before the prompt.
+            # No Internet/TCP connection may precede fingerprint confirmation.
+            assert not connections or (signed_offers and all("AF_UNIX" in line for line in connections)), "Transport connected before fingerprint confirmation"
+            assert "listen(" not in (root / "bad.trace").read_text(), "Rejected endpoint tried to listen"
+        if signed_offers and not approved_pair:
             # A signed-mode pilot must reject an otherwise valid legacy offer,
             # even if stdin would confirm it. Never silently downgrade trust.
             legacy = root / "legacy.offer"
@@ -633,10 +663,11 @@ with tempfile.TemporaryDirectory() as directory:
             for side in clients:
                 assert "SAVED PEER VERIFIED:" in status(root / f"{side}.log"), "No explicit pin verification"
                 assert "then type that full fingerprint" not in status(root / f"{side}.log"), "Named peer prompted"
-            step("changed-trust-rejected")
-            from peer_pin_scenario import reject_changed_or_unusable_trust
-            reject_changed_or_unusable_trust(root, binary, env, room, bad_args,
-                                            spawn, status, wait_for, offer_ready)
+            if not approved_pair:
+                step("changed-trust-rejected")
+                from peer_pin_scenario import reject_changed_or_unusable_trust
+                reject_changed_or_unusable_trust(root, binary, env, room, bad_args,
+                                                spawn, status, wait_for, offer_ready)
         step("structured-status")
         # Completed subprocess streams must contain JSON only, with fixed content-free fields.
         for side in clients:
@@ -650,6 +681,7 @@ with tempfile.TemporaryDirectory() as directory:
                     assert record["event"] in {"local_copy_selected", "local_applied", "peer_buffered_idle", "peer_application_confirmed", "local_event_expired"}, "Unexpected event"
             states = [r["state"] for r in records if "state" in r]
             assert "ready" in states, "No structured readiness"
+            assert ("waiting_for_peer_offer" in states) != approved_pair, "Unexpected offer exchange state"
             if side == "a":
                 assert states.index("idle") < states.index("ready"), "Idle startup claimed readiness"
             expected_end = "failed" if expected_exit else "paused" if "PAUSED:" in status(root / f"{side}.log") else "ended"
@@ -671,7 +703,10 @@ with tempfile.TemporaryDirectory() as directory:
                 result = subprocess.run([binary, "identity", "show", "--profile", "pilot-" + side],
                                         env=env, capture_output=True, timeout=10)
                 assert result.returncode == 0 and device_fingerprints[side] in result.stdout.decode(), "Device identity changed"
-            print("System-store signed offers passed: stable device key, bound session/room/role, fresh TLS and confirmations")
+            if not approved_pair:
+                print("System-store signed offers passed: stable device key, bound session/room/role, fresh TLS and confirmations")
+        if approved_pair:
+            print("Approved pair passed: device-key inner TLS, derived room/side, no offers, unapproved key and X.509 peer refused")
         if reconnect_mode:
             print("Reconnect fault injection passed: " + reconnect_mode)
         print("Outbound WSS pilot passed: Idle startup/pause/resume/TTL, real HTTPS, pinned peer TLS, independent confirmations, startup isolation, bidirectional writes/ACKs and no client listen syscall.")
@@ -684,7 +719,7 @@ with tempfile.TemporaryDirectory() as directory:
             except Exception:
                 print("Private credential fixture metadata: probe unavailable", file=sys.stderr)
         # Application statuses contain only public fingerprints and static operation names.
-        for name in ("a.log", "b.log", "relay.log", "compositor.log"):
+        for name in ("a.log", "b.log", "pair-victim-a.log", "pair-victim-b.log", "relay.log", "compositor.log"):
             if (root / name).exists():
                 print(status(root / name), file=sys.stderr)
         raise

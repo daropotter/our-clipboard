@@ -39,8 +39,10 @@ production release.
   copy with a new owner clears the marker even if its text is identical.
 - A new extension generation invalidates existing client adapters. Recreate the
   client session after disabling/re-enabling or restarting the extension.
-- D-Bus method calls have a two-second client timeout. Native St clipboard reads
-  can still allocate before size validation; uniform backend limits remain work.
+- D-Bus method calls have a two-second client timeout. The extension reads at most
+  one byte over the 10,000,000-byte limit into GNOME Shell and answers after 1.5
+  seconds if the clipboard owner stalls. After changing the extension, log out and
+  back in: an older copy still reads the complete selection first.
 
 CI runs the actual extension in headless GNOME Shell 46/Mutter 46 on Ubuntu 24.04,
 with a virtual monitor, software rendering, no XWayland, private buses and no host

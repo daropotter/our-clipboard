@@ -53,7 +53,7 @@ fn execute(action: &str, path: &Path) -> std::result::Result<String, &'static st
         )?;
         let created = request_pause(Path::new(marker))?;
         Ok(format!(
-            "Pause requested: {}.\nThis is a local marker request, not acknowledgement from a running pilot. The pilot stops when it next observes the marker; restart requires fresh offers.",
+            "Pause requested: {}.\nThis is a local marker request, not acknowledgement from a running pilot. The pilot stops when it next observes the marker; restart begins a new session, with fresh offers if that mode uses them.",
             if created {
                 "marker created"
             } else {

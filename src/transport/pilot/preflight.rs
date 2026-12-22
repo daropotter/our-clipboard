@@ -16,14 +16,16 @@ fn check(path: &Path) -> std::result::Result<String, &'static str> {
     backend_options(&o)?;
     let idle = idle_requested(o.idle_file.as_deref())
         .map_err(|_| "Idle marker metadata unavailable; preflight stopped.")?;
-    match std::fs::symlink_metadata(o.offer.as_ref().unwrap()) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(_) => {
-            return Err(
-                "Own public offer path already exists; choose fresh offer filenames. Nothing was removed.",
-            );
+    if let Some(offer) = &o.offer {
+        match std::fs::symlink_metadata(offer) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(
+                    "Own public offer path already exists; choose fresh offer filenames. Nothing was removed.",
+                );
+            }
+            Err(_) => return Err("Own public offer metadata unavailable; preflight stopped."),
         }
-        Err(_) => return Err("Own public offer metadata unavailable; preflight stopped."),
     }
     let _credential = AccessToken::from_env().map_err(|_| "Relay credential missing or invalid; set OUR_CLIPBOARD_RELAY_TOKEN through an authorized secret channel.")?;
     let _roots = outbound::relay_roots(o.relay_ca.as_deref().map(Path::new))
@@ -39,8 +41,15 @@ fn check(path: &Path) -> std::result::Result<String, &'static str> {
         let owner = crate::identity::open_existing(profile).map_err(|e| e.message())?;
         let peer = crate::identity::load_peer(profile, o.peer_name.as_deref().unwrap(), &owner)
             .map_err(|e| e.message())?;
+        let (public, id) = (owner.public_key(), owner.id());
+        let session = if o.approved_pair {
+            ApprovedPair::new(Arc::new(owner), peer).map_err(|_| NOT_ANOTHER_DEVICE)?;
+            "approved pair; no offers, room and side follow from the two device keys"
+        } else {
+            "fresh signed offers"
+        };
         let directory = crate::identity::profile_directory(profile).map_err(|e| e.message())?;
-        let state = match PeerState::inspect(&directory, owner.public_key(), peer)
+        let state = match PeerState::inspect(&directory, public, peer)
             .map_err(wire::state_message)?
         {
             PeerStateStatus::Absent => "absent; the first authenticated session creates it",
@@ -50,8 +59,8 @@ fn check(path: &Path) -> std::result::Result<String, &'static str> {
             }
         };
         Ok(format!(
-            "LOCAL PREFLIGHT PASSED\nLocal device: {}\nApproved peer: {}\nAdmission state: {state}\nLocal Idle marker: {}\nRelay credential format and CA configuration accepted locally.\nNo relay contacted, offers published/consumed or clipboard accessed. Platform/backend state, peer reachability, current sessions and delivery were not verified; this is not READY.",
-            owner.id().fingerprint(),
+            "LOCAL PREFLIGHT PASSED\nLocal device: {}\nApproved peer: {}\nAdmission state: {state}\nSession setup: {session}\nLocal Idle marker: {}\nRelay credential format and CA configuration accepted locally.\nNo relay contacted, offers published/consumed or clipboard accessed. Platform/backend state, peer reachability, current sessions and delivery were not verified; this is not READY.",
+            id.fingerprint(),
             crate::identity::DeviceId::from_public_key(&peer).fingerprint(),
             if idle {
                 "present"

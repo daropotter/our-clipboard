@@ -58,10 +58,35 @@ watermarks, no text) under the identity profile, not beside the launch file.
 The ordinary pilot startup/quiet period, Idle/Pause, peer verification and signed
 application ACK rules remain unchanged. Wait for both READY statuses before copying.
 
+## Launch without offers
+
+Set `"approved_pair": true` and remove `room`, `side`, `offer` and `peer_offer`
+to run an [approved-pair session](OUTBOUND-PILOT.md#approved-pair-sessions-without-offers).
+Do this on both computers. The same file can then be used for every run:
+
+```json
+{
+  "version": 1,
+  "relay": "wss://relay.example/our-clipboard/v1",
+  "approved_pair": true,
+  "identity_profile": "workstation",
+  "peer_name": "mac",
+  "max_drift_ppm": 1000,
+  "clock_granularity_ms": 1,
+  "reconnect": true,
+  "pause_file": "pause"
+}
+```
+
+`--replace-clipboard` is still required on every start. `config-check` rejects a
+file which mixes `approved_pair` with any offer field. `preflight` skips the offer
+path check and reports the selected session setup.
+
 ## Schema version 1
 
-The JSON object requires `version: 1`, `relay`, `room`, `side`, `identity_profile`,
-`peer_name`, `offer`, `peer_offer`, `max_drift_ppm` and `clock_granularity_ms`.
+The JSON object requires `version: 1`, `relay`, `identity_profile`, `peer_name`,
+`max_drift_ppm` and `clock_granularity_ms`. It also requires `room`, `side`,
+`offer` and `peer_offer`, unless `approved_pair` is true, which forbids them.
 Only signed mode with an explicitly selected peer approval is supported by launch
 files. The existing ephemeral/interactive/SSH command-line modes remain available
 separately; configuration files cannot select them.

@@ -25,7 +25,7 @@ impl Link {
         input: impl Read + Send + 'static,
         mut output: impl Write + Send + 'static,
         own: Hello,
-        expected: Option<PublicPeer>,
+        expected: Option<ExpectedPeer>,
         guard: Option<RelayLifetime>,
         control: Option<&outbound::SetupControl>,
     ) -> Result<(Self, Hello)> {
@@ -119,8 +119,8 @@ impl Link {
         }
     }
 }
-fn same_peer(expected: PublicPeer, actual: PublicPeer) -> bool {
-    expected.key == actual.key && expected.session == actual.session
+fn same_peer(expected: ExpectedPeer, actual: PublicPeer) -> bool {
+    expected.key == actual.key && expected.session.is_none_or(|s| s == actual.session)
 }
 /// The TTL is immutable for a session; only the watermark may move on reconnect.
 fn check_resumed(expected_ttl: u32, actual: u32) -> Result<()> {
@@ -130,12 +130,19 @@ fn check_resumed(expected_ttl: u32, actual: u32) -> Result<()> {
         Err(Error::Frame)
     }
 }
+/// How the inner TLS session authenticates the peer; never changes in a run.
+pub(super) enum PeerTls {
+    Offers {
+        identity: RelayIdentity,
+        peer: PublicOffer,
+        room: Room,
+        side: Side,
+    },
+    Approved(ApprovedPair),
+}
 pub(super) struct Reconnector {
-    pub identity: RelayIdentity,
-    pub peer: PublicOffer,
+    pub tls: PeerTls,
     pub url: String,
-    pub room: Room,
-    pub side: Side,
     pub token: Arc<AccessToken>,
     pub outer: Arc<ClientConfig>,
     pub cancel: Arc<AtomicBool>,
@@ -151,18 +158,36 @@ pub(super) enum AttemptError {
     Terminal(Error),
 }
 impl Reconnector {
-    fn options(&self) -> outbound::RelayOptions<'_> {
-        outbound::RelayOptions {
-            url: &self.url,
-            room: self.room,
-            side: self.side,
-            token: &self.token,
-            peer: &self.peer,
-            outer: self.outer.clone(),
+    fn connect(
+        &self,
+        control: Option<&outbound::SetupControl>,
+    ) -> std::result::Result<RelayParts, RelayError> {
+        let outer = self.outer.clone();
+        match &self.tls {
+            PeerTls::Offers {
+                identity,
+                peer,
+                room,
+                side,
+            } => outbound::connect_controlled(
+                identity,
+                outbound::RelayOptions {
+                    url: &self.url,
+                    room: *room,
+                    side: *side,
+                    token: &self.token,
+                    peer,
+                    outer,
+                },
+                control,
+            ),
+            PeerTls::Approved(pair) => {
+                outbound::connect_pair_controlled(pair, &self.url, &self.token, outer, control)
+            }
         }
     }
     pub fn initial(&self) -> std::result::Result<RelayParts, RelayError> {
-        outbound::connect(&self.identity, self.options())
+        self.connect(None)
     }
     pub fn cancel_on_drop(&self) -> Cancel {
         Cancel(self.cancel.clone())
@@ -185,31 +210,34 @@ impl Reconnector {
                     cancel: config.cancel.clone(),
                     finished: Arc::new(AtomicBool::new(false)),
                 };
-                let (input, output, guard) = outbound::connect_controlled(
-                    &config.identity,
-                    config.options(),
-                    Some(&control),
-                )
-                .map_err(attempt_error)?;
+                let (input, output, guard) =
+                    config.connect(Some(&control)).map_err(attempt_error)?;
                 // Read the clock after pairing: copies can be selected while waiting.
                 let own = Hello {
                     peer: own,
                     ttl,
                     watermark: watermark.load(Ordering::Relaxed),
                 };
-                Link::open(input, output, own, Some(peer), Some(guard), Some(&control))
-                    .and_then(|(link, hello)| {
-                        check_resumed(peer_ttl, hello.ttl)?;
-                        control.finished.store(true, Ordering::Relaxed);
-                        Ok(link)
-                    })
-                    .map_err(|e| {
-                        if e == Error::Io {
-                            AttemptError::Retry
-                        } else {
-                            AttemptError::Terminal(e)
-                        }
-                    })
+                Link::open(
+                    input,
+                    output,
+                    own,
+                    Some(peer.into()),
+                    Some(guard),
+                    Some(&control),
+                )
+                .and_then(|(link, hello)| {
+                    check_resumed(peer_ttl, hello.ttl)?;
+                    control.finished.store(true, Ordering::Relaxed);
+                    Ok(link)
+                })
+                .map_err(|e| {
+                    if e == Error::Io {
+                        AttemptError::Retry
+                    } else {
+                        AttemptError::Terminal(e)
+                    }
+                })
             })();
             let _ = tx.send(result);
         });
@@ -239,22 +267,32 @@ mod tests {
     fn only_the_same_public_key_and_session_can_resume() {
         let a = SigningPeer::new().unwrap().public();
         let b = SigningPeer::new().unwrap().public();
-        assert!(same_peer(a, a));
-        assert!(!same_peer(a, b));
+        assert!(same_peer(a.into(), a));
+        assert!(!same_peer(a.into(), b));
         assert!(!same_peer(
-            a,
+            a.into(),
             PublicPeer {
                 key: a.key,
                 session: b.session
             }
         ));
         assert!(!same_peer(
-            a,
+            a.into(),
             PublicPeer {
                 key: b.key,
                 session: a.session
             }
         ));
+    }
+    #[test]
+    fn first_contact_of_an_approved_pair_still_pins_the_hello_key() {
+        let peer = SigningPeer::new().unwrap().public();
+        let expected = ExpectedPeer {
+            key: peer.key,
+            session: None,
+        };
+        assert!(same_peer(expected, peer));
+        assert!(!same_peer(expected, SigningPeer::new().unwrap().public()));
     }
     #[test]
     fn silent_connection_loss_cannot_keep_a_stale_clock_link_alive_forever() {
@@ -279,7 +317,7 @@ mod tests {
                 std::io::Cursor::new(hello),
                 Vec::new(),
                 hello_for(own, 0),
-                Some(expected),
+                Some(expected.into()),
                 None,
                 None
             ),
@@ -303,7 +341,7 @@ mod tests {
             std::io::Cursor::new(bytes),
             Vec::new(),
             hello_for(own, 0),
-            Some(peer),
+            Some(peer.into()),
             None,
             None,
         )

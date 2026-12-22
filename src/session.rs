@@ -2,6 +2,8 @@
 use crate::{clipboard::TextClipboard, origin::TaggedClipboard, watch::Watcher};
 use std::time::{Duration, Instant};
 
+const STALLED: &str = crate::text::TextError::ReadTimedOut.message();
+
 /// Intentionally has no Debug implementation: it owns clipboard resources and a marker.
 pub struct ClipboardSession {
     clipboard: TextClipboard,
@@ -66,6 +68,8 @@ impl ClipboardSession {
         for attempt in 0..3 {
             match self.tagged.is_own(&self.marker) {
                 Ok(own) => return Ok(own),
+                // Asking a stalled owner again would only multiply the wait.
+                Err(e) if e == STALLED => return Err(e),
                 Err(e) => error = e,
             }
             if attempt < 2 {
@@ -82,8 +86,12 @@ impl ClipboardSession {
             if !self.watcher.wait(remaining)? {
                 break;
             }
-            if self.is_own()? {
-                continue;
+            // A stalled owner makes this one selection unusable, not the session.
+            // Never emit text whose origin could not be checked.
+            match self.is_own() {
+                Ok(false) => {}
+                Ok(true) | Err(STALLED) => continue,
+                Err(message) => return Err(message),
             }
             let text = match self.clipboard.get_text() {
                 Ok(text) => text,
@@ -93,6 +101,7 @@ impl ClipboardSession {
                         crate::text::TextError::ContainsNul,
                         crate::text::TextError::TooLarge,
                         crate::text::TextError::InvalidUtf8,
+                        crate::text::TextError::ReadTimedOut,
                     ]
                     .iter()
                     .any(|error| error.message() == message) =>
@@ -102,8 +111,10 @@ impl ClipboardSession {
                 Err(message) => return Err(message),
             };
             // Applying received data can race a queued notification. Check after reading too.
-            if !self.is_own()? {
-                return Ok(Some(text));
+            match self.is_own() {
+                Ok(false) => return Ok(Some(text)),
+                Ok(true) | Err(STALLED) => {}
+                Err(message) => return Err(message),
             }
         }
         Ok(None)

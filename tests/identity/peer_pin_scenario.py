@@ -1,4 +1,5 @@
 """Explicit enroll/reject cases for the private keyring/WSS fixture only."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 
 def enroll(root, binary, env, room, fingerprints):
     assert os.environ.get("OUR_CLIPBOARD_PRIVATE_KEYRING_BUS") == "1"
@@ -18,6 +20,83 @@ def enroll(root, binary, env, room, fingerprints):
         shown = subprocess.run([binary, "peer", "show", "--profile", "pilot-" + side,
                                 "--name", "remote"], env=env, capture_output=True, timeout=10)
         assert shown.returncode == 0 and fingerprints[peer].encode() in shown.stdout, "Peer approval reload failed"
+    # A third device approves side a, which never approves it back.
+    for command in (["identity", "init", "--profile", "pilot-other"],
+                    ["peer", "trust", "--profile", "pilot-other", "--name", "target",
+                     "--offer", str(root / "a.offer"), "--room", room, "--side", "a"]):
+        result = subprocess.run([binary, *command], env=env, input=(fingerprints["a"] + "\n").encode(),
+                                capture_output=True, timeout=10)
+        assert result.returncode == 0, "Third device setup failed"
+
+def rendezvous(config, own, peer):
+    """The documented derivation, independent of the implementation."""
+    keys = [(config / f"{profile}/device.pub").read_bytes()[5:] for profile in (own, peer)]
+    room = hashlib.sha256(b"our-clipboard/approved-pair-room/v1\0" + b"".join(sorted(keys))).hexdigest()
+    return room, "a" if keys[0] < keys[1] else "b"
+
+def reject_unapproved_pair(root, binary, env, port, cert, spawn, status, wait_for):
+    """Approved-pair mode has no fallback: only the pinned device key gets a session."""
+    assert os.environ.get("OUR_CLIPBOARD_PRIVATE_KEYRING_BUS") == "1"
+    config = Path(env["OUR_CLIPBOARD_CONFIG_DIR"])
+    env = dict(env, DISPLAY=":91")
+    common = ["--replace-clipboard", "--relay", f"wss://localhost:{port}/our-clipboard/v1", "--relay-ca", str(cert),
+              "--seconds", "12", "--ttl-ms", "1000", "--max-drift-ppm", "1000", "--clock-granularity-ms", "1"]
+    def pilot(case, *args, trace=True, stdin=subprocess.DEVNULL):
+        prefix = ["strace", "-f", "-qq", "-e", "trace=listen,connect", "-o", str(root / f"{case}.trace")]
+        return spawn([*(prefix if trace else []), binary, "pilot", *common, *args], env=env, stdin=stdin,
+                     log=root / f"{case}.log")
+    def pair(case, profile, name, **options):
+        return pilot(case, "--approved-pair", "--identity-profile", profile, "--peer-name", name, **options)
+    def connections(case):
+        lines = (root / f"{case}.trace").read_text().splitlines()
+        assert not any("listen(" in line for line in lines), "Approved pair created a listener"
+        assert not any("X11-unix" in line for line in lines), "Unauthenticated pair reached the clipboard"
+        return [line for line in lines if "connect(" in line and "AF_UNIX" not in line]
+    def refused_before_transport(case, name, diagnostic):
+        assert pair(case, "pilot-a", name).wait(timeout=5) == 2, "Unusable approval was accepted"
+        assert diagnostic in status(root / f"{case}.log"), "Expected precise peer trust rejection"
+        assert not connections(case), "Trust failure reached the relay"
+    refused_before_transport("pair-missing", "absent", "Peer trust is missing")
+    pin = config / "pilot-a/peers/remote.pin"
+    original = pin.read_bytes()
+    pin.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    try:
+        refused_before_transport("pair-corrupt", "remote", "Peer trust record is invalid")
+    finally:
+        pin.write_bytes(original)
+    decoy, unused = root / "decoy.offer", root / "decoy-peer.offer"
+    maker = pilot("decoy", "--room", "1" * 64, "--side", "a", "--offer", str(decoy), "--peer-offer", str(unused), trace=False)
+    unsigned = lambda b: len(b) > 9 and len(b) == 9 + int.from_bytes(b[5:9], "big")
+    wait_for(lambda: decoy.exists() and unsigned(decoy.read_bytes()), name="decoy-offer")
+    unused.write_bytes(b"invalid")
+    assert maker.wait(timeout=5) == 2, "Decoy helper did not stop before transport"
+    # The third device derives a room of its own, so it never meets side a.
+    stranger = pair("pair-stranger", "pilot-other", "target", trace=False)
+    wait_for(lambda: "Approved pair selected" in status(root / "pair-stranger.log"), name="stranger-pair-selected")
+    # Whoever knows both public keys and the relay credential can join the room.
+    # Without the approved private key it gets no session, in either TLS role.
+    for own, peer in (("a", "b"), ("b", "a")):
+        case = "pair-victim-" + own
+        victim = pair(case, "pilot-" + own, "remote")
+        wait_for(lambda: "Approved pair selected" in status(root / f"{case}.log"), name="victim-pair-" + own)
+        time.sleep(2)
+        assert victim.poll() is None and stranger.poll() is None, "Pair did not keep waiting for its own peer"
+        room, side = rendezvous(config, "pilot-" + peer, "pilot-" + own)
+        assert room != rendezvous(config, "pilot-other", "pilot-a")[0]
+        intruder = pilot("pair-intruder-" + own, "--room", room, "--side", side,
+                         "--offer", str(root / f"intruder-{own}.offer"), "--peer-offer", str(decoy),
+                         trace=False, stdin=subprocess.PIPE)
+        intruder.stdin.write(("sha256:" + hashlib.sha256(decoy.read_bytes()).hexdigest() + "\n").encode())
+        intruder.stdin.close()
+        assert victim.wait(timeout=10) == 2 and intruder.wait(timeout=10) == 2, "Unapproved peer was accepted"
+        log = status(root / f"{case}.log")
+        assert "SAVED PEER VERIFIED" not in log and "Authenticated pilot" not in log, "Refused peer got a session"
+        # As TLS client the victim may see the intruder hang up before its alert.
+        refusal = "Peer end-to-end TLS setup failed" in log
+        assert refusal or (side == "b" and "Outbound relay transport failed" in log), "Peer refusal not reported"
+        assert connections(case), "The refused pair never reached the relay"
+    stranger.terminate()
+    assert pin.read_bytes() == original, "Refusal changed the approval"
 
 def reject_changed_or_unusable_trust(root, binary, env, room, bad_args, spawn, status, wait_for, offer_ready):
     assert os.environ.get("OUR_CLIPBOARD_PRIVATE_KEYRING_BUS") == "1"
