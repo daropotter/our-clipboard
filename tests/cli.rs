@@ -813,6 +813,90 @@ fn experimental_wayland_is_explicit_native_only_and_rejects_logind() {
     assert!(!own.exists() && !peer.exists());
 }
 
+#[cfg(all(feature = "clipboard", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn session_watch_requires_a_bounded_duration_before_observing() {
+    for extra in [
+        &[][..],
+        &["--json"],
+        &["--duration"],
+        &["--duration", "0"],
+        &["--duration", "3601"],
+        &["--duration", "18446744073709551616"],
+        &["--duration", "-1"],
+        &["--duration", "+5"],
+        &["--duration", "1.5"],
+        &["--duration", "5", "--duration", "5"],
+        &["--duration", "5", "--json", "--json"],
+        &["--duration", "5", "--unknown"],
+    ] {
+        let mut args = vec!["doctor", "--session", "--watch"];
+        args.extend(extra);
+        let output = cli(&args);
+        assert_eq!(output.status.code(), Some(2), "{extra:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .starts_with("Usage:")
+        );
+    }
+}
+
+#[cfg(all(feature = "clipboard", target_os = "macos"))]
+#[test]
+fn macos_session_watch_is_bounded_and_needs_no_clipboard() {
+    let output = cli(&[
+        "doctor",
+        "--session",
+        "--watch",
+        "--duration",
+        "2",
+        "--json",
+    ]);
+    if output.status.success() {
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.starts_with(r#"{"version":1,"state":""#));
+        assert!(
+            stdout
+                .lines()
+                .last()
+                .unwrap()
+                .contains(r#""event":"ended""#)
+        );
+    } else {
+        // Outside a GUI login: the same error as the point-in-time diagnostic.
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, cli(&["doctor", "--session"]).stderr);
+    }
+}
+
+#[cfg(all(feature = "clipboard", target_os = "linux"))]
+#[test]
+fn linux_session_watch_fails_closed_without_a_clipboard_or_private_bus() {
+    let dir = tempfile::tempdir().unwrap();
+    for wayland in [false, true] {
+        let run = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_our-clipboard"))
+                .args(args)
+                .env(
+                    "DBUS_SYSTEM_BUS_ADDRESS",
+                    format!("unix:path={}/missing-bus", dir.path().display()),
+                )
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("DISPLAY")
+                .env("XDG_SESSION_TYPE", if wayland { "wayland" } else { "x11" })
+                .output()
+                .unwrap()
+        };
+        let output = run(&["doctor", "--session", "--watch", "--duration", "60"]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, run(&["doctor", "--session"]).stderr);
+    }
+}
+
 #[cfg(all(feature = "clipboard", target_os = "linux"))]
 #[test]
 fn linux_session_diagnostic_fails_closed_without_a_private_bus() {

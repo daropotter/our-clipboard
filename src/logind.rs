@@ -1,5 +1,7 @@
 //! Opt-in X11 session gate. Unknown/stale logind observations never enable clipboard work.
 use crate::freshness::{BootClock, SystemBootClock};
+pub(crate) use crate::session_watch::State;
+use crate::session_watch::{Observed, Reason};
 use std::{
     collections::HashMap,
     sync::{
@@ -19,16 +21,12 @@ const PATH: &str = "/org/freedesktop/login1";
 const SAMPLE_MS: u64 = 75;
 const MAX_AGE_MS: u64 = 300;
 const ACTIVE_CONFIRM_MS: u64 = SAMPLE_MS;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum State {
-    Active,
-    Idle,
-    Unknown,
-}
 #[derive(Default)]
 struct Snapshot {
     sample: Option<(State, u64)>,
     active_since: Option<u64>,
+    /// Diagnostic only: why there is no sample. Never affects gating.
+    failure: Option<Reason>,
 }
 impl Snapshot {
     fn record(&mut self, observation: Option<(State, u64)>, now: u64) {
@@ -65,6 +63,17 @@ impl Snapshot {
         match self.sample {
             Some((state, at)) if now >= at && now - at <= MAX_AGE_MS => state,
             _ => State::Unknown,
+        }
+    }
+    fn observed(&self, now: u64) -> Observed {
+        match (self.state(now), self.sample) {
+            // A fresh Unknown sample only comes from Active awaiting confirmation.
+            (State::Unknown, Some((_, at))) if now >= at && now - at <= MAX_AGE_MS => {
+                Observed::unknown(Reason::Confirming)
+            }
+            (State::Unknown, Some(_)) => Observed::unknown(Reason::Stale),
+            (State::Unknown, None) => Observed::unknown(self.failure.unwrap_or(Reason::Starting)),
+            (state, _) => Observed::known(state),
         }
     }
 }
@@ -157,14 +166,34 @@ impl Source {
             .body()
             .deserialize()
     }
-    fn sample(&self) -> Option<State> {
+    /// The pinned owner disappeared, or the bus can no longer say it exists.
+    fn lost(&self) -> Reason {
+        let has_owner = self
+            .connection
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &(self.owner.as_str(),),
+            )
+            .and_then(|reply| reply.body().deserialize::<bool>());
+        if matches!(has_owner, Ok(true)) {
+            Reason::QueryFailed
+        } else {
+            Reason::BindingLost
+        }
+    }
+    fn sample(&self) -> Result<State, Reason> {
         if let Some(display) = &self.display {
             use x11rb::connection::Connection as _;
-            display.poll_for_event().ok()?;
+            display.poll_for_event().map_err(|_| Reason::BindingLost)?;
         }
-        let session = self.properties(self.session.as_str(), SESSION).ok()?;
-        let manager = self.properties(PATH, MANAGER).ok()?;
-        state(&session, &manager)
+        let session = self
+            .properties(self.session.as_str(), SESSION)
+            .map_err(|_| self.lost())?;
+        let manager = self.properties(PATH, MANAGER).map_err(|_| self.lost())?;
+        state(&session, &manager).ok_or(Reason::Unverified)
     }
 }
 pub(crate) struct Monitor {
@@ -180,6 +209,9 @@ impl Monitor {
             // Pin one unique service owner and session path for this pilot. A service
             // replacement/disconnect needs a fresh pilot; it cannot silently unlock.
             let Some(source) = Source::new() else {
+                if let Ok(mut output) = output.lock() {
+                    output.failure = Some(Reason::SourceUnavailable);
+                }
                 return;
             };
             while !done.load(Ordering::Relaxed) {
@@ -187,7 +219,11 @@ impl Monitor {
                 let observed = source.sample();
                 if let Ok(mut output) = output.lock() {
                     if let Ok(now) = SystemBootClock.now_ms() {
-                        output.record(observed.zip(at), now);
+                        output.record(observed.ok().zip(at), now);
+                        output.failure = match observed {
+                            Err(reason) => Some(reason),
+                            Ok(_) => output.sample.is_none().then_some(Reason::Stale),
+                        };
                     } else {
                         *output = Snapshot::default();
                     }
@@ -198,13 +234,17 @@ impl Monitor {
         Self { snapshot, stop }
     }
     pub fn state(&self) -> State {
+        self.observe().state
+    }
+    pub(crate) fn observe(&self) -> Observed {
+        let unknown = Observed::unknown(Reason::QueryFailed);
         let Ok(now) = SystemBootClock.now_ms() else {
-            return State::Unknown;
+            return unknown;
         };
         self.snapshot
             .lock()
-            .map(|s| s.state(now))
-            .unwrap_or(State::Unknown)
+            .map(|s| s.observed(now))
+            .unwrap_or(unknown)
     }
 }
 impl Drop for Monitor {
@@ -299,7 +339,7 @@ mod tests {
     fn live_local_session_binding_is_available() {
         let source = Source::new().expect("No unambiguous local logind/X11 binding available");
         assert!(
-            source.sample().is_some(),
+            source.sample().is_ok(),
             "Local session properties were incomplete or foreign"
         );
     }
@@ -358,6 +398,19 @@ mod tests {
             snapshot.record(Some((State::Active, 1075)), 1075);
             assert_eq!(snapshot.state(1075), State::Active);
         }
+    }
+    #[test]
+    fn unknown_reasons_distinguish_confirmation_staleness_and_failures() {
+        let mut s = Snapshot::default();
+        assert_eq!(s.observed(0), Observed::unknown(Reason::Starting));
+        s.record(Some((State::Active, 25)), 25);
+        assert_eq!(s.observed(25), Observed::unknown(Reason::Confirming));
+        s.record(Some((State::Active, 100)), 100);
+        assert_eq!(s.observed(100), Observed::known(State::Active));
+        assert_eq!(s.observed(401), Observed::unknown(Reason::Stale));
+        s.record(None, 400);
+        s.failure = Some(Reason::BindingLost);
+        assert_eq!(s.observed(400), Observed::unknown(Reason::BindingLost));
     }
     #[test]
     fn missing_stale_or_backward_clock_samples_are_unknown() {

@@ -262,6 +262,45 @@ with tempfile.TemporaryDirectory() as directory:
                 assert "connect(" not in trace and "listen(" not in trace, "Wayland diagnostic accessed a service"
                 assert inspect(":91", "inspect-request"), "Rejected diagnostic changed clipboard"
             print("Session diagnostic passed: caller binding, incomplete metadata, unsupported sessions and no Wayland fallback")
+            # One long-lived observer: transitions, then loss of the pinned owner
+            # without rebinding to its replacement.
+            watch_env = dict(system_env["a"], DISPLAY=":91", XDG_SESSION_TYPE="x11")
+            watch_env.pop("WAYLAND_DISPLAY", None)
+            watch_env.pop("OUR_CLIPBOARD_RELAY_TOKEN", None)
+            def watch_lines(path):
+                # Drop the elapsed and wall-clock columns, which vary per run.
+                return [line.split(" ", 2)[2] for line in status(path).splitlines()]
+            system_state("a", "active")
+            watch_log = root / "watch.log"
+            watch = spawn(["strace", "-f", "-qq", "-e", "trace=network", "-o", str(root / "watch.trace"),
+                           binary, "doctor", "--session", "--watch", "--duration", "8"],
+                          env=watch_env, json_log=watch_log, log=root / "watch.err")
+            expected_lines = ["state Active"]
+            wait_for(lambda: watch_lines(watch_log) == expected_lines, 3)
+            for state, line in [("locked", "state Idle"), ("active", "state Active")]:
+                system_state("a", state)
+                expected_lines.append(line)
+                wait_for(lambda: watch_lines(watch_log) == expected_lines, 3)
+            system_workers["a"].terminate()
+            system_workers["a"].wait(timeout=3)
+            expected_lines.append("state Unknown reason=binding_lost")
+            wait_for(lambda: watch_lines(watch_log) == expected_lines, 3)
+            start_system("a")
+            assert watch.wait(timeout=12) == 0, "Session watch did not end normally"
+            expected_lines.append("ended")
+            assert watch_lines(watch_log) == expected_lines, "Unexpected session watch transitions"
+            assert not status(root / "watch.err"), "Session watch wrote diagnostics"
+            trace = (root / "watch.trace").read_text()
+            assert "listen(" not in trace and "AF_INET" not in trace, "Session watch used network transport"
+            structured = subprocess.run([binary, "doctor", "--session", "--watch", "--duration", "1", "--json"],
+                                        env=watch_env, capture_output=True, timeout=5)
+            records = [json.loads(line) for line in structured.stdout.splitlines()]
+            assert structured.returncode == 0 and not structured.stderr, "Structured session watch failed"
+            assert [set(r) for r in records] == [{"version", "state", "elapsed_ms", "time"},
+                                                 {"version", "event", "elapsed_ms", "time"}], "Unexpected watch fields"
+            assert records[0]["state"] == "active" and records[1]["event"] == "ended"
+            assert inspect(":91", "inspect-request"), "Session watch changed clipboard"
+            print("Session watch passed: Active/Idle/Active transitions, pinned owner loss without rebinding, bounded exit")
             system_state("a", "locked")
         room = secrets.token_hex(32)  # Public routing ID, not a credential.
         def pause_client(side):
