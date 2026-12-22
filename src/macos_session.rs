@@ -1,12 +1,8 @@
 //! Conservative caller-session gate; native IOKit/CoreGraphics source exists only on macOS.
 #[cfg(target_os = "macos")]
 mod native;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum State {
-    Active,
-    Idle,
-    Unknown,
-}
+pub(crate) use crate::session_watch::State;
+use crate::session_watch::{Observed, Reason};
 const MAX_AGE_MS: u64 = 300;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Session {
@@ -30,9 +26,22 @@ struct Policy {
     binding: Option<(u32, u32, Option<u32>)>,
 }
 impl Policy {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn observe(&mut self, sample: Option<Observation>, uid: u32) -> State {
+        self.judge(sample, uid).unwrap_or(State::Unknown)
+    }
+    fn judge(&mut self, sample: Option<Observation>, uid: u32) -> Result<State, Reason> {
         let Some(sample) = sample else {
-            return State::Unknown;
+            return Err(Reason::QueryFailed);
+        };
+        let current = (sample.after.uid, sample.after.audit, sample.after.console);
+        // A stable observation of a different session means the binding is gone.
+        let other =
+            sample.before == sample.after && self.binding.is_some_and(|binding| binding != current);
+        let rejected = if other {
+            Reason::BindingLost
+        } else {
+            Reason::Unverified
         };
         if sample.before != sample.after
             || sample.after.uid != uid
@@ -41,36 +50,50 @@ impl Policy {
             || sample.process_before != sample.after.audit
             || sample.process_after != sample.after.audit
         {
-            return State::Unknown;
+            return Err(rejected);
         }
-        let current = (sample.after.uid, sample.after.audit, sample.after.console);
         if let Some(binding) = self.binding {
             if binding != current {
-                return State::Unknown;
+                return Err(rejected);
             }
         } else {
             self.binding = Some(current);
         }
-        if !sample.after.on_console
-            || !sample.after.login_done
-            || sample.locked
-            || sample.after.locked_hint == Some(true)
-        {
-            State::Idle
-        } else {
-            State::Active
-        }
+        Ok(
+            if !sample.after.on_console
+                || !sample.after.login_done
+                || sample.locked
+                || sample.after.locked_hint == Some(true)
+            {
+                State::Idle
+            } else {
+                State::Active
+            },
+        )
     }
 }
 #[derive(Default)]
 struct Snapshot {
     sample: Option<(State, u64)>,
+    /// Diagnostic only: why the sample is Unknown. Never affects gating.
+    failure: Option<Reason>,
 }
 impl Snapshot {
     fn state(&self, now: u64) -> State {
         match self.sample {
             Some((state, at)) if now >= at && now - at <= MAX_AGE_MS => state,
             _ => State::Unknown,
+        }
+    }
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn observed(&self, now: u64) -> Observed {
+        match (self.state(now), self.sample) {
+            (State::Unknown, Some((_, at))) if now >= at && now - at <= MAX_AGE_MS => {
+                Observed::unknown(self.failure.unwrap_or(Reason::Unverified))
+            }
+            (State::Unknown, Some(_)) => Observed::unknown(Reason::Stale),
+            (State::Unknown, None) => Observed::unknown(Reason::Starting),
+            (state, _) => Observed::known(state),
         }
     }
 }
@@ -95,9 +118,10 @@ impl Monitor {
             while !done.load(Ordering::Relaxed) {
                 // Timestamp BEFORE native I/O. Suspend or blocked calls do not renew freshness.
                 let at = SystemBootClock.now_ms().ok();
-                let state = policy.observe(native::read(), rustix::process::geteuid().as_raw());
+                let judged = policy.judge(native::read(), rustix::process::geteuid().as_raw());
                 if let Ok(mut output) = output.lock() {
-                    output.sample = at.map(|at| (state, at));
+                    output.sample = at.map(|at| (judged.unwrap_or(State::Unknown), at));
+                    output.failure = judged.err();
                 }
                 std::thread::sleep(std::time::Duration::from_millis(75));
             }
@@ -105,14 +129,18 @@ impl Monitor {
         Self { snapshot, stop }
     }
     pub fn state(&self) -> State {
+        self.observe().state
+    }
+    pub(crate) fn observe(&self) -> Observed {
         use crate::freshness::{BootClock, SystemBootClock};
+        let unknown = Observed::unknown(Reason::QueryFailed);
         let Ok(now) = SystemBootClock.now_ms() else {
-            return State::Unknown;
+            return unknown;
         };
         self.snapshot
             .lock()
-            .map(|s| s.state(now))
-            .unwrap_or(State::Unknown)
+            .map(|s| s.observed(now))
+            .unwrap_or(unknown)
     }
 }
 #[cfg(target_os = "macos")]
@@ -133,6 +161,7 @@ pub(crate) fn probe() -> State {
     };
     Snapshot {
         sample: Some((state, at)),
+        failure: None,
     }
     .state(now)
 }
@@ -230,9 +259,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_stable_different_session_is_reported_as_binding_loss() {
+        let mut p = Policy::default();
+        assert_eq!(p.judge(None, 1000), Err(Reason::QueryFailed));
+        assert_eq!(
+            p.judge(Some(observation(false)), 999),
+            Err(Reason::Unverified)
+        );
+        assert_eq!(p.judge(Some(observation(false)), 1000), Ok(State::Active));
+        let mut racing = observation(false);
+        racing.after.console = Some(2);
+        assert_eq!(p.judge(Some(racing), 1000), Err(Reason::Unverified));
+        racing.before.console = Some(2);
+        assert_eq!(p.judge(Some(racing), 1000), Err(Reason::BindingLost));
+        assert_eq!(p.judge(Some(observation(true)), 1000), Ok(State::Idle));
+    }
+
+    #[test]
     fn stalled_worker_suspend_and_clock_errors_stay_unknown() {
         let s = Snapshot {
             sample: Some((State::Active, 100)),
+            failure: None,
         };
         assert_eq!(s.state(100), State::Active);
         assert_eq!(s.state(401), State::Unknown);
