@@ -104,7 +104,16 @@ fn a_pending_join_is_never_shown_as_membership_and_can_be_discarded() {
     assert!(text.starts_with("Join: PENDING. This device is NOT a member yet."));
     assert!(text.contains("\"device 2\", does not manage members (this device) (NEW)"));
     assert!(create(path, &identity, "Mine", "").is_err());
-    assert!(cancel_join(path, own).unwrap().contains("discarded"));
+    // Another process may be about to complete it.
+    let lock = crate::freshness::lock_file(&path.join("membership"), "membership.lock").unwrap();
+    assert_eq!(cancel_join(path, own), Err(StoreError::Busy.message()));
+    drop(lock);
+    assert!(cancel_join(path, own).unwrap().contains("not a member"));
+    // Damaged data says nothing about membership, but can be removed.
+    pending.save(path).unwrap();
+    std::fs::write(path.join("membership/pending-join"), b"damaged").unwrap();
+    let text = cancel_join(path, own).unwrap();
+    assert!(text.starts_with("Unusable") && !text.contains("member."));
     assert!(matches!(LocalGroup::open(path, own), Ok(LocalGroup::None)));
     create(path, &identity, "Mine", "").unwrap();
 }

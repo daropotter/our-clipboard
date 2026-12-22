@@ -146,15 +146,22 @@ fn create(
 }
 
 fn cancel_join(profile: &Path, own: [u8; 32]) -> Result<String, &'static str> {
-    // Damaged data of a join can be discarded too, but a join which was completed cannot.
-    if let Ok(LocalGroup::Member(_)) = LocalGroup::open(profile, own) {
-        return Err("This profile already has a group; no join is pending.");
+    let damaged = match LocalGroup::open(profile, own) {
+        Ok(LocalGroup::Member(_)) => {
+            return Err("This profile already has a group; no join is pending.");
+        }
+        Ok(_) => false,
+        // The damage may be in the pending join, which nothing else can remove.
+        Err(StoreError::InvalidState | StoreError::UnsupportedVersion) => true,
+        Err(error) => return Err(error.message()),
+    };
+    if !PendingJoin::discard(profile).map_err(|e| e.message())? {
+        return Err("No join is pending in this profile.");
     }
-    if PendingJoin::discard(profile).map_err(|e| e.message())? {
-        Ok("Pending join discarded. This device is not a member.\nIf the other device had already stored the join, its member list still names this device, and joining that group again is refused until a member removes it. Removing members is not available yet.".into())
-    } else {
-        Err("No join is pending in this profile.")
+    if damaged {
+        return Ok("Unusable data of a pending join discarded; see 'group show'.".into());
     }
+    Ok("Pending join discarded. This device is not a member.\nIf the other device had already stored the join, its member list still names this device, and joining that group again is refused until a member removes it. Removing members is not available yet.".into())
 }
 
 pub fn run(args: &[String]) -> Result<String, &'static str> {
