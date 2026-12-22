@@ -228,8 +228,34 @@ can fail with `Relay capacity is exhausted` or `Outbound relay transport failed`
 run it again. The first connection is not retried automatically. A refused peer
 can also be reported as a transport failure if it hangs up first.
 
-Both computers must run the same revision. `--reconnect` still resumes only the
-same live session; after a restart of one side, restart the other as well.
+Both computers must run the same revision.
+
+### A restarted peer
+
+With an approved pair and `--reconnect`, the side that keeps running accepts its
+peer's restart: the approved device key with a **new** session ID. Offer-based
+modes still reject that, because an offer binds one session, and a different
+device key is always rejected. Without `--reconnect` the running side ends on
+disconnect as before.
+
+On replacement the running side, which keeps its own session and quiet boundary:
+
+- retires the old session: its buffered event is dropped and never applied, its
+  late or repeated messages are refused, and it cannot become current again;
+- discards its own unconfirmed copy, **even one still within its TTL**. Nothing
+  copied before the replacement is sent to the restarted peer, which in any case
+  refuses text created before its new session's quiet period ended;
+- keeps its Lamport clock and the retired session's Lamport watermark, restarts
+  the replay sequence, and calibrates the clock again before anything else.
+
+The restarted side behaves like any new session: nothing buffered is restored and
+it starts with its own quiet period. It may announce a different TTL. A copy made
+on the running side during that quiet period is not applied there.
+
+The first connection is still not retried. The running side waits at the relay
+for about ten seconds per attempt, and an abandoned attempt stays there for up to
+two minutes. If the restarted side comes back later than the first attempt, its
+first run can fail; run it again.
 
 ## Optional reconnect within the same running session
 
@@ -249,12 +275,14 @@ Manual Pause ends the session and releases pending text, including during setup.
 
 Every replacement transport validates the configured WSS hostname/CA/access
 credential and the same independently pinned inner peer certificate or device key. Its public
-signing key **and** application session must exactly match the established peer.
+signing key **and** application session must exactly match the established peer,
+except for [a restarted peer](#a-restarted-peer) of an approved pair.
 Then fresh signed clock calibration and readiness are exchanged. This reconnect
 uses the existing application session/quiet-period boundary; it does not create
-a new session, reset Lamport/sequence/replay state or renew the TTL. A restarted
-peer, changed certificate/key/session/TTL, malformed protocol or observed authentication
-rejection stops the pilot rather than silently enrolling/retrying it.
+a new session, reset Lamport/sequence/replay state or renew the TTL. A changed
+certificate or key, a restarted peer of an offer-based pilot, a changed TTL within
+one session, malformed protocol or observed authentication rejection stops the
+pilot rather than silently enrolling/retrying it.
 
 Every connection starts, inside the pinned inner TLS, with a versioned hello:
 magic and version, capability flags (none defined yet), session TTL, application
@@ -297,7 +325,9 @@ new-session quiet period and, except for an approved pair, fresh offers.
 CI restarts an isolated real WSS relay between native copies, verifies fresh
 offline delivery, expired-text rejection, new copies of identical text after
 recovery, delivery of the other side's copy after one side's copies expired offline, no echo, unchanged application session and responsive Pause while the
-peer is absent. A separate case changes the relay credential and requires a
+peer is absent. In an approved pair, one side is also killed and started again:
+the other keeps running, sends neither an expired nor a still-valid older copy,
+and fresh copies then arrive both ways. A separate case changes the relay credential and requires a
 terminal authentication error. A long-outage case buffers an Idle event with a
 30-second TTL, disconnects for 22 seconds, verifies stale calibration discards the
 candidate without ending the session, then delivers a new copy after reconnect.

@@ -105,8 +105,8 @@ pub(super) struct PublicPeer {
 #[derive(Clone, Copy)]
 pub(super) struct ExpectedPeer {
     pub key: [u8; 32],
-    /// Unknown only for the first contact of an approved pair, whose inner TLS
-    /// already proved the key. Reconnects always require the same session.
+    /// Unknown only for an approved pair, whose inner TLS already proved the key.
+    /// Offers bind one session, which reconnects must present again.
     pub session: Option<SessionId>,
 }
 impl From<PublicPeer> for ExpectedPeer {
@@ -204,6 +204,8 @@ pub(super) struct Settings {
 pub(super) struct Protocol {
     signing: SigningPeer,
     peer: PublicPeer,
+    /// Replaced peer sessions; none of them can become current again.
+    retired: Vec<SessionId>,
     delivery: BufferedDelivery,
     settings: Settings,
     ready_at: u64,
@@ -277,11 +279,41 @@ impl Protocol {
         Ok(Self {
             signing,
             peer,
+            retired: Vec::new(),
             delivery,
             ready_at: now + u64::from(settings.ttl) + QUIET_BOUNDARY_MARGIN_MS,
             settings,
             _directory: directory,
         })
+    }
+    /// Adopt the session named by an authenticated hello; true if it is a new one.
+    /// The old session is retired: its pending event is dropped and its replay
+    /// sequence restarts, while the Lamport clock and watermarks are kept. The
+    /// local session, and so its quiet boundary, does not change. The caller
+    /// decides whether this peer may replace its session at all, and must discard
+    /// its clock estimate and unconfirmed publication.
+    pub fn replace_peer_session(&mut self, peer: PublicPeer) -> Result<bool> {
+        if peer.key != self.peer.key || self.retired.contains(&peer.session) {
+            return Err(Error::Authentication);
+        }
+        if peer.session == self.peer.session {
+            return Ok(false);
+        }
+        self.delivery
+            .activate_authenticated_source(SessionBinding {
+                group: self.settings.group,
+                membership: self.settings.membership,
+                source: DeviceId::from_public_key(&peer.key),
+                session: peer.session,
+            })
+            .map_err(|_| Error::Worker)?;
+        self.retired.push(self.peer.session);
+        self.peer = peer;
+        Ok(true)
+    }
+    #[cfg(test)]
+    pub fn pending_session(&self) -> Option<SessionId> {
+        self.delivery.pending_source().map(|b| b.session)
     }
     fn incoming_binding(&self) -> ClockBinding {
         ClockBinding {

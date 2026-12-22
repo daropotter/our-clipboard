@@ -45,6 +45,10 @@ OUR_CLIPBOARD_TEST_APPROVED_PAIR=1 OUR_CLIPBOARD_TEST_NAMED_PEERS=1 python3 /run
 python3 /peer_pin_scenario.py approved-pair "$counters"
 OUR_CLIPBOARD_TEST_APPROVED_PAIR=1 OUR_CLIPBOARD_TEST_LAUNCH_CONFIG=1 OUR_CLIPBOARD_TEST_NAMED_PEERS=1 OUR_CLIPBOARD_TEST_RECONNECT=1 python3 /run-relay-pilot.py "$1" "$2"
 python3 /peer_pin_scenario.py approved-pair-restart "$counters"
+# One side crashes and restarts while the other keeps running: the survivor
+# accepts the new session and neither sends nor replays anything older.
+OUR_CLIPBOARD_TEST_APPROVED_PAIR=1 OUR_CLIPBOARD_TEST_NAMED_PEERS=1 OUR_CLIPBOARD_TEST_RECONNECT=restart python3 /run-relay-pilot.py "$1" "$2"
+python3 /peer_pin_scenario.py approved-pair-peer-restart "$counters"
 # Kill the unlocked daemon on purpose: opening an identity must then fail closed,
 # without replacing a key or changing saved trust, and the probe must say why.
 python3 - "$1" <<'PY'

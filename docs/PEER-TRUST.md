@@ -96,7 +96,10 @@ local approval, not trust based on first contact. Fresh offer exchange, exact
 signed application hello, TLS authentication, session quiet period, startup-copy
 suppression and original-TTL/signed-ACK rules still apply. Restart/Pause does not
 restore an old session or buffered text; only the counters and watermarks described
-below persist. `--reconnect` remains limited to the same live session. Pin selection is a startup snapshot, not live revocation handling.
+below persist. `--reconnect` remains limited to the same live session, except that
+an approved-pair pilot also accepts
+[its restarted peer](OUTBOUND-PILOT.md#a-restarted-peer) as a new session.
+Pin selection is a startup snapshot, not live revocation handling.
 The existing relay needs no update. Physical X11↔macOS pin-selected pilot tests
 remain manual; native store tests and the isolated Linux path are CI coverage.
 
@@ -164,7 +167,7 @@ selected pins. Closed stdin proves there is no fallback prompt. Native writes,
 ACKs, reconnect, original-TTL expiry and Pause remain tested. Missing/corrupt pins,
 a pin belonging to another local owner and a valid offer from an unapproved key
 are rejected without TCP/WSS, clipboard initialization or listener creation;
-existing approval bytes remain unchanged. Two more process pairs then run from
+existing approval bytes remain unchanged. Three more process pairs then run from
 the approvals alone, the second after restarting both sides and through relay
-outages. A third device which approved one side never meets it, and a process
+outages; a further pair restarts one side while the other keeps running. A third device which approved one side never meets it, and a process
 without the approved key is refused in the pair's own room, in both TLS roles.

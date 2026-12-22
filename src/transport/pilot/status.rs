@@ -42,6 +42,7 @@ pub(super) enum Event {
     PeerBufferedIdle,
     PeerApplicationConfirmed,
     LocalEventExpired,
+    PeerSessionReplaced,
 }
 #[derive(Serialize)]
 #[serde(untagged)]
