@@ -92,7 +92,7 @@ def run(root, clients, *, mode, stop_relay, restart_relay, seed, inspect, status
     assert inspect(":91", "inspect-request"), "Resuming changed A's clipboard"
     seed(":92", "seed-response")
     wait_for(lambda: inspect(":91", "inspect-response"), 5)
-    wait_for(lambda: count("b", "Peer confirmed application.") == 1)
+    wait_for(lambda: count("b", "Peer confirmed application.") == 2)
     # Pause must remain responsive while reconnect attempts are outstanding.
     stop_relay()
     disconnected(4)
