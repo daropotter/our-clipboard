@@ -52,6 +52,9 @@ file to change settings, or use the existing direct command-line mode instead.
 Settings are read once at startup; edits affect a new invocation, not an active
 session. Existing marker-file controls still act dynamically. No TLS key,
 application session or buffered clipboard state is saved in the launch file.
+A launch file always names a peer, so its runs keep
+[admission state](PEER-TRUST.md#admission-state-of-a-named-peer) (counters and
+watermarks, no text) under the identity profile, not beside the launch file.
 The ordinary pilot startup/quiet period, Idle/Pause, peer verification and signed
 application ACK rules remain unchanged. Wait for both READY statuses before copying.
 
@@ -107,9 +110,10 @@ our-clipboard pilot preflight --file /path/to/run/x11.json
 Unlike `config-check`, this may access/unlock the OS credential service. It checks
 platform-specific option compatibility and session-environment selection, local Pause/Idle marker metadata, that the
 own offer path is unused, the environment credential's format, configured CA
-parsing, the existing local identity/public pin and the selected owner-signed peer
-approval. A configured Pause marker returns PAUSED before credential/trust access.
-The command never initializes identities, repairs metadata, creates offers,
+parsing, the existing local identity/public pin, the selected owner-signed peer
+approval and that pair's admission state, reported as `absent` or `present`;
+unusable state fails the check. A configured Pause marker returns PAUSED before credential/trust access.
+The command never initializes identities or admission state, repairs metadata, creates offers,
 changes controls, opens clipboard backends, resolves/connects to a relay or starts
 a listener. Unix credential-service IPC may occur; no relay authentication request
 is sent. Filesystem reads assume trusted local storage and can still block.

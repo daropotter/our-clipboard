@@ -216,6 +216,13 @@ pub fn manage(action: &str, profile: &str) -> Result<String, IdentityError> {
     ))
 }
 
+/// Where an existing profile keeps its local metadata; nothing is created.
+#[cfg(feature = "os-keyring")]
+pub fn profile_directory(profile: &str) -> Result<PathBuf, IdentityError> {
+    validate_profile(profile)?;
+    Ok(configuration_root()?.join(profile))
+}
+
 /// Load an existing profile only: never initializes, rotates or repairs its pin.
 #[cfg(feature = "os-keyring")]
 pub fn open_existing(profile: &str) -> Result<DeviceIdentity, IdentityError> {

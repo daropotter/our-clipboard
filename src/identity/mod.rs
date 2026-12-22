@@ -13,7 +13,7 @@ pub use peers::{PeerPinError, validate_peer_name};
 #[cfg(feature = "os-keyring")]
 pub use peers::{load_peer, remember_peer};
 #[cfg(feature = "os-keyring")]
-pub use storage::{manage, open_existing};
+pub use storage::{manage, open_existing, profile_directory};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityError {
@@ -88,6 +88,11 @@ impl DeviceIdentity {
         let mut seed = Zeroizing::new([0; 32]);
         getrandom::fill(seed.as_mut()).map_err(|_| IdentityError::StorageFailed)?;
         Self::from_seed(&seed)
+    }
+    /// Synthetic identity which a test can load again to simulate a restart.
+    #[cfg(all(test, feature = "clipboard"))]
+    pub(crate) fn from_test_seed(byte: u8) -> Self {
+        Self::from_seed(&[byte; 32]).unwrap()
     }
     fn from_seed(seed: &[u8; 32]) -> Result<Self, IdentityError> {
         Ed25519KeyPair::from_seed_unchecked(seed)
