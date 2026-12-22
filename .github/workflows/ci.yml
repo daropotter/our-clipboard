@@ -10,7 +10,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        # Hosted macOS runners are too scarce to gate every pull request.
+        # macOS runs after merge on main; before a PR the macOS checks are
+        # run locally.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04","windows-2025"]' || '["ubuntu-24.04","windows-2025","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -31,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-15]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["windows-2025"]' || '["windows-2025","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -49,14 +52,14 @@ jobs:
       - name: Isolated X11 and native Wayland round trips
         shell: bash
         run: |
-          binary=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'clipboard-*' -print -quit)
+          binary=$(python3 tests/ci/test-binary.py clipboard)
           test -n "$binary"
           docker run --rm --network none \
             -e OUR_CLIPBOARD_TEST_CLI=/our-clipboard \
             -v "$PWD/target/debug/our-clipboard:/our-clipboard:ro" \
-            -v "$PWD/target/debug/deps:/tests:ro" \
+            -v "$binary:/test-binary:ro" \
             -v "$PWD/tests/linux/run.sh:/run-tests.sh:ro" \
-            our-clipboard-tests bash /run-tests.sh "/tests/$(basename "$binary")"
+            our-clipboard-tests bash /run-tests.sh /test-binary
   kwin-clipboard:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -68,14 +71,14 @@ jobs:
       - name: Native KWin Wayland round trips
         shell: bash
         run: |
-          binary=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'clipboard-*' -print -quit)
+          binary=$(python3 tests/ci/test-binary.py clipboard)
           test -n "$binary"
           docker run --rm --network none \
             -e OUR_CLIPBOARD_TEST_CLI=/our-clipboard \
             -v "$PWD/target/debug/our-clipboard:/our-clipboard:ro" \
-            -v "$PWD/target/debug/deps:/tests:ro" \
+            -v "$binary:/test-binary:ro" \
             -v "$PWD/tests/linux/run-kwin.sh:/run-tests.sh:ro" \
-            our-clipboard-kwin-tests bash /run-tests.sh "/tests/$(basename "$binary")"
+            our-clipboard-kwin-tests bash /run-tests.sh /test-binary
   gnome-clipboard:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -87,15 +90,15 @@ jobs:
       - name: GNOME 46 native Wayland clipboard tests
         shell: bash
         run: |
-          binary=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'clipboard-*' -print -quit)
+          binary=$(python3 tests/ci/test-binary.py clipboard)
           test -n "$binary"
           docker run --rm --network none --memory 2g \
             -e OUR_CLIPBOARD_TEST_CLI=/our-clipboard \
             -v "$PWD/target/debug/our-clipboard:/our-clipboard:ro" \
-            -v "$PWD/target/debug/deps:/tests:ro" \
+            -v "$binary:/test-binary:ro" \
             -v "$PWD/gnome/our-clipboard@daropotter:/extension:ro" \
             -v "$PWD/tests/linux/run-gnome.sh:/run-tests.sh:ro" \
-            our-clipboard-gnome-tests bash /run-tests.sh "/tests/$(basename "$binary")"
+            our-clipboard-gnome-tests bash /run-tests.sh /test-binary
   two-clipboard-sync:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -177,14 +180,14 @@ jobs:
       - name: Native preflight fixture ignores the parent Wayland session
         shell: bash
         run: |
-          binary=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'identity_store-*' -print -quit)
+          binary=$(python3 tests/ci/test-binary.py identity_store)
           test -n "$binary"
           docker run --rm --network none -e XDG_SESSION_TYPE=wayland \
             -e OUR_CLIPBOARD_TEST_CLI=/pilot \
             -v "$PWD/target/debug/our-clipboard:/pilot:ro" \
-            -v "$PWD/target/debug/deps:/tests:ro" \
+            -v "$binary:/test-binary:ro" \
             -v "$PWD/tests/identity/run.sh:/run-tests.sh:ro" \
-            our-clipboard-signed-relay-tests bash /run-tests.sh "/tests/$(basename "$binary")"
+            our-clipboard-signed-relay-tests bash /run-tests.sh /test-binary
       - name: System-store identity, signed offers, fresh processes and reconnect
         run: |
           docker run --rm --network none \
@@ -269,7 +272,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-15]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["windows-2025"]' || '["windows-2025","macos-15"]') }}
         features: [os-keyring, "os-keyring,clipboard"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
@@ -288,11 +291,11 @@ jobs:
       - name: Persistent identity through private Secret Service
         shell: bash
         run: |
-          binary=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'identity_store-*' -print -quit)
+          binary=$(python3 tests/ci/test-binary.py identity_store --no-default-features --features os-keyring)
           test -n "$binary"
           docker run --rm --network none \
             -e OUR_CLIPBOARD_TEST_CLI=/our-clipboard \
             -v "$PWD/target/debug/our-clipboard:/our-clipboard:ro" \
-            -v "$PWD/target/debug/deps:/tests:ro" \
+            -v "$binary:/test-binary:ro" \
             -v "$PWD/tests/identity/run.sh:/run-tests.sh:ro" \
-            our-clipboard-keyring-tests bash /run-tests.sh "/tests/$(basename "$binary")"
+            our-clipboard-keyring-tests bash /run-tests.sh /test-binary
