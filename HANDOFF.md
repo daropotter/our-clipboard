@@ -25,7 +25,7 @@ Use the `second-brain` MCP server at session startup: `list_vaults_tool`, `get_v
 
 Write durable updates only to `00 Inbox/`, as `type: capture`, `status: inbox`, preserving `created` and updating Warsaw-local timestamps. Check duplicates; use fresh revisions for edits. Never access `99 Private/`. Do not use the known-broken frontmatter/tag mutation helpers; use text patches for metadata. If MCP is unavailable, state that explicitly rather than inventing remembered facts.
 
-`ZALOZENIA.md` exists locally, is ignored and **must never be committed**. Treat it as working requirements. Distinguish established choices from recommendations and items marked for clarification. Do not publish the whole assumptions file through this handoff or a PR.
+[ZALOZENIA.md](ZALOZENIA.md) is the original Polish working-requirements document. On 2026-12-22, Daro explicitly requested including it in this PR, superseding the earlier instruction to keep it uncommitted. Preserve its working status: distinguish established choices from recommendations and items marked for clarification. Publication does not approve every proposal or turn pending decisions into implemented behavior. Keep the assumptions excluded from Docker build contexts.
 
 Execution conventions:
 
