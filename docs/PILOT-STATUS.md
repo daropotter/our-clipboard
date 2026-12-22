@@ -30,8 +30,10 @@ State changes are deduplicated. The states are:
 
 - `starting`: options/platform checks passed and runtime setup is beginning.
 - `waiting_for_peer_offer`: a fresh own public offer was saved; the peer offer
-  and any required independent confirmation are still pending.
-- `connecting`: peer-offer verification/confirmation completed; relay/TLS setup
+  and any required independent confirmation are still pending. Never emitted by
+  an approved-pair session.
+- `connecting`: peer-offer verification/confirmation completed, or a saved
+  approval was loaded for an approved-pair session; relay/TLS setup
   is pending. This does not certify a live peer session.
 - `synchronizing`: the authenticated link exists, but new-session quiet time,
   clock calibration or the peer's ready frame is still pending.
@@ -45,7 +47,7 @@ State changes are deduplicated. The states are:
   have passed, the local native clipboard session exists, and local Idle is off.
   It is a local snapshot, not a delivery receipt or guarantee of continued reachability.
 - `paused`: a Pause marker ended/prevented the session. This is terminal; pending
-  text is discarded and a new run needs fresh offers.
+  text is discarded and a new run needs fresh offers unless it uses an approved pair.
 - `ended`: the run ended normally (duration or disconnect without reconnect).
 - `failed`: runtime setup/session failed. Read the content-free diagnostic on stderr.
 

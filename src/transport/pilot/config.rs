@@ -8,12 +8,16 @@ const MAX_BYTES: u64 = 64 * 1024;
 struct Launch {
     version: u8,
     relay: String,
-    room: String,
-    side: String,
+    /// Room, side and both offers are required unless `approved_pair` is true,
+    /// which forbids them.
+    room: Option<String>,
+    side: Option<String>,
     identity_profile: String,
     peer_name: String,
-    offer: String,
-    peer_offer: String,
+    offer: Option<String>,
+    peer_offer: Option<String>,
+    #[serde(default)]
+    approved_pair: bool,
     max_drift_ppm: u32,
     clock_granularity_ms: u64,
     seconds: Option<u64>,
@@ -112,12 +116,8 @@ pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str
     let mut args = Vec::new();
     for (key, value) in [
         ("--relay", data.relay),
-        ("--room", data.room),
-        ("--side", data.side),
         ("--identity-profile", data.identity_profile),
         ("--peer-name", data.peer_name),
-        ("--offer", path_value(base, &data.offer)?),
-        ("--peer-offer", path_value(base, &data.peer_offer)?),
         ("--max-drift-ppm", data.max_drift_ppm.to_string()),
         (
             "--clock-granularity-ms",
@@ -126,7 +126,14 @@ pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str
     ] {
         args.extend([key.to_string(), value]);
     }
+    for (key, value) in [("--room", data.room), ("--side", data.side)] {
+        if let Some(value) = value {
+            args.extend([key.to_string(), value]);
+        }
+    }
     for (key, value) in [
+        ("--offer", data.offer),
+        ("--peer-offer", data.peer_offer),
         ("--relay-ca", data.relay_ca),
         ("--idle-file", data.idle_file),
         ("--pause-file", data.pause_file),
@@ -142,6 +149,7 @@ pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str
         args.extend(["--ttl-ms".into(), value.to_string()]);
     }
     for (key, enabled) in [
+        ("--approved-pair", data.approved_pair),
         ("--reconnect", data.reconnect),
         ("--status-json", data.status_json),
         ("--experimental-wayland", data.experimental_wayland),
@@ -301,6 +309,36 @@ mod tests {
         save(&path, text.replacen('{', "{\"version\":1,", 1)).unwrap();
         assert!(load(&path).is_err());
         save(&path, vec![b' '; MAX_BYTES as usize + 1]).unwrap();
+        assert!(load(&path).is_err());
+    }
+    #[test]
+    fn approved_pair_launch_replaces_room_side_and_offers() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("launch.json");
+        let offer_fields = ["room", "side", "offer", "peer_offer"];
+        let mut pair = sample();
+        pair["approved_pair"] = true.into();
+        for field in offer_fields {
+            // Each leftover field alone is ambiguous, never ignored.
+            let mut mixed = sample();
+            mixed["approved_pair"] = true.into();
+            for other in offer_fields.iter().filter(|f| **f != field) {
+                mixed.as_object_mut().unwrap().remove(*other);
+            }
+            save(&path, mixed.to_string()).unwrap();
+            assert!(load(&path).is_err(), "accepted {field}");
+            let mut missing = sample();
+            missing.as_object_mut().unwrap().remove(field);
+            save(&path, missing.to_string()).unwrap();
+            assert!(load(&path).is_err(), "did not require {field}");
+            pair.as_object_mut().unwrap().remove(field);
+        }
+        save(&path, pair.to_string()).unwrap();
+        let args = load(&path).unwrap();
+        assert!(args.iter().any(|s| s == "--approved-pair"));
+        assert!(!args.iter().any(|s| s == "--replace-clipboard"));
+        pair["approved_pair"] = false.into();
+        save(&path, pair.to_string()).unwrap();
         assert!(load(&path).is_err());
     }
     #[test]

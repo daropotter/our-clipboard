@@ -100,6 +100,18 @@ below persist. `--reconnect` remains limited to the same live session. Pin selec
 The existing relay needs no update. Physical X11↔macOS pin-selected pilot tests
 remain manual; native store tests and the isolated Linux path are CI coverage.
 
+## Sessions from approvals alone
+
+With `--approved-pair` the saved approvals replace the offer exchange: the two
+approved device keys authenticate the inner TLS session directly, and room and
+side follow from them. See
+[approved-pair sessions](OUTBOUND-PILOT.md#approved-pair-sessions-without-offers).
+Both directions must be approved; one missing, corrupt or different approval
+prevents the session. Only the first approval still needs a signed offer. A
+missing or corrupt approval stops before any relay connection. A peer without the
+approved private key is refused during the TLS handshake, before any application
+data or clipboard access. Removing an approval affects later runs only.
+
 ## Admission state of a named peer
 
 A signed pilot run with `--peer-name` keeps its replay protection and ordering
@@ -152,4 +164,7 @@ selected pins. Closed stdin proves there is no fallback prompt. Native writes,
 ACKs, reconnect, original-TTL expiry and Pause remain tested. Missing/corrupt pins,
 a pin belonging to another local owner and a valid offer from an unapproved key
 are rejected without TCP/WSS, clipboard initialization or listener creation;
-existing approval bytes remain unchanged.
+existing approval bytes remain unchanged. Two more process pairs then run from
+the approvals alone, the second after restarting both sides and through relay
+outages. A third device which approved one side never meets it, and a process
+without the approved key is refused in the pair's own room, in both TLS roles.

@@ -27,13 +27,15 @@ def check(root, binary, env, settings, side, fingerprints):
         lines = trace.read_text().splitlines()
         assert all("AF_UNIX" in line and "X11-unix" not in line for line in lines if "connect(" in line), "Preflight contacted transport/clipboard"
         assert not any("listen(" in line for line in lines), "Preflight opened listener"
-        assert not (root / settings["offer"]).exists(), "Preflight published an offer"
-        assert not (root / settings["peer_offer"]).exists(), "Preflight created a received offer"
+        for field in ("offer", "peer_offer"):
+            assert field not in settings or not (root / settings[field]).exists(), "Preflight created an offer"
         return result
     present = (config / f"pilot-{side}/state").exists()
     ok = call(settings, "LOCAL PREFLIGHT PASSED", success=True)
     state = b"Admission state: present" if present else b"Admission state: absent"
     assert state in ok.stdout, "Wrong admission state report"
+    mode = b"Session setup: approved pair" if settings.get("approved_pair") else b"Session setup: fresh signed offers"
+    assert mode in ok.stdout, "Wrong session setup report"
     assert (config / f"pilot-{side}/state").exists() == present, "Preflight created admission state"
     if present:
         database, = (config / f"pilot-{side}/state").glob("*/admission.sqlite3")

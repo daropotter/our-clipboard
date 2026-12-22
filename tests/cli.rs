@@ -393,51 +393,59 @@ fn macos_session_diagnostics_never_claim_clipboard_delivery() {
 fn signed_pilot_never_creates_an_offer_or_falls_back_when_identity_store_is_missing() {
     let dir = tempfile::tempdir().unwrap();
     let own = dir.path().join("own.offer");
-    let output = Command::new(env!("CARGO_BIN_EXE_our-clipboard"))
-        .args([
-            "pilot",
-            "--replace-clipboard",
-            "--relay",
-            "wss://localhost/our-clipboard/v1",
-            "--room",
-            &"1".repeat(64),
-            "--side",
-            "a",
-            "--offer",
-            own.to_str().unwrap(),
-            "--peer-offer",
-            dir.path().join("peer.offer").to_str().unwrap(),
-            "--max-drift-ppm",
-            "1000",
-            "--clock-granularity-ms",
-            "1",
-            "--identity-profile",
-            "missing",
-        ])
-        .env("OUR_CLIPBOARD_RELAY_TOKEN", "a".repeat(64))
-        .env("OUR_CLIPBOARD_CONFIG_DIR", dir.path())
-        .env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            format!("unix:path={}", dir.path().join("no-bus").display()),
-        )
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("WAYLAND_SOCKET")
-        .env("XDG_SESSION_TYPE", "x11")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert!(!own.exists());
-    assert!(!dir.path().join("missing/device.pub").exists());
-    let diagnostic = String::from_utf8(output.stderr).unwrap();
-    #[cfg(feature = "os-keyring")]
-    assert!(
-        diagnostic.contains("credential store unavailable")
-            || diagnostic.contains("Identity is missing")
-    );
-    #[cfg(not(feature = "os-keyring"))]
-    assert!(diagnostic.contains("no ephemeral fallback"));
+    let room = "1".repeat(64);
+    let peer = dir.path().join("peer.offer");
+    let offers = [
+        "--room",
+        &room,
+        "--side",
+        "a",
+        "--offer",
+        own.to_str().unwrap(),
+        "--peer-offer",
+        peer.to_str().unwrap(),
+    ];
+    let approved_pair = ["--approved-pair", "--peer-name", "remote"];
+    for mode in [offers.as_slice(), approved_pair.as_slice()] {
+        let output = Command::new(env!("CARGO_BIN_EXE_our-clipboard"))
+            .args([
+                "pilot",
+                "--replace-clipboard",
+                "--relay",
+                "wss://localhost/our-clipboard/v1",
+                "--max-drift-ppm",
+                "1000",
+                "--clock-granularity-ms",
+                "1",
+                "--identity-profile",
+                "missing",
+            ])
+            .args(mode)
+            .env("OUR_CLIPBOARD_RELAY_TOKEN", "a".repeat(64))
+            .env("OUR_CLIPBOARD_CONFIG_DIR", dir.path())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", dir.path().join("no-bus").display()),
+            )
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env("XDG_SESSION_TYPE", "x11")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!own.exists());
+        assert!(!dir.path().join("missing/device.pub").exists());
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        #[cfg(feature = "os-keyring")]
+        assert!(
+            diagnostic.contains("credential store unavailable")
+                || diagnostic.contains("Identity is missing")
+        );
+        #[cfg(not(feature = "os-keyring"))]
+        assert!(diagnostic.contains("no ephemeral fallback"));
+    }
 }
 
 #[cfg(feature = "os-keyring")]
@@ -545,6 +553,26 @@ fn launch_check_is_read_only_and_runtime_consent_cannot_come_from_json() {
                 .contains("SECRET-OR-CONSENT-MUST-NOT-APPEAR")
         );
     }
+    // An approved pair needs none of the offer fields and rejects a mixture.
+    let mut pair = settings.clone();
+    pair["approved_pair"] = true.into();
+    for (fields, valid) in [(["offer", "peer_offer"], false), (["room", "side"], true)] {
+        for field in fields {
+            pair.as_object_mut().unwrap().remove(field);
+        }
+        save(&pair);
+        let checked = call(&["pilot", "config-check", "--file", path.to_str().unwrap()]);
+        assert_eq!(checked.status.success(), valid);
+    }
+    let preflight = call(&["pilot", "preflight", "--file", path.to_str().unwrap()]);
+    assert_eq!(preflight.status.code(), Some(2));
+    assert!(
+        String::from_utf8(preflight.stderr)
+            .unwrap()
+            .contains("Relay credential missing or invalid")
+    );
+    let missing_consent = call(&["pilot", "--config", path.to_str().unwrap()]);
+    assert_eq!(missing_consent.status.code(), Some(2));
     let mut paused_settings = settings.clone();
     paused_settings["pause_file"] = serde_json::json!("pause");
     save(&paused_settings);
