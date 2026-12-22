@@ -16,7 +16,7 @@ pub enum TextError {
 
 impl TextError {
     /// Safe to display: never includes clipboard contents or backend error details.
-    pub fn message(self) -> &'static str {
+    pub const fn message(self) -> &'static str {
         match self {
             Self::Empty => "Clipboard text is empty; skipped.",
             Self::ContainsNul => "Clipboard text contains NUL; skipped.",
@@ -54,10 +54,51 @@ pub fn read_bounded(reader: impl Read) -> Result<String, TextError> {
     finish_text(bytes)
 }
 
-fn finish_text(bytes: Vec<u8>) -> Result<String, TextError> {
+pub(crate) fn finish_text(bytes: Vec<u8>) -> Result<String, TextError> {
     let text = String::from_utf8(bytes).map_err(|_| TextError::InvalidUtf8)?;
     validate(&text)?;
     Ok(text)
+}
+
+/// A buffer that never holds more than its limit. Going over it is an error, so
+/// a caller cannot mistake a cut value for a complete one.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct CappedBytes {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl CappedBytes {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Reject data by its announced size, before receiving or storing it.
+    pub(crate) fn check_additional(&self, count: usize) -> Result<(), TextError> {
+        if count > self.limit - self.bytes.len() {
+            Err(TextError::TooLarge)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<(), TextError> {
+        self.check_additional(chunk.len())?;
+        self.bytes.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    pub(crate) fn into_inner(self) -> Vec<u8> {
+        self.bytes
+    }
 }
 
 /// Bound the payload pipe by both bytes and a fixed deadline (not an idle timeout).
@@ -82,7 +123,7 @@ pub(crate) fn read_bytes_bounded_fd(
         .checked_add(timeout)
         .ok_or(TextError::ReadFailed)?;
     let max_read = limit.checked_add(1).ok_or(TextError::ReadFailed)?;
-    let mut bytes = Vec::new();
+    let mut bytes = CappedBytes::new(limit);
     let mut chunk = [0; 8192];
     loop {
         let remaining = deadline
@@ -106,12 +147,9 @@ pub(crate) fn read_bytes_bounded_fd(
             Err(_) => return Err(TextError::ReadFailed),
         };
         if count == 0 {
-            return Ok(bytes);
+            return Ok(bytes.into_inner());
         }
-        bytes.extend_from_slice(&chunk[..count]);
-        if bytes.len() > limit {
-            return Err(TextError::TooLarge);
-        }
+        bytes.push(&chunk[..count])?;
     }
 }
 
@@ -175,6 +213,21 @@ mod tests {
     }
 
     #[test]
+    fn capped_bytes_accept_the_exact_limit_and_never_store_more() {
+        let mut bytes = CappedBytes::new(8);
+        assert_eq!(bytes.check_additional(8), Ok(()));
+        assert_eq!(bytes.check_additional(9), Err(TextError::TooLarge));
+        for chunk in [&b"abc"[..], b"", b"defgh"] {
+            assert_eq!(bytes.push(chunk), Ok(()));
+        }
+        assert_eq!(bytes.check_additional(0), Ok(()));
+        assert_eq!(bytes.check_additional(usize::MAX), Err(TextError::TooLarge));
+        assert_eq!(bytes.push(b"i"), Err(TextError::TooLarge));
+        assert_eq!(bytes.len(), 8);
+        assert!(bytes.into_inner() == b"abcdefgh");
+    }
+
+    #[test]
     fn stream_errors_are_distinct_from_invalid_content() {
         struct Broken;
         impl Read for Broken {
@@ -211,6 +264,43 @@ mod fd_tests {
         drop(writer);
         let observed = read_bounded_fd(reader, Duration::from_secs(1)).unwrap();
         assert!(observed == sample, "contents changed (omitted)");
+    }
+
+    #[test]
+    fn short_reads_are_joined_and_an_error_mid_stream_is_not_partial_text() {
+        struct Stream {
+            ready: UnixStream,
+            chunks: Vec<std::io::Result<&'static [u8]>>,
+        }
+        impl std::os::fd::AsFd for Stream {
+            fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+                self.ready.as_fd()
+            }
+        }
+        impl Read for Stream {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.chunks.is_empty() {
+                    return Ok(0);
+                }
+                let chunk = self.chunks.remove(0)?;
+                buffer[..chunk.len()].copy_from_slice(chunk);
+                Ok(chunk.len())
+            }
+        }
+        // A closed peer keeps the descriptor readable, so only `chunks` matters.
+        let read = |chunks| {
+            let (ready, _) = UnixStream::pair().unwrap();
+            read_bytes_bounded_fd(Stream { ready, chunks }, 8, Duration::from_secs(1))
+        };
+        assert!(read(vec![Ok(b"a"), Ok(b"bcd"), Ok(b"efgh")]).unwrap() == b"abcdefgh");
+        assert_eq!(
+            read(vec![Ok(b"abcdefgh"), Ok(b"i")]).unwrap_err(),
+            TextError::TooLarge
+        );
+        assert_eq!(
+            read(vec![Ok(b"abc"), Err(std::io::Error::other("synthetic"))]).unwrap_err(),
+            TextError::ReadFailed
+        );
     }
 
     #[test]

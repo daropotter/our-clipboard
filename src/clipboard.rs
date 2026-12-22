@@ -111,14 +111,7 @@ impl TextClipboard {
         match &mut self.backend {
             #[cfg(target_os = "linux")]
             Backend::Gnome(adapter) => adapter.get_text(),
-            Backend::Native(clipboard) => {
-                let text = clipboard.get_text().map_err(|error| match error {
-                    arboard::Error::ContentNotAvailable => crate::text::TextError::Empty.message(),
-                    _ => "Clipboard read failed.",
-                })?;
-                crate::text::validate(&text).map_err(|error| error.message())?;
-                Ok(text)
-            }
+            Backend::Native(_) => crate::native_read::read_text().map_err(|error| error.message()),
             #[cfg(target_os = "linux")]
             Backend::Wayland => {
                 use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
