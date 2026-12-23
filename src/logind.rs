@@ -94,7 +94,7 @@ fn observe(
 }
 /// The display server whose session was taken, kept to notice when it goes away.
 enum Display {
-    X11(x11rb::rust_connection::RustConnection),
+    X11(Box<x11rb::rust_connection::RustConnection>),
     Wayland(UnixStream),
 }
 impl Display {
@@ -239,7 +239,7 @@ impl Source {
                 let peer = rustix::net::sockopt::socket_peercred(display.stream()).ok()?;
                 let pid = u32::try_from(peer.pid.as_raw_pid()).ok()?;
                 let path = manager.call("GetSessionByPID", &(pid,)).ok()?;
-                (path, Some(Display::X11(display)))
+                (path, Some(Display::X11(Box::new(display))))
             }
         };
         drop(manager);
