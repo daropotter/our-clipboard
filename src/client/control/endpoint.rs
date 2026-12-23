@@ -166,7 +166,7 @@ impl Drop for Listening {
 }
 
 /// The lock of the one client of a profile. A command which finds no working socket also holds it
-/// for a moment ([`running`]), so a busy lock is asked for again before it counts.
+/// for a moment ([`unused`]), so a busy lock is asked for again before it counts.
 fn claim(directory: &Path) -> Result<File, &'static str> {
     let until = Instant::now() + Duration::from_millis(200);
     loop {
@@ -180,11 +180,13 @@ fn claim(directory: &Path) -> Result<File, &'static str> {
         }
     }
 }
-/// Whether a client holds the profile, whatever its socket looks like. Creates nothing.
-fn running(directory: &Path) -> bool {
-    // Commands do not exclude each other.
-    crate::private::open_lock(&directory.join(LOCK), false)
-        .is_ok_and(|lock| matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+/// Whether surely no client holds the profile, whatever its socket looks like. Creates nothing.
+fn unused(directory: &Path) -> bool {
+    match crate::private::open_lock(&directory.join(LOCK), false) {
+        // Commands do not exclude each other.
+        Ok(lock) => lock.try_lock_shared().is_ok(),
+        Err(e) => e.kind() == ErrorKind::NotFound,
+    }
 }
 /// Connect without ever waiting: `WouldBlock` if the queue of a live socket is full.
 #[cfg(target_os = "linux")]
@@ -255,12 +257,12 @@ pub(super) fn call(directory: &Path, request: Request) -> Result<Answer, CallErr
         "The client did not answer; it may be busy, suspended or ending. Try again.",
     );
     let nobody = || {
-        if running(directory) {
-            CallError::Failed(
-                "A client holds this profile, but its control socket cannot be reached. It may be starting, ending or suspended, or control.sock was removed; then restart the client.",
-            )
-        } else {
+        if unused(directory) {
             CallError::NotRunning
+        } else {
+            CallError::Failed(
+                "A client seems to hold this profile, but its control socket cannot be reached. It may be starting, ending or suspended, or control.sock was removed; then restart the client.",
+            )
         }
     };
     match fs::symlink_metadata(directory) {
