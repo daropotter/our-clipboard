@@ -13,6 +13,7 @@ use super::{
 use crate::{
     identity::{self, DeviceId, DeviceIdentity},
     membership::{
+        MAX_GROUP_DEVICES,
         change::{JoinOffer, MANAGES_MEMBERS, NO_RIGHTS, valid_label},
         cli::{describe, member_lines},
         pending::{LocalGroup, PendingJoin},
@@ -55,13 +56,15 @@ On the computer with the group:
 On the computer which joins:
   --label LABEL             Its name in the member list, seen by all members
 
-For now a group has at most two devices, because a member connects to only one other. If a
-join was interrupted after you had approved it, pair the same two computers again: it is
-finished without a new code.
+A group has at most five devices. The other members learn of the new one from the computer which
+added it, when that one next runs 'our-clipboard client run --group'; nobody is asked there. Add
+devices on one computer at a time, and only while its member list is up to date. If a join was
+interrupted after you had approved it, pair the same two computers again: it is finished without
+a new code.
 
 Requires a terminal, an existing system-store identity and OUR_CLIPBOARD_RELAY_TOKEN.
 Type 'cancel' to stop. Afterwards the experimental 'our-clipboard client run --group' synchronizes
-the clipboards of the two devices.";
+the clipboards of the group.";
 const POLL: Duration = Duration::from_millis(50);
 /// Before a question, input has to pause this long, so that a line which was typed before it is not
 /// still on its way from the terminal.
@@ -70,10 +73,6 @@ const QUIET: Duration = Duration::from_millis(50);
 const MAX_QUIET: Duration = Duration::from_secs(1);
 /// Longest line looked at; every valid answer is far shorter.
 const MAX_LINE: usize = 64;
-
-/// Members do not tell each other about changes yet. In a larger group two of them could store
-/// different member lists, and nobody would notice.
-const MAX_GROUP: usize = 2;
 
 pub(crate) struct Options {
     /// Typed by the user of `pair join`.
@@ -440,7 +439,7 @@ pub(crate) fn plan(
                 NO_RIGHTS
             };
             let mut offer = JoinOffer::new(store, own, rights).map_err(|e| e.message())?;
-            offer.limit_members(MAX_GROUP);
+            offer.limit_members(MAX_GROUP_DEVICES);
             Ok(Plan::Add(offer))
         }
         _ if options.manage_members.is_some() => {
@@ -573,9 +572,8 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
     terminal.note("EXPERIMENTAL pairing. Type cancel to stop.");
     match &plan {
         Plan::Finish { .. } => terminal.note("A join is pending; this will only finish it."),
-        Plan::Add(offer) if offer.is_full() => terminal.note(
-            "This group takes no further device yet; this can only finish an interrupted join.",
-        ),
+        Plan::Add(offer) if offer.is_full() => terminal
+            .note("This group takes no further device; this can only finish an interrupted join."),
         _ => {}
     }
     let (role, number) = match options.number {

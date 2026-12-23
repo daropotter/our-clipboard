@@ -1,6 +1,6 @@
 # Foreground client
 
-`client run` keeps one approved pair, or experimentally the two devices of a
+`client run` keeps one approved pair, or experimentally the devices of a
 [group](#group-session-experimental), connected until you interrupt it. It uses
 the same session, age, quiet-period, Idle/Pause and receipt rules as the relay
 pilot, with [approved-pair](OUTBOUND-PILOT.md#approved-pair-sessions-without-offers)
@@ -102,10 +102,10 @@ and consent it started with: restart it after `relay set`, and stop it to apply
 
 ## Group session (experimental)
 
-Instead of an approved pair, `client run` can connect the two devices of a
+Instead of an approved pair, `client run` can connect the two to five devices of a
 [group](PAIRING.md). No peer approval is needed or read. Pair the computers
 first, then replace `"approved_pair"` and `"peer_name"` in the launch file with
-`"group": true` on both, or type `--group` instead of `--peer-name NAME`:
+`"group": true` on each, or type `--group` instead of `--peer-name NAME`:
 
 ```sh
 our-clipboard client run --group --replace-clipboard \
@@ -113,28 +113,49 @@ our-clipboard client run --group --replace-clipboard \
   --max-drift-ppm 1000 --clock-granularity-ms 1
 ```
 
+- Each device keeps one connection to each other member, in a relay room of that
+  pair and group. Text goes directly from the device where it was copied to every
+  connected member; no member passes it on.
 - Only the key of a current member can connect. The stored member list is read
   again for every connection.
 - On each connection the two devices compare their membership first. The one
   which is behind receives the missing signed changes, checks them and stores
   them. Only then can any text pass.
 - If a running session gets a newer membership this way, it continues. A buffered
-  event and an unconfirmed copy are dropped; copy the text again.
+  event and an unconfirmed copy are dropped; copy the text again. All connections
+  are made again, so the other members learn of it too. A device added by one
+  member connects to all of them without a question; a removed one loses its
+  connections.
 - If the two memberships exclude each other, or one device is not a member, no
-  text passes. The status is `membership_conflict` or `membership_refused`, and
-  the client says why. There is no command to resolve a conflict yet.
+  text passes between these two. The status is `membership_conflict` or
+  `membership_refused`, and the client says why. There is no command to resolve a
+  conflict yet.
+- A member is trusted. One which runs modified software can still disturb the group:
+  it can add more devices than are supported, after which every session refuses to
+  run, or push the logical clock ahead. A clock more than 2^32 ahead of this
+  device's is refused (`peer_rejected`), but repeated steps below that can make
+  members refuse each other. There is no command to undo either yet.
+- Over its whole life a group has room for the clock state of 64 devices. A later one
+  is refused by this device while the others go on.
+- An absent, refused or faulty member does not stop the others. It is retried on its
+  own, with the delays below. [Records of single links](PILOT-STATUS.md#links-of-a-group)
+  show which connections work.
+- Each member confirms a copy for itself. One which connects while the copy is still
+  valid gets it too, if this run has met its session before.
+- If several members copy at the same time, all of them end with the same text: the
+  one which is latest in the common order.
 - One group session at a time can use a profile, and no approved-pair or
   signed-offer session beside it. `group` and `pair` report the membership as in
   use while it runs.
-- If the two devices were an [approved pair](PEER-TRUST.md) before, the group's
-  logical clock continues from the pair's, so new copies never count as older
+- If this device had an [approved pair](PEER-TRUST.md) with a member before, the
+  group's logical clock continues from the pair's, so new copies never count as older
   than the pair's last ones. The approval and the pair's own counters are only
   read. If those counters are lost or damaged, the group session does not start:
   repair or [reset](PEER-TRUST.md#admission-state-of-a-named-peer) them first.
 - A group has no TTL of its own. The limit is 30 seconds, and `--ttl-ms` makes it
   shorter on this device.
-- The group must have exactly two devices. `pilot` and `pilot preflight` do not
-  support groups.
+- Five devices use 20 relay connections in 10 rooms; a [relay](RELAY-HOSTING.md) has 32
+  connections. `pilot` and `pilot preflight` do not support groups.
 
 The protocol has not been reviewed by anyone outside the project.
 
@@ -197,9 +218,11 @@ runs from them alone, and checks refusals after removal and with a missing or
 locked credential service, and that no argument, environment, log or file holds
 the token. The same script pairs two devices with a code and runs a group session
 between them: copies both ways, Idle, a relay restart, a restarted member and
-Pause, on X11 and between Sway and X11. It also turns the approved pair into a
-group, first interrupted and then completed, and checks that the group's clock
-continues, that copies work both ways, and that approvals and pair counters stay
-as they were. A member which is behind and a membership
-conflict are tested only in memory and over a loopback relay, because no command
-can create them with two devices yet.
+Pause, on X11 and with one member on Sway. Then two more devices join, each added
+by the newest member while the others keep running and learn of it by themselves.
+Every device's copy reaches all others, a paused member's receipt comes later than
+the rest, and a member on another branch of the history is refused while the others
+go on. It also turns the approved pair into a group, first interrupted and then
+completed, and checks that the group's clock continues, that copies work both ways,
+and that approvals and pair counters stay as they were. Five running members,
+removal and copies made at the same moment are tested only over a loopback relay.

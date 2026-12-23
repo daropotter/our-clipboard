@@ -268,14 +268,27 @@ try:
     # Both have the group now.
     for pairing in meet((a, "first"), (b, "first")):
         assert "in the same group already" in pairing.finish(2)["notes"]
-    # Until members tell each other about changes, neither of them can add a third device.
-    for computer, other in (a, b), (b, a):
-        other.identity("third")
-        member, joiner = meet((computer, "first"), (other, "third"))
-        assert "at most two" in member.finish(2)["notes"]
-        joiner.finish(2)
-        assert members(computer.group("show", profile="first")) == lists[0]
     print("Passed: wrong, wrong, right code; both approved one list and show the same head.", flush=True)
+
+    # One computer adds more devices up to the limit; the sixth one is refused.
+    for count, profile in enumerate(("third", "fourth", "fifth"), 3):
+        b.identity(profile)
+        shown, typed, code = with_code((a, "first"), (b, profile))
+        try_code(typed, code, 1)
+        lists = [exact_list(pairing) for pairing in (shown, typed)]
+        assert lists[0] == lists[1] and len(lists[0]) == count
+        for pairing in shown, typed:
+            pairing.type("yes")
+        for pairing in shown, typed:
+            pairing.finish(0)
+        at_a, at_b = a.group("show", profile="first"), b.group("show", profile=profile)
+        assert head(at_a) == head(at_b) and members(at_a) == members(at_b) == lists[0]
+    b.identity("sixth")
+    member, joiner = meet((a, "first"), (b, "sixth"))
+    assert "at most five" in member.finish(2)["notes"]
+    joiner.finish(2)
+    assert members(a.group("show", profile="first")) == lists[0]
+    print("Passed: a group of five devices, and a sixth one is refused.", flush=True)
 
     # The member can also be the one who types, and need not share its right. Its new member may
     # then neither add anybody nor end up in a second group.

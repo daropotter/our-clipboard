@@ -144,10 +144,11 @@ fn a_group_of_two_takes_nobody_else_yet() {
             members: members.iter().map(|m| [*m; 32]).collect(),
             full: false,
         };
-        offer.limit_members(MAX_GROUP);
+        offer.limit_members(MAX_GROUP_DEVICES);
         offer.is_full()
     };
-    assert!(!offer(&[1]) && offer(&[1, 2]) && offer(&[1, 2, 3]));
+    assert!(!offer(&[1]) && !offer(&[1, 2, 3, 4]));
+    assert!(offer(&[1, 2, 3, 4, 5]) && offer(&[1, 2, 3, 4, 5, 6]));
 }
 #[test]
 fn long_lines_and_the_end_of_input_are_bounded() {

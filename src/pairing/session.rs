@@ -181,7 +181,7 @@ impl Failure {
             Self::NoGroup => "Neither device has a group. Run 'group create' on one of them first.",
             Self::TwoGroups => "Both devices have a group. Groups cannot be merged yet.",
             Self::GroupFull => {
-                "This device's group cannot take another device. For now a group has at most two."
+                "This device's group cannot take another device. 'pair' allows at most five, 'peer upgrade' two."
             }
             Self::OtherJoinPending => {
                 "A join approved with another device is still pending; see 'group show'."

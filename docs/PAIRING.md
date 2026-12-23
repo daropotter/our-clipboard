@@ -1,13 +1,13 @@
 # Groups and pairing (experimental)
 
 A **group** is a signed list of devices which trust each other. `group create` founds one.
-`pair start` and `pair join` add a second computer to it with a six-digit code. Both computers
+`pair start` and `pair join` add a computer to it with a six-digit code. Both computers
 only connect out to your [relay](RELAY-HOSTING.md).
 
 Two computers with an [approved pair](PEER-TRUST.md) can
 [become a group without a code](#from-an-approved-pair-to-a-group).
 
-The two devices of a group can synchronize their clipboards with the experimental
+The two to five devices of a group can synchronize their clipboards with the experimental
 [`client run --group`](CLIENT.md#group-session-experimental). Joining a group saves no peer
 approval and changes none, and [approved pairs](PEER-TRUST.md) work without a group. The protocol
 has not been reviewed by anyone outside the project.
@@ -59,9 +59,14 @@ fingerprint and one device label.
 
 ## What joining means
 
-- **For now a group has at most two devices.** A device exchanges membership changes and text with
-  only one other. In a larger group some members would not learn of a new one. So `pair` refuses a
-  third device.
+- **A group has at most five devices.** `pair` refuses a sixth one.
+- The computer which added the device tells the other members when it next runs
+  [`client run --group`](CLIENT.md#group-session-experimental) at the same time as they do. They
+  accept the new device without a question, and connect to it. Until then they refuse it.
+- **Add devices on one computer at a time**, on one whose member list is up to date: run its group
+  client together with the others first. If two members add devices without knowing of each other's
+  change, the group splits. Members on different sides then share no text
+  (`membership_conflict`), and there is no command to repair that yet.
 - `group show` prints what **this** computer has stored. It does not ask the other one.
 - Unless a device was added with `--manage-members no`, it will be able to add and remove members
   itself, and the others will accept that without being asked.
@@ -115,8 +120,9 @@ device whose key was confirmed with the code or by an approval, together with la
 two says that it did **not** see a confirmation, look at `group show` on the other one.
 
 `group cancel-join` forgets a pending join. Prefer pairing the two again: if the other computer had
-stored the join, its list keeps naming this device. That group then has its two devices: it takes
-neither this one again nor another one until members can be removed.
+stored the join, its list keeps naming this device. It
+does not take this one again, and the place in the group stays occupied, until members can be
+removed.
 
 ## Limits
 

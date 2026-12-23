@@ -1,4 +1,4 @@
-//! `client run`: one approved pair, or a group of two devices, in the foreground until it is
+//! `client run`: one approved pair, or a group of up to five devices, in the foreground until it is
 //! interrupted.
 //! The process only connects out. Every start is a new application session.
 mod backoff;
