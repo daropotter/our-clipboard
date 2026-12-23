@@ -295,7 +295,9 @@ fn windows_pilots_run_with_identity_profiles_and_launch_files() {
             .args(["--peer-offer", &format!("{side}.received")])
             .args(["--idle-file", &format!("idle-{side}")])
             .args(["--pause-file", &format!("pause-{side}")])
-            .args(["--max-drift-ppm", "1000", "--clock-granularity-ms", "1"]);
+            .args(["--max-drift-ppm", "1000", "--clock-granularity-ms", "1"])
+            // The quiet period before SYNCHRONIZED lasts one TTL.
+            .args(["--ttl-ms", "1000"]);
         relay::Process::spawn(command)
     });
     let [mut a, mut b] = signed;
@@ -333,7 +335,7 @@ fn windows_pilots_run_with_identity_profiles_and_launch_files() {
             "version": 1, "relay": address, "relay_ca": "relay.pem", "approved_pair": true,
             "identity_profile": profiles[i], "peer_name": "remote",
             "idle_file": format!("idle-{side}"), "pause_file": format!("pause-{side}"),
-            "max_drift_ppm": 1000, "clock_granularity_ms": 1,
+            "max_drift_ppm": 1000, "clock_granularity_ms": 1, "ttl_ms": 1000,
         });
         std::fs::write(&path, data.to_string()).unwrap();
         private::protect(&path);
