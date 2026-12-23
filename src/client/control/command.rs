@@ -1,10 +1,7 @@
 //! `client status`, `pause`, `resume` and `stop`: ask or control the running client of a profile.
 use super::wire::{Request, Status, VERSION, Wanted};
 use crate::transport::pilot::host::State;
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, time::Duration};
 
 /// Exit code when no client runs, apart from 2 for every error.
 const NOT_RUNNING: u8 = 3;
@@ -91,6 +88,7 @@ fn execute(directory: &std::path::Path, request: Request) -> Result<Outcome, &'s
         endpoint::{CallError, call},
         wire::{Answer, Reason},
     };
+    use std::time::Instant;
     let mut status = match call(directory, request) {
         Ok(Answer::Ok { status }) => status,
         Ok(Answer::Refused { reason }) => {
