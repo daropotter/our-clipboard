@@ -18,7 +18,7 @@ use crate::{
     identity::DeviceId,
     receipts::{
         DeliveryLedger, DeliveryOutcome, DeliveryTracker, ReceiptContext, ReceiptDecision,
-        VerifiedReceipt,
+        SkipReason, VerifiedReceipt,
     },
     session::{ClipboardSession, NativeSession},
 };
@@ -42,6 +42,8 @@ const DRIFT_HORIZON_MS: u64 = 2 * wire::CLOCK_SAMPLE_LIFETIME_MS;
 const GRANULARITY_MARGIN_MULTIPLIER: u64 = 8;
 const APPLY_RETRY_INTERVAL_MS: u64 = 250;
 const SEND_RETRY_INTERVAL_MS: u64 = 500;
+/// How often a peer is told the clock at most. It writes each new value to its disk.
+const CLOCK_STATEMENT_INTERVAL_MS: u64 = 1000;
 /// Every refusal of a clock, also by versions with a limit relative to their own clock, means a
 /// larger lead than this.
 const SUSPICIOUS_LEAD: u64 = 1 << 32;
@@ -491,6 +493,8 @@ struct Session<'a> {
     /// Group only: earlier copies, for receipts which are still on their way.
     ledger: DeliveryLedger,
     copies: u64,
+    /// The highest clock which a member has told in this round. See [`Self::take_stated`].
+    stated: u64,
     clipboard: Option<Box<dyn NativeSession>>,
     idle: bool,
     next_retry: u64,
@@ -536,6 +540,7 @@ impl<'a> Session<'a> {
             outgoing: None,
             ledger: DeliveryLedger::default(),
             copies: 0,
+            stated: 0,
             clipboard: None,
             idle: false,
             next_retry: now,
@@ -582,6 +587,7 @@ impl<'a> Session<'a> {
                 let result = self.greet(at, now);
                 self.contain(at, now, result)?;
             }
+            self.take_stated()?;
             let ready = self.peers.channels.iter().any(Channel::ready);
             if !self.idle && self.clipboard.is_none() && ready {
                 self.clipboard = Some(open_clipboard(o)?);
@@ -636,6 +642,7 @@ impl<'a> Session<'a> {
         self.publish_clock();
         for channel in &mut self.peers.channels {
             channel.lowered = true;
+            (channel.copied, channel.others) = (0, 0);
             if channel.link.is_some() {
                 channel.reset(now);
                 self.supervision.connected(channel.id);
@@ -854,7 +861,7 @@ impl<'a> Session<'a> {
             Err(error) => return self.contain(at, now, Err(error)),
         };
         let (device, name) = (channel.device, channel.name.clone());
-        let (told, stated) = (link.told, link.watermark);
+        let stated = link.watermark;
         channel.attach(link, now);
         channel.resumed = known;
         channel.announced_resume = false;
@@ -883,32 +890,77 @@ impl<'a> Session<'a> {
         } else {
             verified(&name);
         }
-        self.catch_up(at, told);
+        if stated < self.protocol.winner_clock() {
+            self.notice_behind(at, false);
+        }
         Ok(())
     }
     /// Copies travel only over the link of their source. A member whose link to that source is
     /// down does not see how far the clock has moved, and its next copies would lose against an
-    /// older one here. Only a hello tells the clock without text, so the link is made again.
-    /// Not needed when an own copy is on its way to the peer, which tells it as well.
-    fn catch_up(&mut self, at: usize, seen: u64) {
-        let winner = self.protocol.winner_clock();
-        let channel = &self.peers.channels[at];
-        let sent_soon = self.outgoing.as_ref().is_some_and(|out| {
-            let context = out.event.context();
-            context.lamport >= winner && context.created_boot_ms >= channel.since
-        });
-        if self.peers.channels.len() > 1
-            && channel.told < winner
-            && seen < winner
-            && !sent_soon
-            && let Some(link) = &channel.link
-        {
+    /// older one here. Copies made at the same time can look the same; to tell the peer is then
+    /// only not needed. A pair has no other source. In a group that source may have been removed
+    /// since, but its copy still wins. After a copy of the peer has `lost`, a later own copy may have
+    /// told it the clock already. It has still missed the one of the other member, and will miss
+    /// the next one. That holds for the same clock as well, where the device ID decides: whoever
+    /// had heard of the other copy would have made its own after it.
+    fn notice_behind(&mut self, at: usize, lost: bool) {
+        let group = self.peers.roster.is_some();
+        let channel = &mut self.peers.channels[at];
+        let missed = lost && channel.copied <= channel.others;
+        if group && !channel.behind && (missed || channel.knows < self.protocol.winner_clock()) {
             eprintln!(
-                "[{}] REFRESH: this member does not know the latest order; connecting again.",
+                "[{}] CLOCK: this member does not know the latest order; telling it from now on.",
                 channel.name
             );
-            link.disconnected();
+            channel.behind = true;
         }
+    }
+    /// Tell those members the clock while they are connected, without text. The connection is never
+    /// closed for that: how fast the clock moves is up to any other member, which could otherwise
+    /// keep the two apart. An own copy which is about to leave says it as well.
+    fn state_clock(&mut self, now: u64) -> Result<()> {
+        let winner = self.protocol.winner_clock();
+        let leaving = self.outgoing.as_ref().and_then(|out| {
+            let context = out.event.context();
+            (context.lamport >= winner && now < out.send_after + CLOCK_STATEMENT_INTERVAL_MS)
+                .then_some(context.created_boot_ms)
+        });
+        for at in 0..self.peers.channels.len() {
+            let channel = &self.peers.channels[at];
+            let lately = channel
+                .last_statement
+                .is_some_and(|last| now.saturating_sub(last) < CLOCK_STATEMENT_INTERVAL_MS);
+            if !channel.behind
+                || lately
+                || !channel.ready()
+                || channel.knows >= winner
+                || leaving.is_some_and(|created| created >= channel.since)
+            {
+                continue;
+            }
+            // Enough for its next copy to win. The own clock can be higher, and so high that a
+            // peer whose date is late has to wait for it or refuses it.
+            let statement = self.protocol.clock_statement(winner)?;
+            let channel = &mut self.peers.channels[at];
+            match channel.queue(Kind::Event, statement.to_wire()) {
+                Ok(true) => {
+                    channel.tell(statement.context().lamport);
+                    channel.last_statement = Some(now);
+                }
+                Ok(false) => {}
+                Err(error) => self.contain(at, now, Err(error))?,
+            }
+        }
+        Ok(())
+    }
+    /// Take over what others have told about the clock, before the next local copy. Together, since
+    /// each new value is written to the disk.
+    fn take_stated(&mut self) -> Result<()> {
+        let stated = std::mem::take(&mut self.stated);
+        if stated <= self.protocol.watermark() {
+            return Ok(());
+        }
+        self.protocol.observe_watermark(stated)
     }
     fn set_idle(&mut self, requested: bool) -> Result<()> {
         if requested == self.idle {
@@ -952,14 +1004,25 @@ impl<'a> Session<'a> {
         self.at_head(|session| session.frames(at))
     }
     /// Reader/writer queues each hold one bounded frame; backpressure never blocks the event loop.
+    /// No more than one event which moves the clock for each round and link, since that is written to
+    /// the disk: a member which sends them all the time may not hold up the clock replies of the
+    /// others until those are too late to be used. Repeated events cost nothing and do not count.
     fn frames(&mut self, at: usize) -> Result<()> {
+        self.peers.channels[at].wrote = false;
         let budget = (MAX_FRAMES_PER_TICK / self.peers.channels.len()).max(1);
         for _ in 0..budget {
             let Some(link) = &self.peers.channels[at].link else {
                 break;
             };
             match link.incoming.try_recv() {
-                Ok(Ok((kind, bytes))) => self.frame(at, kind, &bytes)?,
+                Ok(Ok((kind, bytes))) => {
+                    let clock = self.protocol.watermark();
+                    self.frame(at, kind, &bytes)?;
+                    if self.protocol.watermark() != clock {
+                        self.peers.channels[at].wrote = true;
+                        break;
+                    }
+                }
                 Ok(Err(error @ (Error::Frame | Error::Authentication))) => return Err(error),
                 Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
                     link.disconnected();
@@ -1101,6 +1164,10 @@ impl<'a> Session<'a> {
         context: ReceiptContext,
         outcome: DeliveryOutcome,
     ) -> Result<()> {
+        // Its next copy may not be ordered after the winner either.
+        if outcome == DeliveryOutcome::Skipped(SkipReason::Older) {
+            self.notice_behind(at, true);
+        }
         let channel = &mut self.peers.channels[at];
         let Some((_, ttl)) = channel.known.filter(|_| channel.version == Version::Second) else {
             return Ok(());
@@ -1177,7 +1244,7 @@ impl<'a> Session<'a> {
             channel.held = None;
             return Ok(());
         }
-        if now < held.next_check {
+        if now < held.next_check || channel.wrote {
             return Ok(());
         }
         held.next_check = now + APPLY_RETRY_INTERVAL_MS;
@@ -1198,11 +1265,25 @@ impl<'a> Session<'a> {
             }
             if reach == Reach::Beyond {
                 self.peers.beyond_date(at, self.status)?;
-                return Err(Error::Frame);
+                if !Protocol::is_clock_statement(event) {
+                    return Err(Error::Frame);
+                }
+                // Its hello says the same. That is refused as well, but not as invalid data.
+                if let Some(link) = &self.peers.channels[at].link {
+                    link.disconnected();
+                }
+                return Ok(());
             }
             // The peer repeats the event, and its clock is taken over when it is due.
             eprintln!("[{name}] Peer event skipped: its logical clock is not allowed yet.");
             return self.hear(at, lamport);
+        }
+        if Protocol::is_clock_statement(event) {
+            if !self.protocol.is_from(event, peer) {
+                return Err(Error::Frame);
+            }
+            self.stated = self.stated.max(lamport);
+            return Ok(());
         }
         if !self.peers.channels[at].ready() {
             return self.protocol.observe_event_clock(event, peer);
@@ -1235,18 +1316,29 @@ impl<'a> Session<'a> {
             self.hold(at, event)?;
             return self.protocol.observe_event_clock(event, peer);
         }
-        let held = &mut self.peers.channels[at].held;
+        if self.protocol.is_winner(event) {
+            for (_, other) in (self.peers.channels.iter_mut().enumerate()).filter(|(i, _)| *i != at)
+            {
+                other.others = other.others.max(lamport);
+            }
+        }
+        let channel = &mut self.peers.channels[at];
+        channel.knows = channel.knows.max(lamport);
+        channel.copied = channel.copied.max(lamport);
+        let held = &mut channel.held;
         if held
             .as_ref()
             .is_some_and(|held| held.event.context().lamport <= lamport)
         {
             *held = None;
         }
-        if self.peers.channels[at].version == Version::Second
-            && let Some(outcome) = DeliveryOutcome::of(result)
-        {
-            let context = self.protocol.receipt_context(event);
-            self.acknowledge(at, context, outcome)?;
+        if let Some(outcome) = DeliveryOutcome::of(result) {
+            if self.peers.channels[at].version == Version::Second {
+                let context = self.protocol.receipt_context(event);
+                self.acknowledge(at, context, outcome)?;
+            } else if outcome == DeliveryOutcome::Skipped(SkipReason::Older) {
+                self.notice_behind(at, true);
+            }
         }
         match result {
             Some(
@@ -1274,12 +1366,6 @@ impl<'a> Session<'a> {
                     "[{name}] Peer event skipped by age/order/session checks: {d:?}; its Lamport {lamport}, own clock {}.",
                     self.protocol.watermark()
                 );
-                // Its next copy would again not be ordered after the winner. Copies made at the
-                // same time can look the same. The peer then learns the order from the winner's
-                // source as well, and connecting again was only not needed.
-                if d == DeliveryDecision::OlderCandidate {
-                    self.catch_up(at, lamport);
-                }
             }
         }
         self.protocol.observe_event_clock(event, peer)
@@ -1490,6 +1576,7 @@ impl<'a> Session<'a> {
     fn send(&mut self, now: u64) -> Result<()> {
         self.at_head(|session| {
             session.send_receipts(now)?;
+            session.state_clock(now)?;
             session.publish(now)
         })
     }
@@ -1825,6 +1912,36 @@ mod tests {
             DeliveryDecision::BufferedIdle { .. }
         ));
         assert_eq!(a.pending_session(), Some(restarted_public.session));
+    }
+
+    /// This version recognizes it before that. Earlier ones judge it by its age, as here.
+    #[test]
+    fn a_clock_statement_is_refused_by_age_and_only_raises_the_clock() {
+        let _time = scenario::by_hand();
+        let (a, b) = (process(1), process(2));
+        let (a_public, b_public) = (a.public(), b.public());
+        let mut a = Protocol::new(a, b_public).unwrap();
+        let mut b = Protocol::new(b, a_public).unwrap();
+        pass_quiet_period();
+        a.set_idle(true).unwrap();
+        for clock in [100, 200] {
+            b.observe_watermark(clock).unwrap();
+            let statement = b.clock_statement(clock).unwrap();
+            let statement = SignedTextEvent::from_wire(&statement.to_wire()).unwrap();
+            assert!(matches!(
+                delivered(&mut a, &b, &statement),
+                DeliveryDecision::Skipped(Freshness::BeforeSession | Freshness::Expired)
+            ));
+            a.observe_event_clock(&statement, &b_public).unwrap();
+            assert_eq!((a.watermark(), a.winner_clock()), (clock, 0));
+        }
+        // Its own events are not affected.
+        let event = publish(&mut b);
+        assert!(!Protocol::is_clock_statement(&event));
+        assert!(matches!(
+            delivered(&mut a, &b, &event),
+            DeliveryDecision::BufferedIdle { .. }
+        ));
     }
 
     #[test]

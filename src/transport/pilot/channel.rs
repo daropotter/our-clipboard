@@ -67,8 +67,18 @@ pub(super) struct Channel {
     pub peer_ready: bool,
     /// When the current publication was last sent to the peer.
     pub last_sent: Option<u64>,
-    /// The peer has seen this Lamport clock of ours, so its next copy is ordered after it.
+    /// The peer was told this Lamport clock of ours.
     pub told: u64,
+    /// The peer's next copy is ordered after this: it was told this clock, or has made a copy at it.
+    /// Its hello does not count, since it can lower its clock after that.
+    pub knows: u64,
+    /// The clocks of its own latest copy, and of the latest one of any other member which won here.
+    pub copied: u64,
+    pub others: u64,
+    /// The peer was found not to know the order, which goes on without it. It is told from then on.
+    pub behind: bool,
+    /// When it was last told outside of a hello.
+    pub last_statement: Option<u64>,
     /// The peer's clock of its last hello.
     pub heard: u64,
     /// Its clock, while that is only [`Reach::Soon`]: the first value which has to wait, and the
@@ -83,6 +93,8 @@ pub(super) struct Channel {
     pub announced_own_lead: bool,
     /// Its latest event, if that is too young to be judged. At most one.
     pub held: Option<Held>,
+    /// An event of the peer has moved the clock in this round, which is a disk commit.
+    pub wrote: bool,
     /// Whether it was said that the TTL is too short for this link.
     pub announced_short_ttl: bool,
     /// Of the latest connection. It belongs to the peer's software, so it is constant for its session.
@@ -123,12 +135,18 @@ impl Channel {
             peer_ready: false,
             last_sent: None,
             told: 0,
+            knows: 0,
+            copied: 0,
+            others: 0,
+            behind: false,
+            last_statement: None,
             heard: 0,
             ahead: None,
             lowered: false,
             announced_beyond: false,
             announced_own_lead: false,
             held: None,
+            wrote: false,
             announced_short_ttl: false,
             version: wire::Version::First,
             reports: ReceiptOutbox::default(),
@@ -155,8 +173,13 @@ impl Channel {
         if !self.queue(Kind::Event, event.to_wire())? {
             return Ok(false);
         }
-        self.told = self.told.max(context.lamport);
+        self.tell(context.lamport);
         Ok(true)
+    }
+    /// The peer is told this clock, which it takes over.
+    pub fn tell(&mut self, clock: u64) {
+        self.told = self.told.max(clock);
+        self.knows = self.knows.max(clock);
     }
     /// Send the receipts which the peer has not been sent on this connection.
     pub fn send_receipts(&mut self) -> Result<()> {
@@ -206,6 +229,7 @@ impl Channel {
         self.known = Some((link.peer, link.ttl));
         self.told = link.told;
         self.heard = link.watermark;
+        self.knows = link.told;
         self.announced_beyond = false;
         self.last_verified_clock = now;
         self.version = link.version;

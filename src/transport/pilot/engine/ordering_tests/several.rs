@@ -114,6 +114,12 @@ impl Device {
             })
             .collect()
     }
+    /// Its next copy is ordered after this clock.
+    pub(super) fn has_heard_of(&self, clock: u64) {
+        self.until(&format!("the clock {clock}"), |device| {
+            device.logical_clock.load(Ordering::Relaxed) >= clock
+        });
+    }
     pub(super) fn holds(&self, text: &str) {
         self.until(text, |device| device.content() == text);
     }
@@ -459,14 +465,12 @@ fn a_member_which_missed_copies_of_another_one_is_brought_up_to_date() {
         c.holds(text);
     }
     b.copy("behind");
-    c.until("a refreshed link", |c| {
-        c.links().values().any(|s| s != "ready")
-    });
-    c.wait_ready_links(2);
+    // That of "a5".
+    b.has_heard_of(5);
     assert_eq!(c.content(), "a5");
-    b.wait_ready_links(1);
     b.copy("up to date");
     c.holds("up to date");
+    assert_eq!([b.lost_links(), c.lost_links()], [0, 0]);
     assert_eq!(
         a.content(),
         "a5",
@@ -475,11 +479,16 @@ fn a_member_which_missed_copies_of_another_one_is_brought_up_to_date() {
     stop_all([a, b, c]);
 }
 
-/// The same, but device 2 is behind by one copy only. Its next one would still tie with the
-/// winner, and lose if its device ID is the lower one.
+/// The same, but the member is behind by one copy only, or its first copy has the very same clock as
+/// the one it missed. It has the lower device ID, so it loses each time that the clocks are equal.
 #[test]
 fn a_member_which_missed_one_copy_loses_at_most_its_first_one() {
     let _alone = alone();
+    for before in [2, 1] {
+        loses_at_most_its_first_copy(before);
+    }
+}
+fn loses_at_most_its_first_copy(before: usize) {
     let relay = Harness::new();
     let mode = members_up_to(3);
     let id = |seed| DeviceId::from_public_key(&members::key(seed));
@@ -495,19 +504,23 @@ fn a_member_which_missed_one_copy_loses_at_most_its_first_one() {
     behind.wait_ready_links(1);
     ahead.wait_ready_links(1);
     c.wait_ready_links(2);
-    for text in ["missed 1", "missed 2"] {
-        ahead.copy(text);
-        c.holds(text);
-    }
-    behind.copy("behind by one");
-    c.until("a refreshed link", |c| {
-        c.links().values().any(|s| s != "ready")
-    });
-    c.wait_ready_links(2);
-    behind.wait_ready_links(1);
+    let missed = ["missed 1", "missed 2"];
+    let copied = |texts: &[&'static str]| {
+        for text in texts {
+            ahead.copy(text);
+            c.holds(text);
+        }
+    };
+    copied(&missed[..before]);
+    behind.copy("lost");
+    behind.until("the answer", |d| d.count("delivery_progress") == 1);
+    copied(&missed[before..]);
+    // That of "missed 2".
+    behind.has_heard_of(2);
     assert_eq!(c.content(), "missed 2");
     behind.copy("a later copy");
     c.holds("a later copy");
+    assert_eq!([behind.lost_links(), c.lost_links()], [0, 0]);
     stop_all([behind, ahead, c]);
 }
 
@@ -552,6 +565,14 @@ impl Steps<'_, '_> {
         mode: Mode,
         version: Version,
         test: impl FnOnce(&mut Steps, &mut Peer),
+    ) -> [Vec<(Kind, Vec<u8>)>; 2] {
+        Self::run_ends(mode, version, |steps, _, c| test(steps, c))
+    }
+    /// The same with both ends, of device 2 and of device 3.
+    pub(super) fn run_ends(
+        mode: Mode,
+        version: Version,
+        test: impl FnOnce(&mut Steps, &mut Peer, &mut Peer),
     ) -> [Vec<(Kind, Vec<u8>)>; 2] {
         let directory = tempfile::tempdir().unwrap();
         let signing = process(1);
@@ -639,7 +660,7 @@ impl Steps<'_, '_> {
         };
         // Between two steps passes no time but that which the test lets pass.
         let time = scenario::by_hand();
-        test(&mut steps, &mut c);
+        test(&mut steps, &mut b, &mut c);
         drop(time);
         drop(steps);
         // Closes the links, after what was queued on them.
@@ -673,7 +694,7 @@ impl Steps<'_, '_> {
         event
     }
     /// As if device 3 had sent the event when it was too young, and it can be judged now.
-    fn hold(&mut self, event: SignedTextEvent) {
+    pub(super) fn hold(&mut self, event: SignedTextEvent) {
         let at = self.at(3);
         let peer = self.session.peers.channels[at].known.unwrap().0;
         let protocol = &mut self.session.protocol;

@@ -532,6 +532,11 @@ impl Protocol {
     pub fn winner_clock(&self) -> u64 {
         self.delivery.winner_clock()
     }
+    /// Whether this is the copy which currently wins here. Another one can have the same clock.
+    pub fn is_winner(&self, event: &SignedTextEvent) -> bool {
+        self.winner_clock() == event.context().lamport
+            && self.delivery.winner_hash() == Some(event.envelope_hash())
+    }
     /// Raise the clock to that of an event from this current peer session, even if
     /// the event itself is refused by age or arrives before this end is ready.
     /// Otherwise a later local copy could rank below what the peer already holds.
@@ -559,6 +564,41 @@ impl Protocol {
             && context.membership == current.membership
             && context.session == current.source_session
             && event.verify_with_trusted_key(&peer.key).is_ok()
+    }
+    /// States a clock, as a hello does, on a connection which is in use. It is an event
+    /// which every receiver so far refuses by its age and still takes the clock from, see
+    /// [`Self::observe_event_clock`]. So no version applies it, and none treats it as invalid unless
+    /// it would also refuse a hello with this clock: it claims to be as old as the computer has been running, with the shortest TTL there is.
+    /// It has no place in the order. Its sequence means nothing, since no receiver gets as far as
+    /// looking at it, and nothing is reserved or stored for it, so that this is possible while Idle.
+    ///
+    /// Builds from before this function treat it like any other late copy, which has two side
+    /// effects there. It takes the place of a copy of this device which is held because it is too
+    /// young; that one is then applied when it is sent again, or not at all if this device becomes
+    /// Idle before. And on a connection of the second version it is answered with a receipt, which
+    /// is ignored here but takes one of the few places in that peer's list: after many statements
+    /// it may not report any more that it lost a buffered copy.
+    pub fn clock_statement(&self, clock: u64) -> Result<SignedTextEvent> {
+        SignedTextEvent::sign(
+            EventContext {
+                group: self.settings.group,
+                membership: self.settings.membership,
+                session: self.signing.public.session,
+                sequence: 1,
+                lamport: clock,
+                created_unix_ms: 0,
+                created_boot_ms: 0,
+                ttl_ms: 1,
+            },
+            // An event cannot be empty.
+            "-",
+            &self.signing.identity,
+        )
+        .map_err(|_| Error::Frame)
+    }
+    /// No session copies text at the moment its computer starts.
+    pub fn is_clock_statement(event: &SignedTextEvent) -> bool {
+        event.context().created_boot_ms == 0
     }
     /// The last recorded local event was dropped before it was ever sent.
     pub fn retract_unpublished(&mut self) -> Result<()> {
