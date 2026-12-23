@@ -60,6 +60,14 @@ jobs:
         run: |
           cargo test --locked --lib ordering_tests::gated -- --ignored --nocapture --test-threads=1
           cargo test --locked --test pilot_relay -- --ignored --nocapture --test-threads=1
+  windows-two-pilots:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Two pilots with their own clipboards, in two window stations
+        run: cargo test --locked --test windows_two_pilots -- --ignored --nocapture --test-threads=1
   linux-clipboard:
     name: ${{ matrix.name }}
     strategy:
@@ -180,6 +188,8 @@ jobs:
             -v "$PWD/target/debug/examples/synthetic-clipboard-sync:/helper:ro" \
             -v "$PWD/tests/linux/run-relay-pilot.py:/run-relay-pilot.py:ro" \
             our-clipboard-relay-tests python3 /run-relay-pilot.py /pilot /helper
+      - name: Slow links up to and beyond the accepted clock round trip
+        run: tests/linux/run-slow-link.sh "60 ready" "200 short-ttl" "300 refused"
   reconnect-pilot:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

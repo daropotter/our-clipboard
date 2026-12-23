@@ -287,7 +287,7 @@ Signed canonical events now pass through `DeliveryReceiver` and temporary durabl
 metadata before `ClipboardSession` applies them. Both directions obtain signed
 boot-clock samples over TLS and wait through a two-second receiver quiet period.
 The fixture explicitly assumes 1000 ppm relative drift, one-millisecond granularity,
-a 100 ms maximum RTT and 20-second sample lifetime on its controlled test hosts.
+a one-second maximum RTT and 20-second sample lifetime on its controlled test hosts.
 These bounds are test assumptions, not production guarantees. An extra 100 ms
 send delay keeps sample events away from uncertainty boundaries; TTL is not reset.
 

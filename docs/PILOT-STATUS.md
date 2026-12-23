@@ -41,7 +41,8 @@ State changes are deduplicated. The states are:
   approval was loaded for an approved-pair session; relay/TLS setup
   is pending. This does not certify a live peer session.
 - `synchronizing`: the authenticated link exists, but new-session quiet time,
-  clock calibration or the peer's ready frame is still pending.
+  clock calibration or the peer's ready frame is still pending. If it lasts longer than the
+  quiet time, look for `clock_round_trip_too_long` on both devices.
 - `waiting_for_peer` (client only): inside the relay room; the approved peer has
   not arrived.
 - `backoff` (client only): the relay or transport failed; `retry_in_ms` follows.
@@ -121,6 +122,17 @@ Events are independent of readiness transitions:
 - `membership_updated` (client with `--group` only): a running session moved to
   a newer membership state of its group. An unconfirmed local copy and a buffered
   peer event are discarded without a record. Readiness is checked again.
+- `clock_round_trip_too_long`: three clock replies in a row took longer than
+  [one second](PILOT.md#what-a-slow-link-costs), and there is no usable earlier sample, so no
+  text can pass on this connection. Probing goes on, and the state changes to `ready` if the link becomes fast
+  enough. Written at most once until a sample is accepted or the connection is
+  replaced. A group adds the number of the link:
+  `{"version":1,"link":2,"event":"clock_round_trip_too_long"}`.
+- `ttl_too_short_for_link`: the link is ready, but at its measured round trip a text from the peer
+  is too old on arrival to be told from an expired one, so this device
+  [applies none](PILOT.md#what-a-slow-link-costs). Use a longer TTL on both computers. Written
+  at most once per connection, with the number of the link in a group. It does not
+  change the state, and text passes again if the link becomes faster.
 
 The schema carries no text, text length/hash, event/device/session IDs, names,
 paths, URLs, fingerprints, credentials or backend error strings. It is operational
