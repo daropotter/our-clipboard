@@ -331,7 +331,7 @@ fn logind_option_has_no_silent_fallback_on_other_platforms() {
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
-            .contains("requires Linux/X11")
+            .contains("requires Linux with systemd-logind")
     );
     assert!(!offer.exists());
 }
@@ -760,7 +760,7 @@ fn windows_pilot_refuses_other_systems_modes_before_creating_anything() {
         (vec!["--stdio"], "on Windows use --relay"),
         (
             [&relay[..], &offers, &["--logind-idle"]].concat(),
-            "requires Linux/X11",
+            "requires Linux with systemd-logind",
         ),
         (
             [&relay[..], &offers, &["--macos-session-idle"]].concat(),
@@ -885,7 +885,7 @@ fn local_pilot_controls_need_no_credentials_and_never_replace_markers() {
 
 #[test]
 #[cfg(feature = "clipboard")]
-fn experimental_wayland_is_explicit_native_only_and_rejects_logind() {
+fn experimental_wayland_is_explicit_and_native_only() {
     let root = tempfile::tempdir().unwrap();
     let own = root.path().join("own.offer");
     let peer = root.path().join("peer.offer");
@@ -954,12 +954,12 @@ fn experimental_wayland_is_explicit_native_only_and_rejects_logind() {
                 .unwrap()
                 .contains("OUR_CLIPBOARD_RELAY_TOKEN")
         );
-        let incompatible = call(true, true, true);
-        assert_eq!(incompatible.status.code(), Some(2));
+        let gated = call(true, true, true);
+        assert_eq!(gated.status.code(), Some(2));
         assert!(
-            String::from_utf8(incompatible.stderr)
+            String::from_utf8(gated.stderr)
                 .unwrap()
-                .contains("X11-only")
+                .contains("OUR_CLIPBOARD_RELAY_TOKEN")
         );
     }
     #[cfg(not(target_os = "linux"))]
