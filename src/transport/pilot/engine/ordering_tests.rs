@@ -193,6 +193,8 @@ struct How {
     /// A group member which this device cannot reach.
     cut_off: Option<u8>,
     gate: Gate,
+    /// Instead of [`TTL`], also for the quiet period.
+    ttl: Option<u32>,
 }
 /// The system session gate of the device.
 #[derive(Clone, Copy, Default)]
@@ -269,7 +271,7 @@ impl Device {
         let config = Config {
             role: "test",
             seconds: Some(60),
-            ttl: TTL,
+            ttl: how.ttl.unwrap_or(TTL),
             drift: 1000,
             granularity: 1,
             reconnect: relay.is_some(),
