@@ -343,6 +343,7 @@ fn session_config(o: &Options) -> engine::Config {
         experimental_wayland: o.experimental_wayland,
         idle_file: o.idle_file.clone(),
         pause_file: o.pause_file.clone(),
+        control: None,
         // `platform_options` has refused the gates of the other systems.
         session_idle: o.logind_idle || o.macos_session_idle || o.windows_session_idle,
     }

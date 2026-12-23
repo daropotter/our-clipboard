@@ -6,7 +6,7 @@ the same session, age, quiet-period, Idle/Pause and receipt rules as the relay
 pilot, with [approved-pair](OUTBOUND-PILOT.md#approved-pair-sessions-without-offers)
 authentication: no offers, room, side or duration. It only connects out and
 never listens on the network; on Linux and macOS it has a [local control
-socket](#status-of-a-running-client) for its own user. It is experimental and runs on Linux (X11, or native Wayland by
+socket](#status-and-control) for its own user. It is experimental and runs on Linux (X11, or native Wayland by
 opt-in), macOS and, with the limits of [Windows](#windows), Windows.
 
 ## Prepare
@@ -190,6 +190,7 @@ The protocol has not been reviewed by anyone outside the project.
 - A lost transport continues the same session; copies keep their original TTL.
 - A restarted peer is accepted as a new session. Nothing copied before that is
   sent to it.
+- [`client pause`](#status-and-control) ends the session and keeps the client running.
 - Creating the Pause marker ends the client (exit code 0). Ctrl+C or a signal
   also ends it, without a final status record.
 - Every start is a new session with a new quiet period. Nothing buffered is
@@ -199,28 +200,53 @@ The protocol has not been reviewed by anyone outside the project.
 - One client or named-peer pilot at a time can use a pair's
   [admission state](PEER-TRUST.md#admission-state-of-a-named-peer).
 
-## Status of a running client
+## Status and control
 
 ```sh
 our-clipboard client status --profile workstation [--json]
+our-clipboard client pause  --profile workstation [--json]
+our-clipboard client resume --profile workstation [--json]
+our-clipboard client stop   --profile workstation [--json]
 ```
 
 `--profile` is the identity profile which the client runs with, `default` if left out.
-This works on Linux and macOS. On Windows the command says that it is not available.
+This works on Linux and macOS. On Windows the commands say that they are not available.
+
+**Pause ends the session.** All connections close and text which was not delivered or applied is
+dropped. The client keeps running without a session: it neither connects nor touches the
+clipboard. `resume` starts a new session, as a restart would, with a new quiet period. Nothing
+which was copied before or during the pause, here or elsewhere, is sent or applied later.
+
+- **Pause is not Idle.** Idle keeps the session and applies the newest text which is still
+  valid afterwards.
+- **The Pause marker is unchanged:** it ends the client itself, also a paused one. `client pause`
+  neither creates nor removes a marker, and `resume` does not start a session while one exists.
+- A pause is not remembered. A client which is started again is not paused.
+- `resume` reads the saved consent, the credential store and the membership again. If the
+  session cannot start, the client ends as after a failed start.
+- While the client is paused, `group` and `pair` can use the profile.
+- If the client was waiting for a peer when it was paused, the relay can turn it away for up to two
+  minutes after `resume`, as after a [restart](#limits).
+- `resume` without a pause and a second `pause` change nothing. A `stop` cannot be taken back.
+
+The client accepts a command at once and the session follows, normally within a fraction of a
+second. The commands wait up to 15 seconds for that: `pause` until no session is left, `resume`
+until the client connects, `stop` until the client has ended.
 
 The answer has the values of the [status records](PILOT-STATUS.md): the state of the client,
 in a group the state of each link, and the delay which was announced for the next attempt.
+`requested` is what was asked for last: `run`, `pause` or `stop`.
 `last_error` is the latest failure state of this run and stays after the client has recovered.
 It never holds clipboard text or anything about it, names, keys, addresses or credentials.
 
 ```json
-{"last_error":"backoff","running":true,"state":"ready","version":1}
+{"last_error":"backoff","requested":"run","running":true,"state":"ready","version":1}
 {"running":false,"version":1}
 ```
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | The client answered |
+| 0 | The client answered, or has done what was asked. `stop` then prints `"running":false` |
 | 3 | No client runs with this profile |
 | 2 | Anything else, with a message on stderr and nothing on stdout |
 
@@ -232,11 +258,13 @@ answer, both one line of JSON:
 
 ```json
 {"version":1,"request":"status"}
-{"version":1,"result":"ok","status":{"state":"ready"}}
+{"version":1,"result":"ok","status":{"state":"ready","requested":"run"}}
 {"version":1,"result":"refused","reason":"unknown_request"}
 ```
 
-The other reasons are `invalid_request` and `unsupported_version`. A request has at most 256
+The requests are `status`, `pause`, `resume` and `stop`. The answer to a command only says that
+it was accepted; `status` tells when it is done. The other reasons are `invalid_request`,
+`unsupported_version` and `stopping`. A request has at most 256
 bytes with its newline, an answer 4096. Connections are served one after another, and each has
 500 ms in all, so a silent or slow caller is cut off. The session runs on another thread and
 never waits for a caller.
@@ -309,7 +337,9 @@ Pause, on X11 and with one member on Sway. Then two more devices join, each adde
 by the newest member while the others keep running and learn of it by themselves.
 Every device's copy reaches all others, a paused member's receipt comes later than
 the rest, and a member on another branch of the history is refused while the others
-go on. It also turns the approved pair into a group, first interrupted and then
+go on. It drives `status`, `pause`,
+`resume` and `stop` between two clients of different Unix users and checks that each user, and
+root, is refused by the other's client even when the file modes let it connect. It also turns the approved pair into a group, first interrupted and then
 completed, and checks that the group's clock continues, that copies work both ways,
 and that approvals and pair counters stay as they were. Five running members,
 removal and copies made at the same moment are tested only over a loopback relay.

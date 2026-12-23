@@ -7,10 +7,15 @@ fn only_exact_requests_of_this_version_are_understood() {
         b"{\"version\":1,\"request\":\"status\"}\n"
     );
     let decode = |text: &str| Request::decode(text.as_bytes());
-    assert_eq!(
-        decode(r#"{"version":1,"request":"status"}"#),
-        Ok(Request::Status)
-    );
+    for (name, request) in [
+        ("status", Request::Status),
+        ("pause", Request::Pause),
+        ("resume", Request::Resume),
+        ("stop", Request::Stop),
+    ] {
+        let text = format!(r#"{{"version":1,"request":"{name}"}}"#);
+        assert_eq!(decode(&text), Ok(request));
+    }
     for text in [
         r#"{"version":2,"request":"status"}"#,
         r#"{"version":2,"other":{}}"#,
@@ -48,7 +53,7 @@ fn answers_survive_the_way_and_the_largest_one_fits() {
     }
     control.publish(State::RelayAccessDenied, Some(u64::MAX));
     let answer = Answer::Ok {
-        status: control.status(),
+        status: control.command(Request::Status).unwrap(),
     };
     let line = answer.clone().encode();
     assert!(line.len() <= MAX_ANSWER / 2, "{}", line.len());
@@ -68,13 +73,16 @@ fn answers_survive_the_way_and_the_largest_one_fits() {
 #[test]
 fn the_status_keeps_the_last_failure_and_forgets_ended_links() {
     let control = Control::default();
-    assert_eq!(control.status().state, State::Starting);
+    assert_eq!(
+        control.command(Request::Status).unwrap().state,
+        State::Starting
+    );
     control.publish(State::PeerRejected, Some(30_000));
     control.publish(State::Connecting, None);
     control.publish_link(1, State::Ready, None);
     control.publish_link(2, State::Synchronizing, None);
     control.publish_link(2, State::Ended, None);
-    let status = control.status();
+    let status = control.command(Request::Status).unwrap();
     assert_eq!(
         (status.state, status.retry_in_ms),
         (State::Connecting, None)
@@ -82,4 +90,50 @@ fn the_status_keeps_the_last_failure_and_forgets_ended_links() {
     assert_eq!(status.last_error, Some(State::PeerRejected));
     assert_eq!(status.links.len(), 1);
     assert_eq!(status.links[0].link, 1);
+}
+
+fn no_marker() -> Result<bool, &'static str> {
+    Ok(false)
+}
+#[test]
+fn a_quick_resume_still_ends_the_session_and_drops_its_text() {
+    let control = Control::default();
+    // Without a pause there is nothing to resume, and the session goes on.
+    control.command(Request::Resume).unwrap();
+    assert_eq!(control.interruption(), None);
+    control.command(Request::Pause).unwrap();
+    control.command(Request::Resume).unwrap();
+    assert_eq!(control.interruption(), Some(State::Paused));
+    assert_eq!(control.next_session(no_marker), Ok(true));
+    assert_eq!(control.interruption(), None);
+}
+#[test]
+fn stop_is_final() {
+    let control = Control::default();
+    control.command(Request::Pause).unwrap();
+    control.command(Request::Stop).unwrap();
+    for request in [Request::Pause, Request::Resume] {
+        assert_eq!(control.command(request), Err(Reason::Stopping));
+    }
+    let status = control.command(Request::Stop).unwrap();
+    assert_eq!(status.requested, Wanted::Stop);
+    assert_eq!(control.interruption(), Some(State::Ended));
+    assert_eq!(control.next_session(no_marker), Ok(false));
+}
+#[test]
+fn a_marker_ends_a_paused_client() {
+    let control = Control::default();
+    control.command(Request::Pause).unwrap();
+    let looks = std::cell::Cell::new(0);
+    let marker = || {
+        looks.set(looks.get() + 1);
+        Ok(looks.get() == 3)
+    };
+    assert_eq!(control.next_session(marker), Ok(false));
+    let status = control.command(Request::Status).unwrap();
+    assert_eq!(status.state, State::Paused);
+    assert_eq!(
+        control.next_session(|| Err("unavailable")),
+        Err("unavailable")
+    );
 }

@@ -1,5 +1,11 @@
 //! The local control channel of a running client: other programs of the same user ask it for its
-//! status.
+//! status, pause and resume it, or stop it.
+//!
+//! **Pause** ends the session: the connections close and buffered text is dropped, as after a
+//! Pause marker. Unlike with a marker the process stays, holding only the profile's control lock
+//! and this socket. **Resume** begins a new session, with a new quiet period and nothing from
+//! before. A client is never paused at its start. Commands are only noted here; the session asks
+//! for them at each turn of its loop, where it also looks for the marker.
 //!
 //! **Endpoint.** `client run` owns one Unix domain socket, `control.sock` in the directory of its
 //! identity profile. It is never TCP, never an abstract name and never outside that directory.
@@ -19,7 +25,7 @@
 //! - Other local users are kept out twice: directory 0700 and socket 0600, both owned by this
 //!   user, and the kernel's record of who connected. Callers check the owner of the other end too.
 //! - Programs of the same user are out of scope. They could already read the clipboard; here they
-//!   learn the status.
+//!   learn the status and can pause or stop the client.
 //! - A stale socket is removed only under the lock, if it is ours and refuses connections.
 //! - Links are not followed: a symlink, or anything else which is not our socket, at the path is
 //!   refused and left alone. Only this user can change entries of the checked directory, and it
@@ -39,14 +45,22 @@ pub use command::run as command;
 use crate::transport::pilot::host::State;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
-use wire::{LinkStatus, Status};
+use wire::{LinkStatus, Reason, Request, Status, Wanted};
+
+/// How often a paused client looks for its Pause marker.
+const MARKER_POLL: Duration = Duration::from_millis(100);
 
 /// What the session and the endpoint share.
 #[derive(Clone)]
-pub(crate) struct Control(Arc<Mutex<Shared>>);
+pub(crate) struct Control(Arc<(Mutex<Shared>, Condvar)>);
 struct Shared {
+    wanted: Wanted,
+    /// The running session has to end. Resume does not take it back, so that a quick Pause and
+    /// Resume still ends the session.
+    interrupted: bool,
     state: State,
     retry_in_ms: Option<u64>,
     links: BTreeMap<usize, (State, Option<u64>)>,
@@ -54,18 +68,21 @@ struct Shared {
 }
 impl Default for Control {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(Shared {
+        let shared = Shared {
+            wanted: Wanted::Run,
+            interrupted: false,
             state: State::Starting,
             retry_in_ms: None,
             links: BTreeMap::new(),
             last_error: None,
-        })))
+        };
+        Self(Arc::new((Mutex::new(shared), Condvar::new())))
     }
 }
 impl Control {
     /// Every change is complete before the lock is released, so a poisoned one is still usable.
     fn shared(&self) -> MutexGuard<'_, Shared> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// The state of the client, as in a status record.
     pub fn publish(&self, state: State, retry_in_ms: Option<u64>) {
@@ -83,10 +100,65 @@ impl Control {
         }
         shared.note(state);
     }
-    fn status(&self) -> Status {
+    /// The state in which a command ends the running session, if one does.
+    pub fn interruption(&self) -> Option<State> {
         let shared = self.shared();
+        shared.interrupted.then_some(match shared.wanted {
+            Wanted::Stop => State::Ended,
+            Wanted::Run | Wanted::Pause => State::Paused,
+        })
+    }
+    /// After a command has ended the session: wait for what comes next. True if a new session is
+    /// wanted, false after Stop or once `marker` says that the client has to end.
+    pub fn next_session(
+        &self,
+        marker: impl Fn() -> Result<bool, &'static str>,
+    ) -> Result<bool, &'static str> {
+        loop {
+            if marker()? {
+                return Ok(false);
+            }
+            let mut shared = self.shared();
+            match shared.wanted {
+                Wanted::Stop => return Ok(false),
+                Wanted::Run => {
+                    shared.interrupted = false;
+                    (shared.state, shared.retry_in_ms) = (State::Starting, None);
+                    return Ok(true);
+                }
+                Wanted::Pause => {
+                    (shared.state, shared.retry_in_ms) = (State::Paused, None);
+                    shared.links.clear();
+                    let waited = self.0.1.wait_timeout(shared, MARKER_POLL);
+                    drop(waited.unwrap_or_else(PoisonError::into_inner));
+                }
+            }
+        }
+    }
+    /// Never waits for the session. The answer tells the state at this moment.
+    fn command(&self, request: Request) -> Result<Status, Reason> {
+        let mut shared = self.shared();
+        let wanted = match request {
+            Request::Status => return Ok(shared.status()),
+            _ if shared.wanted == Wanted::Stop && request != Request::Stop => {
+                return Err(Reason::Stopping);
+            }
+            Request::Pause => Wanted::Pause,
+            Request::Resume => Wanted::Run,
+            Request::Stop => Wanted::Stop,
+        };
+        shared.wanted = wanted;
+        shared.interrupted |= wanted != Wanted::Run;
+        self.0.1.notify_all();
+        Ok(shared.status())
+    }
+}
+impl Shared {
+    fn status(&self) -> Status {
+        let shared = self;
         Status {
             state: shared.state,
+            requested: shared.wanted,
             retry_in_ms: shared.retry_in_ms,
             links: shared
                 .links
@@ -100,8 +172,6 @@ impl Control {
             last_error: shared.last_error,
         }
     }
-}
-impl Shared {
     /// Remember the kind of a failure after the client has recovered from it.
     fn note(&mut self, state: State) {
         if matches!(
@@ -118,10 +188,11 @@ impl Shared {
     }
 }
 
-/// The status of the client which runs with this profile directory, as JSON.
+/// Status, or another request by its name, to the client which runs with this profile directory.
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-pub(super) fn ask(directory: &std::path::Path) -> Option<serde_json::Value> {
-    match endpoint::call(directory, wire::Request::Status) {
+pub(super) fn ask(directory: &std::path::Path, request: &str) -> Option<serde_json::Value> {
+    let line = format!(r#"{{"version":1,"request":"{request}"}}"#);
+    match endpoint::call(directory, Request::decode(line.as_bytes()).unwrap()) {
         Ok(wire::Answer::Ok { status }) => serde_json::to_value(status).ok(),
         _ => None,
     }

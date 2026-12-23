@@ -12,12 +12,21 @@ pub(super) const MAX_ANSWER: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Request {
     Status,
+    /// End the session, drop its text and keep the client.
+    Pause,
+    /// Begin a new session after Pause.
+    Resume,
+    /// End the client.
+    Stop,
 }
 impl Request {
-    const ALL: [Self; 1] = [Self::Status];
+    const ALL: [Self; 4] = [Self::Status, Self::Pause, Self::Resume, Self::Stop];
     fn name(self) -> &'static str {
         match self {
             Self::Status => "status",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Stop => "stop",
         }
     }
     pub fn encode(self) -> Vec<u8> {
@@ -57,11 +66,22 @@ pub(super) enum Reason {
     InvalidRequest,
     UnsupportedVersion,
     UnknownRequest,
+    /// Stop was requested before and cannot be taken back.
+    Stopping,
+}
+/// What was requested last. The state follows as soon as the session notices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Wanted {
+    Run,
+    Pause,
+    Stop,
 }
 /// Content-free, with the names and values of the status records.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Status {
     pub state: State,
+    pub requested: Wanted,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_in_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

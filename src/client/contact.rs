@@ -2,7 +2,7 @@
 use crate::transport::pilot::host::{Contact, Dialing, Failure, Host, State, Supervision};
 use std::time::Duration;
 
-/// How often a Pause marker and a pending attempt are looked at.
+/// How often a Pause marker or command and a pending attempt are looked at.
 const POLL: Duration = Duration::from_millis(50);
 
 pub(super) trait Dialer {
@@ -19,7 +19,7 @@ pub(super) trait Dialer {
     fn now(&mut self) -> Result<u64, &'static str>;
 }
 
-/// Returns None when a Pause marker ends the wait.
+/// Returns None when a Pause marker or a command ends the wait.
 pub(super) fn first<D: Dialer>(
     dialer: &mut D,
     supervision: &mut dyn Supervision,
@@ -66,7 +66,7 @@ impl Dialer for Host {
     type Attempt = Option<Dialing>;
     type Link = Contact;
     fn paused(&self) -> Result<bool, &'static str> {
-        Host::paused(self)
+        Host::interruption(self).map(|state| state.is_some())
     }
     fn report(&mut self, state: State, retry_in_ms: Option<u64>) -> Result<(), &'static str> {
         Host::report(self, state, retry_in_ms)

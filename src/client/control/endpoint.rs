@@ -229,8 +229,9 @@ fn answer(stream: &UnixStream, owner: u32, control: &Control) -> io::Result<()> 
     stream.set_nonblocking(true)?;
     let answer = match read_line(stream, MAX_REQUEST, deadline) {
         Ok(line) => match Request::decode(&line) {
-            Ok(Request::Status) => Answer::Ok {
-                status: control.status(),
+            Ok(request) => match control.command(request) {
+                Ok(status) => Answer::Ok { status },
+                Err(reason) => Answer::Refused { reason },
             },
             Err(reason) => Answer::Refused { reason },
         },

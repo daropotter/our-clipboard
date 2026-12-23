@@ -9,6 +9,7 @@ use super::link::{self, Failure, Link, Reconnector, Supervision};
 use super::status::{Event as StatusEvent, Reporter, State as StatusState};
 use super::*;
 use crate::{
+    client::control::Control,
     events::SignedTextEvent,
     freshness::{ClockEstimate, ClockPolicy, DeliveryDecision, pair_group},
     identity::DeviceId,
@@ -47,8 +48,19 @@ pub(super) struct Config {
     pub experimental_wayland: bool,
     pub idle_file: Option<String>,
     pub pause_file: Option<String>,
+    /// Client only: commands of the user which end the session like a Pause marker.
+    pub control: Option<Control>,
     /// Stay Idle unless the system session is confirmed Active.
     pub session_idle: bool,
+}
+impl Config {
+    /// The final state of a session which has to end now.
+    pub fn interruption(&self) -> Result<Option<StatusState>> {
+        if idle_requested(self.pause_file.as_deref())? {
+            return Ok(Some(StatusState::Paused));
+        }
+        Ok(self.control.as_ref().and_then(Control::interruption))
+    }
 }
 /// Apply the hello of a replacement transport. A new peer session retires the old
 /// one: neither its clock estimate nor a publication made towards it survives, so
@@ -309,8 +321,8 @@ impl Peers {
     ) -> Result<Option<(Self, usize, Link)>> {
         loop {
             let now = wire::now()?;
-            if idle_requested(o.pause_file.as_deref())? {
-                status.state(StatusState::Paused)?;
+            if let Some(state) = o.interruption()? {
+                status.state(state)?;
                 eprintln!("PAUSED: client stopped before meeting another member.");
                 return Ok(None);
             }
@@ -479,9 +491,9 @@ impl<'a> Session<'a> {
         let mut gate = SessionGate::open(o.session_idle);
         while wire::now()? < self.own.end {
             let now = wire::now()?;
-            if idle_requested(o.pause_file.as_deref())? {
+            if let Some(state) = o.interruption()? {
                 self.protocol.close();
-                self.status.state(StatusState::Paused)?;
+                self.status.state(state)?;
                 eprintln!(
                     "[{role}] PAUSED: session ended and pending text discarded; a restart begins a new session."
                 );
@@ -1244,6 +1256,7 @@ mod tests {
             experimental_wayland: false,
             idle_file: Some(idle.to_str().unwrap().into()),
             pause_file: Some(pause.to_str().unwrap().into()),
+            control: None,
             session_idle: false,
         });
         let (input, mut to_engine) = std::io::pipe().unwrap();

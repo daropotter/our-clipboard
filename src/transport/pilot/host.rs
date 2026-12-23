@@ -11,6 +11,19 @@ use crate::client::control::Control;
 pub(crate) fn launch_options(path: &Path) -> std::result::Result<Vec<String>, &'static str> {
     config::load(path)
 }
+/// The original stdout, for the status records of all sessions of one client. The process has it
+/// only until the first of them, see [`protocol_stdout`].
+#[derive(Default)]
+pub(crate) struct Output(Option<File>);
+impl Output {
+    fn isolated(&mut self) -> std::result::Result<File, &'static str> {
+        let output = match self.0.take() {
+            Some(output) => output,
+            None => protocol_stdout()?,
+        };
+        self.0.insert(output).try_clone().map_err(|_| OUTPUT)
+    }
+}
 /// The first authenticated link to the approved peer.
 pub(crate) struct Contact(Link);
 /// A first-contact attempt on its own thread.
@@ -44,7 +57,6 @@ pub(crate) struct Host {
     /// See [`Enrollment::runtime`].
     _runtime: Option<File>,
     status: Reporter,
-    pause_file: Option<String>,
     stored_token: bool,
 }
 const TOKEN_VARIABLE: &str = "OUR_CLIPBOARD_RELAY_TOKEN";
@@ -58,6 +70,7 @@ impl Host {
         tcp_wait: Duration,
         remembered_consent: bool,
         control: &Control,
+        output: &mut Output,
     ) -> std::result::Result<Option<Self>, &'static str> {
         let mut o = options(args)?;
         if !o.approved_pair && !o.group {
@@ -69,16 +82,16 @@ impl Host {
         if cfg!(windows) && !o.windows_session_idle {
             return Err(NEEDS_GATE);
         }
-        if paused(o.pause_file.as_deref())? {
+        if pause_marker(o.pause_file.as_deref())? {
             if o.status_json {
-                Reporter::new(Some(protocol_stdout()?))
+                Reporter::new(Some(output.isolated()?))
                     .state(StatusState::Paused)
                     .map_err(|_| OUTPUT)?;
             }
             return Ok(None);
         }
         backend_options(&o)?;
-        let output = protocol_stdout()?;
+        let output = output.isolated()?;
         let mut status = Reporter::new(o.status_json.then_some(output)).with_control(control);
         status.state(StatusState::Starting).map_err(|_| OUTPUT)?;
         let loaded = (|| {
@@ -151,6 +164,7 @@ impl Host {
         };
         let mut session = session_config(&o);
         session.seconds = None;
+        session.control = Some(control.clone());
         Ok(Some(Self {
             session,
             signing,
@@ -158,7 +172,6 @@ impl Host {
             peers,
             _runtime,
             status,
-            pause_file: o.pause_file,
             stored_token,
         }))
     }
@@ -171,8 +184,9 @@ impl Host {
     pub fn role(&self) -> &'static str {
         self.session.role
     }
-    pub fn paused(&self) -> std::result::Result<bool, &'static str> {
-        paused(self.pause_file.as_deref())
+    /// The final state, once a Pause marker or a command has to end this run.
+    pub fn interruption(&self) -> std::result::Result<Option<State>, &'static str> {
+        self.session.interruption().map_err(|_| MARKER)
     }
     pub fn report(
         &mut self,
@@ -208,6 +222,10 @@ impl Host {
         supervision: &mut dyn Supervision,
     ) -> std::result::Result<(), &'static str> {
         let (signing, durable, status) = (self.signing, self.durable, &mut self.status);
+        let member = match &self.peers {
+            Peers::Group(roster) => Arc::downgrade(&roster.member),
+            Peers::Pair(..) => std::sync::Weak::new(),
+        };
         let result = match (self.peers, contact) {
             (Peers::Group(roster), None) => {
                 engine::run_group(roster, signing, durable, &self.session, supervision, status)
@@ -229,6 +247,16 @@ impl Host {
             _ => Err(Error::Setup),
         };
         self.status.finish(result.is_ok()).map_err(|_| OUTPUT)?;
+        // Cancelled attempts end on their own threads, and until then hold the membership store,
+        // which the next session of this client has to open.
+        let until = std::time::Instant::now() + ATTEMPTS_END;
+        let paused = || {
+            let control = self.session.control.as_ref();
+            control.and_then(Control::interruption) == Some(State::Paused)
+        };
+        while member.strong_count() > 0 && paused() && std::time::Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
         result.map_err(client_error)
     }
 }
@@ -255,6 +283,7 @@ pub(crate) struct TestHost<'a> {
     pub window: Duration,
     pub idle_file: &'a Path,
     pub pause_file: &'a Path,
+    /// Must exist; the sessions of one client append to it.
     pub status: &'a Path,
     pub control: &'a Control,
     /// The device's group, instead of an approval of `peer_seed`.
@@ -299,7 +328,8 @@ impl TestHost<'_> {
             reconnect: true,
             experimental_wayland: false,
             idle_file: Some(self.idle_file.to_str().unwrap().into()),
-            pause_file: Some(pause.clone()),
+            pause_file: Some(pause),
+            control: Some(self.control.clone()),
             session_idle: false,
         };
         Host {
@@ -308,17 +338,22 @@ impl TestHost<'_> {
             durable: None,
             peers,
             _runtime: None,
-            status: Reporter::new(Some(File::create(self.status).unwrap()))
-                .with_control(self.control),
-            pause_file: Some(pause),
+            status: Reporter::new(Some(
+                File::options().append(true).open(self.status).unwrap(),
+            ))
+            .with_control(self.control),
             stored_token: false,
         }
     }
 }
+/// An attempt does not notice its cancellation during a TCP connect, at most 5 seconds for each
+/// address of the relay.
+const ATTEMPTS_END: Duration = Duration::from_secs(12);
+const MARKER: &str = "Pause marker unavailable; client stopped.";
 const OUTPUT: &str = "Client status output failed.";
 const NEEDS_GATE: &str = "On Windows the client needs --windows-session-idle (launch file: \"windows_session_idle\": true), so that it stays Idle while the computer is locked. See docs/WINDOWS-PILOT.md.";
-fn paused(path: Option<&str>) -> std::result::Result<bool, &'static str> {
-    idle_requested(path).map_err(|_| "Pause marker unavailable; client stopped.")
+pub(crate) fn pause_marker(path: Option<&str>) -> std::result::Result<bool, &'static str> {
+    idle_requested(path).map_err(|_| MARKER)
 }
 // Enum variants only, never backend messages, text or keys.
 fn client_error(error: Error) -> &'static str {
