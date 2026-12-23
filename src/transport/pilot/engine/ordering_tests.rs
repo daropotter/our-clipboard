@@ -30,6 +30,8 @@ struct Fake {
     /// Told once the session has dealt with a copy and asks for the next one.
     taken: Sender<()>,
     applied: Sender<String>,
+    /// What the clipboard holds: the latest of its copies and applied texts.
+    content: Arc<Mutex<String>>,
     unreported: bool,
 }
 impl NativeSession for Fake {
@@ -37,6 +39,7 @@ impl NativeSession for Fake {
         Ok(())
     }
     fn apply_received_text(&mut self, text: &str) -> std::result::Result<(), &'static str> {
+        *self.content.lock().unwrap() = text.into();
         self.applied.send(text.into()).map_err(|_| "test ended")
     }
     fn next_local_text(
@@ -48,6 +51,9 @@ impl NativeSession for Fake {
         }
         let copy = self.copies.recv_timeout(timeout).ok();
         self.unreported = copy.is_some();
+        if let Some(text) = copy {
+            *self.content.lock().unwrap() = text.into();
+        }
         Ok(copy.map(String::from))
     }
 }
@@ -76,6 +82,7 @@ struct Device {
     copies: Sender<&'static str>,
     taken: Receiver<()>,
     applied: Receiver<String>,
+    content: Arc<Mutex<String>>,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
 impl Device {
@@ -131,11 +138,14 @@ impl Device {
         let (copies, copied) = channel();
         let (taken_tx, taken) = channel();
         let (applied_tx, applied) = channel();
+        let content = Arc::new(Mutex::new(String::new()));
+        let held = content.clone();
         let thread = thread::spawn(move || {
             FAKE.set(Some(Fake {
                 copies: copied,
                 taken: taken_tx,
                 applied: applied_tx,
+                content: held,
                 unreported: false,
             }));
             SAMPLE_LIFETIME_MS.set(lifetime_ms);
@@ -168,6 +178,7 @@ impl Device {
             copies,
             taken,
             applied,
+            content,
             thread: Some(thread),
         }
     }
@@ -416,6 +427,7 @@ fn an_expired_clock_sample_skips_peer_text_without_ending_the_session() {
 }
 
 /// Copies made on both sides at once: one wins everywhere, whichever that is.
+/// Once the first has been delivered, the later one wins.
 #[test]
 fn simultaneous_copies_converge_on_one_text() {
     let (ours, theirs) = pipes();
@@ -423,19 +435,18 @@ fn simultaneous_copies_converge_on_one_text() {
     let b = Device::start(2, 1, Some(theirs), None);
     a.wait("ready", 1);
     b.wait("ready", 1);
-    for apart_ms in [0, 200, 330] {
+    for apart_ms in [0, 200, 330, 340, 350, 800] {
         a.copy("from a");
         thread::sleep(Duration::from_millis(apart_ms));
         b.copy("from b");
         // Longer than the TTL, so nothing can arrive later.
         thread::sleep(Duration::from_millis(1500));
-        let at_a: Vec<_> = a.applied.try_iter().collect();
-        let at_b: Vec<_> = b.applied.try_iter().collect();
-        let (won_a, won_b) = (vec!["from a".to_string()], vec!["from b".to_string()]);
-        assert!(
-            (at_a.is_empty() && at_b == won_a) || (at_a == won_b && at_b.is_empty()),
-            "{apart_ms} ms apart: {at_a:?} {at_b:?}"
-        );
+        let at_a = a.content.lock().unwrap().clone();
+        let at_b = b.content.lock().unwrap().clone();
+        assert_eq!(at_a, at_b, "{apart_ms} ms apart");
+        if apart_ms == 800 {
+            assert_eq!(at_a, "from b");
+        }
     }
     a.stop().unwrap();
     let _ = b.stop();
