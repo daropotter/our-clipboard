@@ -458,6 +458,7 @@ fn a_round_writes_one_event_of_each_member_and_all_stated_clocks_at_once() {
 /// Nobody else has moved the clock there. The wire stays as it was.
 #[test]
 fn two_devices_which_were_always_alone_never_state_the_clock_outside_of_a_hello() {
+    let _alone = alone();
     for mode in [Mode::Pair, group()] {
         let (ours, theirs) = pipes();
         let a = Device::start(&mode, 1, 2, Some(ours), None);

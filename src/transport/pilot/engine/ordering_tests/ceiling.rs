@@ -276,9 +276,13 @@ fn a_peer_with_the_earlier_limit_is_met_until_a_clock_is_raised() {
     let mode = members_up_to(3);
     let a = start_with(&mode, 1, &relay, PATIENT);
     let (mut old, guard) = by_hand_as(2, 1, &mode, &relay);
+    // Both connect at once. Each attempt of device 1 waits for ten seconds only, and on a slow
+    // machine a later one could be given up just when the other end arrives.
+    let (mut c, _guard) = by_hand_as(3, 1, &mode, &relay);
     assert!(accepted_by_old(old.protocol.watermark(), 0));
     old.synchronize();
-    a.wait_ready_links(1);
+    c.synchronize();
+    a.wait_ready_links(2);
     a.copy("from the new version");
     let event = old.event();
     assert!(accepted_by_old(
@@ -291,8 +295,6 @@ fn a_peer_with_the_earlier_limit_is_met_until_a_clock_is_raised() {
     a.holds("from the old version");
     drop((old, guard));
 
-    let (mut c, _guard) = by_hand_as(3, 1, &mode, &relay);
-    c.synchronize();
     a.wait_ready_links(1);
     let event = copy_at(&mut c, highest(&a, 0), "raised");
     c.send(&event);
