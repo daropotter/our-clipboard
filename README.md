@@ -518,8 +518,8 @@ expires; the ledger does not reinterpret them as new clipboard writes.
 
 `SignedReceipt`, version 2, has the same bindings under its own signature domain and one
 of four outcomes: applied, buffered, skipped with a reason, or failed. Members of a
-group use it if both ends of a connection know it. A tracker keeps the
-highest outcome of each receiver, so late and repeated receipts change nothing.
+group use it if both ends of a connection know it. The answers of a
+receiver are numbered, so late and repeated receipts change nothing.
 `DeliveryLedger` keeps the trackers of at most 16 earlier local copies, for one more
 TTL, and `ReceiptOutbox` a receiver's own receipts for at most 16 events of each
 source. Both retain metadata only, in memory. Forwarding receipts of other

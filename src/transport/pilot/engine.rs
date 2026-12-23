@@ -771,6 +771,8 @@ impl<'a> Session<'a> {
         }
         discard(&mut self.protocol, &mut self.outgoing)
     }
+    /// Expect nothing more from the current session or connection of this device. What it has said
+    /// about the copies stays counted.
     fn withdraw(&mut self, device: DeviceId) -> Result<()> {
         self.ledger.withdraw(device);
         let others = self.peers.channels.iter().any(|c| c.device != device);
@@ -1044,6 +1046,7 @@ impl<'a> Session<'a> {
                     self.confirmed(at, &receipt)?;
                 }
             }
+            Kind::Ignored => {}
             Kind::Receipt => {
                 if let Some(receipt) = self.protocol.read_receipt(bytes, &peer)? {
                     self.confirmed(at, &receipt)?;
@@ -1114,8 +1117,8 @@ impl<'a> Session<'a> {
         let Some((_, ttl)) = channel.known.filter(|_| channel.version == Version::Second) else {
             return Ok(());
         };
-        if channel.reports.is_news(&context.envelope_hash, outcome) {
-            let receipt = self.protocol.sign_receipt(context, outcome)?;
+        if let Some(answer) = channel.reports.next(&context.envelope_hash, outcome) {
+            let receipt = self.protocol.sign_receipt(context, answer)?;
             // Not older than its TTL now, and its source listens for one more.
             let until = wire::now()? + 2 * u64::from(ttl);
             channel.reports.record(&receipt, until);
