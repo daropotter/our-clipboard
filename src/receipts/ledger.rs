@@ -42,6 +42,12 @@ impl DeliveryLedger {
             event.tracker.withdraw(device);
         }
     }
+    /// See [`DeliveryTracker::forget`].
+    pub fn forget(&mut self, device: DeviceId) {
+        for event in &mut self.0 {
+            event.tracker.forget(device);
+        }
+    }
     /// The event which the receipt says something new about. None also for an unknown event.
     pub fn observe(&mut self, receipt: &VerifiedReceipt) -> Option<(&DeliveryTracker, u64)> {
         self.0.iter_mut().find_map(|event| {

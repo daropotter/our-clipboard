@@ -116,7 +116,8 @@ something does not work, for [`client status`](CLIENT.md#reasons):
   latest copies made here, see [below](#what-became-of-a-copy).
 - `local_event_expired`: the outstanding local event reached its original TTL
   without a confirmed peer application. In a group, at least one expected member did not
-  confirm, or no member was there. This does not prove it was never applied.
+  confirm, or no member was there. A member which restarted is not expected any more, but a
+  confirmation from before is enough if nobody else is expected. This does not prove it was never applied.
 - `peer_session_replaced`: the approved peer of an approved-pair session, or a group member,
   reconnected with a new application session, normally after a restart. The old
   session is retired and any unconfirmed local copy is discarded without a
