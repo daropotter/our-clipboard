@@ -413,6 +413,21 @@ impl Device {
     }
 }
 
+/// The settings of an end which a test drives itself.
+fn by_hand() -> Config {
+    Config {
+        role: "by hand",
+        seconds: None,
+        ttl: TTL,
+        drift: 1000,
+        granularity: 1,
+        reconnect: false,
+        experimental_wayland: false,
+        idle_file: None,
+        pause_file: None,
+        session_idle: false,
+    }
+}
 fn introduction(own: &SigningPeer) -> Introduction {
     let own = own.public();
     Introduction {
@@ -482,19 +497,7 @@ impl Peer {
                 (hello, Some(context))
             }
         };
-        let config = Config {
-            role: "peer",
-            seconds: None,
-            ttl: TTL,
-            drift: 1000,
-            granularity: 1,
-            reconnect: false,
-            experimental_wayland: false,
-            idle_file: None,
-            pause_file: None,
-            session_idle: false,
-        };
-        let settings = settings(own.public(), hello.peer, context, &config).unwrap();
+        let settings = settings(own.public(), hello.peer, context, &by_hand()).unwrap();
         let mut protocol = Protocol::with_settings(own, hello.peer, settings, None).unwrap();
         protocol.observe_watermark(hello.watermark).unwrap();
         Self {

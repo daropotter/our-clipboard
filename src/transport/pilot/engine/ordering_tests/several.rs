@@ -1,6 +1,7 @@
 //! More than two members: real session loops with fake clipboards, one connection for each pair
 //! of devices through a loopback relay.
 use super::*;
+use crate::transport::pilot::group::tests::append;
 use std::{collections::BTreeMap, sync::MutexGuard};
 
 /// Each of these tests runs several devices with many threads and timed exchanges. Together they
@@ -450,4 +451,329 @@ fn a_member_which_missed_copies_of_another_one_is_brought_up_to_date() {
         "nobody passes on the text of another member"
     );
     stop_all([a, b, c]);
+}
+
+/// The same, but device 2 is behind by one copy only. Its next one would still tie with the
+/// winner, and lose if its device ID is the lower one.
+#[test]
+fn a_member_which_missed_one_copy_loses_at_most_its_first_one() {
+    let _alone = alone();
+    let relay = Harness::new();
+    let mode = members_up_to(3);
+    let id = |seed| DeviceId::from_public_key(&members::key(seed));
+    let (low, high) = if id(1) < id(2) { (1, 2) } else { (2, 1) };
+    let [behind, ahead, c] =
+        [(low, Some(high)), (high, Some(low)), (3, None)].map(|(seed, cut_off)| {
+            let how = How {
+                cut_off,
+                ..How::default()
+            };
+            start_with(&mode, seed, &relay, how)
+        });
+    behind.wait_ready_links(1);
+    ahead.wait_ready_links(1);
+    c.wait_ready_links(2);
+    for text in ["missed 1", "missed 2"] {
+        ahead.copy(text);
+        c.holds(text);
+    }
+    behind.copy("behind by one");
+    c.until("a refreshed link", |c| {
+        c.links().values().any(|s| s != "ready")
+    });
+    c.wait_ready_links(2);
+    behind.wait_ready_links(1);
+    assert_eq!(c.content(), "missed 2");
+    behind.copy("a later copy");
+    c.holds("a later copy");
+    stop_all([behind, ahead, c]);
+}
+
+type Frames = std::sync::mpsc::SyncSender<Result<(Kind, Vec<u8>)>>;
+/// The session of device 1 with devices 2 and 3, run step by step on the test's own thread, so
+/// that a test decides what happens between two steps.
+struct Steps<'a, 'b> {
+    session: &'a mut Session<'b>,
+    member: Arc<Member>,
+    copies: Sender<&'static str>,
+    applied: Receiver<String>,
+    /// Keeps the replaced ends of `offer` open.
+    offered: Vec<Frames>,
+}
+impl Steps<'_, '_> {
+    /// Runs `test` once both links are ready. Returns the texts which devices 2 and 3 were sent.
+    fn run(test: impl FnOnce(&mut Steps, &mut Peer)) -> [Vec<String>; 2] {
+        let mode = members_up_to(3);
+        let directory = tempfile::tempdir().unwrap();
+        let signing = process(1);
+        let store = mode.store(1, directory.path()).unwrap();
+        let member = Arc::new(Member::new(signing.identity.clone(), store).unwrap());
+        let (config, now) = (by_hand(), wire::now().unwrap());
+        let own = Own::new(&signing, None, &config, now);
+        let mut links = Vec::new();
+        let mut ends = Vec::new();
+        for seed in [2, 3] {
+            let ((input, output), theirs) = pipes();
+            let mode = mode.clone();
+            ends.push(thread::spawn(move || {
+                let mut peer = Peer::meet(&mode, seed, theirs, || {});
+                peer.synchronize();
+                peer
+            }));
+            let hello = Hello {
+                peer: own.peer,
+                ttl: TTL,
+                watermark: 0,
+            };
+            let end = (member.clone(), members::key(seed));
+            let link = Link::open_member(input, output, hello, end, None, None);
+            links.push(link.unwrap().0);
+        }
+        let mut roster = Roster::new(member.clone(), None).unwrap();
+        let mut channels = Vec::new();
+        roster.fill(&mut channels, now);
+        let peers = Peers {
+            channels,
+            roster: Some(roster),
+        };
+        let mut retry = Retry(Policy::Patient, Default::default());
+        let mut status = Reporter::new(None);
+        let (second, first) = (links.pop().unwrap(), links.pop().unwrap());
+        let at = peers.at(&first.peer.key).unwrap();
+        let (signing, supervision) = ((signing, None), &mut retry);
+        let mut session = Session::start(
+            peers,
+            at,
+            first,
+            own,
+            signing,
+            &config,
+            supervision,
+            &mut status,
+        )
+        .unwrap();
+        session.adopt(second.peer.key, second, now).unwrap();
+        let (copies, copied) = channel();
+        let (applied_tx, applied) = channel();
+        session.clipboard = Some(Box::new(Fake {
+            copies: copied,
+            taken: channel().0,
+            applied: applied_tx,
+            content: Default::default(),
+            unreported: false,
+            opened: Default::default(),
+        }));
+        let until = Instant::now() + WAIT;
+        while !session.peers.channels.iter().all(Channel::ready) {
+            assert!(Instant::now() < until, "never ready");
+            for at in 0..2 {
+                session.receive(at).unwrap();
+                session.greet(at, wire::now().unwrap()).unwrap();
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut ends = ends.into_iter().map(|end| end.join().unwrap());
+        let [mut b, mut c] = [ends.next().unwrap(), ends.next().unwrap()];
+        let mut steps = Steps {
+            session: &mut session,
+            member,
+            copies,
+            applied,
+            offered: Vec::new(),
+        };
+        test(&mut steps, &mut c);
+        drop(steps);
+        // Closes the links, after what was queued on them.
+        drop(session);
+        [&mut b, &mut c].map(|peer| {
+            let mut texts = Vec::new();
+            while let Ok((kind, bytes)) = wire::read_any(&mut peer.input) {
+                if kind == Kind::Event {
+                    let event = SignedTextEvent::from_wire(&bytes).unwrap();
+                    let key = members::key(1);
+                    texts.push(event.verify_with_trusted_key(&key).unwrap().text().into());
+                }
+            }
+            texts
+        })
+    }
+    fn at(&self, seed: u8) -> usize {
+        self.session.peers.at(&members::key(seed)).unwrap()
+    }
+    fn link(&mut self, seed: u8) -> &mut Link {
+        let at = self.at(seed);
+        self.session.peers.channels[at].link.as_mut().unwrap()
+    }
+    /// The event is the next frame of device 3, already received by this device.
+    fn offer(&mut self, event: &SignedTextEvent) {
+        let (sender, incoming) = std::sync::mpsc::sync_channel(1);
+        sender.send(Ok((Kind::Event, event.to_wire()))).unwrap();
+        self.link(3).incoming = incoming;
+        self.offered.push(sender);
+    }
+    /// Signed by device 3 after everything which this device has seen, and old enough that its
+    /// age does not stand in the way.
+    fn text_of_third(&self, c: &mut Peer, text: &str) -> SignedTextEvent {
+        let clock = self.session.protocol.watermark();
+        c.protocol.observe_watermark(clock).unwrap();
+        let event = c.copy(text);
+        thread::sleep(Duration::from_millis(300));
+        event
+    }
+    fn local_copy(&mut self, text: &'static str) {
+        self.copies.send(text).unwrap();
+        self.session.local_copy().unwrap();
+    }
+    /// What a round of the session does with text, once the regular time to send has come.
+    fn pass_text(&mut self) {
+        let at = self.at(3);
+        self.session.receive(at).unwrap();
+        let out = self.session.outgoing.as_ref();
+        let now = out
+            .map_or(0, |out| out.send_after)
+            .max(wire::now().unwrap());
+        self.session.next_retry = 0;
+        self.session.maintain(now).unwrap();
+        self.session.send(now).unwrap();
+    }
+    fn published(&self) -> bool {
+        self.session.outgoing.as_ref().unwrap().published
+    }
+    /// Another connection stores that device 2 has removed device 3.
+    fn remove_third(&self) {
+        let Mode::Group(history) = members_up_to(3) else {
+            unreachable!()
+        };
+        let removal = members::remove(history.last().unwrap(), 2, 3);
+        append(&self.member, &[removal]);
+    }
+}
+
+/// The session has not followed the new head yet, and the link to the removed device is still
+/// open with a valid event waiting on it.
+#[test]
+fn no_text_passes_once_a_removal_is_stored_even_before_the_session_follows_it() {
+    let _alone = alone();
+    let sent = Steps::run(|steps, c| {
+        // Text of both directions passes as long as the head stands.
+        let event = steps.text_of_third(c, "from a member");
+        steps.offer(&event);
+        steps.pass_text();
+        assert_eq!(steps.applied.try_recv().as_deref(), Ok("from a member"));
+        steps.local_copy("to members");
+        steps.pass_text();
+        assert!(steps.published());
+
+        steps.remove_third();
+        let event = steps.text_of_third(c, "from a removed device");
+        steps.offer(&event);
+        steps.local_copy("right after the removal");
+        steps.pass_text();
+        assert!(steps.applied.try_recv().is_err());
+        assert!(!steps.published());
+        assert!(steps.link(3).incoming.try_recv().is_ok(), "was read");
+
+        steps.session.follow(wire::now().unwrap()).unwrap();
+        assert!(steps.session.peers.at(&members::key(3)).is_none());
+        assert!(steps.session.outgoing.is_none());
+        assert!(steps.applied.try_recv().is_err());
+    });
+    assert_eq!(sent, [["to members"], ["to members"]]);
+}
+
+/// The event had been accepted before the removal, and only its application was left.
+#[test]
+fn a_buffered_event_is_not_applied_once_the_removal_of_its_source_is_stored() {
+    let _alone = alone();
+    Steps::run(|steps, c| {
+        for removed in [false, true] {
+            steps.session.set_idle(true).unwrap();
+            let event = steps.text_of_third(c, "buffered");
+            steps.offer(&event);
+            steps.pass_text();
+            assert!(steps.session.protocol.pending_source().is_some());
+            if removed {
+                steps.remove_third();
+            }
+            steps.session.set_idle(false).unwrap();
+            steps.pass_text();
+            assert_eq!(steps.applied.try_recv().is_err(), removed);
+        }
+        steps.session.follow(wire::now().unwrap()).unwrap();
+        assert!(steps.session.protocol.pending_source().is_none());
+    });
+}
+
+/// Whoever uses the store may be changing it. Text waits until that is known, and is not lost.
+#[test]
+fn text_waits_while_a_connection_uses_the_membership_store() {
+    let _alone = alone();
+    let sent = Steps::run(|steps, c| {
+        let event = steps.text_of_third(c, "waits to be applied");
+        steps.offer(&event);
+        let member = steps.member.clone();
+        let standing = member.standing().unwrap();
+        let used = member.unmoved(&standing).unwrap().unwrap();
+        steps.pass_text();
+        assert!(steps.applied.try_recv().is_err());
+        drop(used);
+        steps.pass_text();
+        assert_eq!(
+            steps.applied.try_recv().as_deref(),
+            Ok("waits to be applied")
+        );
+        steps.local_copy("waits to be sent");
+        let used = member.unmoved(&standing).unwrap().unwrap();
+        steps.pass_text();
+        assert!(!steps.published());
+        drop(used);
+        steps.pass_text();
+        assert!(steps.published());
+    });
+    assert_eq!(sent, [["waits to be sent"], ["waits to be sent"]]);
+}
+
+#[test]
+fn a_member_which_drops_every_connection_before_text_can_pass_is_met_less_and_less_often() {
+    let _alone = alone();
+    Steps::run(|steps, _| {
+        let at = steps.at(3);
+        let session = &mut *steps.session;
+        let mut delay = |ready| {
+            session.peers.channels[at].peer_ready = ready;
+            session.disconnected(at, 1000).unwrap();
+            session.peers.channels[at].next_attempt - 1000
+        };
+        // The first one loses a link which was ready.
+        let delays = [true, false, false, false, false, false, false].map(&mut delay);
+        assert_eq!(delays, [250, 250, 500, 1000, 2000, 4000, 4000]);
+    });
+}
+
+/// Known and not wanted: replacing the limit on clock leads is a protocol decision. One valid
+/// event is enough to take device 1 out of reach of the clock of device 2, see docs/CLIENT.md.
+#[test]
+fn one_event_at_the_clock_limit_separates_two_other_members() {
+    let _alone = alone();
+    let relay = Harness::new();
+    let mode = members_up_to(3);
+    let a = start_with(&mode, 1, &relay, PATIENT);
+    let b = start_with(&mode, 2, &relay, PATIENT);
+    a.wait_ready_links(1);
+    b.wait_ready_links(1);
+    let (mut c, _guard) = third_by_hand(&mode, &relay);
+    c.synchronize();
+    a.wait_ready_links(2);
+    c.protocol.observe_watermark((1 << 32) - 1).unwrap();
+    let event = c.copy("as far ahead as allowed");
+    assert_eq!(event.context().lamport, 1 << 32);
+    c.send(&event);
+    a.holds("as far ahead as allowed");
+    a.copy("refused by b");
+    b.wait_link("peer_rejected");
+    assert_eq!(b.content(), "");
+    // Device 1 goes on with device 3.
+    let theirs = c.event();
+    assert_eq!(theirs.context().lamport, (1 << 32) + 2);
+    stop_all([a, b]);
 }

@@ -39,6 +39,8 @@ pub(super) struct Channel {
     /// Whether the latest attempt reached the relay room.
     pub joined: bool,
     pub next_attempt: u64,
+    /// How many connections in a row were lost before text could pass on them.
+    pub unready_drops: u32,
     /// The peer's session, with its TTL, once it was met in this run.
     pub known: Option<(PublicPeer, u32)>,
     /// Nothing which was copied before this may be sent to the peer.
@@ -75,6 +77,7 @@ impl Channel {
             attempt: None,
             joined: false,
             next_attempt: 0,
+            unready_drops: 0,
             known: None,
             since: now,
             probes: ProbeSchedule::new(now),
