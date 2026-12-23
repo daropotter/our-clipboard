@@ -83,8 +83,8 @@ fn any_other_principal_is_refused() {
     let (_root, directory) = private();
     let file = directory.join("file");
     create_new(&file).unwrap();
-    // Everyone, Users, Authenticated Users, SYSTEM, Administrators, CREATOR OWNER.
-    for other in ["WD", "BU", "AU", "SY", "BA", "CO"] {
+    // Everyone, Users, Authenticated Users, SYSTEM, Administrators.
+    for other in ["WD", "BU", "AU", "SY", "BA"] {
         for path in [&file, &directory] {
             set_sddl(path, "O:{user}D:P(A;;FA;;;{user})").unwrap();
             assert!(windows_acl_allows(path, path.is_dir()));

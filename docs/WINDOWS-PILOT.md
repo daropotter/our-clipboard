@@ -47,13 +47,16 @@ A launch file or TLS key that you write yourself must be protected first:
 
 ```powershell
 icacls FILE /setowner "$(whoami)"
+icacls FILE /reset
 icacls FILE /inheritance:r /grant:r "$(whoami):F"
 ```
 
-Run both again if an editor replaced the file. A profile directory created by an
-earlier build only inherited its access and is now refused. Protect it and what it
-holds the same way (`icacls DIRECTORY /inheritance:r /grant:r "$(whoami):(OI)(CI)F"`
-for directories), or remove it and initialize a new one.
+`/reset` drops entries set on the file itself, which the last command would keep.
+Run them again if an editor replaced the file.
+
+A profile directory created by an earlier build only inherited its access and is
+now refused. Remove it, run `identity init` again (the key stays in Credential
+Manager, so the fingerprint does not change) and approve the peers again.
 
 ## What is refused
 

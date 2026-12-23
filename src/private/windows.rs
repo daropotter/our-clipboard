@@ -348,26 +348,6 @@ fn verify(file: &File, directory: bool, sidecar: bool) -> io::Result<()> {
             EqualSid(owner, user.sid()) != 0
                 || (sidecar && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0)
         };
-    // TEMPORARY CI diagnostic.
-    {
-        let (mut c, mut r) = (0, 0);
-        unsafe { GetSecurityDescriptorControl(descriptor, &mut c, &mut r) };
-        let mut aces = String::new();
-        if !dacl.is_null() {
-            for i in 0..unsafe { (*dacl).AceCount } {
-                let mut ace = null_mut();
-                unsafe { GetAce(dacl, i.into(), &mut ace) };
-                let a = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-                let same =
-                    unsafe { EqualSid((&raw const a.SidStart).cast_mut().cast(), user.sid()) };
-                aces += &format!(
-                    "[t{} f{} m{:x} u{same}]",
-                    a.Header.AceType, a.Header.AceFlags, a.Mask
-                );
-            }
-        }
-        eprintln!("DIAG owned={owned} control={c:x} dir={directory} aces={aces}");
-    }
     // A missing DACL grants everyone everything.
     if !owned || dacl.is_null() {
         return Err(refused());

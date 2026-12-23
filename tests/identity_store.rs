@@ -299,8 +299,8 @@ fn windows_pilots_run_with_identity_profiles_and_launch_files() {
         relay::Process::spawn(command)
     });
     let [mut a, mut b] = signed;
-    a.line("Own PUBLIC offer saved.");
-    b.line("Own PUBLIC offer saved.");
+    a.line("Own PUBLIC signed offer saved.");
+    b.line("Own PUBLIC signed offer saved.");
     for (from, to) in [("a", "b"), ("b", "a")] {
         let part = root.join("transfer.part");
         std::fs::copy(root.join(format!("{from}.offer")), &part).unwrap();
