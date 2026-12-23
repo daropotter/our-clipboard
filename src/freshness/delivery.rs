@@ -1,5 +1,6 @@
 //! Application receipts refer to a successful write, not continued clipboard ownership.
 use super::*;
+use crate::events::EventKey;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryError {
     State(StateError),
@@ -58,6 +59,9 @@ impl DeliveryReceiver {
     }
     pub fn winner_hash(&self) -> Option<[u8; 32]> {
         self.state.winner_hash()
+    }
+    pub fn seen(&self, event: &EventKey, hash: &[u8; 32]) -> ReplayDecision {
+        self.state.seen(event, hash)
     }
     pub fn reserve_publication(&mut self) -> Result<(u64, u64), StateError> {
         self.state.reserve_publication()

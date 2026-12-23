@@ -2,8 +2,15 @@
 //!
 //! An event is judged with the key, session and clock of the device which has signed it. The link it
 //! arrives on decides only whether text may pass at all, and who is at fault for a frame which is
-//! invalid. Today every event arrives on the link of its own source, see [`Arrival::direct`]; the two
-//! are told apart so that this can change without another look at every rule.
+//! invalid. Today every event arrives on the link of its own source, see [`Arrival::direct`], which is
+//! the only one that is made. These rules still count on that:
+//!
+//! - A buffered text is applied only while the link of its source is ready, and dropped if that link
+//!   brings invalid data, whatever link the text came on.
+//! - Receipts go out only on the link of the source.
+//! - A held event is dropped when the link of its source ends, also if another one has brought it.
+//! - An event which was admitted before is ignored if another link brings it again, even if its text
+//!   was lost here meanwhile. Nobody may use up the [`Limits`] of a source with its own old events.
 //!
 //! What belongs to which, and how long it lives:
 //!
@@ -11,7 +18,8 @@
 //! | --- | --- |
 //! | `known`: session and TTL | replaced by the next hello |
 //! | `estimate`: its clock | a new session, a new membership head, or its own lifetime |
-//! | `held`: an event too young to be judged | the link it arrived on, or that of the source |
+//! | `held`: an event which cannot be judged yet | its TTL, the link it arrived on or that of the source, or a new head |
+//! | `limits`: what it may still make this device do | the member is removed |
 //! | `reports`: own receipts about its events | a new session or a new head |
 //! | `knows` | set anew by each hello |
 //! | `copied`, `others` | the own clock is lowered |
@@ -36,10 +44,14 @@
 //! The replay and Lamport watermarks of each source, which outlive all this, are in the admission
 //! state on disk.
 use super::channel::Channel;
+use super::limit::Limits;
 use super::link::LinkId;
 use super::*;
 use crate::{
-    events::SignedTextEvent, freshness::ClockEstimate, identity::DeviceId, receipts::ReceiptOutbox,
+    events::SignedTextEvent,
+    freshness::ClockEstimate,
+    identity::DeviceId,
+    receipts::{ReceiptContext, ReceiptOutbox},
 };
 
 /// Where an event came from. The two mean different things, even while they name the same member.
@@ -61,13 +73,23 @@ impl Arrival {
         }
     }
 }
-/// Text of the source whose age is not certain yet.
+/// The newest event of a source which cannot be judged yet: its age is not certain, or the source has
+/// used up its [`Limits`], or both. One place is enough for the two reasons, since only the newest event
+/// matters in either case. It is judged once neither holds, as if it arrived then.
 pub(super) struct Held {
     pub event: Arc<SignedTextEvent>,
     pub arrival: Arrival,
     /// It was created before this, so its TTL has passed at the latest one TTL later.
     pub since: u64,
+    /// Its own receipts name it.
+    pub context: ReceiptContext,
+    /// Its age is not looked at again before this.
     pub next_check: u64,
+    /// The source was told that it is buffered here, and has to be told what becomes of it.
+    pub told: bool,
+    /// Older events which were given up for it without being judged. The source is told that when
+    /// this one was judged, so that it cannot cause more receipts than its limit allows.
+    pub replaced: Vec<ReceiptContext>,
 }
 /// What is known about one member as the source of events.
 #[derive(Default)]
@@ -84,11 +106,13 @@ pub(super) struct Source {
     pub others: u64,
     /// It was found not to know the order, which goes on without it. It is told from then on.
     pub behind: bool,
-    /// Its latest event, if that is too young to be judged. At most one.
+    /// At most one, so that a member can fill no more memory than one text takes.
     pub held: Option<Held>,
     /// What this device has said and has yet to say about its events, on a connection of the second
     /// version.
     pub reports: ReceiptOutbox,
+    /// It outlives connections and sessions. A member could renew it otherwise.
+    pub limits: Limits,
 }
 impl Source {
     /// Its hello on a new link, which also told it this clock. The estimate of a session stays valid
@@ -105,6 +129,7 @@ impl Source {
     /// Clock samples and receipts are bound to the membership head.
     pub fn head_moved(&mut self) {
         self.estimate = None;
+        self.held = None;
         self.reports.clear();
     }
     /// The own clock was lowered, and with it every clock it is compared to.

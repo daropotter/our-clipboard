@@ -210,6 +210,41 @@ applied only when it is sent again. With `our-clipboard-group/2` they also answe
 receipt; after many of them such a build may no longer report that it lost a buffered copy, so
 that this copy stays counted as `buffered`.
 
+### Limits for each member
+
+A device does only so much for the copies of one member, whatever that member sends:
+
+| Copies of one member | Taken at once | After that |
+| --- | --- | --- |
+| all | 5 | 2 each second, or 4 in each TTL of this device if that is shorter than 2 seconds |
+| of more than 1,000,000 bytes which go to the clipboard, in addition (groups only) | 2 | 1 every 15 seconds, or every half of this device's TTL if that is shorter. 1 every 5 seconds if the member has an [older version](#versions-in-a-group) |
+
+What is beyond that is not refused. The newest copy of the member waits, at most one, and is
+judged when the limit allows it: its age, its place in the order and the membership are checked
+then, and waiting does not make its TTL longer. An older copy which it replaces is not applied; its
+source is told `skipped`, as for every copy which came after another one.
+
+- Whoever copies by hand does not notice this. A device sends a copy about 0.3 seconds after it was
+  made and only if nothing newer was copied meanwhile. When a program goes on copying faster than the
+  limit, the last copy arrives half a second late at most, and with a short TTL a quarter of it.
+- The third large copy within 30 seconds can arrive up to 15 seconds late. Its source is told
+  `buffered` meanwhile and does not send it again. A member with an older version cannot be told, and
+  sends all of it again and again for up to 5 seconds. On a slow connection that leaves no room for
+  clock replies; if it lasts for 20 seconds, with the transfers before it, the connection is made again.
+  If the source has a much shorter TTL than this device, its copies can expire here while they
+  wait, so use the same TTL on all devices.
+- If the connection ends while a copy waits, that copy is dropped. Its source sends it again on the next
+  connection, unless it has become Idle.
+- An approved pair has only the first limit. Its peer could not be told that a large text waits,
+  and would send it twice a second.
+- The limits are kept while the client runs. Connecting again or restarting the other device does not
+  renew them.
+- If a member goes on for more than ten seconds, the client writes
+  [`incoming_copies_limited`](PILOT-STATUS.md#events).
+
+A member which floods a device this way can still put a text on its clipboard as often as the table
+says, and keep its own text ahead of what others copy. That ends with its removal.
+
 ### The logical clock and the date
 
 Copies are ordered by a logical clock: a counter which goes up with every copy and which each
@@ -259,7 +294,8 @@ separates it from another one. What remains: as long as such a member stays conn
 raising one device to the very ceiling, text from that device reaches another one late by the
 difference between their dates, and not at all if that is longer than the TTL; for that time text
 of the other one can lose as well. A member which raises one device several times a second can
-also keep its own text ahead of what others copy, and so on the clipboard of that device. The
+also keep its own text ahead of what others copy, and so on the clipboard of that device, within
+its [limits](#limits-for-each-member). The
 connections of the device stay, unless its disk is so slow that a single write takes a large part of
 the second which a clock reply may take. All this ends with its removal. Computers which set their time over
 the network differ by far less.

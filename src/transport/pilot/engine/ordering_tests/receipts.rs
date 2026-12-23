@@ -196,13 +196,18 @@ fn an_older_member_is_never_sent_an_unknown_frame() {
 pub(super) fn kinds(frames: &[(Kind, Vec<u8>)], kind: Kind) -> usize {
     frames.iter().filter(|(k, _)| *k == kind).count()
 }
-fn outcomes(frames: &[(Kind, Vec<u8>)]) -> Vec<DeliveryOutcome> {
+pub(super) fn outcomes(frames: &[(Kind, Vec<u8>)]) -> Vec<DeliveryOutcome> {
+    let answers = answers(frames).into_iter();
+    answers.map(|(_, outcome)| outcome).collect()
+}
+/// With the number of the event which each receipt is about.
+pub(super) fn answers(frames: &[(Kind, Vec<u8>)]) -> Vec<(u64, DeliveryOutcome)> {
     let receipts = frames.iter().filter(|(kind, _)| *kind == Kind::Receipt);
     receipts
         .map(|(_, bytes)| {
             let receipt = SignedReceipt::from_wire(bytes).unwrap();
             let receipt = receipt.verify_with_trusted_key(&members::key(1)).unwrap();
-            receipt.outcome()
+            (receipt.context().event.sequence, receipt.outcome())
         })
         .collect()
 }

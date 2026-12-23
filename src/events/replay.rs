@@ -118,6 +118,20 @@ impl ReplayGuard {
         }
         after
     }
+    /// What [`Self::check`] would say about an event of the current session, by its number and hash
+    /// alone. It is new also if it would be an error. The signature is for the caller.
+    pub fn seen(&self, event: &EventKey, hash: &[u8; 32]) -> ReplayDecision {
+        let state = self.states.get(&(event.group, event.source));
+        let Some(state) = state.filter(|state| state.binding.session == event.session) else {
+            return ReplayDecision::New;
+        };
+        let mut recent = state.recent.iter();
+        match recent.find(|(sequence, _)| *sequence == event.sequence) {
+            Some((_, prior)) if prior == hash => ReplayDecision::Duplicate,
+            None if event.sequence <= state.sequence => ReplayDecision::RetiredSequence,
+            _ => ReplayDecision::New,
+        }
+    }
     pub fn check(&self, event: &VerifiedTextEvent<'_>) -> Result<ReplayDecision, EventError> {
         let context = event.context();
         let state = self
@@ -229,6 +243,46 @@ mod tests {
             guard.activate_authenticated_session(binding(&DeviceIdentity::generate().unwrap())),
             Err(EventError::Capacity)
         );
+    }
+    #[test]
+    fn an_event_is_seen_only_once_it_was_observed_in_the_same_session() {
+        let identity = DeviceIdentity::generate().unwrap();
+        let mut guard = ReplayGuard::new(1);
+        guard
+            .activate_authenticated_session(binding(&identity))
+            .unwrap();
+        let sign = |sequence, text| {
+            let context = EventContext {
+                sequence,
+                lamport: sequence,
+                ..context()
+            };
+            SignedTextEvent::sign(context, text, &identity).unwrap()
+        };
+        let seen =
+            |guard: &ReplayGuard, e: &SignedTextEvent| guard.seen(&e.key(), &e.envelope_hash());
+        let new = ReplayDecision::New;
+        assert_eq!(seen(&guard, &sign(5, "text")), new);
+        for sequence in 5..40 {
+            let event = sign(sequence, "text");
+            let event = event.verify_with_trusted_key(&identity.public_key());
+            assert_eq!(guard.observe(&event.unwrap()), Ok(new));
+        }
+        assert_eq!(seen(&guard, &sign(39, "text")), ReplayDecision::Duplicate);
+        // An error, which whoever checks it has to find.
+        assert_eq!(seen(&guard, &sign(39, "another")), new);
+        assert_eq!(seen(&guard, &sign(40, "text")), new);
+        // Too old to be remembered, or never seen.
+        for sequence in [4, 5] {
+            let old = seen(&guard, &sign(sequence, "text"));
+            assert_eq!(old, ReplayDecision::RetiredSequence);
+        }
+        let restarted = SessionBinding {
+            session: SessionId([8; 16]),
+            ..binding(&identity)
+        };
+        guard.activate_authenticated_session(restarted).unwrap();
+        assert_eq!(seen(&guard, &sign(39, "text")), new);
     }
     #[test]
     fn same_identifier_different_signed_payload_is_a_conflict() {

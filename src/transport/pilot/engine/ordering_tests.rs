@@ -278,6 +278,8 @@ struct Device {
     wall: WallClock,
     /// The logical clock of a group session, as its next hello would state it.
     logical_clock: Arc<AtomicU64>,
+    /// How often its session has written its admission state.
+    commits: Arc<AtomicU64>,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
 impl Device {
@@ -358,8 +360,10 @@ impl Device {
             opened: opened.clone(),
         };
         let clock = scenario::clock();
+        let (counted, commits) = channel();
         let thread = thread::spawn(move || {
             clock.enter();
+            counted.send(scenario::count_writes()).unwrap();
             match how.gate {
                 Gate::Off => FAKE.set(Some(fake)),
                 Gate::Injected(state) => {
@@ -416,6 +420,7 @@ impl Device {
             opened,
             wall,
             logical_clock,
+            commits: commits.recv().unwrap(),
             thread: Some(thread),
         }
     }

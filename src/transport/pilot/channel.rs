@@ -80,6 +80,10 @@ pub(super) struct Channel {
     pub wrote: bool,
     /// Whether it was said that the TTL is too short for this link.
     pub announced_short_ttl: bool,
+    /// Whether it was logged that events of this link name an earlier head, or a clock which is not
+    /// allowed yet. They are outside of the limits of a source, so there can be many.
+    pub said_former: bool,
+    pub said_ahead: bool,
     /// Of the latest connection. It belongs to the peer's software, so it is constant for its session.
     pub version: wire::Version,
     pub resumed: bool,
@@ -122,6 +126,8 @@ impl Channel {
             announced_own_lead: false,
             wrote: false,
             announced_short_ttl: false,
+            said_former: false,
+            said_ahead: false,
             version: wire::Version::First,
             resumed: false,
             announced_resume: false,
@@ -190,6 +196,7 @@ impl Channel {
         self.source.link_ended();
         self.ahead = None;
         self.announced_short_ttl = false;
+        (self.said_former, self.said_ahead) = (false, false);
         self.joined = false;
         self.probes.reset(now);
         self.calibrated = false;

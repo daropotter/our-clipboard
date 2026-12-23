@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 /// How many own events the source remembers after it stopped sending them. The oldest goes first.
 /// Only local copies add one, so no peer can fill this.
 pub const MAX_ENDED_EVENTS: usize = 16;
-/// How many events of one source a receiver remembers its own receipts for. The oldest goes first,
+/// How many events of one source a receiver remembers its own receipts for. The oldest goes first, but
+/// one which was reported as buffered only if all are,
 /// and each source has its own, so it can only push out receipts for itself.
 pub const MAX_REPORTED_EVENTS: usize = 16;
 
@@ -100,7 +101,10 @@ impl ReceiptOutbox {
             return;
         }
         if self.0.len() >= MAX_REPORTED_EVENTS {
-            self.0.pop_front();
+            // The source has to hear what becomes of a buffered event, which nothing else reminds of.
+            let buffered = |r: &Reported| r.answer.outcome == DeliveryOutcome::Buffered;
+            let settled = self.0.iter().position(|r| !buffered(r));
+            self.0.remove(settled.unwrap_or(0));
         }
         self.0.push_back(Reported {
             context: receipt.context,

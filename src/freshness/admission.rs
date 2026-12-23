@@ -1,4 +1,5 @@
 use super::*;
+use crate::events::EventKey;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionError {
     Clock(ClockError),
@@ -132,6 +133,10 @@ impl Admission {
     }
     pub fn winner_source(&self) -> Option<DeviceId> {
         self.winner.as_ref().map(|w| w.order.1)
+    }
+    /// See [`ReplayGuard::seen`].
+    pub fn seen(&self, event: &EventKey, hash: &[u8; 32]) -> ReplayDecision {
+        self.replay.seen(event, hash)
     }
     /// The Lamport clock of the current winner, or zero. Whoever has seen it copies after it.
     pub fn winner_clock(&self) -> u64 {

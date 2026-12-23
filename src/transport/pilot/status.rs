@@ -76,6 +76,8 @@ pub(super) enum Event {
     OwnClockFarAhead,
     /// This device's logical clock was above what its date and time allow, and was lowered.
     OwnClockLowered,
+    /// Copies of a member have arrived for a while faster than they are taken. Not which member.
+    IncomingCopiesLimited,
 }
 impl Event {
     /// What `client status` keeps of the events which say why something does not work.
