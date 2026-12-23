@@ -498,20 +498,36 @@ fn late_receipts_count_for_one_more_ttl_and_no_longer() {
 fn receipts_for_replaced_copies_count_within_the_limit() {
     let _alone = alone();
     Steps::run_as(Version::Second, |steps, c| {
+        let limit = crate::receipts::MAX_ENDED_EVENTS;
+        let copies = limit + 3;
+        // Only these are really sent: nobody reads the links before the end of the test.
+        let sent = [1, 5, copies];
         let mut contexts = Vec::new();
-        for _ in 0..crate::receipts::MAX_ENDED_EVENTS + 3 {
+        for copy in 1..=copies {
             steps.local_copy("one of many");
-            steps.pass_copy();
-            contexts.push(at_third(steps, c));
+            if sent.contains(&copy) {
+                steps.pass_copy();
+                contexts.push(at_third(steps, c));
+            } else {
+                steps.session.outgoing.as_mut().unwrap().published = true;
+            }
+            assert!(steps.session.ledger.len() <= limit);
         }
-        let ledger = |steps: &Steps| steps.session.ledger.len();
-        assert_eq!(ledger(steps), crate::receipts::MAX_ENDED_EVENTS);
-        for context in &contexts {
+        assert_eq!(steps.session.ledger.len(), limit);
+        let key = members::key(3);
+        // The first two had to go, and the last one is not in the ledger yet.
+        for (context, known) in contexts.iter().zip([None, Some(5), None]) {
             let receipt = sign(c, *context, DeliveryOutcome::Applied);
-            steps.take_receipt(receipt).unwrap();
+            let receipt = SignedReceipt::from_wire(&receipt).unwrap();
+            let receipt = receipt.verify_with_trusted_key(&key).unwrap();
+            let ledger = &mut steps.session.ledger;
+            assert_eq!(ledger.observe(&receipt).map(|(_, copy)| copy), known);
+            assert!(ledger.observe(&receipt).is_none(), "counted twice");
         }
+        let last = sign(c, contexts[2], DeliveryOutcome::Applied);
+        steps.take_receipt(last).unwrap();
         assert_eq!(steps.told(), Some(DeliveryOutcome::Applied));
-        assert_eq!(ledger(steps), crate::receipts::MAX_ENDED_EVENTS);
+        assert_eq!(steps.session.ledger.len(), limit);
     });
 }
 
