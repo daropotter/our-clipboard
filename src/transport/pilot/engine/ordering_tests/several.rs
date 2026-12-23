@@ -25,6 +25,7 @@ pub(super) const PATIENT: How = How {
     stored_clock: 0,
     cut_off: None,
     gate: Gate::Off,
+    ttl: None,
 };
 fn start(mode: &Mode, seed: u8, relay: &Harness) -> Device {
     start_with(mode, seed, relay, How::default())
