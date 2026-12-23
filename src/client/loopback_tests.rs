@@ -1,6 +1,6 @@
 //! Real client attempts and sessions through a loopback relay. Identities are
-//! test keys and both sides hold an Idle marker, so no credential store or
-//! clipboard is touched.
+//! test keys, so no credential store is touched. Both sides hold an Idle marker:
+//! a session which leaves Idle finds no clipboard in a unit test and ends.
 use super::control::Control;
 #[cfg(unix)]
 use super::control::{Notice, endpoint::Endpoint};
