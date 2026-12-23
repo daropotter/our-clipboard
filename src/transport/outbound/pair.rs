@@ -322,7 +322,7 @@ pub fn connect_pair(
     token: &AccessToken,
     outer: Arc<ClientConfig>,
 ) -> R<RelayParts> {
-    connect_pair_controlled(pair, url, token, outer, None)
+    connect_pair_controlled(pair, url, token, outer, None, None)
 }
 pub(crate) fn connect_pair_controlled(
     pair: &ApprovedPair,
@@ -330,13 +330,15 @@ pub(crate) fn connect_pair_controlled(
     token: &AccessToken,
     outer: Arc<ClientConfig>,
     control: Option<&SetupControl>,
+    patience: Option<&Patience>,
 ) -> R<RelayParts> {
-    connect_inner(
+    connect_patiently(
         (url, token, outer),
         pair.room,
         pair.handshake()?,
         Some(ALPN),
         control,
+        patience,
     )
 }
 #[cfg(test)]

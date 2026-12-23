@@ -211,9 +211,8 @@ pub(super) fn course(
             },
             Operation::Add { group: theirs, .. },
         ) if group == theirs => Ok(Course::Finish(*group, *revision)),
-        (Plan::Add(_), Operation::Finish { .. }) | (Plan::Finish { .. }, Operation::Add { .. }) => {
-            Err(Failure::OtherGroup)
-        }
+        (Plan::Add(_), Operation::Finish { .. }) => Err(Failure::NothingToFinish),
+        (Plan::Finish { .. }, Operation::Add { .. }) => Err(Failure::OtherGroup),
         (Plan::Add(offer), Operation::Add { group, .. }) if offer.group == *group => {
             Err(Failure::AlreadyMember)
         }

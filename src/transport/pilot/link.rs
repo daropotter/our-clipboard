@@ -1,4 +1,5 @@
 //! One disposable transport generation; application protocol state stays in the owner loop.
+use super::status::State as StatusState;
 use super::*;
 use outbound::{RelayError, RelayLifetime, RelayParts};
 use std::sync::{
@@ -149,7 +150,7 @@ pub(super) enum PeerTls {
 impl PeerTls {
     /// What a replacement transport must present. Offers bind one peer session.
     /// An approval binds the device key only, so a restarted peer may return.
-    fn resume_expectation(&self, peer: PublicPeer) -> ExpectedPeer {
+    pub fn resume_expectation(&self, peer: PublicPeer) -> ExpectedPeer {
         match self {
             Self::Offers { .. } => peer.into(),
             Self::Approved(_) => ExpectedPeer {
@@ -159,12 +160,99 @@ impl PeerTls {
         }
     }
 }
+/// Why one transport attempt did not produce a link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Transport,
+    Capacity,
+    Timeout,
+    /// Relay TLS or access credential.
+    AccessDenied,
+    /// The peer did not authenticate as the pinned one.
+    PeerRejected,
+    /// Invalid data from the peer or relay, for example another revision.
+    Protocol,
+    /// This process cannot continue.
+    Local,
+}
+impl Failure {
+    pub(super) fn error(self) -> Error {
+        match self {
+            Self::Transport | Self::Capacity | Self::Timeout => Error::Io,
+            Self::AccessDenied | Self::PeerRejected => Error::Authentication,
+            Self::Protocol => Error::Frame,
+            Self::Local => Error::Setup,
+        }
+    }
+    fn of_hello(error: Error) -> Self {
+        match error {
+            Error::Io => Self::Transport,
+            Error::Authentication => Self::PeerRejected,
+            Error::Frame => Self::Protocol,
+            Error::Setup | Error::Worker => Self::Local,
+        }
+    }
+}
+impl From<RelayError> for Failure {
+    fn from(error: RelayError) -> Self {
+        match error {
+            RelayError::Transport => Self::Transport,
+            RelayError::Timeout => Self::Timeout,
+            RelayError::Capacity => Self::Capacity,
+            RelayError::Authentication => Self::AccessDenied,
+            RelayError::PeerAuthentication => Self::PeerRejected,
+            RelayError::Protocol => Self::Protocol,
+            RelayError::Configuration => Self::Local,
+        }
+    }
+}
+/// The runner's retry policy and what it reports while there is no transport.
+pub(crate) trait Supervision {
+    /// A replacement transport attempt starts.
+    fn attempting(&mut self);
+    /// The delay before the next attempt, or None if the failure ends the session.
+    /// `joined` tells whether the attempt had reached the relay room.
+    fn failed(&mut self, failure: Failure, joined: bool, jitter: u32) -> Option<u64>;
+    fn connected(&mut self);
+    /// State while disconnected, with the delay announced for the next attempt.
+    fn status(&self, joined: bool) -> (StatusState, Option<u64>);
+}
+/// A pilot repeats transport failures quickly and stops on every other one.
+#[derive(Default)]
+pub(super) struct PilotRetry {
+    failures: u32,
+}
+impl Supervision for PilotRetry {
+    fn attempting(&mut self) {}
+    fn failed(&mut self, failure: Failure, _: bool, jitter: u32) -> Option<u64> {
+        if failure.error() != Error::Io {
+            return None;
+        }
+        let delay = delay_ms(self.failures, jitter as u8);
+        self.failures = self.failures.saturating_add(1);
+        Some(delay)
+    }
+    fn connected(&mut self) {
+        self.failures = 0;
+    }
+    fn status(&self, _: bool) -> (StatusState, Option<u64>) {
+        (StatusState::Disconnected, None)
+    }
+}
+/// One running transport attempt.
+pub(super) struct Attempt {
+    pub result: Receiver<std::result::Result<Link, Failure>>,
+    pub joined: Arc<AtomicBool>,
+}
 pub(super) struct Reconnector {
     pub tls: PeerTls,
     pub url: String,
     pub token: Arc<AccessToken>,
     pub outer: Arc<ClientConfig>,
     pub cancel: Arc<AtomicBool>,
+    /// How long one attempt may wait for the peer.
+    pub window: Duration,
+    pub tcp_wait: Duration,
 }
 pub(super) struct Cancel(Arc<AtomicBool>);
 impl Drop for Cancel {
@@ -172,14 +260,11 @@ impl Drop for Cancel {
         self.0.store(true, Ordering::Relaxed);
     }
 }
-pub(super) enum AttemptError {
-    Retry,
-    Terminal(Error),
-}
 impl Reconnector {
     fn connect(
         &self,
         control: Option<&outbound::SetupControl>,
+        patience: Option<&outbound::Patience>,
     ) -> std::result::Result<RelayParts, RelayError> {
         let outer = self.outer.clone();
         match &self.tls {
@@ -200,38 +285,47 @@ impl Reconnector {
                 },
                 control,
             ),
-            PeerTls::Approved(pair) => {
-                outbound::connect_pair_controlled(pair, &self.url, &self.token, outer, control)
-            }
+            PeerTls::Approved(pair) => outbound::connect_pair_controlled(
+                pair,
+                &self.url,
+                &self.token,
+                outer,
+                control,
+                patience,
+            ),
         }
     }
     pub fn initial(&self) -> std::result::Result<RelayParts, RelayError> {
-        self.connect(None)
+        self.connect(None, None)
     }
     pub fn cancel_on_drop(&self) -> Cancel {
         Cancel(self.cancel.clone())
     }
+    /// `previous` is the peer session and TTL which this transport continues.
     pub fn spawn(
         self: &Arc<Self>,
         own: PublicPeer,
         ttl: u32,
         watermark: Arc<AtomicU64>,
-        peer: PublicPeer,
-        peer_ttl: u32,
+        expected: ExpectedPeer,
+        previous: Option<(PublicPeer, u32)>,
         budget: Duration,
-    ) -> Receiver<std::result::Result<Link, AttemptError>> {
-        let (tx, rx) = mpsc::sync_channel(1);
+    ) -> Attempt {
+        let (tx, result) = mpsc::sync_channel(1);
+        let joined = Arc::new(AtomicBool::new(false));
         let config = self.clone();
-        let expected = self.tls.resume_expectation(peer);
+        let patience = outbound::Patience {
+            tcp_wait: self.tcp_wait,
+            joined: joined.clone(),
+        };
         thread::spawn(move || {
             let result = (|| {
                 let control = outbound::SetupControl {
-                    until: Instant::now() + budget.min(Duration::from_secs(10)),
+                    until: Instant::now() + budget.min(config.window),
                     cancel: config.cancel.clone(),
                     finished: Arc::new(AtomicBool::new(false)),
                 };
-                let (input, output, guard) =
-                    config.connect(Some(&control)).map_err(attempt_error)?;
+                let (input, output, guard) = config.connect(Some(&control), Some(&patience))?;
                 // Read the clock after pairing: copies can be selected while waiting.
                 let own = Hello {
                     peer: own,
@@ -247,31 +341,17 @@ impl Reconnector {
                     Some(&control),
                 )
                 .and_then(|(link, hello)| {
-                    check_resumed((peer, peer_ttl), &hello)?;
+                    if let Some(previous) = previous {
+                        check_resumed(previous, &hello)?;
+                    }
                     control.finished.store(true, Ordering::Relaxed);
                     Ok(link)
                 })
-                .map_err(|e| {
-                    if e == Error::Io {
-                        AttemptError::Retry
-                    } else {
-                        AttemptError::Terminal(e)
-                    }
-                })
+                .map_err(Failure::of_hello)
             })();
             let _ = tx.send(result);
         });
-        rx
-    }
-}
-fn attempt_error(error: RelayError) -> AttemptError {
-    match error {
-        RelayError::Transport | RelayError::Timeout | RelayError::Capacity => AttemptError::Retry,
-        RelayError::Authentication | RelayError::PeerAuthentication => {
-            AttemptError::Terminal(Error::Authentication)
-        }
-        RelayError::Configuration => AttemptError::Terminal(Error::Setup),
-        RelayError::Protocol => AttemptError::Terminal(Error::Frame),
+        Attempt { result, joined }
     }
 }
 pub(super) fn clock_stalled(now: u64, last: u64) -> bool {
@@ -405,14 +485,20 @@ mod tests {
             RelayError::Configuration,
             RelayError::Protocol,
         ] {
-            assert!(matches!(attempt_error(error), AttemptError::Terminal(_)));
+            let failure = Failure::from(error);
+            assert_eq!(PilotRetry::default().failed(failure, false, 0), None);
+            assert_ne!(failure.error(), Error::Io);
         }
         for error in [
             RelayError::Transport,
             RelayError::Timeout,
             RelayError::Capacity,
         ] {
-            assert!(matches!(attempt_error(error), AttemptError::Retry));
+            let mut pilot = PilotRetry::default();
+            assert_eq!(pilot.failed(error.into(), false, 0), Some(250));
+            assert_eq!(pilot.failed(error.into(), false, 0), Some(500));
+            pilot.connected();
+            assert_eq!(pilot.failed(error.into(), false, 0), Some(250));
         }
         assert_eq!(delay_ms(0, 0), 250);
         assert_eq!(delay_ms(1, 0), 500);

@@ -81,6 +81,9 @@ pub enum CommitFailure {
     HeadChanged,
     /// The other device never stored the approved join, or has undone it.
     NotCompleted,
+    /// On the member: the other device asked for a join which this group does not have. It need
+    /// not be known here at all, so the text repeats nothing which it claims.
+    NotDelivered,
     /// This device signed, but does not know whether the other one stored the join.
     Undecided,
     Change(ChangeError),
@@ -104,6 +107,7 @@ impl CommitFailure {
                 "The proposed member list is not the one this pairing was for. Nothing changed."
             }
             Self::HeadChanged => "The group changed during pairing. Nothing was added; pair again.",
+            Self::NotDelivered => "Pairing ended. Nothing changed on this device.",
             Self::NotCompleted => {
                 "The other device does not have the pending join, so this device is not a member. It was discarded; pair again."
             }
@@ -346,7 +350,7 @@ impl<'a> Commit<'a> {
             Ok(true) => commit.state = State::Delivered,
             Ok(false) => {
                 commit.send(Message::Unknown);
-                commit.finish(Err(CommitFailure::NotCompleted));
+                commit.finish(Err(CommitFailure::NotDelivered));
             }
             Err(failure) => commit.fail(failure),
         }
@@ -788,6 +792,7 @@ impl<'a> Commit<'a> {
             CommitFailure::Store(StoreError::Storage | StoreError::Poisoned)
             | CommitFailure::Stopped(_)
             | CommitFailure::NotCompleted
+            | CommitFailure::NotDelivered
             | CommitFailure::Undecided
             | CommitFailure::Channel(_) => None,
             CommitFailure::Store(_) => Some(Stop::Unavailable),

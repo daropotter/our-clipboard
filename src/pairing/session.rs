@@ -158,6 +158,8 @@ pub enum Failure {
     OtherJoinPending,
     /// The approved join belongs to another group than the other device's.
     OtherGroup,
+    /// On the member: an unverified device asked to finish a join of another group.
+    NothingToFinish,
     InvalidLabel,
     RandomUnavailable,
     Limit(LimitError),
@@ -185,6 +187,7 @@ impl Failure {
             Self::OtherGroup => {
                 "The pending join belongs to another group than the other device's."
             }
+            Self::NothingToFinish => "Pairing ended. Nothing changed on this device.",
             Self::InvalidLabel => "A label has at most 64 bytes and no control characters.",
             Self::Timeout => "Pairing timed out. Start again with a new number.",
             Self::CodeExpired => "The pairing code has expired. Start again with a new number.",
@@ -214,7 +217,7 @@ impl Failure {
                 Some(Stop::InvalidData)
             }
             // Both devices see these from the two hellos.
-            Self::NoGroup | Self::TwoGroups | Self::OtherGroup => None,
+            Self::NoGroup | Self::TwoGroups | Self::OtherGroup | Self::NothingToFinish => None,
             Self::Stopped(_) | Self::CodeRejected | Self::Channel(_) => None,
         }
     }

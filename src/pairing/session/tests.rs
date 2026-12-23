@@ -553,7 +553,7 @@ fn only_matching_plans_lead_to_a_code() {
         (
             add_with(|o| o.group = GroupId([9; 32])),
             finishing(),
-            F::OtherGroup,
+            F::NothingToFinish,
             F::OtherGroup,
         ),
     ];

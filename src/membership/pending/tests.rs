@@ -72,6 +72,13 @@ fn a_pending_join_survives_a_restart_and_any_damage_is_noticed() {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(PendingJoin::load(path, owner), Err(E::InvalidDirectory));
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let elsewhere = path.join("elsewhere");
+        fs::rename(&file, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        assert_eq!(PendingJoin::load(path, owner), Err(E::InvalidDirectory));
+        assert_eq!(PendingJoin::discard(path), Err(E::InvalidDirectory));
+        fs::remove_file(&file).unwrap();
+        fs::rename(&elsewhere, &file).unwrap();
         fs::write(&file, b"damaged").unwrap();
     }
     // Its user can always discard it.
