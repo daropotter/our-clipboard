@@ -6,15 +6,16 @@
 //! No user, domain or station names, session numbers, raw structures or
 //! clipboard text are printed.
 use our_clipboard::{clipboard::TextClipboard, session::ClipboardSession, watch::Watcher};
+#[path = "support/station.rs"]
+mod station;
+use station::{DESKTOP, create_station, wide};
 use std::{
     path::Path,
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, GENERIC_ALL, GetLastError, HANDLE, WAIT_OBJECT_0,
-    },
+    Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, WAIT_OBJECT_0},
     System::{
         RemoteDesktop::{
             ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
@@ -22,10 +23,9 @@ use windows_sys::Win32::{
             WTSSessionInfoEx,
         },
         StationsAndDesktops::{
-            CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
-            DESKTOP_READOBJECTS, GetProcessWindowStation, GetThreadDesktop,
-            GetUserObjectInformationW, HDESK, HWINSTA, OpenInputDesktop, SetProcessWindowStation,
-            UOI_FLAGS, UOI_NAME, USEROBJECTFLAGS,
+            CloseDesktop, DESKTOP_READOBJECTS, GetProcessWindowStation, GetThreadDesktop,
+            GetUserObjectInformationW, HDESK, OpenInputDesktop, UOI_FLAGS, UOI_NAME,
+            USEROBJECTFLAGS,
         },
         Threading::{
             CreateProcessW, DETACHED_PROCESS, GetCurrentThreadId, GetExitCodeProcess,
@@ -33,7 +33,7 @@ use windows_sys::Win32::{
             WaitForSingleObject,
         },
     },
-    UI::WindowsAndMessaging::{CWF_CREATE_ONLY, WSF_VISIBLE},
+    UI::WindowsAndMessaging::WSF_VISIBLE,
 };
 
 const PARENT_TEXT: &str = "Our Clipboard synthetic probe: first station 🦀";
@@ -43,14 +43,9 @@ const CONFIG: &str = "station-probe.cfg";
 const RESULT: &str = "child-result.txt";
 const READY: &str = "child-ready";
 const GO: &str = "parent-go";
-const DESKTOP: &str = "probe";
 
 fn fact(key: &str, value: &str) {
     println!("probe.{key}={value}");
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
 }
 
 fn object_name(object: HANDLE) -> Option<String> {
@@ -410,69 +405,6 @@ fn station_child() {
     // Only the parent creates this file, in the temporary directory it starts the child in.
     if let Ok(station) = std::fs::read_to_string(CONFIG) {
         child(&station);
-    }
-}
-
-struct Station(HWINSTA, HDESK);
-impl Drop for Station {
-    fn drop(&mut self) {
-        // SAFETY: both handles were created by this value and are not the process's current ones.
-        unsafe {
-            if !self.1.is_null() {
-                CloseDesktop(self.1);
-            }
-            CloseWindowStation(self.0);
-        }
-    }
-}
-
-fn create_station(name: &str) -> Result<Station, (&'static str, &'static str)> {
-    let failure = |step| {
-        // SAFETY: called immediately after the failed call.
-        let error = unsafe { GetLastError() };
-        let category = if error == ERROR_ACCESS_DENIED {
-            "access_denied"
-        } else {
-            "failed_other"
-        };
-        (step, category)
-    };
-    let station_name = wide(name);
-    // SAFETY: terminated name, default security.
-    let station = unsafe {
-        CreateWindowStationW(station_name.as_ptr(), CWF_CREATE_ONLY, GENERIC_ALL, null())
-    };
-    if station.is_null() {
-        return Err(failure("station_create"));
-    }
-    let mut owned = Station(station, null_mut());
-    // A desktop can only be created in the process's current station.
-    // SAFETY: the original station is restored before returning; tests run on one thread.
-    let original = unsafe { GetProcessWindowStation() };
-    if unsafe { SetProcessWindowStation(station) } == 0 {
-        return Err(failure("station_select"));
-    }
-    let desktop_name = wide(DESKTOP);
-    // SAFETY: terminated name, no device or mode, default security.
-    owned.1 = unsafe {
-        CreateDesktopW(
-            desktop_name.as_ptr(),
-            null(),
-            null(),
-            0,
-            GENERIC_ALL,
-            null(),
-        )
-    };
-    let desktop_failure = owned.1.is_null().then(|| failure("desktop_create"));
-    // SAFETY: restores the handle obtained above.
-    assert!(
-        unsafe { SetProcessWindowStation(original) } != 0,
-        "original window station could not be restored"
-    );
-    match desktop_failure {
-        Some(error) => Err(error),
-        None => Ok(owned),
     }
 }
 
