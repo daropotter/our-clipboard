@@ -114,6 +114,8 @@ fn proofs(member: &Device, new: &Device, offer: &JoinOffer) -> (Paired, Paired) 
 
 type Alter<'l> = Box<dyn FnMut(End, &[u8]) -> Vec<Vec<u8>> + 'l>;
 type Results = [Option<Result<Outcome, F>>; 2];
+/// The member does not have the join which the new device asks for.
+const UNKNOWN: Results = [Some(Err(F::NotDelivered)), Some(Err(F::NotCompleted))];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
     Member,
@@ -345,7 +347,7 @@ fn settle(a: &Device, b: &Device, before: &(RevisionId, Vec<Member>), context: &
                 assert!(joined(&seen), "{context}");
                 assert!(seen.changes.is_empty(), "approved before");
             } else {
-                assert_eq!(seen.results, [Some(Err(F::NotCompleted)); 2], "{context}");
+                assert_eq!(seen.results, UNKNOWN, "{context}");
             }
         }
         LocalGroup::None => assert!(!a_has_b, "{context}: the member trusts a stranger"),
@@ -502,7 +504,7 @@ fn a_late_joiner_gets_the_whole_history_or_learns_that_it_was_removed() {
         .unwrap();
     drop(store);
     let seen = resume(&a, &b, Script::default());
-    assert_eq!(seen.results, [Some(Err(F::NotCompleted)); 2]);
+    assert_eq!(seen.results, UNKNOWN);
     assert!(matches!(b.local(), LocalGroup::None));
 }
 #[test]
@@ -688,7 +690,7 @@ fn altered_repeated_reordered_or_replayed_messages_never_split_the_devices() {
             } else if b.pending().is_some() {
                 assert_eq!(
                     resume(&a, &b, Script::default()).results,
-                    [Some(Err(F::NotCompleted)); 2],
+                    UNKNOWN,
                     "{context}"
                 );
             }
@@ -809,4 +811,46 @@ fn history_limits_are_checked_before_anything_is_kept() {
         let last = commit.next_step();
         assert!(matches!(last, Some(Step::Finished(Err(F::InvalidMessage)))));
     }
+}
+/// Anybody with the connection number can ask to finish a join. The member's user has approved
+/// nothing at that point, and must not be told anything which the stranger chose.
+#[test]
+fn an_unknown_device_asking_for_a_join_gets_and_causes_nothing() {
+    let _serial = serial();
+    let (a, b, c) = (Device::founder(1), Device::new(2), Device::new(3));
+    assert!(joined(&pair(&a, &b, Script::default())));
+    let of_b = a.state().unwrap().0;
+    assert!(joined(&pair(&a, &c, Script::default())));
+    let before = a.state();
+    let mut store = a.store();
+    let stranger = DeviceIdentity::from_test_seed(9).public_key();
+    let group = store.group();
+    // A made-up join, a real one of somebody else, and one of another member.
+    for (peer_key, revision) in [
+        (stranger, RevisionId([1; 32])),
+        (stranger, of_b),
+        (c.key(), of_b),
+        (b.key(), RevisionId([1; 32])),
+    ] {
+        let asked = Resumed {
+            peer_key,
+            group,
+            revision,
+        };
+        let mut commit = Commit::deliver(&mut store, &a.identity, asked, Instant::now());
+        assert!(matches!(commit.next_step(), Some(Step::Send(m)) if m == [0x17]));
+        let last = commit.next_step();
+        assert!(matches!(last, Some(Step::Finished(Err(F::NotDelivered)))));
+        assert!(commit.next_step().is_none());
+    }
+    drop(store);
+    assert_eq!(a.state(), before);
+    let text = F::NotDelivered.message();
+    for claim in ["member", "join", "discarded", "pending", "group"] {
+        assert!(!text.contains(claim), "{text}");
+    }
+    assert_eq!(
+        text,
+        super::super::session::Failure::NothingToFinish.message()
+    );
 }
