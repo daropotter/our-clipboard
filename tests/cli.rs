@@ -1,5 +1,9 @@
 use std::process::Command;
 
+#[cfg(feature = "clipboard")]
+#[path = "support/private.rs"]
+mod private;
+
 fn cli(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_our-clipboard"))
         .args(args)
@@ -477,11 +481,7 @@ fn launch_check_is_read_only_and_runtime_consent_cannot_come_from_json() {
     });
     let save = |value: &serde_json::Value| {
         std::fs::write(&path, value.to_string()).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        private::protect(&path);
     };
     save(&settings);
     let call = |args: &[&str]| {
@@ -583,18 +583,25 @@ fn launch_check_is_read_only_and_runtime_consent_cannot_come_from_json() {
         path.to_str().unwrap(),
         "--replace-clipboard",
     ]);
-    // Windows refuses to run a launch file at all; preflight still inspects it.
-    if cfg!(windows) {
-        assert_eq!(paused.status.code(), Some(2));
-        assert!(paused.stdout.is_empty());
+    assert!(paused.status.success());
+    assert!(String::from_utf8(paused.stdout).unwrap().contains("PAUSED"));
+    // A file that only inherits its access is not a private launch file.
+    #[cfg(windows)]
+    {
+        let inherited = config_dir.path().join("inherited.json");
+        std::fs::write(&inherited, paused_settings.to_string()).unwrap();
+        let refused = call(&[
+            "pilot",
+            "config-check",
+            "--file",
+            inherited.to_str().unwrap(),
+        ]);
+        assert_eq!(refused.status.code(), Some(2));
         assert!(
-            String::from_utf8(paused.stderr)
+            String::from_utf8(refused.stderr)
                 .unwrap()
-                .contains("not supported by the Windows pilot yet")
+                .contains("allow nobody else")
         );
-    } else {
-        assert!(paused.status.success());
-        assert!(String::from_utf8(paused.stdout).unwrap().contains("PAUSED"));
     }
     let paused_preflight = call(&["pilot", "preflight", "--file", path.to_str().unwrap()]);
     assert!(paused_preflight.status.success());
@@ -665,7 +672,7 @@ fn relay_structured_status_is_content_free_on_pause_and_setup_failure() {
 
 #[test]
 #[cfg(all(feature = "clipboard", windows))]
-fn windows_pilot_refuses_what_it_cannot_protect_before_creating_anything() {
+fn windows_pilot_refuses_other_systems_modes_before_creating_anything() {
     let root = tempfile::tempdir().unwrap();
     let own = root.path().join("own.offer");
     let peer = root.path().join("peer.offer");
@@ -682,9 +689,6 @@ fn windows_pilot_refuses_what_it_cannot_protect_before_creating_anything() {
         peer.to_str().unwrap(),
     ];
     let relay = ["--relay", "wss://relay.invalid/our-clipboard/v1"];
-    let signed = ["--identity-profile", "workstation"];
-    let named = [signed.as_slice(), &["--peer-name", "remote"]].concat();
-    let approved = [named.as_slice(), &["--approved-pair"]].concat();
     let ssh = [
         "--ssh",
         "user@example.invalid",
@@ -692,18 +696,6 @@ fn windows_pilot_refuses_what_it_cannot_protect_before_creating_anything() {
         "/bin/true",
     ];
     let refused = [
-        (
-            [&relay[..], &offers, &signed].concat(),
-            "Identity profiles, saved peers",
-        ),
-        (
-            [&relay[..], &offers, &named].concat(),
-            "Identity profiles, saved peers",
-        ),
-        (
-            [&relay[..], &approved].concat(),
-            "Identity profiles, saved peers",
-        ),
         (ssh.to_vec(), "on Windows use --relay"),
         (vec!["--stdio"], "on Windows use --relay"),
         (
@@ -754,11 +746,7 @@ fn local_pilot_controls_need_no_credentials_and_never_replace_markers() {
     });
     let save = |data: &serde_json::Value| {
         std::fs::write(&path, data.to_string()).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        private::protect(&path);
     };
     let call = |action: &str, extra: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_our-clipboard"))

@@ -651,12 +651,7 @@ fn unknown_age_is_skipped(
 }
 fn ephemeral_state(gate: ReceiverSession) -> Result<(DurableAdmission, tempfile::TempDir)> {
     let directory = tempfile::tempdir().map_err(io_error)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-            .map_err(io_error)?;
-    }
+    crate::private::restrict(directory.path()).map_err(io_error)?;
     let state = DurableAdmission::initialize(directory.path(), gate, ADMISSION_CAPACITY)
         .map_err(|_| Error::Worker)?;
     Ok((state, directory))
@@ -862,12 +857,7 @@ mod tests {
     }
     fn profile() -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-                .unwrap();
-        }
+        crate::private::restrict(directory.path()).unwrap();
         directory
     }
     /// One process pair: fresh sessions, hello watermarks, one delivered copy each way.

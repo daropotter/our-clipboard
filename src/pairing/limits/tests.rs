@@ -40,8 +40,7 @@ fn serial() -> MutexGuard<'static, ()> {
 }
 fn profile() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    mode(directory.path(), 0o700);
+    crate::private::restrict(directory.path()).unwrap();
     directory
 }
 #[cfg(unix)]
@@ -485,8 +484,7 @@ fn lost_or_damaged_state_is_never_a_first_use() {
     fs::remove_dir_all(directory.path().join(store::DIRECTORY)).unwrap();
     assert_eq!(open_error(directory.path()), E::Missing);
     fs::write(database(directory.path()), []).unwrap();
-    #[cfg(unix)]
-    mode(&database(directory.path()), 0o600);
+    crate::private::restrict(&database(directory.path())).unwrap();
     assert_eq!(open_error(directory.path()), E::InvalidState);
 
     for (statement, error) in [

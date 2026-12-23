@@ -76,7 +76,7 @@ impl Scope {
             _ => return Err(StateError::InvalidState),
         }
         let mut bytes = Vec::new();
-        File::open(&self.record)
+        crate::private::open(&self.record)
             .map_err(|_| StateError::Storage)?
             .take(RECORD_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
@@ -90,8 +90,7 @@ impl Scope {
         Ok(true)
     }
     fn save_record(&self) -> Result<(), StateError> {
-        let mut file =
-            tempfile::NamedTempFile::new_in(&self.peers).map_err(|_| StateError::Storage)?;
+        let mut file = crate::private::temp_in(&self.peers).map_err(|_| StateError::Storage)?;
         file.write_all(RECORD_MAGIC)
             .and_then(|_| file.write_all(&self.owner))
             .and_then(|_| file.write_all(&self.peer))
@@ -135,15 +134,7 @@ pub(crate) fn sync(directory: &Path) -> Result<(), StateError> {
     Ok(())
 }
 pub(crate) fn create_private(directory: &Path) -> Result<(), StateError> {
-    let builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    let builder = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = builder;
-        builder.mode(0o700);
-        builder
-    };
-    match builder.create(directory) {
+    match crate::private::create_directory(directory) {
         Ok(()) => sync(directory.parent().ok_or(StateError::InvalidDirectory)?)?,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err(StateError::Storage),

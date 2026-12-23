@@ -32,7 +32,7 @@ use crate::freshness::{self, StateError};
 use rusqlite::{Connection, params};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -165,20 +165,25 @@ impl Paths {
 
 /// Whether an owner-only regular file is there. Anything else at the path is refused.
 pub(crate) fn private_file(path: &Path) -> Result<bool, StoreError> {
+    checked_file(path, crate::private::is_private)
+}
+
+/// The same for a database's journal, which SQLite creates itself.
+pub(crate) fn private_journal(path: &Path) -> Result<bool, StoreError> {
+    checked_file(path, crate::private::is_private_sidecar)
+}
+
+fn checked_file(
+    path: &Path,
+    is_private: fn(&Path, &fs::Metadata) -> bool,
+) -> Result<bool, StoreError> {
     let metadata = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err(StoreError::Storage),
         Ok(metadata) => metadata,
     };
-    if !metadata.file_type().is_file() {
+    if !metadata.file_type().is_file() || !is_private(path, &metadata) {
         return Err(StoreError::InvalidDirectory);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(StoreError::InvalidDirectory);
-        }
     }
     Ok(true)
 }
@@ -189,7 +194,7 @@ fn read_record(paths: &Paths, owner: &[u8; 32]) -> Result<Option<GroupId>, Store
         return Ok(None);
     }
     let mut bytes = Vec::new();
-    File::open(&paths.record)
+    crate::private::open(&paths.record)
         .map_err(|_| StoreError::Storage)?
         .take(RECORD_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -211,8 +216,7 @@ fn read_record(paths: &Paths, owner: &[u8; 32]) -> Result<Option<GroupId>, Store
 }
 
 fn write_record(paths: &Paths, owner: &[u8; 32], group: GroupId) -> Result<(), StoreError> {
-    let mut file =
-        tempfile::NamedTempFile::new_in(&paths.profile).map_err(|_| StoreError::Storage)?;
+    let mut file = crate::private::temp_in(&paths.profile).map_err(|_| StoreError::Storage)?;
     let bytes = [&RECORD_MAGIC[..], &[RECORD_VERSION], owner, &group.0].concat();
     file.write_all(&bytes)
         .and_then(|_| file.as_file().sync_all())
@@ -224,7 +228,7 @@ fn write_record(paths: &Paths, owner: &[u8; 32], group: GroupId) -> Result<(), S
 
 /// Opens an existing database. Opening it rolls back an interrupted transaction.
 fn connect(paths: &Paths) -> Result<Connection, StoreError> {
-    private_file(&paths.directory.join(format!("{DATABASE}-journal")))?;
+    private_journal(&paths.directory.join(format!("{DATABASE}-journal")))?;
     let size = fs::symlink_metadata(&paths.database)
         .map_err(|_| StoreError::Storage)?
         .len();
@@ -496,16 +500,7 @@ impl MembershipStore {
             return Err(StoreError::AlreadyExists);
         }
         if !private_file(&paths.database)? {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options
-                .open(&paths.database)
-                .map_err(|_| StoreError::Storage)?;
+            crate::private::create_new(&paths.database).map_err(|_| StoreError::Storage)?;
         }
         let mut connection = connect(&paths)?;
         if !never_created(&connection)? {

@@ -38,7 +38,7 @@ use ring::digest;
 use rusqlite::{Connection, params};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -431,7 +431,7 @@ fn recorded(path: &Path) -> Result<bool, LimitError> {
         return Ok(false);
     }
     let mut bytes = Vec::new();
-    File::open(path)
+    crate::private::open(path)
         .map_err(|_| LimitError::Storage)?
         .take(RECORD_BYTES.len() as u64 + 1)
         .read_to_end(&mut bytes)
@@ -446,7 +446,7 @@ fn recorded(path: &Path) -> Result<bool, LimitError> {
 }
 
 fn write_record(profile: &Path) -> Result<(), LimitError> {
-    let mut file = tempfile::NamedTempFile::new_in(profile).map_err(|_| LimitError::Storage)?;
+    let mut file = crate::private::temp_in(profile).map_err(|_| LimitError::Storage)?;
     file.write_all(RECORD_BYTES)
         .and_then(|_| file.as_file().sync_all())
         .map_err(|_| LimitError::Storage)?;
@@ -485,16 +485,9 @@ impl<C: Clock> Limiter<C> {
             if recorded {
                 return Err(LimitError::Missing);
             }
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options.open(&database).map_err(|_| LimitError::Storage)?;
+            crate::private::create_new(&database).map_err(|_| LimitError::Storage)?;
         }
-        store::private_file(&directory.join(format!("{DATABASE}-journal")))?;
+        store::private_journal(&directory.join(format!("{DATABASE}-journal")))?;
         let size = fs::symlink_metadata(&database)
             .map_err(|_| LimitError::Storage)?
             .len();

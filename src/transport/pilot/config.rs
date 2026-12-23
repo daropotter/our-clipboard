@@ -84,7 +84,13 @@ pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str
     if !initial.file_type().is_file() {
         return Err("Launch configuration must be a regular file, not a symlink.");
     }
-    let file = File::open(path).map_err(|_| "Launch file unavailable.")?;
+    let file = crate::private::open(path).map_err(|e| {
+        if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied {
+            "Launch file must belong to the current user and allow nobody else; see docs/WINDOWS-PILOT.md."
+        } else {
+            "Launch file unavailable."
+        }
+    })?;
     let meta = file
         .metadata()
         .map_err(|_| "Could not inspect launch file.")?;
@@ -226,11 +232,7 @@ mod tests {
     use super::*;
     fn save(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
         std::fs::write(path, bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        crate::private::restrict(path)?;
         Ok(())
     }
     fn sample() -> serde_json::Value {

@@ -3,11 +3,7 @@
 use super::super::STATE_TEST_LOCK as SERIAL;
 fn private_directory() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    crate::private::restrict(d.path()).unwrap();
     d
 }
 use super::*;

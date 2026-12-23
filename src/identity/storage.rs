@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -45,15 +45,7 @@ fn lock_profile(
     validate_profile(profile)?;
     let directory = root.join(profile);
     if create {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(&directory)
+        crate::private::create_directory_all(&directory)
             .map_err(|_| IdentityError::Configuration)?;
     }
     let directory_meta = fs::symlink_metadata(&directory).map_err(|e| {
@@ -66,12 +58,8 @@ fn lock_profile(
     if !directory_meta.file_type().is_dir() || directory_meta.file_type().is_symlink() {
         return Err(IdentityError::Configuration);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if directory_meta.permissions().mode() & 0o077 != 0 {
-            return Err(IdentityError::Configuration);
-        }
+    if !crate::private::is_private(&directory, &directory_meta) {
+        return Err(IdentityError::Configuration);
     }
     let path = directory.join("identity.lock");
     match fs::symlink_metadata(&path) {
@@ -83,20 +71,8 @@ fn lock_profile(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(IdentityError::Missing),
         Err(_) => return Err(IdentityError::Configuration),
     }
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .create(create)
-        .truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(path)
-        .map_err(|_| IdentityError::Configuration)?;
+    let file =
+        crate::private::open_lock(&path, create).map_err(|_| IdentityError::Configuration)?;
     file.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => IdentityError::Busy,
         _ => IdentityError::Configuration,
@@ -111,7 +87,7 @@ pub(super) fn read_pin(path: &Path) -> Result<Option<[u8; 32]>, IdentityError> {
         _ => {}
     }
     let mut bytes = Vec::new();
-    File::open(path)
+    crate::private::open(path)
         .map_err(|_| IdentityError::Configuration)?
         .take(38)
         .read_to_end(&mut bytes)
@@ -126,9 +102,8 @@ pub(super) fn read_pin(path: &Path) -> Result<Option<[u8; 32]>, IdentityError> {
     ))
 }
 fn write_pin(path: &Path, public: &[u8; 32]) -> Result<(), IdentityError> {
-    let mut file =
-        tempfile::NamedTempFile::new_in(path.parent().ok_or(IdentityError::Configuration)?)
-            .map_err(|_| IdentityError::Configuration)?;
+    let mut file = crate::private::temp_in(path.parent().ok_or(IdentityError::Configuration)?)
+        .map_err(|_| IdentityError::Configuration)?;
     file.write_all(PIN_MAGIC)
         .and_then(|_| file.write_all(public))
         .and_then(|_| file.as_file().sync_all())

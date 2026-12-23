@@ -59,7 +59,7 @@ fn check(path: &Path) -> std::result::Result<String, &'static str> {
             }
         };
         let platform = if cfg!(windows) {
-            "\nWindows: the pilot does not run identity or saved-peer configurations yet."
+            "\nWindows: the pilot does not detect screen lock or session changes."
         } else {
             ""
         };
