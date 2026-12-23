@@ -95,6 +95,10 @@ impl BufferedDelivery {
             .observe_watermark(watermark)
             .map_err(|e| BufferError::Delivery(DeliveryError::State(e)))
     }
+    /// A newer local copy exists, so the retained peer event must not be written.
+    pub fn discard_pending(&mut self) {
+        self.pending = None;
+    }
     pub fn clock(&self) -> u64 {
         self.delivery.clock()
     }

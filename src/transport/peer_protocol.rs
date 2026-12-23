@@ -4,13 +4,14 @@ use crate::freshness::{BufferError, BufferedDelivery};
 use crate::receipts::{
     DeliveryTracker, ExpectedReceiver, RECEIPT_BYTES, ReceiptDecision, SignedApplicationReceipt,
 };
-use crate::session::ClipboardSession;
+use crate::session::NativeSession;
 use crate::{
     events::{EventContext, SessionBinding, SessionId, SignedTextEvent, TEXT_EVENT_WIRE_OVERHEAD},
     freshness::{
-        ADMISSION_CAPACITY, BootClock, ClockBinding, ClockEstimate, ClockPolicy, ClockProbe,
-        ClockReply, ClockRequest, DeliveryDecision, DeliveryError, DeliveryReceiver,
-        DurableAdmission, PeerState, ReceiverBinding, ReceiverSession, StateError, SystemBootClock,
+        ADMISSION_CAPACITY, AdmissionError, BootClock, ClockBinding, ClockError, ClockEstimate,
+        ClockPolicy, ClockProbe, ClockReply, ClockRequest, DeliveryDecision, DeliveryError,
+        DeliveryReceiver, DurableAdmission, Freshness, PeerState, ReceiverBinding, ReceiverSession,
+        StateError, SystemBootClock,
     },
     identity::{DeviceId, DeviceIdentity},
 };
@@ -194,6 +195,24 @@ impl SigningPeer {
         self.public
     }
 }
+/// When a copy was made. Its age counts from here, however late it is signed.
+#[derive(Clone, Copy)]
+pub(super) struct Created {
+    pub unix_ms: u64,
+    pub boot_ms: u64,
+}
+impl Created {
+    pub fn now() -> Result<Self> {
+        let utc = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Setup)?
+            .as_millis();
+        Ok(Self {
+            unix_ms: u64::try_from(utc).map_err(|_| Error::Setup)?,
+            boot_ms: now()?,
+        })
+    }
+}
 #[derive(Clone, Copy)]
 pub(super) struct Settings {
     pub group: [u8; 32],
@@ -370,15 +389,39 @@ impl Protocol {
     pub fn watermark(&self) -> u64 {
         self.delivery.clock()
     }
+    /// Raise the clock to that of an event from the current peer session, even if
+    /// the event itself is refused by age or arrives before this end is ready.
+    /// Otherwise a later local copy could rank below what the peer already holds.
+    /// This never makes the event acceptable: replay and winner stay as they are.
+    pub fn observe_event_clock(&mut self, event: &SignedTextEvent) -> Result<()> {
+        let context = event.context();
+        // An admitted event has already moved the clock beyond its own.
+        if context.lamport <= self.watermark() {
+            return Ok(());
+        }
+        let current = self.incoming_binding();
+        if context.group != current.group
+            || context.membership != current.membership
+            || context.session != current.source_session
+            || event.verify_with_trusted_key(&self.peer.key).is_err()
+        {
+            return Ok(());
+        }
+        self.observe_watermark(context.lamport)
+    }
+    /// A newer local copy is waiting to be signed; see `BufferedDelivery`.
+    pub fn discard_pending(&mut self) {
+        self.delivery.discard_pending();
+    }
     pub fn sign(&mut self, text: &str) -> Result<SignedTextEvent> {
+        self.sign_copied(text, Created::now()?)
+    }
+    /// Takes the next Lamport value now, but keeps the age of the copy.
+    pub fn sign_copied(&mut self, text: &str, created: Created) -> Result<SignedTextEvent> {
         let (sequence, lamport) = self
             .delivery
             .reserve_publication()
             .map_err(|_| Error::Worker)?;
-        let utc = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| Error::Setup)?
-            .as_millis();
         SignedTextEvent::sign(
             EventContext {
                 group: self.settings.group,
@@ -386,8 +429,8 @@ impl Protocol {
                 session: self.signing.public.session,
                 sequence,
                 lamport,
-                created_unix_ms: u64::try_from(utc).map_err(|_| Error::Setup)?,
-                created_boot_ms: now()?,
+                created_unix_ms: created.unix_ms,
+                created_boot_ms: created.boot_ms,
                 ttl_ms: self.settings.ttl,
             },
             text,
@@ -404,18 +447,12 @@ impl Protocol {
     pub fn set_idle(&mut self, idle: bool) -> Result<()> {
         self.delivery.set_idle(idle).map_err(|_| Error::Worker)
     }
-    pub fn maintain_idle(&mut self, estimate: &ClockEstimate) -> Result<()> {
-        self.delivery
-            .maintain(estimate, &SystemBootClock)
-            .map_err(|_| Error::Frame)
-    }
-    /// A stale estimate has already released the candidate. During reconnect
-    /// this expected loss of calibration must not terminate the live session.
-    pub fn maintain_disconnected(&mut self, estimate: &ClockEstimate) -> Result<()> {
+    /// Drop a buffered event which can no longer be applied. An expired clock sample
+    /// also releases it. That is expected during an outage, or on a slow connection
+    /// whose samples are all rejected, and must not terminate the live session.
+    pub fn maintain(&mut self, estimate: &ClockEstimate) -> Result<()> {
         match self.delivery.maintain(estimate, &SystemBootClock) {
-            Ok(()) | Err(BufferError::Clock(crate::freshness::ClockError::StaleCalibration)) => {
-                Ok(())
-            }
+            Ok(()) | Err(BufferError::Clock(ClockError::StaleCalibration)) => Ok(()),
             Err(_) => Err(Error::Frame),
         }
     }
@@ -428,10 +465,12 @@ impl Protocol {
             return Err(Error::Setup);
         }
         // Deferred admission never calls this actuator. No native clipboard handle is needed.
-        self.delivery
-            .receive(event, &self.peer.key, estimate, &SystemBootClock, |_| {
-                Err(())
-            })
+        let result =
+            self.delivery
+                .receive(event, &self.peer.key, estimate, &SystemBootClock, |_| {
+                    Err(())
+                });
+        unknown_age_is_skipped(result)
             .map(Some)
             .map_err(|_| Error::Frame)
     }
@@ -439,13 +478,14 @@ impl Protocol {
         &mut self,
         event: &SignedTextEvent,
         estimate: &ClockEstimate,
-        session: &mut ClipboardSession,
+        session: &mut dyn NativeSession,
     ) -> Result<Option<DeliveryDecision>> {
-        match self
-            .delivery
-            .receive(event, &self.peer.key, estimate, &SystemBootClock, |text| {
-                session.apply_received_text(text).map_err(|_| ())
-            }) {
+        let result =
+            self.delivery
+                .receive(event, &self.peer.key, estimate, &SystemBootClock, |text| {
+                    session.apply_received_text(text).map_err(|_| ())
+                });
+        match unknown_age_is_skipped(result) {
             Ok(d) => Ok(Some(d)),
             Err(BufferError::Delivery(DeliveryError::ApplyFailed)) => Ok(None),
             Err(_) => Err(Error::Frame),
@@ -519,11 +559,9 @@ impl Protocol {
     pub fn retry(
         &mut self,
         estimate: &ClockEstimate,
-        session: &mut ClipboardSession,
+        session: &mut dyn NativeSession,
     ) -> Result<Option<(SignedTextEvent, DeliveryDecision)>> {
-        self.delivery
-            .maintain(estimate, &SystemBootClock)
-            .map_err(|_| Error::Frame)?;
+        self.maintain(estimate)?;
         let Some(event) = self.delivery.pending_event().map_err(|_| Error::Frame)? else {
             return Ok(None);
         };
@@ -591,7 +629,7 @@ impl Protocol {
         &mut self,
         event: &SignedTextEvent,
         estimate: &ClockEstimate,
-        session: &mut ClipboardSession,
+        session: &mut dyn NativeSession,
         fail: bool,
     ) -> Result<Option<DeliveryDecision>> {
         event
@@ -610,6 +648,21 @@ impl Protocol {
             Ok(d) => Ok(Some(d)),
             Err(_) => Err(Error::Frame),
         }
+    }
+}
+/// Without a current clock sample the age of an event has no bound. Nothing is
+/// applied then; the source repeats a fresh event, which a new sample can admit.
+fn unknown_age_is_skipped(
+    result: std::result::Result<DeliveryDecision, BufferError>,
+) -> std::result::Result<DeliveryDecision, BufferError> {
+    match result {
+        Err(BufferError::Delivery(
+            DeliveryError::Clock(ClockError::StaleCalibration)
+            | DeliveryError::State(StateError::Admission(AdmissionError::Clock(
+                ClockError::StaleCalibration,
+            ))),
+        )) => Ok(DeliveryDecision::Skipped(Freshness::Uncertain)),
+        other => other,
     }
 }
 fn ephemeral_state(gate: ReceiverSession) -> Result<(DurableAdmission, tempfile::TempDir)> {

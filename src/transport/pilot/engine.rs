@@ -1,7 +1,7 @@
 //! One application session: hello, admission, buffering, application receipts,
 //! Idle/Pause and reconnect. The runner supplies the streams, settings and status
 //! output; nothing here parses arguments or establishes the first connection.
-use super::super::peer_protocol::{Protocol, Settings};
+use super::super::peer_protocol::{Created, Protocol, Settings};
 use super::link::{self, AttemptError, Link, Reconnector};
 use super::probe::ProbeSchedule;
 use super::status::{Event as StatusEvent, Reporter, State as StatusState};
@@ -10,7 +10,7 @@ use crate::{
     events::SignedTextEvent,
     freshness::{ClockEstimate, ClockPolicy, DeliveryDecision, pair_group},
     receipts::DeliveryTracker,
-    session::ClipboardSession,
+    session::{ClipboardSession, NativeSession},
 };
 use std::{
     path::Path,
@@ -19,6 +19,7 @@ use std::{
         mpsc,
     },
 };
+use zeroize::Zeroizing;
 // Bound network work per iteration so native observation/retries remain serviceable.
 const MAX_FRAMES_PER_TICK: usize = 8;
 const NATIVE_POLL_MS: u64 = 15;
@@ -60,15 +61,40 @@ fn resume_peer(
     protocol: &mut Protocol,
     link: &Link,
     estimate: &mut Option<ClockEstimate>,
+    copied: &mut Option<Copied>,
     outgoing: &mut Option<Outgoing>,
 ) -> Result<bool> {
     let replaced = protocol.replace_peer_session(link.peer)?;
     if replaced {
         *estimate = None;
+        *copied = None;
         *outgoing = None;
     }
     protocol.observe_watermark(link.watermark)?;
     Ok(replaced)
+}
+/// The newest local copy, not signed yet. Signing takes a Lamport value which every
+/// later peer copy has to exceed, so it waits until the peer can learn that value:
+/// until the copy is sent, or has to be ordered against an arriving peer event.
+/// A copy which expires or is dropped before that leaves no trace in the order.
+struct Copied {
+    text: Zeroizing<String>,
+    created: Created,
+    send_after: u64,
+}
+impl Copied {
+    fn sign(self, protocol: &mut Protocol, role: &str) -> Result<Outgoing> {
+        let event = protocol.sign_copied(&self.text, self.created)?;
+        protocol.record_local(&event).inspect_err(|_e| {
+            eprintln!("[{role}] Local order commit failed.");
+        })?;
+        Ok(Outgoing {
+            tracker: protocol.tracker(&event)?,
+            event,
+            send_after: self.send_after,
+            last_sent: None,
+        })
+    }
 }
 struct Outgoing {
     event: SignedTextEvent,
@@ -82,6 +108,14 @@ pub(super) struct Enrollment {
     pub signing: SigningPeer,
     pub peer: ExpectedPeer,
     pub durable: Option<PeerState>,
+}
+/// How long an accepted clock sample may be used.
+fn sample_lifetime_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(short) = ordering_tests::sample_lifetime_ms() {
+        return short;
+    }
+    wire::CLOCK_SAMPLE_LIFETIME_MS
 }
 fn settings(own: PublicPeer, peer: PublicPeer, o: &Config) -> Result<Settings> {
     if own.key == peer.key {
@@ -100,7 +134,7 @@ fn settings(own: PublicPeer, peer: PublicPeer, o: &Config) -> Result<Settings> {
         ttl: o.ttl,
         policy: ClockPolicy::new(
             wire::CLOCK_MAX_RTT_MS,
-            wire::CLOCK_SAMPLE_LIFETIME_MS,
+            sample_lifetime_ms(),
             Some(o.drift),
             Some(o.granularity),
         )
@@ -129,6 +163,20 @@ pub(super) fn idle_requested(path: Option<&str>) -> Result<bool> {
             }
         }
     }
+}
+fn open_clipboard(o: &Config) -> Result<Box<dyn NativeSession>> {
+    #[cfg(test)]
+    if let Some(fake) = ordering_tests::fake_clipboard() {
+        return Ok(fake);
+    }
+    Ok(Box::new(if o.experimental_wayland {
+        ClipboardSession::new_data_control().map_err(|_| {
+            eprintln!("[{}] Native Wayland data-control session unavailable; no GNOME or XWayland pilot fallback.", o.role);
+            Error::Worker
+        })?
+    } else {
+        ClipboardSession::new().map_err(|_| Error::Worker)?
+    }))
 }
 pub(super) fn session(
     input: impl Read + Send + 'static,
@@ -172,7 +220,8 @@ pub(super) fn session(
     let mut estimate: Option<ClockEstimate> = None;
     let mut peer_ready = false;
     let mut sent_ready = false;
-    let mut clipboard: Option<ClipboardSession> = None;
+    let mut clipboard: Option<Box<dyn NativeSession>> = None;
+    let mut copied: Option<Copied> = None;
     let mut outgoing: Option<Outgoing> = None;
     let mut next_retry = started;
     let mut idle = false;
@@ -231,8 +280,13 @@ pub(super) fn session(
                 match receiver.try_recv() {
                     Ok(Ok(next)) => {
                         status.state(StatusState::Synchronizing)?;
-                        let replaced =
-                            resume_peer(&mut protocol, &next, &mut estimate, &mut outgoing)?;
+                        let replaced = resume_peer(
+                            &mut protocol,
+                            &next,
+                            &mut estimate,
+                            &mut copied,
+                            &mut outgoing,
+                        )?;
                         (peer, peer_ttl) = (next.peer, next.ttl);
                         link = Some(next);
                         attempt = None;
@@ -316,6 +370,7 @@ pub(super) fn session(
             idle = requested;
             // Never publish a retained local copy after a pause; already queued frames
             // cannot be recalled. Fresh native changes are required after resuming.
+            copied = None;
             outgoing = None;
             if idle {
                 eprintln!(
@@ -327,7 +382,8 @@ pub(super) fn session(
                 );
             }
         }
-        // Admissions, local copies and peer watermarks all move the clock.
+        // Everything that moves the clock needs a transport, so this value is final
+        // by the time a reconnect attempt advertises it.
         watermark.store(protocol.watermark(), Ordering::Relaxed);
         // Publish control changes before processing any resulting clipboard application.
         status.state(StatusState::session(
@@ -377,11 +433,21 @@ pub(super) fn session(
                             && sent_ready
                             && peer_ready
                         {
+                            // A local copy exists already: order it first, and send it in
+                            // this iteration, so that the peer learns its place.
+                            if let Some(copy) = copied.take() {
+                                outgoing = Some(Outgoing {
+                                    send_after: 0,
+                                    ..copy.sign(&mut protocol, role)?
+                                });
+                            }
                             let result = if idle {
                                 protocol.receive_idle(&event, estimate)
                             } else if let Some(session) = &mut clipboard {
-                                protocol.receive_live(&event, estimate, session)
+                                protocol.receive_live(&event, estimate, session.as_mut())
                             } else {
+                                // Startup needs a ready transport; the peer repeats it.
+                                protocol.observe_event_clock(&event)?;
                                 continue;
                             };
                             match result.inspect_err(|_e| {
@@ -410,11 +476,15 @@ pub(super) fn session(
                                         "[{role}] Peer event buffered while Idle; no application receipt sent."
                                     );
                                 }
-                                Some(_) => eprintln!(
-                                    "[{role}] Peer event skipped by age/order/session checks."
+                                // Neither remaining decision carries a hash.
+                                Some(d) => eprintln!(
+                                    "[{role}] Peer event skipped by age/order/session checks: {d:?}; its Lamport {}, own clock {}.",
+                                    event.context().lamport,
+                                    protocol.watermark()
                                 ),
                             }
                         }
+                        protocol.observe_event_clock(&event)?;
                     }
                     Kind::Applied => {
                         if let Some(out) = &mut outgoing
@@ -458,14 +528,7 @@ pub(super) fn session(
             announced_resume = true;
         }
         if !idle && clipboard.is_none() && transport_ready {
-            clipboard = Some(if o.experimental_wayland {
-                ClipboardSession::new_data_control().map_err(|_| {
-                    eprintln!("[{role}] Native Wayland data-control session unavailable; no GNOME or XWayland pilot fallback.");
-                    Error::Worker
-                })?
-            } else {
-                ClipboardSession::new().map_err(|_| Error::Worker)?
-            });
+            clipboard = Some(open_clipboard(o)?);
             if o.experimental_wayland {
                 eprintln!("[{role}] Experimental native Wayland data-control session initialized.");
             }
@@ -490,29 +553,27 @@ pub(super) fn session(
             {
                 status.event(StatusEvent::LocalCopySelected)?;
                 eprintln!("[{role}] New local copy selected.");
-                let event = protocol.sign(&text)?;
-                protocol.record_local(&event).inspect_err(|_e| {
-                    eprintln!("[{role}] Local order commit failed.");
-                })?;
-                watermark.store(protocol.watermark(), Ordering::Relaxed);
-                let tracker = protocol.tracker(&event)?;
-                let send_after = event.context().created_boot_ms
+                let created = Created::now()?;
+                let send_after = created.boot_ms
                     + BASE_SEND_HOLDBACK_MS
                     + (DRIFT_HORIZON_MS * u64::from(o.drift))
                         .div_ceil(1_000_000 - u64::from(o.drift))
                     + GRANULARITY_MARGIN_MULTIPLIER * o.granularity;
-                outgoing = Some(Outgoing {
-                    event,
-                    tracker,
+                // It replaces the previous copy and any peer event still to be written.
+                outgoing = None;
+                protocol.discard_pending();
+                copied = Some(Copied {
+                    text: Zeroizing::new(text),
+                    created,
                     send_after,
-                    last_sent: None,
                 });
             }
             if now >= next_retry {
                 if transport_ready
                     && let Some(estimate) = &estimate
-                    && let Some((event, decision)) =
-                        protocol.retry(estimate, session).inspect_err(|_e| {
+                    && let Some((event, decision)) = protocol
+                        .retry(estimate, session.as_mut())
+                        .inspect_err(|_e| {
                             eprintln!("[{role}] Pending-event maintenance failed.");
                         })?
                     && matches!(
@@ -531,18 +592,14 @@ pub(super) fn session(
                     eprintln!("[{role}] Applied pending peer event.");
                 }
                 if !transport_ready && let Some(estimate) = &estimate {
-                    protocol.maintain_disconnected(estimate)?;
+                    protocol.maintain(estimate)?;
                 }
                 next_retry = now + APPLY_RETRY_INTERVAL_MS;
             }
         } else {
             if idle && now >= next_retry {
                 if let Some(estimate) = &estimate {
-                    if o.reconnect && !transport_ready {
-                        protocol.maintain_disconnected(estimate)?;
-                    } else {
-                        protocol.maintain_idle(estimate)?;
-                    }
+                    protocol.maintain(estimate)?;
                 }
                 next_retry = now + APPLY_RETRY_INTERVAL_MS;
             }
@@ -552,12 +609,17 @@ pub(super) fn session(
         if now >= end {
             break;
         }
-        if outgoing.as_ref().is_some_and(|out| {
-            now.saturating_sub(out.event.context().created_boot_ms) >= u64::from(o.ttl)
-        }) {
+        let created = copied.as_ref().map(|copy| copy.created.boot_ms).or(outgoing
+            .as_ref()
+            .map(|out| out.event.context().created_boot_ms));
+        if created.is_some_and(|at| now.saturating_sub(at) >= u64::from(o.ttl)) {
+            copied = None;
             outgoing = None;
             status.event(StatusEvent::LocalEventExpired)?;
             eprintln!("[{role}] Latest local event expired without a confirmed peer application.");
+        }
+        if transport_ready && let Some(copy) = copied.take_if(|copy| now >= copy.send_after) {
+            outgoing = Some(copy.sign(&mut protocol, role)?);
         }
         if transport_ready
             && let Some(out) = &mut outgoing
@@ -573,6 +635,8 @@ pub(super) fn session(
     eprintln!("[{role}] Pilot duration ended; temporary session buffers discarded.");
     Ok(())
 }
+#[cfg(test)]
+mod ordering_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,15 +807,20 @@ mod tests {
         ));
         assert_eq!(a.pending_session(), Some(b_public.session));
         let mut kept = Some(estimate(&a, &b));
+        let mut unsigned = Some(Copied {
+            text: Zeroizing::new("synthetic copy".into()),
+            created: Created::now().unwrap(),
+            send_after: 0,
+        });
         let clock = a.watermark();
 
         // The same session on a new transport changes nothing.
         let same = link(a_public, b_public, b.watermark());
         assert_eq!(
-            resume_peer(&mut a, &same, &mut kept, &mut unconfirmed),
+            resume_peer(&mut a, &same, &mut kept, &mut unsigned, &mut unconfirmed),
             Ok(false)
         );
-        assert!(kept.is_some() && unconfirmed.is_some());
+        assert!(kept.is_some() && unsigned.is_some() && unconfirmed.is_some());
         assert_eq!(a.pending_session(), Some(b_public.session));
 
         // B restarts, having lost its own clock.
@@ -760,17 +829,17 @@ mod tests {
         let mut b = Protocol::new(restarted, a_public).unwrap();
         let next = link(a_public, restarted_public, 0);
         assert_eq!(
-            resume_peer(&mut a, &next, &mut kept, &mut unconfirmed),
+            resume_peer(&mut a, &next, &mut kept, &mut unsigned, &mut unconfirmed),
             Ok(true)
         );
-        assert!(kept.is_none() && unconfirmed.is_none());
+        assert!(kept.is_none() && unsigned.is_none() && unconfirmed.is_none());
         assert_eq!(a.pending_session(), None);
         assert_eq!(a.watermark(), clock, "Lamport clock was not kept");
         // Late or duplicated frames of the retired session are refused.
         let current = estimate(&a, &b);
         assert_eq!(a.receive_idle(&old, &current), Err(Error::Frame));
         a.set_idle(false).unwrap();
-        a.maintain_idle(&current).unwrap();
+        a.maintain(&current).unwrap();
         assert_eq!(a.pending_session(), None);
         a.set_idle(true).unwrap();
         // The source's Lamport watermark still orders the new session.
