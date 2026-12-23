@@ -13,6 +13,5 @@
   "ttl_ms": 30000,
   "reconnect": true,
   "idle_file": "idle",
-  "pause_file": "pause",
-  "experimental_wayland": true
+  "pause_file": "pause"
 }

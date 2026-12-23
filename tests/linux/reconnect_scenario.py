@@ -2,7 +2,7 @@
 import time
 
 def run(root, clients, *, mode, stop_relay, restart_relay, seed, inspect, status, wait_for, step, pause,
-        kill_client, start_client):
+        kill_client, start_client, relay_connected):
     def count(side, label):
         return status(root / f"{side}.log").count(label)
     def disconnected(number):
@@ -136,10 +136,12 @@ def run(root, clients, *, mode, stop_relay, restart_relay, seed, inspect, status
     step("offline-pause")
     pause("b")
     assert clients["b"].wait(timeout=2) == 0, "Offline Pause was blocked"
-    attempts_before = count("a", "RECONNECTING:")
     restart_relay()
-    wait_for(lambda: count("a", "RECONNECTING:") > attempts_before, 5, name="reconnect-attempt-pending")
-    time.sleep(0.2)  # A waits for its absent peer inside native TLS setup.
+    # The attempt which meets the new relay may have begun before it, and then no other one
+    # follows for ten seconds. Its connection shows that A waits there for its absent peer.
+    wait_for(relay_connected, 5, name="reconnect-attempt-pending")
+    time.sleep(0.2)  # Past the relay's admission.
+    assert relay_connected(), "The attempt did not stay pending"
     step("pause-during-reconnect")
     started = time.monotonic()
     pause("a")

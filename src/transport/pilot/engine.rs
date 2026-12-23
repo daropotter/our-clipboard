@@ -45,7 +45,6 @@ pub(super) struct Config {
     pub drift: u32,
     pub granularity: u64,
     pub reconnect: bool,
-    pub experimental_wayland: bool,
     pub idle_file: Option<String>,
     pub pause_file: Option<String>,
     /// Client only: commands of the user which end the session like a Pause marker.
@@ -196,14 +195,16 @@ fn open_clipboard(o: &Config) -> Result<Box<dyn NativeSession>> {
     if let Some(fake) = ordering_tests::fake_clipboard() {
         return Ok(fake);
     }
-    Ok(Box::new(if o.experimental_wayland {
-        ClipboardSession::new_data_control().map_err(|_| {
-            eprintln!("[{}] Native Wayland data-control session unavailable; no GNOME or XWayland pilot fallback.", o.role);
-            Error::Worker
-        })?
-    } else {
-        ClipboardSession::new().map_err(|_| Error::Worker)?
-    }))
+    let session = ClipboardSession::for_pilot().map_err(|message| {
+        eprintln!("[{}] {message}", o.role);
+        Error::Worker
+    })?;
+    eprintln!(
+        "[{}] Clipboard changes come from {}.",
+        o.role,
+        session.observer_name()
+    );
+    Ok(Box::new(session))
 }
 pub(super) fn session(
     input: impl Read + Send + 'static,
@@ -525,11 +526,6 @@ impl<'a> Session<'a> {
             let ready = self.peers.channels.iter().any(Channel::ready);
             if !self.idle && self.clipboard.is_none() && ready {
                 self.clipboard = Some(open_clipboard(o)?);
-                if o.experimental_wayland {
-                    eprintln!(
-                        "[{role}] Experimental native Wayland data-control session initialized."
-                    );
-                }
                 eprintln!(
                     "[{role}] READY: copy new text now. Pilot changes the peer clipboard; contents are never logged."
                 );
@@ -1253,7 +1249,6 @@ mod tests {
             drift: 1000,
             granularity: 1,
             reconnect: false,
-            experimental_wayland: false,
             idle_file: Some(idle.to_str().unwrap().into()),
             pause_file: Some(pause.to_str().unwrap().into()),
             control: None,

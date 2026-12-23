@@ -38,6 +38,7 @@ const NOT_ANOTHER_DEVICE: &str = "An approved pair requires two different device
 struct Options {
     stdio: bool,
     status_json: bool,
+    /// Accepted for existing launch files; a Wayland session needs no option.
     experimental_wayland: bool,
     host: Option<String>,
     program: Option<String>,
@@ -340,7 +341,6 @@ fn session_config(o: &Options) -> engine::Config {
         drift: o.drift,
         granularity: o.granularity,
         reconnect: o.reconnect,
-        experimental_wayland: o.experimental_wayland,
         idle_file: o.idle_file.clone(),
         pause_file: o.pause_file.clone(),
         control: None,
@@ -825,9 +825,7 @@ fn platform_options(o: &Options) -> std::result::Result<(), &'static str> {
     }
     #[cfg(not(target_os = "linux"))]
     if o.experimental_wayland {
-        return Err(
-            "--experimental-wayland requires Linux native Wayland data-control; no fallback.",
-        );
+        return Err("--experimental-wayland is a deprecated Linux option; remove it.");
     }
     #[cfg(not(target_os = "macos"))]
     if o.macos_session_idle {
@@ -844,21 +842,20 @@ fn platform_options(o: &Options) -> std::result::Result<(), &'static str> {
     let _ = o;
     Ok(())
 }
-// Environment selection only; no native connection or clipboard access.
+// Which clipboard this session has and whether it can be used; never its contents.
 fn backend_options(o: &Options) -> std::result::Result<(), &'static str> {
     #[cfg(target_os = "linux")]
     {
-        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
-            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s == "wayland");
-        if wayland && !o.experimental_wayland {
-            return Err(
-                "Native Wayland relay pilot requires explicit --experimental-wayland; default X11/macOS mode does not fall back.",
+        if o.experimental_wayland {
+            eprintln!(
+                "DEPRECATED: --experimental-wayland / \"experimental_wayland\" has no effect; the desktop session selects its clipboard. Remove it."
             );
         }
-        if o.experimental_wayland && !wayland {
-            return Err(
-                "--experimental-wayland requires a native Wayland session; X11 fallback is disabled.",
-            );
+        if crate::clipboard::wayland_selected() {
+            if o.relay.is_none() {
+                return Err("SSH/stdio pilot modes do not support Wayland; use --relay.");
+            }
+            crate::watch::data_control_protocol()?;
         }
     }
     let _ = o;
@@ -866,7 +863,7 @@ fn backend_options(o: &Options) -> std::result::Result<(), &'static str> {
 }
 pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
     if matches!(args,[arg] if arg=="--help"||arg=="-h") {
-        return Ok("Usage: our-clipboard pilot --config FILE --replace-clipboard\n       our-clipboard pilot config-check --file FILE\n       our-clipboard pilot preflight --file FILE\n       our-clipboard pilot pause --file FILE\n       our-clipboard pilot controls --file FILE\nOr: our-clipboard pilot --replace-clipboard --relay wss://HOST/our-clipboard/v1 --room HEX --side a|b --offer FILE --peer-offer FILE --max-drift-ppm N --clock-granularity-ms N\nOr: our-clipboard pilot --replace-clipboard --approved-pair --relay wss://HOST/our-clipboard/v1 --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N\nOr: our-clipboard pilot --replace-clipboard --ssh USER@HOST --remote-program /absolute/binary --max-drift-ppm N --clock-granularity-ms N [--seconds 300] [--ttl-ms 30000]\n\nOptional --experimental-wayland opts into the Linux native data-control relay pilot (not GNOME, no XWayland fallback); see docs/WAYLAND-PILOT.md. Optional --status-json emits versioned content-free JSON Lines on stdout in relay mode; human diagnostics remain on stderr. See docs/PILOT-STATUS.md. Optional --identity-profile PROFILE uses an explicitly initialized system-store identity to sign fresh offers; BOTH sides must use signed mode and confirm device fingerprints. Optional --peer-name NAME selects an existing local peer approval and verifies the signed offer without a prompt; requires --identity-profile. Missing/corrupt/changed trust stops, never enrolls or replaces. Optional --approved-pair, with both of these and instead of --room/--side/--offer/--peer-offer, authenticates the inner TLS session directly with the two approved device keys, without any offer exchange or fallback; BOTH sides must select it. Optional --reconnect retries transport loss within the same live authenticated session, without renewing TTL. Relay mode requires OUR_CLIPBOARD_RELAY_TOKEN and independent public-offer fingerprint confirmation, with no SSH or listener on either client. Optional --macos-session-idle observes the macOS caller/console state (experimental registry schema; unknown/stale means Idle). Optional --logind-idle observes the Linux logind session, X11 or Wayland (unknown/stale means Idle). Optional --windows-session-idle observes the lock state of the own Windows session (experimental; unknown/stale means Idle). Optional --idle-file FILE pauses while the marker exists; metadata errors stop the pilot. This injects Idle state, not automatic screen-lock detection. Optional --pause-file FILE ends the session and discards pending text when present; resuming requires fresh pilots (and offers, if used). SSH mode requires an existing trusted SSH connection. Wait for both READY statuses. Linux/macOS supervised testing; see docs/OUTBOUND-PILOT.md (relay) or docs/PILOT.md (SSH). Windows supports only the relay pilot and detects a lock only with --windows-session-idle; see docs/WINDOWS-PILOT.md.".into());
+        return Ok("Usage: our-clipboard pilot --config FILE --replace-clipboard\n       our-clipboard pilot config-check --file FILE\n       our-clipboard pilot preflight --file FILE\n       our-clipboard pilot pause --file FILE\n       our-clipboard pilot controls --file FILE\nOr: our-clipboard pilot --replace-clipboard --relay wss://HOST/our-clipboard/v1 --room HEX --side a|b --offer FILE --peer-offer FILE --max-drift-ppm N --clock-granularity-ms N\nOr: our-clipboard pilot --replace-clipboard --approved-pair --relay wss://HOST/our-clipboard/v1 --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N\nOr: our-clipboard pilot --replace-clipboard --ssh USER@HOST --remote-program /absolute/binary --max-drift-ppm N --clock-granularity-ms N [--seconds 300] [--ttl-ms 30000]\n\nIn a Linux Wayland session, relay mode uses the compositor's data-control protocol (not on GNOME, no XWayland fallback); see docs/WAYLAND-PILOT.md. Optional --status-json emits versioned content-free JSON Lines on stdout in relay mode; human diagnostics remain on stderr. See docs/PILOT-STATUS.md. Optional --identity-profile PROFILE uses an explicitly initialized system-store identity to sign fresh offers; BOTH sides must use signed mode and confirm device fingerprints. Optional --peer-name NAME selects an existing local peer approval and verifies the signed offer without a prompt; requires --identity-profile. Missing/corrupt/changed trust stops, never enrolls or replaces. Optional --approved-pair, with both of these and instead of --room/--side/--offer/--peer-offer, authenticates the inner TLS session directly with the two approved device keys, without any offer exchange or fallback; BOTH sides must select it. Optional --reconnect retries transport loss within the same live authenticated session, without renewing TTL. Relay mode requires OUR_CLIPBOARD_RELAY_TOKEN and independent public-offer fingerprint confirmation, with no SSH or listener on either client. Optional --macos-session-idle observes the macOS caller/console state (experimental registry schema; unknown/stale means Idle). Optional --logind-idle observes the Linux logind session, X11 or Wayland (unknown/stale means Idle). Optional --windows-session-idle observes the lock state of the own Windows session (experimental; unknown/stale means Idle). Optional --idle-file FILE pauses while the marker exists; metadata errors stop the pilot. This injects Idle state, not automatic screen-lock detection. Optional --pause-file FILE ends the session and discards pending text when present; resuming requires fresh pilots (and offers, if used). SSH mode requires an existing trusted SSH connection. Wait for both READY statuses. Linux/macOS supervised testing; see docs/OUTBOUND-PILOT.md (relay) or docs/PILOT.md (SSH). Windows supports only the relay pilot and detects a lock only with --windows-session-idle; see docs/WINDOWS-PILOT.md.".into());
     }
     if let Some(result) = controls::command(args) {
         return result;

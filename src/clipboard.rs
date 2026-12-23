@@ -48,16 +48,12 @@ impl TextClipboard {
     }
 
     /// Native data-control only: no GNOME adapter or X11 fallback, even on failure.
+    #[cfg(target_os = "linux")]
     pub(crate) fn new_data_control() -> Result<Self, &'static str> {
-        #[cfg(target_os = "linux")]
-        {
-            crate::watch::data_control_protocol()?;
-            Ok(Self {
-                backend: Backend::Wayland,
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        Err("Native Wayland data-control requires Linux; no fallback.")
+        crate::watch::data_control_protocol()?;
+        Ok(Self {
+            backend: Backend::Wayland,
+        })
     }
 
     pub fn backend_name(&self) -> &'static str {

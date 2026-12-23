@@ -6,8 +6,8 @@ the same session, age, quiet-period, Idle/Pause and receipt rules as the relay
 pilot, with [approved-pair](OUTBOUND-PILOT.md#approved-pair-sessions-without-offers)
 authentication: no offers, room, side or duration. It only connects out and
 never listens on the network; on Linux and macOS it has a [local control
-socket](#status-and-control) for its own user. It is experimental and runs on Linux (X11, or native Wayland by
-opt-in), macOS and, with the limits of [Windows](#windows), Windows.
+socket](#status-and-control) for its own user. It is experimental and runs on Linux (X11, or [Wayland](WAYLAND-PILOT.md)
+with data-control), macOS and, with the limits of [Windows](#windows), Windows.
 
 ## Prepare
 
@@ -46,8 +46,8 @@ is refused; `reconnect` is implied. The same settings can be typed instead:
 `client run --replace-clipboard --relay URL --identity-profile PROFILE
 --peer-name NAME --max-drift-ppm N --clock-granularity-ms N`, with the pilot's
 optional `--ttl-ms`, `--relay-ca`, `--idle-file`, `--pause-file`,
-`--logind-idle`, `--macos-session-idle`, `--windows-session-idle`,
-`--experimental-wayland` and `--status-json`. `pilot preflight`, `pilot pause` and `pilot controls` work with
+`--logind-idle`, `--macos-session-idle`, `--windows-session-idle` and
+`--status-json`. `pilot preflight`, `pilot pause` and `pilot controls` work with
 the same launch file.
 
 ## Windows
