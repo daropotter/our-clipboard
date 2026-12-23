@@ -1704,11 +1704,11 @@ mod tests {
             .unwrap();
             let settings = settings(own.public(), hello.peer, None, &shared).unwrap();
             let protocol = Protocol::with_settings(own, hello.peer, settings, None).unwrap();
-            let started = Instant::now();
             let mut replies = Vec::new();
-            // Only a calibrated session declares itself ready.
+            // Only a calibrated session declares itself ready. One which stops probing before
+            // that ends by itself, and reading fails.
             let ready = loop {
-                if started.elapsed() >= Duration::from_secs(4) {
+                if replies.len() == 4 {
                     break false;
                 }
                 match wire::read_any(&mut from_engine).unwrap() {
@@ -1747,7 +1747,7 @@ mod tests {
         for pair in replies.windows(2) {
             assert!(pair[1] - pair[0] >= LATE);
         }
-        assert!(replies.len() >= 3, "stopped probing: {}", replies.len());
+        assert_eq!(replies.len(), 4);
     }
 
     #[test]

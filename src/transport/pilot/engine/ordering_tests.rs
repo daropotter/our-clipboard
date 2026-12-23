@@ -744,6 +744,8 @@ fn a_restarted_peer_wins_over_copies_made_in_its_quiet_period(mode: Mode) {
         a.wait("disconnected", 1);
         let b = Device::start(&mode, restarted, survivor, None, Some(&relay));
         a.wait("peer_session_replaced", 1);
+        // Late enough that they are still valid, and sent, when the quiet period ends.
+        pass(u64::from(TTL) / 2);
         a.copy("one early copy");
         a.copy("another early copy");
         b.wait("ready", 1);
