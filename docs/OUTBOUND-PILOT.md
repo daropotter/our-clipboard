@@ -580,7 +580,7 @@ actual write from an unconfirmed send. Retries retain original signed bytes and
 TTL, with bounded latest-event buffers. No text is logged or saved as history.
 
 Clock bounds in the examples remain explicit test assumptions, not certification
-of typical hardware: 1000 ppm relative drift, 1 ms granularity, RTT ≤100 ms,
+of typical hardware: 1000 ppm relative drift, 1 ms granularity, RTT ≤1 s,
 signed samples every five seconds (250 ms after a rejected one while uncalibrated)
 with a 20-second lifetime. See
 [the clock-assumption explanation](PILOT.md) for validation limits. Unsafe age

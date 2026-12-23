@@ -172,6 +172,8 @@ jobs:
             -v "$PWD/target/debug/examples/synthetic-clipboard-sync:/helper:ro" \
             -v "$PWD/tests/linux/run-relay-pilot.py:/run-relay-pilot.py:ro" \
             our-clipboard-relay-tests python3 /run-relay-pilot.py /pilot /helper
+      - name: Slow links up to and beyond the accepted clock round trip
+        run: tests/linux/run-slow-link.sh "60 ready" "200 short-ttl" "300 refused"
   reconnect-pilot:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

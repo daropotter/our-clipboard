@@ -2,7 +2,7 @@
 //! Idle/Pause and reconnect, with one peer or with every other member of a group. The runner supplies the streams, settings and status
 //! output; nothing here parses arguments or establishes the first connection.
 use super::super::peer_protocol::{Protocol, Settings};
-use super::channel::{Channel, Outcome, Own};
+use super::channel::{Channel, Held, Outcome, Own};
 use super::gate::SessionGate;
 use super::group::{self, Roster};
 use super::link::{self, Failure, Link, Reconnector, Supervision};
@@ -11,7 +11,9 @@ use super::*;
 use crate::{
     client::control::Control,
     events::SignedTextEvent,
-    freshness::{ClockEstimate, ClockPolicy, DeliveryDecision, pair_group},
+    freshness::{
+        ClockError, ClockEstimate, ClockPolicy, ClockReply, DeliveryDecision, Freshness, pair_group,
+    },
     identity::DeviceId,
     receipts::{DeliveryTracker, ReceiptDecision},
     session::{ClipboardSession, NativeSession},
@@ -26,7 +28,9 @@ use std::{
 // Bound network work per iteration so native observation/retries remain serviceable.
 const MAX_FRAMES_PER_TICK: usize = 8;
 const NATIVE_POLL_MS: u64 = 15;
-// RTT uncertainty (at most 100 ms) plus scheduling slack, without renewing TTL.
+// Lets the receiver be certain of the age at once on an ordinary link, without renewing TTL. The
+// reply of its clock probe took the same way as the event, so only a sample which was much slower
+// than the event can still make it wait; see Session::hold.
 const BASE_SEND_HOLDBACK_MS: u64 = 250;
 // assess() includes elapsed sample age AND distance from the source sample.
 // Two 20-second lifetimes give 40_000 MILLISECONDS, not a 40 ms RTT assumption.
@@ -35,6 +39,13 @@ const GRANULARITY_MARGIN_MULTIPLIER: u64 = 8;
 const APPLY_RETRY_INTERVAL_MS: u64 = 250;
 const SEND_RETRY_INTERVAL_MS: u64 = 500;
 const FIRST_CONTACT_POLL: Duration = Duration::from_millis(50);
+/// How long after a copy was made it is sent.
+fn send_holdback_ms(o: &Config) -> u64 {
+    let drift = u64::from(o.drift);
+    BASE_SEND_HOLDBACK_MS
+        + (DRIFT_HORIZON_MS * drift).div_ceil(1_000_000 - drift)
+        + GRANULARITY_MARGIN_MULTIPLIER * o.granularity
+}
 /// What one session needs from the launch options.
 pub(super) struct Config {
     /// Diagnostic prefix only.
@@ -845,20 +856,38 @@ impl<'a> Session<'a> {
                 channel.queue(Kind::Reply, reply)?;
             }
             Kind::Reply => {
-                if let Some(probe) = channel.probes.take() {
-                    match self.protocol.finish_probe(probe, bytes, &peer) {
-                        Ok(estimate) => {
-                            channel.estimate = Some(estimate);
-                            channel.calibrated = true;
-                            channel.last_verified_clock = wire::now()?;
-                            channel.probes.accepted(channel.last_verified_clock);
-                        }
-                        Err(_) => {
+                let result = match ClockReply::from_wire(bytes) {
+                    Ok(reply) => match channel.probes.take(&reply) {
+                        Some(probe) => self.protocol.finish_probe(probe, &reply, &peer),
+                        // It answers nothing which was asked, so it says nothing about the link.
+                        None => return Ok(()),
+                    },
+                    Err(error) => Err(error),
+                };
+                let now = wire::now()?;
+                match result {
+                    Ok(estimate) => {
+                        channel.estimate =
+                            Some(estimate.keeping_best_of(channel.estimate.as_ref()));
+                        channel.calibrated = true;
+                        channel.last_verified_clock = now;
+                        channel.probes.accepted(now);
+                    }
+                    Err(error) => {
+                        channel.probes.rejected(now);
+                        if error != ClockError::RoundTripTooLong {
                             eprintln!(
                                 "[{}] Pilot clock sample rejected; no unsafe age fallback.",
                                 channel.name
                             );
-                            channel.probes.rejected(wire::now()?);
+                        } else if channel.probes.late(now) {
+                            eprintln!(
+                                "[{}] CLOCK: replies take longer than {} ms through the relay, too long to judge the age of text; nothing is sent or applied. Still trying.",
+                                channel.name,
+                                wire::CLOCK_MAX_RTT_MS
+                            );
+                            let slow = StatusEvent::ClockRoundTripTooLong;
+                            self.status.link_event(group, channel.id, slow)?;
                         }
                     }
                 }
@@ -871,7 +900,7 @@ impl<'a> Session<'a> {
             }
             Kind::Event => {
                 let event = SignedTextEvent::from_wire(bytes).map_err(|_| Error::Frame)?;
-                return self.event(at, &peer, &event);
+                return self.event(at, &peer, &Arc::new(event));
             }
             Kind::Applied => {
                 let Some(out) = &mut self.outgoing else {
@@ -898,7 +927,52 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
-    fn event(&mut self, at: usize, peer: &PublicPeer, event: &SignedTextEvent) -> Result<()> {
+    /// Keep the latest event which is too young to be judged. Its source repeats an event only
+    /// while it is connected and not Idle.
+    fn hold(&mut self, at: usize, event: &Arc<SignedTextEvent>) -> Result<()> {
+        let now = wire::now()?;
+        let channel = &mut self.peers.channels[at];
+        let lamport = event.context().lamport;
+        if channel
+            .held
+            .as_ref()
+            .is_none_or(|held| held.event.context().lamport < lamport)
+        {
+            eprintln!(
+                "[{}] Peer event held until its age is certain.",
+                channel.name
+            );
+            channel.held = Some(Held {
+                event: event.clone(),
+                since: now,
+                next_check: now + APPLY_RETRY_INTERVAL_MS,
+            });
+        }
+        Ok(())
+    }
+    /// Treat a held event like one which arrives now: every check is made again. The connection
+    /// may have ended since the start of this round, and the event ends with it.
+    fn judge_held(&mut self, at: usize) -> Result<()> {
+        let now = wire::now()?;
+        let channel = &mut self.peers.channels[at];
+        if channel.link.as_ref().is_none_or(|l| l.failure().is_some()) {
+            channel.held = None;
+        }
+        let (Some(held), Some((peer, _))) = (&mut channel.held, channel.known) else {
+            return Ok(());
+        };
+        if now.saturating_sub(held.since) >= u64::from(held.event.context().ttl_ms) {
+            channel.held = None;
+            return Ok(());
+        }
+        if now < held.next_check {
+            return Ok(());
+        }
+        held.next_check = now + APPLY_RETRY_INTERVAL_MS;
+        let event = held.event.clone();
+        self.event(at, &peer, &event)
+    }
+    fn event(&mut self, at: usize, peer: &PublicPeer, event: &Arc<SignedTextEvent>) -> Result<()> {
         let name = self.peers.channels[at].name.clone();
         if self.protocol.is_former(event) {
             eprintln!("[{name}] Peer event skipped: signed under an earlier membership.");
@@ -934,9 +1008,21 @@ impl<'a> Session<'a> {
             // Startup needs a ready transport; the peer repeats it.
             return self.protocol.observe_event_clock(event, peer);
         };
-        match result.inspect_err(|_e| {
+        let result = result.inspect_err(|_e| {
             eprintln!("[{name}] Receive admission failed.");
-        })? {
+        })?;
+        if result == Some(DeliveryDecision::Skipped(Freshness::TooYoung)) {
+            self.hold(at, event)?;
+            return self.protocol.observe_event_clock(event, peer);
+        }
+        let held = &mut self.peers.channels[at].held;
+        if held
+            .as_ref()
+            .is_some_and(|held| held.event.context().lamport <= lamport)
+        {
+            *held = None;
+        }
+        match result {
             Some(
                 d @ (DeliveryDecision::Applied { .. } | DeliveryDecision::AlreadyApplied { .. }),
             ) => {
@@ -993,7 +1079,11 @@ impl<'a> Session<'a> {
                 channel.probes.sent(probe, now);
             }
         }
-        if !channel.sent_ready && channel.calibrated && self.protocol.ready()? {
+        if !channel.sent_ready
+            && channel.calibrated
+            && let Some(estimate) = &channel.estimate
+            && self.protocol.ready(estimate)?
+        {
             channel.sent_ready = channel.queue(Kind::Ready, vec![1])?;
         }
         if channel.ready() && !self.announced_sync {
@@ -1002,6 +1092,22 @@ impl<'a> Session<'a> {
                 channel.name
             );
             self.announced_sync = true;
+        }
+        // Said and not enforced: a link this near to its limit may still pass some texts.
+        if channel.ready()
+            && !channel.announced_short_ttl
+            && let (Some(estimate), Some((_, ttl))) = (&channel.estimate, channel.known)
+            && estimate
+                .age_on_arrival_ms(send_holdback_ms(self.o), now)
+                .is_ok_and(|age| age >= u64::from(ttl.min(self.o.ttl)))
+        {
+            eprintln!(
+                "[{}] TTL: this connection is so slow that a received text can no longer be told from an expired one, so none is applied. Use a longer TTL on both computers.",
+                channel.name
+            );
+            channel.announced_short_ttl = true;
+            let (group, slow) = (self.peers.roster.is_some(), StatusEvent::TtlTooShortForLink);
+            self.status.link_event(group, channel.id, slow)?;
         }
         if channel.resumed && channel.ready() && !channel.announced_resume {
             eprintln!(
@@ -1044,10 +1150,7 @@ impl<'a> Session<'a> {
                 expect(&mut tracker, channel)?;
             }
         }
-        let send_after = event.context().created_boot_ms
-            + BASE_SEND_HOLDBACK_MS
-            + (DRIFT_HORIZON_MS * u64::from(o.drift)).div_ceil(1_000_000 - u64::from(o.drift))
-            + GRANULARITY_MARGIN_MULTIPLIER * o.granularity;
+        let send_after = event.context().created_boot_ms + send_holdback_ms(o);
         self.outgoing = Some(Outgoing {
             event,
             tracker,
@@ -1057,7 +1160,14 @@ impl<'a> Session<'a> {
         Ok(())
     }
     fn maintain(&mut self, now: u64) -> Result<()> {
-        self.at_head(|session| session.pending(now))
+        self.at_head(|session| {
+            session.pending(now)?;
+            for at in 0..session.peers.channels.len() {
+                let result = session.judge_held(at);
+                session.contain(at, now, result)?;
+            }
+            Ok(())
+        })
     }
     /// Apply a buffered event once that is possible, or drop it once it is too old. Its age can
     /// only be judged with the clock of the device it came from.
@@ -1185,9 +1295,8 @@ mod tests {
         let (own, peer) = (receiver.own(), source.own());
         let probe = receiver.start_probe(&peer).unwrap();
         let reply = source.clock_reply(&probe.request().to_wire(), &own);
-        receiver
-            .finish_probe(probe, &reply.unwrap(), &peer)
-            .unwrap()
+        let reply = ClockReply::from_wire(&reply.unwrap()).unwrap();
+        receiver.finish_probe(probe, &reply, &peer).unwrap()
     }
     fn publish(from: &mut Protocol) -> SignedTextEvent {
         let event = from.sign("synthetic copy").unwrap();
@@ -1237,6 +1346,8 @@ mod tests {
             .unwrap()
     }
 
+    /// Above the accepted round trip.
+    const LATE: Duration = Duration::from_millis(wire::CLOCK_MAX_RTT_MS + 150);
     /// The real session loop against an in-memory peer that answers some clock
     /// probes too late. The Idle marker keeps every native clipboard out of the
     /// test. Returns when each reply left and whether the session calibrated.
@@ -1278,15 +1389,14 @@ mod tests {
             let mut replies = Vec::new();
             // Only a calibrated session declares itself ready.
             let ready = loop {
-                if started.elapsed() >= Duration::from_secs(2) {
+                if started.elapsed() >= Duration::from_secs(4) {
                     break false;
                 }
                 match wire::read_any(&mut from_engine).unwrap() {
                     (Kind::Request, bytes) => {
                         let reply = protocol.clock_reply(&bytes, &hello.peer).unwrap();
                         if late(replies.len()) {
-                            // Above the unchanged round-trip bound.
-                            thread::sleep(Duration::from_millis(150));
+                            thread::sleep(LATE);
                         }
                         replies.push(Instant::now());
                         wire::send(&mut to_engine, Kind::Reply, &reply).unwrap();
@@ -1315,9 +1425,8 @@ mod tests {
     fn a_session_whose_every_sample_is_late_never_becomes_ready() {
         let (replies, ready) = late_replies(|_| true);
         assert!(!ready, "accepted a late sample");
-        // Each rejection costs at least the reply delay plus the short delay.
         for pair in replies.windows(2) {
-            assert!(pair[1] - pair[0] >= Duration::from_millis(400));
+            assert!(pair[1] - pair[0] >= LATE);
         }
         assert!(replies.len() >= 3, "stopped probing: {}", replies.len());
     }
