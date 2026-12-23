@@ -496,21 +496,14 @@ with tempfile.TemporaryDirectory() as directory:
             clients[side] = spawn(args, env=launches[side][1], stdin=subprocess.PIPE,
                                   log=root / f"{side}.log", json_log=root / f"{side}.jsonl")
             named_processes["pilot-" + side] = clients[side]
-        def signal_client(side, number):
-            """Signal the pilot itself: strace is only its parent."""
-            pilots = []
-            for stat in Path("/proc").glob("[0-9]*/stat"):
-                try:
-                    parent = stat.read_text().rsplit(")", 1)[1].split()[1]
-                except (FileNotFoundError, ProcessLookupError):
-                    continue  # An unrelated process ended meanwhile.
-                if parent == str(clients[side].pid):
-                    pilots.append(int(stat.parent.name))
-            assert len(pilots) == 1, "Traced pilot not found"
-            os.kill(pilots[0], number)
         def kill_client(side):
             """Crash one pilot and keep what its first process wrote."""
-            signal_client(side, signal.SIGKILL)
+            tracer = clients[side].pid
+            # SIGKILL the pilot itself: killing strace would only detach from it.
+            pilots = [int(stat.parent.name) for stat in Path("/proc").glob("[0-9]*/stat")
+                      if stat.read_text().rsplit(")", 1)[1].split()[1] == str(tracer)]
+            assert len(pilots) == 1, "Traced pilot not found"
+            os.kill(pilots[0], signal.SIGKILL)
             clients[side].wait(timeout=5)
             assert "listen(" not in (root / f"{side}.trace").read_text(), "Endpoint tried to listen"
             for suffix in ("log", "jsonl"):
@@ -602,14 +595,17 @@ with tempfile.TemporaryDirectory() as directory:
             wait_for(lambda: status(root / f"{idle_receiver}.log").count("Peer event buffered while Idle") > buffered_before, name="fresh-idle-event-buffered")
             assert inspect(idle_display, "inspect-response"), "Idle buffer wrote before resume"
             # The sender repeats an unconfirmed copy every 500 ms. A repeat right after the resume
-            # can be applied instead of the buffered copy, so hold the sender until that is applied.
-            signal_client(active_sender, signal.SIGSTOP)
+            # can be applied instead of the buffered copy, so hold the relay until that is applied.
+            # Both pilots keep running: a stopped one would lose its login1 state and go Idle.
+            if server is not None:
+                server.send_signal(signal.SIGSTOP)
             try:
-                time.sleep(0.1)  # A repeat already on its way still arrives while Idle.
+                time.sleep(0.1)  # A repeat which already left the relay still arrives while Idle.
                 leave_idle(idle_receiver)
                 wait_for(lambda: inspect(idle_display, "inspect-request"), name="fresh-idle-event-applied")
             finally:
-                signal_client(active_sender, signal.SIGCONT)
+                if server is not None:
+                    server.send_signal(signal.SIGCONT)
             wait_for(lambda: status(root / f"{active_sender}.log").count("Peer confirmed application.") == 2, name="fresh-idle-event-receipt")
             # Manual Pause ends the authenticated session; unlike Idle it cannot resume.
             enter_idle("a")
