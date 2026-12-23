@@ -139,6 +139,13 @@ impl JoinOffer {
                 || store.revisions()?.len() >= chain::MAX_CHAIN_REVISIONS,
         })
     }
+    /// Refuses new devices from `limit` members on. An interrupted join can still be finished.
+    pub fn limit_members(&mut self, limit: usize) {
+        self.full |= self.members.len() >= limit;
+    }
+    pub fn is_full(&self) -> bool {
+        self.full
+    }
     pub(crate) fn commitment(&self, nonce: &[u8]) -> [u8; 32] {
         commitment(nonce, self.group, self.head, self.rights)
     }

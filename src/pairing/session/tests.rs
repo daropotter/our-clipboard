@@ -556,7 +556,6 @@ fn only_matching_plans_lead_to_a_code() {
             F::NothingToFinish,
             F::OtherGroup,
         ),
-        (Plan::Confirm, joining(), F::Unsupported, F::Unsupported),
     ];
     for (by_d, by_t, at_d, at_t) in cases {
         world.run_plans(honest(), (by_d, by_t), |mut duo| {
@@ -625,10 +624,11 @@ fn an_earlier_join_is_finished_only_with_the_device_which_approved_it() {
 #[test]
 fn only_a_complementary_hello_of_this_version_is_accepted() {
     let world = World::new();
-    let cases: [(usize, u8, F); 8] = [
+    let cases: [(usize, u8, F); 9] = [
         (5, 1, F::Unsupported),
         (5, 3, F::Unsupported),
         (4, 1, F::Unsupported),
+        (7, 1, F::Unsupported),
         (7, 5, F::Unsupported),
         // The fields of another operation.
         (7, 2, F::InvalidMessage),

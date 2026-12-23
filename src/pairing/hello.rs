@@ -2,7 +2,6 @@
 //!
 //! ```text
 //! "OCEH" || version (2) || role (1) || operation (1) || nonce (32) || fields of the operation
-//!   confirm   nothing: compare the code and change nothing
 //!   add       group ID (32) || change (32) || group name (1 + 0..64) || sender's label (1 + 0..64)
 //!   join      sender's label (1 + 0..64)
 //!   finish    group ID (32) || revision ID (32)
@@ -31,8 +30,6 @@ const NONCE_START: usize = HEADER_BYTES - NONCE_BYTES;
 /// What this device brings to the pairing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
-    /// Compare the code and change nothing.
-    Confirm,
     /// Add the other device to this device's group.
     Add(JoinOffer),
     /// Join the other device's group.
@@ -49,7 +46,6 @@ pub enum Plan {
 /// What the other device says about itself. **Not verified before the code is right.**
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Partner {
-    Confirm,
     /// It offers membership in its group.
     Adds {
         group: GroupId,
@@ -57,14 +53,11 @@ pub enum Partner {
         label: String,
     },
     /// It wants to join.
-    Joins {
-        label: String,
-    },
+    Joins { label: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Operation {
-    Confirm,
     Add {
         group: GroupId,
         change: [u8; 32],
@@ -97,8 +90,8 @@ fn put_text(bytes: &mut Vec<u8>, text: &str) {
 pub(super) fn build(role: Role, plan: &Plan) -> Result<Vec<u8>, Failure> {
     let mut nonce = [0; NONCE_BYTES];
     getrandom::fill(&mut nonce).map_err(|_| Failure::RandomUnavailable)?;
+    // 1 was a check of the code without any change.
     let operation = match plan {
-        Plan::Confirm => 1,
         Plan::Add(_) => 2,
         Plan::Join { .. } => 3,
         Plan::Finish { .. } => 4,
@@ -108,7 +101,6 @@ pub(super) fn build(role: Role, plan: &Plan) -> Result<Vec<u8>, Failure> {
     bytes.extend([role.byte(), operation]);
     bytes.extend(nonce);
     match plan {
-        Plan::Confirm => {}
         Plan::Add(offer) => {
             bytes.extend(offer.group.0);
             bytes.extend(offer.commitment(&nonce));
@@ -159,7 +151,6 @@ pub(super) fn parse(hello: &[u8]) -> Result<(u8, Operation), Failure> {
     }
     let fields = &mut fields;
     let operation = match operation {
-        1 => Some(Operation::Confirm),
         2 => (|| {
             Some(Operation::Add {
                 group: GroupId(id(fields)?),
@@ -190,7 +181,6 @@ pub(super) fn course(
     peer_key: &[u8; 32],
 ) -> Result<Course, Failure> {
     match (plan, peer) {
-        (Plan::Confirm, Operation::Confirm) => Ok(Course::Code(Partner::Confirm)),
         (Plan::Add(offer), Operation::Join { label }) => {
             if offer.members.contains(peer_key) {
                 Err(Failure::AlreadyMember)
@@ -231,6 +221,5 @@ pub(super) fn course(
             Plan::Join { .. } | Plan::Finish { .. },
             Operation::Join { .. } | Operation::Finish { .. },
         ) => Err(Failure::NoGroup),
-        (Plan::Confirm, _) | (_, Operation::Confirm) => Err(Failure::Unsupported),
     }
 }

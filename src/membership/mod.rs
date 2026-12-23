@@ -11,6 +11,8 @@ use crate::identity::{DeviceId, DeviceIdentity};
 use ring::digest;
 pub mod chain;
 pub mod change;
+#[cfg(feature = "os-keyring")]
+pub mod cli;
 mod codec;
 pub mod pending;
 pub mod store;

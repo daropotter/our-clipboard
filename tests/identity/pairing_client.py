@@ -19,6 +19,7 @@ import threading
 import time
 
 BINARY = "/pilot"
+SYNC = "fsync,fdatasync"
 if os.environ.get("OUR_CLIPBOARD_PRIVATE_KEYRING_BUS") != "1":
     os.environ.update(OUR_CLIPBOARD_PRIVATE_KEYRING_BUS="1",
                       XDG_RUNTIME_DIR=tempfile.mkdtemp(), OUR_CLIPBOARD_CONFIG_DIR=tempfile.mkdtemp())
@@ -32,9 +33,13 @@ subprocess.run(["python3", "/credential_probe.py", "--record-owner"], **quiet)
 
 
 class Command:
-    """`pair ...` in its own terminal, with standard error apart from it."""
+    """`pair ...` in its own terminal, with standard error apart from it.
 
-    def __init__(self, number, args):
+    `die_at_sync` kills it at that call. This tests the end of the process and the order of the
+    calls, not a power failure: the kernel still writes what the process had written.
+    """
+
+    def __init__(self, number, args, die_at_sync):
         self.trace = runtime / f"{number}.trace"
         self.streams = {"screen": b"", "notes": b""}
         self.terminal, terminal = pty.openpty()
@@ -42,8 +47,11 @@ class Command:
         settings = termios.tcgetattr(terminal)
         settings[3] &= ~termios.ECHO
         termios.tcsetattr(terminal, termios.TCSANOW, settings)
+        # Every durable step ends in one of these calls, all made by the main thread.
+        crash = [] if die_at_sync is None else ["-e", f"inject={SYNC}:signal=SIGKILL:when={die_at_sync}"]
         self.process = subprocess.Popen(
-            ["strace", "-f", "-qq", "-e", "trace=listen,connect", "-o", str(self.trace), BINARY, "pair", *args],
+            ["strace", "-f", "-qq", "-e", f"trace=listen,connect,{SYNC}", *crash, "-o", str(self.trace),
+             BINARY, "pair", *args],
             stdin=terminal, stdout=terminal, stderr=subprocess.PIPE)
         os.close(terminal)
         self.readers = [threading.Thread(target=self.read, args=pair, daemon=True)
@@ -83,6 +91,11 @@ class Command:
         return self.report() | {"exit": self.process.returncode, "listened": "listen(" in trace,
                                 "connected": "AF_INET" in trace}
 
+    def syncs(self):
+        """How many of these calls have been made so far."""
+        return {"syncs": sum(" fsync(" in line or " fdatasync(" in line
+                             for line in self.trace.read_text().splitlines())}
+
     def kill(self):
         """SIGKILL for the program itself: killing strace would only detach from it."""
         for stat in Path("/proc").glob("[0-9]*/stat"):
@@ -105,8 +118,14 @@ def handle(request):
         result = subprocess.run([BINARY, "identity", "init", "--profile", request["profile"]],
                                 capture_output=True, text=True, timeout=30)
         return {"exit": result.returncode, "screen": result.stdout}
+    if operation == "group":
+        result = subprocess.run([BINARY, "group", *request["args"]], capture_output=True, text=True, timeout=30)
+        return {"exit": result.returncode, "screen": result.stdout, "notes": result.stderr}
+    if operation == "files":
+        profile = Path(os.environ["OUR_CLIPBOARD_CONFIG_DIR"]) / request["profile"]
+        return {"files": sorted(str(p.relative_to(profile)) for p in profile.rglob("*") if p.is_file())}
     if operation == "run":
-        commands.append(Command(len(commands), request["args"]))
+        commands.append(Command(len(commands), request["args"], request.get("die_at_sync")))
         return {"command": len(commands) - 1}
     if operation == "scan":
         texts = [text.encode() for text in request["texts"]]
@@ -118,7 +137,8 @@ def handle(request):
     if operation == "type":
         os.write(command.terminal, request["text"].encode() + b"\n")
         return {}
-    return {"wait_for": command.wait_for, "finish": command.finish, "kill": command.kill}[operation](**request)
+    return {"wait_for": command.wait_for, "finish": command.finish, "kill": command.kill,
+            "syncs": command.syncs}[operation](**request)
 
 
 print(json.dumps({"ready": True}), flush=True)
