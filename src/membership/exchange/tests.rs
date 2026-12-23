@@ -2,7 +2,7 @@ use super::*;
 use crate::membership::store::tests::{
     OWNER, create, genesis, group, join, key, profile, remove, serial, sign,
 };
-use std::{io, thread};
+use std::{io, sync::mpsc, thread};
 
 /// The second device; it manages members, so either device can make a change.
 const PEER: u8 = 2;
@@ -31,7 +31,7 @@ fn with(mut history: Vec<Revision>, more: impl Fn(&Revision) -> Revision) -> Vec
 struct Device {
     seed: u8,
     directory: tempfile::TempDir,
-    store: Option<MembershipStore>,
+    store: Option<Mutex<MembershipStore>>,
 }
 impl Device {
     fn new(seed: u8, history: &[Revision]) -> Self {
@@ -41,11 +41,14 @@ impl Device {
         Self {
             seed,
             directory,
-            store: Some(store),
+            store: Some(Mutex::new(store)),
         }
     }
     fn store(&mut self) -> &mut MembershipStore {
-        self.store.as_mut().unwrap()
+        self.store.as_mut().unwrap().get_mut().unwrap()
+    }
+    fn shared(&self) -> &Mutex<MembershipStore> {
+        self.store.as_ref().unwrap()
     }
     fn head(&mut self) -> RevisionId {
         self.store().head().unwrap()
@@ -54,12 +57,13 @@ impl Device {
     fn stored_head(&mut self) -> RevisionId {
         self.store = None;
         let store = MembershipStore::open(self.directory.path(), key(self.seed)).unwrap();
-        self.store.insert(store).head().unwrap()
+        self.store = Some(Mutex::new(store));
+        self.head()
     }
     /// Runs against bytes prepared in advance, and returns what this device sent.
     fn against(&mut self, peer: u8, script: &[u8]) -> (Result<RevisionId>, Vec<u8>) {
         let (from, mut sent) = (introduction(self.seed), Vec::new());
-        let result = meet(self.store(), &key(peer), from, &mut &script[..], &mut sent);
+        let result = meet(self.shared(), &key(peer), from, &mut &script[..], &mut sent);
         (result.map(|(_, head)| head), sent)
     }
 }
@@ -69,7 +73,7 @@ fn run(a: &mut Device, b: &mut Device) -> (Result<RevisionId>, Result<RevisionId
     let (mut from_a, mut to_b) = io::pipe().unwrap();
     let (key_a, key_b) = (key(a.seed), key(b.seed));
     let (own_a, own_b) = (introduction(a.seed), introduction(b.seed));
-    let (store_a, store_b) = (a.store(), b.store());
+    let (store_a, store_b) = (a.shared(), b.shared());
     thread::scope(|scope| {
         let at_b = scope.spawn(move || {
             let result = meet(store_b, &key_a, own_b, &mut from_a, &mut to_a);
@@ -415,17 +419,119 @@ fn an_update_which_cannot_be_stored_is_never_confirmed() {
     let old = pair();
     let new = with(old.clone(), |head| join(head, OWNER, 3, false));
     let directory = profile();
-    let mut store = create(directory.path(), &old).unwrap();
+    let store = create(directory.path(), &old).unwrap();
     store.fail_writes_for_test();
     let head = id(&new[2]);
     let script = [hello(PEER, &new[2]).to_wire(), batch(&new[2..]), at(head)].concat();
     let mut sent = Vec::new();
     let from = introduction(OWNER);
-    let result = meet(&mut store, &key(PEER), from, &mut &script[..], &mut sent);
+    let result = meet(
+        &Mutex::new(store),
+        &key(PEER),
+        from,
+        &mut &script[..],
+        &mut sent,
+    );
     assert_eq!(
         result.unwrap_err(),
         ExchangeError::Store(StoreError::Storage)
     );
     assert!(sent.ends_with(&message(REFUSED)));
     assert!(!sent.windows(6).any(|bytes| bytes == message(HEAD)));
+}
+
+/// Runs `during` when the exchange first waits for the peer's bytes after `after` of them.
+struct Interrupted<'a, F: FnMut()> {
+    script: &'a [u8],
+    after: usize,
+    read: usize,
+    during: F,
+}
+impl<F: FnMut()> Read for Interrupted<'_, F> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.read == self.after {
+            (self.during)();
+        }
+        let limit = if self.read < self.after {
+            (self.after - self.read).min(buffer.len())
+        } else {
+            buffer.len()
+        };
+        let taken = self.script.read(&mut buffer[..limit])?;
+        self.read += taken;
+        Ok(taken)
+    }
+}
+
+/// Another connection of the same device learns a newer state while this one waits for its peer.
+#[test]
+fn a_head_moved_by_another_connection_ends_the_exchange_without_a_refusal() {
+    let _serial = serial();
+    let old = pair();
+    let new = with(old.clone(), |head| join(head, OWNER, 3, false));
+    let head = id(&old[1]);
+    let equal = [hello(PEER, &old[1]).to_wire(), at(head)].concat();
+    let first = [hello(PEER, &old[0]).to_wire(), batch(&[]), at(head)].concat();
+    // Before the peer's hello, before its revisions and before its last word.
+    for (script, after) in [
+        (&equal, 0),
+        (&equal, HELLO_BYTES),
+        (&first, HELLO_BYTES),
+        (&first, HELLO_BYTES + batch(&[]).len()),
+    ] {
+        let a = Device::new(OWNER, &old);
+        let mut input = Interrupted {
+            script,
+            after,
+            read: 0,
+            during: || a.shared().lock().unwrap().append(&new).unwrap(),
+        };
+        let mut sent = Vec::new();
+        let from = introduction(OWNER);
+        let result = meet(a.shared(), &key(PEER), from, &mut input, &mut sent);
+        assert_eq!(result.unwrap_err(), ExchangeError::Superseded);
+        assert!(!sent.ends_with(&message(REFUSED)));
+    }
+}
+
+/// One peer says nothing after its hello; another one is met meanwhile.
+#[test]
+fn a_silent_peer_does_not_keep_the_store_from_other_connections() {
+    let _serial = serial();
+    let three = with(pair(), |head| join(head, OWNER, 3, false));
+    let head = id(&three[2]);
+    let a = Device::new(OWNER, &three);
+    let (mut from_silent, mut silent) = io::pipe().unwrap();
+    silent.write_all(&hello(3, &three[2]).to_wire()).unwrap();
+    let script = [hello(PEER, &three[2]).to_wire(), at(head)].concat();
+    thread::scope(|scope| {
+        let (sender, sent) = mpsc::channel();
+        let store = a.shared();
+        let waiting = scope.spawn(move || {
+            let mut output = Announced(sender);
+            let from = introduction(OWNER);
+            meet(store, &key(3), from, &mut from_silent, &mut output).map(|_| ())
+        });
+        // Its hello and its head: now it only waits.
+        for _ in 0..2 {
+            sent.recv().unwrap();
+        }
+        let from = introduction(OWNER);
+        let met = meet(store, &key(PEER), from, &mut &script[..], &mut Vec::new());
+        assert_eq!(met.unwrap().1, head);
+        drop(silent);
+        assert_eq!(waiting.join().unwrap(), Err(ExchangeError::Transport));
+    });
+}
+/// Tells of every message which was sent.
+struct Announced(mpsc::Sender<()>);
+impl Write for Announced {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0
+            .send(())
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
 }

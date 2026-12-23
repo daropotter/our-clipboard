@@ -253,3 +253,50 @@ fn other_source_and_late_original_receipts_are_distinct() {
     );
     assert!(ledger.progress().complete());
 }
+/// A group: the members become ready one after another, and each confirms for itself.
+#[test]
+fn receivers_are_expected_and_withdrawn_one_by_one() {
+    let source = DeviceIdentity::generate().unwrap();
+    let [a, b] = [(); 2].map(|_| DeviceIdentity::generate().unwrap());
+    let event = event(&source);
+    let v = event.verify_with_trusted_key(&source.public_key()).unwrap();
+    let target = |device: &DeviceIdentity, session| ExpectedReceiver {
+        device: device.id(),
+        session: SessionId([session; 16]),
+    };
+    let observe = |tracker: &mut DeliveryTracker, from: &DeviceIdentity, session| {
+        let receipt = receipt(&v, from, SessionId([session; 16]));
+        tracker.observe(&receipt.verify_with_trusted_key(&from.public_key()).unwrap())
+    };
+    let mut tracker = DeliveryTracker::without_targets(&v);
+    assert!(!tracker.progress().complete(), "nobody has confirmed");
+    assert_eq!(
+        observe(&mut tracker, &a, 1),
+        Err(ReceiptError::UnknownTarget)
+    );
+    tracker.expect(target(&a, 1)).unwrap();
+    assert_eq!(observe(&mut tracker, &a, 1), Ok(ReceiptDecision::New));
+    assert!(tracker.progress().complete());
+    // Repeating an expectation keeps its receipt; a second session of the device is refused.
+    tracker.expect(target(&a, 1)).unwrap();
+    assert_eq!(tracker.is_applied(a.id()), Some(true));
+    assert_eq!(
+        tracker.expect(target(&a, 2)),
+        Err(ReceiptError::DuplicateTarget)
+    );
+    tracker.expect(target(&b, 1)).unwrap();
+    assert_eq!(
+        tracker.progress(),
+        DeliveryProgress {
+            expected: 2,
+            applied: 1
+        }
+    );
+    // The other one restarted: it no longer counts, and its old session cannot confirm.
+    tracker.withdraw(b.id());
+    assert_eq!(
+        observe(&mut tracker, &b, 1),
+        Err(ReceiptError::UnknownTarget)
+    );
+    assert!(tracker.progress().complete());
+}

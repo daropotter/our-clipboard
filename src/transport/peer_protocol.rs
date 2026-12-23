@@ -102,6 +102,14 @@ pub(super) struct PublicPeer {
     pub key: [u8; 32],
     pub session: SessionId,
 }
+impl From<PublicPeer> for ExpectedReceiver {
+    fn from(peer: PublicPeer) -> Self {
+        Self {
+            device: DeviceId::from_public_key(&peer.key),
+            session: peer.session,
+        }
+    }
+}
 /// What is known about a peer before its hello.
 #[derive(Clone, Copy)]
 pub(super) struct ExpectedPeer {
@@ -204,9 +212,10 @@ pub(super) struct Settings {
 }
 pub(super) struct Protocol {
     signing: SigningPeer,
-    peer: PublicPeer,
+    /// The current session of every peer met in this run, the first one first. A pair has one.
+    peers: Vec<PublicPeer>,
     /// Replaced peer sessions; none of them can become current again.
-    retired: Vec<SessionId>,
+    retired: Vec<([u8; 32], SessionId)>,
     /// Earlier membership heads of this session's group; always empty for a pair.
     former: Vec<[u8; 32]>,
     delivery: BufferedDelivery,
@@ -281,7 +290,7 @@ impl Protocol {
             .map_err(|_| Error::Frame)?;
         Ok(Self {
             signing,
-            peer,
+            peers: vec![peer],
             retired: Vec::new(),
             former: Vec::new(),
             delivery,
@@ -297,12 +306,40 @@ impl Protocol {
     /// decides whether this peer may replace its session at all, and must discard
     /// its clock estimate and unconfirmed publication.
     pub fn replace_peer_session(&mut self, peer: PublicPeer) -> Result<bool> {
-        if peer.key != self.peer.key || self.retired.contains(&peer.session) {
+        let at = self
+            .peers
+            .iter()
+            .position(|known| known.key == peer.key)
+            .ok_or(Error::Authentication)?;
+        if self.retired.contains(&(peer.key, peer.session)) {
             return Err(Error::Authentication);
         }
-        if peer.session == self.peer.session {
+        let old = self.peers[at].session;
+        if peer.session == old {
             return Ok(false);
         }
+        self.activate(peer)?;
+        self.retired.push((peer.key, old));
+        self.peers[at] = peer;
+        Ok(true)
+    }
+    /// The same for a device which was just met as a trusted member at the session's membership
+    /// head. Unlike the peer of a pair it may be new to this session, or have been away while the
+    /// head moved.
+    pub fn admit_member(&mut self, peer: PublicPeer) -> Result<bool> {
+        if self.peers.iter().any(|known| known.key == peer.key) {
+            let replaced = self.replace_peer_session(peer)?;
+            if !replaced {
+                self.activate(peer)?;
+            }
+            return Ok(replaced);
+        }
+        self.activate(peer)?;
+        self.peers.push(peer);
+        Ok(false)
+    }
+    /// From now on events of this session are considered, if they name the current membership.
+    fn activate(&mut self, peer: PublicPeer) -> Result<()> {
         self.delivery
             .activate_authenticated_source(SessionBinding {
                 group: self.settings.group,
@@ -310,30 +347,23 @@ impl Protocol {
                 source: DeviceId::from_public_key(&peer.key),
                 session: peer.session,
             })
-            .map_err(|_| Error::Worker)?;
-        self.retired.push(self.peer.session);
-        self.peer = peer;
-        Ok(true)
+            .map_err(|_| Error::Worker)
+    }
+    /// The only peer of a controlled fixture.
+    fn sole_peer(&self) -> PublicPeer {
+        self.peers[0]
     }
     pub fn membership(&self) -> [u8; 32] {
         self.settings.membership
     }
-    /// The group has a new membership head, at which the peer is still a member. The receiver and
-    /// the peer's session move to it in one step, and a buffered event is dropped. The local
-    /// session with its quiet boundary, the sequences, the Lamport clock and the current winner
-    /// stay. The caller must first discard its publication, and then its clock estimate, which
-    /// belong to the old head.
+    /// The group has a new membership head. The receiver moves to it, no peer is considered until
+    /// [`Self::admit_member`] says that it was met there, and a buffered event is dropped, all in
+    /// one step. The local session with its quiet boundary, the sequences, the Lamport clock and
+    /// the current winner stay. The caller must first discard its publication, and then its clock
+    /// estimates, which belong to the old head.
     pub fn rebind_membership(&mut self, membership: [u8; 32]) -> Result<()> {
         self.delivery
-            .rebind_membership(
-                membership,
-                &[SessionBinding {
-                    group: self.settings.group,
-                    membership,
-                    source: DeviceId::from_public_key(&self.peer.key),
-                    session: self.peer.session,
-                }],
-            )
+            .rebind_membership(membership, &[])
             .map_err(|_| Error::Worker)?;
         self.former.push(self.settings.membership);
         self.settings.membership = membership;
@@ -344,32 +374,39 @@ impl Protocol {
     pub fn is_former(&self, event: &SignedTextEvent) -> bool {
         self.former.contains(&event.context().membership)
     }
-    /// Forget a buffered event, because its source may no longer be a member.
-    pub fn drop_pending(&mut self) {
-        self.delivery.drop_pending();
+    /// Forget a buffered event of a device which may no longer be a member.
+    pub fn drop_pending_from(&mut self, peer: &[u8; 32]) {
+        self.delivery
+            .drop_pending_from(DeviceId::from_public_key(peer));
+    }
+    #[cfg(test)]
+    pub fn own(&self) -> PublicPeer {
+        self.signing.public
     }
     #[cfg(test)]
     pub fn pending_session(&self) -> Option<SessionId> {
         self.delivery.pending_source().map(|b| b.session)
     }
-    fn incoming_binding(&self) -> ClockBinding {
+    fn incoming_binding(&self, peer: &PublicPeer) -> ClockBinding {
         ClockBinding {
             group: self.settings.group,
             membership: self.settings.membership,
-            source: DeviceId::from_public_key(&self.peer.key),
-            source_session: self.peer.session,
+            source: DeviceId::from_public_key(&peer.key),
+            source_session: peer.session,
             receiver: self.signing.identity.id(),
             receiver_session: self.signing.public.session,
         }
     }
     pub fn calibrate(&self, stream: &mut (impl Read + Write)) -> Result<ClockEstimate> {
-        let probe = ClockProbe::start(self.incoming_binding(), now()?).map_err(|_| Error::Frame)?;
+        let peer = self.sole_peer();
+        let probe =
+            ClockProbe::start(self.incoming_binding(&peer), now()?).map_err(|_| Error::Frame)?;
         send(stream, Kind::Request, &probe.request().to_wire())?;
         let reply =
             ClockReply::from_wire(&receive(stream, Kind::Reply)?).map_err(|_| Error::Frame)?;
         // Explicit test-host assumptions; not production-wide bounds.
         probe
-            .finish(&reply, &self.peer.key, now()?, self.settings.policy)
+            .finish(&reply, &peer.key, now()?, self.settings.policy)
             .map_err(|_| Error::Frame)
     }
     pub fn answer_clock(&self, stream: &mut (impl Read + Write)) -> Result<()> {
@@ -377,7 +414,7 @@ impl Protocol {
             ClockRequest::from_wire(&receive(stream, Kind::Request)?).map_err(|_| Error::Frame)?;
         let received = now()?;
         let b = request.binding();
-        let expected = self.incoming_binding();
+        let expected = self.incoming_binding(&self.sole_peer());
         if b.group != expected.group
             || b.membership != expected.membership
             || b.source != expected.receiver
@@ -401,27 +438,33 @@ impl Protocol {
     pub fn observe_watermark(&mut self, watermark: u64) -> Result<()> {
         self.delivery
             .observe_watermark(watermark)
-            .map_err(|_| Error::Frame)
+            .map_err(receive_error)
     }
     /// Current Lamport clock, advertised in the next hello.
     pub fn watermark(&self) -> u64 {
         self.delivery.clock()
     }
-    /// Raise the clock to that of an event from the current peer session, even if
+    /// Raise the clock to that of an event from this current peer session, even if
     /// the event itself is refused by age or arrives before this end is ready.
     /// Otherwise a later local copy could rank below what the peer already holds.
     /// This never makes the event acceptable: replay and winner stay as they are.
-    pub fn observe_event_clock(&mut self, event: &SignedTextEvent) -> Result<()> {
+    /// `peer` is the device at the other end of the connection the event came from: nobody
+    /// speaks for another member.
+    pub fn observe_event_clock(
+        &mut self,
+        event: &SignedTextEvent,
+        peer: &PublicPeer,
+    ) -> Result<()> {
         let context = event.context();
         // An admitted event has already moved the clock beyond its own.
         if context.lamport <= self.watermark() {
             return Ok(());
         }
-        let current = self.incoming_binding();
+        let current = self.incoming_binding(peer);
         if context.group != current.group
             || context.membership != current.membership
             || context.session != current.source_session
-            || event.verify_with_trusted_key(&self.peer.key).is_err()
+            || event.verify_with_trusted_key(&peer.key).is_err()
         {
             return Ok(());
         }
@@ -479,51 +522,56 @@ impl Protocol {
     pub fn receive_idle(
         &mut self,
         event: &SignedTextEvent,
+        peer: &PublicPeer,
         estimate: &ClockEstimate,
     ) -> Result<Option<DeliveryDecision>> {
         if !self.delivery.is_idle() {
             return Err(Error::Setup);
         }
         // Deferred admission never calls this actuator. No native clipboard handle is needed.
-        let result =
-            self.delivery
-                .receive(event, &self.peer.key, estimate, &SystemBootClock, |_| {
-                    Err(())
-                });
+        let result = self
+            .delivery
+            .receive(event, &peer.key, estimate, &SystemBootClock, |_| Err(()));
         unknown_age_is_skipped(result)
             .map(Some)
-            .map_err(|_| Error::Frame)
+            .map_err(receive_error)
     }
     pub fn receive_live(
         &mut self,
         event: &SignedTextEvent,
+        peer: &PublicPeer,
         estimate: &ClockEstimate,
         session: &mut dyn NativeSession,
     ) -> Result<Option<DeliveryDecision>> {
-        let result =
-            self.delivery
-                .receive(event, &self.peer.key, estimate, &SystemBootClock, |text| {
-                    session.apply_received_text(text).map_err(|_| ())
-                });
+        let result = self
+            .delivery
+            .receive(event, &peer.key, estimate, &SystemBootClock, |text| {
+                session.apply_received_text(text).map_err(|_| ())
+            });
         match unknown_age_is_skipped(result) {
             Ok(d) => Ok(Some(d)),
             Err(BufferError::Delivery(DeliveryError::ApplyFailed)) => Ok(None),
-            Err(_) => Err(Error::Frame),
+            Err(error) => Err(receive_error(error)),
         }
     }
-    pub fn start_probe(&self) -> Result<ClockProbe> {
-        ClockProbe::start(self.incoming_binding(), now()?).map_err(|_| Error::Frame)
+    pub fn start_probe(&self, peer: &PublicPeer) -> Result<ClockProbe> {
+        ClockProbe::start(self.incoming_binding(peer), now()?).map_err(|_| Error::Frame)
     }
-    pub fn finish_probe(&self, probe: ClockProbe, bytes: &[u8]) -> Result<ClockEstimate> {
+    pub fn finish_probe(
+        &self,
+        probe: ClockProbe,
+        bytes: &[u8],
+        peer: &PublicPeer,
+    ) -> Result<ClockEstimate> {
         let reply = ClockReply::from_wire(bytes).map_err(|_| Error::Frame)?;
         probe
-            .finish(&reply, &self.peer.key, now()?, self.settings.policy)
+            .finish(&reply, &peer.key, now()?, self.settings.policy)
             .map_err(|_| Error::Frame)
     }
-    pub fn clock_reply(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+    pub fn clock_reply(&self, bytes: &[u8], peer: &PublicPeer) -> Result<Vec<u8>> {
         let request = ClockRequest::from_wire(bytes).map_err(|_| Error::Frame)?;
         let b = request.binding();
-        let e = self.incoming_binding();
+        let e = self.incoming_binding(peer);
         let received = now()?;
         if b.group != e.group
             || b.membership != e.membership
@@ -551,10 +599,11 @@ impl Protocol {
     pub fn receipt_bytes(
         &self,
         event: &SignedTextEvent,
+        peer: &PublicPeer,
         decision: DeliveryDecision,
     ) -> Result<Vec<u8>> {
         let v = event
-            .verify_with_trusted_key(&self.peer.key)
+            .verify_with_trusted_key(&peer.key)
             .map_err(|_| Error::Frame)?;
         Ok(SignedApplicationReceipt::sign_applied(
             &v,
@@ -568,16 +617,19 @@ impl Protocol {
     pub fn observe_receipt(
         &self,
         bytes: &[u8],
+        peer: &PublicPeer,
         tracker: &mut DeliveryTracker,
     ) -> Result<ReceiptDecision> {
         let r = SignedApplicationReceipt::from_wire(bytes).map_err(|_| Error::Frame)?;
         let v = r
-            .verify_with_trusted_key(&self.peer.key)
+            .verify_with_trusted_key(&peer.key)
             .map_err(|_| Error::Authentication)?;
         tracker.observe(&v).map_err(|_| Error::Frame)
     }
+    /// Try a buffered event of `peer` again.
     pub fn retry(
         &mut self,
+        peer: &PublicPeer,
         estimate: &ClockEstimate,
         session: &mut dyn NativeSession,
     ) -> Result<Option<(SignedTextEvent, DeliveryDecision)>> {
@@ -585,21 +637,22 @@ impl Protocol {
         let Some(event) = self.delivery.pending_event().map_err(|_| Error::Frame)? else {
             return Ok(None);
         };
-        self.receive_live(&event, estimate, session)
+        self.receive_live(&event, peer, estimate, session)
             .map(|d| d.map(|d| (event, d)))
     }
-    pub fn tracker(&self, event: &SignedTextEvent) -> Result<DeliveryTracker> {
+    /// The receipts of an own event; nobody is expected yet.
+    pub fn receipts(&self, event: &SignedTextEvent) -> Result<DeliveryTracker> {
         let verified = event
             .verify_with_trusted_key(&self.signing.public.key)
             .map_err(|_| Error::Authentication)?;
-        DeliveryTracker::new(
-            &verified,
-            &[ExpectedReceiver {
-                device: DeviceId::from_public_key(&self.peer.key),
-                session: self.peer.session,
-            }],
-        )
-        .map_err(|_| Error::Frame)
+        Ok(DeliveryTracker::without_targets(&verified))
+    }
+    pub fn tracker(&self, event: &SignedTextEvent) -> Result<DeliveryTracker> {
+        let mut tracker = self.receipts(event)?;
+        tracker
+            .expect(self.sole_peer().into())
+            .map_err(|_| Error::Frame)?;
+        Ok(tracker)
     }
     pub fn send_receipt(
         &self,
@@ -609,7 +662,7 @@ impl Protocol {
         tamper: bool,
     ) -> Result<()> {
         let verified = event
-            .verify_with_trusted_key(&self.peer.key)
+            .verify_with_trusted_key(&self.sole_peer().key)
             .map_err(|_| Error::Authentication)?;
         let receipt = SignedApplicationReceipt::sign_applied(
             &verified,
@@ -633,7 +686,7 @@ impl Protocol {
         let receipt = SignedApplicationReceipt::from_wire(&receive(stream, Kind::Applied)?)
             .map_err(|_| Error::Frame)?;
         let verified = receipt
-            .verify_with_trusted_key(&self.peer.key)
+            .verify_with_trusted_key(&self.sole_peer().key)
             .map_err(|_| Error::Authentication)?;
         tracker.observe(&verified).map_err(|_| Error::Frame)
     }
@@ -652,12 +705,13 @@ impl Protocol {
         session: &mut dyn NativeSession,
         fail: bool,
     ) -> Result<Option<DeliveryDecision>> {
+        let peer = self.sole_peer();
         event
-            .verify_with_trusted_key(&self.peer.key)
+            .verify_with_trusted_key(&peer.key)
             .map_err(|_| Error::Authentication)?;
         let decision =
             self.delivery
-                .receive(event, &self.peer.key, estimate, &SystemBootClock, |text| {
+                .receive(event, &peer.key, estimate, &SystemBootClock, |text| {
                     if fail {
                         return Err(());
                     }
@@ -668,6 +722,21 @@ impl Protocol {
             Ok(d) => Ok(Some(d)),
             Err(_) => Err(Error::Frame),
         }
+    }
+}
+/// Whether this device or the peer is at fault. A group closes only the connection of a peer
+/// which sent something invalid; a failure of the own state or clock ends every session.
+fn receive_error(error: BufferError) -> Error {
+    match error {
+        BufferError::Delivery(DeliveryError::State(StateError::Admission(
+            AdmissionError::Clock(ClockError::Unavailable | ClockError::ClockRegressed),
+        )))
+        | BufferError::Delivery(DeliveryError::Clock(
+            ClockError::Unavailable | ClockError::ClockRegressed,
+        )) => Error::Setup,
+        BufferError::Delivery(DeliveryError::State(StateError::Admission(_))) => Error::Frame,
+        BufferError::Closed | BufferError::Delivery(DeliveryError::State(_)) => Error::Worker,
+        _ => Error::Frame,
     }
 }
 /// Without a current clock sample the age of an event has no bound. Nothing is
@@ -833,9 +902,12 @@ mod tests {
     }
     /// Both clock probes travel through memory: no socket or clipboard is involved.
     fn estimate(receiver: &Protocol, source: &Protocol) -> ClockEstimate {
-        let probe = receiver.start_probe().unwrap();
-        let reply = source.clock_reply(&probe.request().to_wire()).unwrap();
-        receiver.finish_probe(probe, &reply).unwrap()
+        let (own, peer) = (receiver.own(), source.own());
+        let probe = receiver.start_probe(&peer).unwrap();
+        let reply = source.clock_reply(&probe.request().to_wire(), &own);
+        receiver
+            .finish_probe(probe, &reply.unwrap(), &peer)
+            .unwrap()
     }
     #[test]
     fn fresh_copy_after_peer_copies_expired_offline_is_still_selected() {
@@ -869,7 +941,7 @@ mod tests {
         a.set_idle(true).unwrap();
         let estimate = estimate(&a, &b);
         assert_eq!(
-            a.receive_idle(&fresh, &estimate).unwrap(),
+            a.receive_idle(&fresh, &b_public, &estimate).unwrap(),
             Some(DeliveryDecision::BufferedIdle {
                 envelope_hash: fresh.envelope_hash()
             })
@@ -920,8 +992,11 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
             sides[to].set_idle(true).unwrap();
             let estimate = estimate(&sides[to], &sides[from]);
+            let from_public = sides[from].own();
             assert_eq!(
-                sides[to].receive_idle(&event, &estimate).unwrap(),
+                sides[to]
+                    .receive_idle(&event, &from_public, &estimate)
+                    .unwrap(),
                 Some(DeliveryDecision::BufferedIdle {
                     envelope_hash: event.envelope_hash()
                 })

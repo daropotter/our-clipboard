@@ -63,7 +63,10 @@ fn resume_peer(
     estimate: &mut Option<ClockEstimate>,
     outgoing: &mut Option<Outgoing>,
 ) -> Result<bool> {
-    let replaced = protocol.replace_peer_session(link.peer)?;
+    let replaced = match link.context {
+        Some(_) => protocol.admit_member(link.peer)?,
+        None => protocol.replace_peer_session(link.peer)?,
+    };
     if replaced {
         *estimate = None;
         discard(protocol, outgoing)?;
@@ -381,7 +384,7 @@ pub(super) fn run_linked(
                         if failure.of_membership() {
                             // The peer may be removed or on another branch.
                             discard(&mut protocol, &mut outgoing)?;
-                            protocol.drop_pending();
+                            protocol.drop_pending_from(&peer.key);
                         }
                         let jitter = getrandom::u32().map_err(|_| Error::Setup)?;
                         let delay = supervision
@@ -475,12 +478,12 @@ pub(super) fn run_linked(
             match current.incoming.try_recv() {
                 Ok(Ok((kind, bytes))) => match kind {
                     Kind::Request => {
-                        let reply = protocol.clock_reply(&bytes)?;
+                        let reply = protocol.clock_reply(&bytes, &peer)?;
                         queue(&link, Kind::Reply, reply)?;
                     }
                     Kind::Reply => {
                         if let Some(probe) = probes.take() {
-                            match protocol.finish_probe(probe, &bytes) {
+                            match protocol.finish_probe(probe, &bytes, &peer) {
                                 Ok(e) => {
                                     estimate = Some(e);
                                     calibrated = true;
@@ -523,12 +526,12 @@ pub(super) fn run_linked(
                                 out.published = queue(&link, Kind::Event, out.event.to_wire())?;
                             }
                             let result = if idle {
-                                protocol.receive_idle(&event, estimate)
+                                protocol.receive_idle(&event, &peer, estimate)
                             } else if let Some(session) = &mut clipboard {
-                                protocol.receive_live(&event, estimate, session.as_mut())
+                                protocol.receive_live(&event, &peer, estimate, session.as_mut())
                             } else {
                                 // Startup needs a ready transport; the peer repeats it.
-                                protocol.observe_event_clock(&event)?;
+                                protocol.observe_event_clock(&event, &peer)?;
                                 continue;
                             };
                             match result.inspect_err(|_e| {
@@ -541,7 +544,7 @@ pub(super) fn run_linked(
                                     queue(
                                         &link,
                                         Kind::Applied,
-                                        protocol.receipt_bytes(&event, d)?,
+                                        protocol.receipt_bytes(&event, &peer, d)?,
                                     )?;
                                     if matches!(d, DeliveryDecision::Applied { .. }) {
                                         status.event(StatusEvent::LocalApplied)?;
@@ -565,11 +568,13 @@ pub(super) fn run_linked(
                                 ),
                             }
                         }
-                        protocol.observe_event_clock(&event)?;
+                        protocol.observe_event_clock(&event, &peer)?;
                     }
                     Kind::Applied => {
                         if let Some(out) = &mut outgoing
-                            && protocol.observe_receipt(&bytes, &mut out.tracker).is_ok()
+                            && protocol
+                                .observe_receipt(&bytes, &peer, &mut out.tracker)
+                                .is_ok()
                             && out.tracker.progress().complete()
                         {
                             status.event(StatusEvent::PeerApplicationConfirmed)?;
@@ -589,7 +594,7 @@ pub(super) fn run_linked(
             }
         }
         if link.is_some() && probes.due(now) {
-            let probe = protocol.start_probe()?;
+            let probe = protocol.start_probe(&peer)?;
             if queue(&link, Kind::Request, probe.request().to_wire())? {
                 probes.sent(probe, now);
             }
@@ -661,7 +666,7 @@ pub(super) fn run_linked(
                 if transport_ready
                     && let Some(estimate) = &estimate
                     && let Some((event, decision)) = protocol
-                        .retry(estimate, session.as_mut())
+                        .retry(&peer, estimate, session.as_mut())
                         .inspect_err(|_e| {
                             eprintln!("[{role}] Pending-event maintenance failed.");
                         })?
@@ -673,7 +678,7 @@ pub(super) fn run_linked(
                     queue(
                         &link,
                         Kind::Applied,
-                        protocol.receipt_bytes(&event, decision)?,
+                        protocol.receipt_bytes(&event, &peer, decision)?,
                     )?;
                     if matches!(decision, DeliveryDecision::Applied { .. }) {
                         status.event(StatusEvent::LocalApplied)?;
@@ -734,9 +739,12 @@ mod tests {
     }
     /// Both clock probes travel through memory: no socket or clipboard is involved.
     fn estimate(receiver: &Protocol, source: &Protocol) -> ClockEstimate {
-        let probe = receiver.start_probe().unwrap();
-        let reply = source.clock_reply(&probe.request().to_wire()).unwrap();
-        receiver.finish_probe(probe, &reply).unwrap()
+        let (own, peer) = (receiver.own(), source.own());
+        let probe = receiver.start_probe(&peer).unwrap();
+        let reply = source.clock_reply(&probe.request().to_wire(), &own);
+        receiver
+            .finish_probe(probe, &reply.unwrap(), &peer)
+            .unwrap()
     }
     fn publish(from: &mut Protocol) -> SignedTextEvent {
         let event = from.sign("synthetic copy").unwrap();
@@ -782,7 +790,9 @@ mod tests {
         // Age the sample beyond clock granularity and probe uncertainty.
         thread::sleep(Duration::from_millis(100));
         let estimate = estimate(to, from);
-        to.receive_idle(event, &estimate).unwrap().unwrap()
+        to.receive_idle(event, &from.own(), &estimate)
+            .unwrap()
+            .unwrap()
     }
 
     /// The real session loop against an in-memory peer that answers some clock
@@ -833,7 +843,7 @@ mod tests {
                 }
                 match wire::read_any(&mut from_engine).unwrap() {
                     (Kind::Request, bytes) => {
-                        let reply = protocol.clock_reply(&bytes).unwrap();
+                        let reply = protocol.clock_reply(&bytes, &hello.peer).unwrap();
                         if late(replies.len()) {
                             // Above the unchanged round-trip bound.
                             thread::sleep(Duration::from_millis(150));
@@ -918,7 +928,10 @@ mod tests {
         assert_eq!(a.watermark(), clock, "Lamport clock was not kept");
         // Late or duplicated frames of the retired session are refused.
         let current = estimate(&a, &b);
-        assert_eq!(a.receive_idle(&old, &current), Err(Error::Frame));
+        assert_eq!(
+            a.receive_idle(&old, &restarted_public, &current),
+            Err(Error::Frame)
+        );
         a.set_idle(false).unwrap();
         a.maintain(&current).unwrap();
         assert_eq!(a.pending_session(), None);
@@ -926,7 +939,10 @@ mod tests {
         // The source's Lamport watermark still orders the new session.
         let behind = publish(&mut b);
         thread::sleep(Duration::from_millis(100));
-        assert_eq!(a.receive_idle(&behind, &current), Err(Error::Frame));
+        assert_eq!(
+            a.receive_idle(&behind, &restarted_public, &current),
+            Err(Error::Frame)
+        );
         // Its sequence restarts: 2 is new again once the clock has caught up.
         b.observe_watermark(a.watermark()).unwrap();
         let fresh = publish(&mut b);
