@@ -526,6 +526,8 @@ fn group_member(
             .map_err(|e| e.message())?;
         let member = group::Member::new(signing.identity.clone(), store)?;
         let group = member.group();
+        crate::membership::upgrade::continue_clock(&directory, own, group, [member.peer()])
+            .map_err(wire::state_message)?;
         let durable =
             PeerState::acquire_group(&directory, own, group.0).map_err(wire::state_message)?;
         let pair = member

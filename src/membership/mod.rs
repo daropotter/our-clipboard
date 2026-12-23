@@ -6,8 +6,9 @@
 //! difference between parent and child, ancestry and forks need the history and are judged by
 //! [`chain`]. A revision with valid signatures is therefore not yet a trusted one. [`store`]
 //! keeps the accepted revisions of this device's group on disk. [`change`] builds the changes a
-//! device can propose, [`pending`] remembers a join which was approved but not completed, and
-//! [`exchange`] brings two members to one head.
+//! device can propose, [`pending`] remembers a join which was approved but not completed,
+//! [`exchange`] brings two members to one head, and `upgrade` leads from an approved pair to a
+//! group.
 use crate::identity::{DeviceId, DeviceIdentity};
 use ring::digest;
 pub mod chain;
@@ -20,6 +21,8 @@ pub mod pending;
 pub mod store;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "os-keyring")]
+pub mod upgrade;
 
 const SIGNATURE_DOMAIN: &[u8] = b"our-clipboard/membership-revision/v1\0";
 const REVISION_ID_DOMAIN: &[u8] = b"our-clipboard/membership-revision-id/v1\0";
