@@ -59,33 +59,36 @@ impl DeliveryLedger {
 
 struct Reported {
     context: ReceiptContext,
-    outcome: DeliveryOutcome,
+    answer: Answer,
     wire: Vec<u8>,
     sent: bool,
     until: u64,
 }
-/// The latest own receipt for each recent event of one source. At most one is sent per rank and
-/// connection, however often the source repeats the event.
+/// The latest own receipt for each recent event of one source. Each is sent once
+/// per connection, however often the source repeats the event.
 #[derive(Default)]
 pub struct ReceiptOutbox(VecDeque<Reported>);
 impl ReceiptOutbox {
     fn find(&self, hash: &[u8; 32]) -> Option<&Reported> {
         self.0.iter().find(|r| r.context.envelope_hash == *hash)
     }
-    /// Whether a receipt with this outcome would tell the source more than the last one.
-    pub fn is_news(&self, hash: &[u8; 32], outcome: DeliveryOutcome) -> bool {
-        outcome.replaces(self.find(hash).map(|known| known.outcome))
+    /// The answer to sign if this outcome tells the source more than the last one.
+    pub fn next(&self, hash: &[u8; 32], outcome: DeliveryOutcome) -> Option<Answer> {
+        Answer::after(self.find(hash).map(|known| known.answer), outcome)
     }
-    /// Keeps it to be sent if [`Self::is_news`]. `until` counts from the first receipt for the
+    /// Keeps the receipt with that answer to be sent. `until` counts from the first receipt for the
     /// event; a later one does not renew it.
     pub fn record(&mut self, receipt: &SignedReceipt, until: u64) {
         let hash = receipt.context.envelope_hash;
-        if !self.is_news(&hash, receipt.outcome) {
+        if !receipt
+            .answer
+            .replaces(self.find(&hash).map(|known| known.answer))
+        {
             return;
         }
         let known = |r: &&mut Reported| r.context.envelope_hash == hash;
         if let Some(known) = self.0.iter_mut().find(known) {
-            known.outcome = receipt.outcome;
+            known.answer = receipt.answer;
             known.wire = receipt.to_wire();
             known.sent = false;
             return;
@@ -95,7 +98,7 @@ impl ReceiptOutbox {
         }
         self.0.push_back(Reported {
             context: receipt.context,
-            outcome: receipt.outcome,
+            answer: receipt.answer,
             wire: receipt.to_wire(),
             sent: false,
             until,
@@ -106,7 +109,7 @@ impl ReceiptOutbox {
         let buffered = self
             .0
             .iter()
-            .filter(|r| r.outcome == DeliveryOutcome::Buffered);
+            .filter(|r| r.answer.outcome == DeliveryOutcome::Buffered);
         buffered.map(|r| r.context)
     }
     /// Hands over what was not sent yet, oldest first, until `send` has no room.

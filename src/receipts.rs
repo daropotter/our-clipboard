@@ -13,7 +13,7 @@ const DOMAIN: &[u8] = b"our-clipboard/application-receipt/v1\0";
 pub const RECEIPT_BYTES: usize = 270;
 const MAGIC_V2: &[u8; 5] = b"OCAR\x02";
 const DOMAIN_V2: &[u8] = b"our-clipboard/application-receipt/v2\0";
-pub const RECEIPT_V2_BYTES: usize = 271;
+pub const RECEIPT_V2_BYTES: usize = 272;
 const MAX_TARGETS: usize = 1024;
 mod ledger;
 pub use ledger::{DeliveryLedger, MAX_ENDED_EVENTS, MAX_REPORTED_EVENTS, ReceiptOutbox};
@@ -95,17 +95,6 @@ pub enum DeliveryOutcome {
     Buffered,
 }
 impl DeliveryOutcome {
-    /// Only a higher rank replaces an outcome, so late and repeated receipts change nothing.
-    fn rank(self) -> u8 {
-        match self {
-            Self::Buffered => 1,
-            Self::Skipped(_) | Self::Failed => 2,
-            Self::Applied => 3,
-        }
-    }
-    fn replaces(self, known: Option<Self>) -> bool {
-        known.is_none_or(|known| known.rank() < self.rank())
-    }
     /// Whether it is pointless to send the text again. The receiver of a buffered event says so if
     /// it loses the text.
     pub fn settled(self) -> bool {
@@ -154,6 +143,61 @@ impl DeliveryOutcome {
             [4, 0] => Self::Failed,
             _ => return Err(ReceiptError::Encoding),
         })
+    }
+}
+/// How many answers a receiver has for one event as long as none of them is final.
+pub const MAX_ANSWERS: u8 = 8;
+/// An outcome and its place among the answers of one receiver about one event.
+///
+/// | Known answer | What replaces it | Sent again meanwhile |
+/// | --- | --- | --- |
+/// | none | any | yes |
+/// | failed, age unknown | open with a higher number, final, applied | yes |
+/// | buffered | open with a higher number, final, applied | no |
+/// | older, expired, before session, no clipboard | applied | no |
+/// | applied | nothing | no |
+///
+/// The first three rows are open: a text can be buffered, lost and buffered again, any number of
+/// times. The outcomes alone cannot tell the second loss from a replay of the first one, so the
+/// receiver numbers and signs them. Whatever is replayed or reordered, the known answer only moves
+/// down the table or to a higher number, and ends at the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Answer {
+    outcome: DeliveryOutcome,
+    /// From 1 to [`MAX_ANSWERS`].
+    number: u8,
+}
+impl Answer {
+    pub fn first(outcome: DeliveryOutcome) -> Self {
+        Self { outcome, number: 1 }
+    }
+    /// The answer to give after `known`, unless it says nothing new. The last number is never
+    /// used to say buffered, so that a loss can always be told.
+    pub fn after(known: Option<Self>, outcome: DeliveryOutcome) -> Option<Self> {
+        let Some(known) = known else {
+            return Some(Self::first(outcome));
+        };
+        let number = known.number.saturating_add(1).min(MAX_ANSWERS);
+        let next = Self { outcome, number };
+        let useless = outcome == known.outcome
+            || (outcome == DeliveryOutcome::Buffered && number == MAX_ANSWERS);
+        (!useless && next.replaces(Some(known))).then_some(next)
+    }
+    pub fn outcome(self) -> DeliveryOutcome {
+        self.outcome
+    }
+    /// Greater is further down the table.
+    fn place(self) -> (u8, u8) {
+        match self.outcome {
+            DeliveryOutcome::Buffered
+            | DeliveryOutcome::Failed
+            | DeliveryOutcome::Skipped(SkipReason::AgeUnknown) => (1, self.number),
+            DeliveryOutcome::Skipped(_) => (2, 0),
+            DeliveryOutcome::Applied => (3, 0),
+        }
+    }
+    fn replaces(self, known: Option<Self>) -> bool {
+        known.is_none_or(|known| known.place() < self.place())
     }
 }
 /// Immutable, domain-separated receiver signature. No text or private keys.
@@ -226,11 +270,10 @@ impl SignedApplicationReceipt {
         })
     }
     pub fn verify_with_trusted_key(&self, key: &[u8; 32]) -> Result<VerifiedReceipt, ReceiptError> {
-        let outcome = DeliveryOutcome::Applied;
         verify(
             key,
             self.context,
-            outcome,
+            Answer::first(DeliveryOutcome::Applied),
             &self.signing_bytes(),
             &self.signature,
         )
@@ -239,7 +282,7 @@ impl SignedApplicationReceipt {
 fn verify(
     key: &[u8; 32],
     context: ReceiptContext,
-    outcome: DeliveryOutcome,
+    answer: Answer,
     signed: &[u8],
     signature: &[u8; 64],
 ) -> Result<VerifiedReceipt, ReceiptError> {
@@ -247,13 +290,13 @@ fn verify(
         return Err(ReceiptError::WrongContext);
     }
     DeviceIdentity::verify(key, signed, signature).map_err(|_| ReceiptError::Signature)?;
-    Ok(VerifiedReceipt { context, outcome })
+    Ok(VerifiedReceipt { context, answer })
 }
-/// Version 2: the same bindings and an outcome. Wire: magic and version, context, outcome, reason,
-/// signature.
+/// Version 2: the same bindings and an [`Answer`]. Wire: magic and version, context, outcome,
+/// reason, number, signature.
 pub struct SignedReceipt {
     context: ReceiptContext,
-    outcome: DeliveryOutcome,
+    answer: Answer,
     signature: [u8; 64],
 }
 impl SignedReceipt {
@@ -261,7 +304,7 @@ impl SignedReceipt {
     /// of it. The context must be that of an event whose signature was verified.
     pub fn sign(
         context: ReceiptContext,
-        outcome: DeliveryOutcome,
+        answer: Answer,
         receiver: &DeviceIdentity,
     ) -> Result<Self, ReceiptError> {
         if context.receiver != receiver.id() {
@@ -269,7 +312,7 @@ impl SignedReceipt {
         }
         let mut receipt = Self {
             context,
-            outcome,
+            answer,
             signature: [0; 64],
         };
         receipt.signature = receiver.sign(&receipt.signing_bytes());
@@ -281,7 +324,8 @@ impl SignedReceipt {
     fn unsigned(&self) -> Vec<u8> {
         let mut bytes = MAGIC_V2.to_vec();
         self.context.extend(&mut bytes);
-        bytes.extend(self.outcome.code());
+        bytes.extend(self.answer.outcome.code());
+        bytes.push(self.answer.number);
         bytes
     }
     fn signing_bytes(&self) -> Vec<u8> {
@@ -294,15 +338,21 @@ impl SignedReceipt {
         bytes.extend(self.signature);
         bytes
     }
-    /// Every value has one encoding; an unknown outcome or reason is refused.
+    /// Every value has one encoding; an unknown outcome, reason or number is refused.
     pub fn from_wire(bytes: &[u8]) -> Result<Self, ReceiptError> {
         if bytes.len() != RECEIPT_V2_BYTES || &bytes[..5] != MAGIC_V2 {
             return Err(ReceiptError::Encoding);
         }
         let mut r = Reader { bytes, offset: 5 };
+        let context = ReceiptContext::read(&mut r)?;
+        let outcome = DeliveryOutcome::from_code(r.take()?)?;
+        let [number] = r.take()?;
+        if !(1..=MAX_ANSWERS).contains(&number) {
+            return Err(ReceiptError::Encoding);
+        }
         Ok(Self {
-            context: ReceiptContext::read(&mut r)?,
-            outcome: DeliveryOutcome::from_code(r.take()?)?,
+            context,
+            answer: Answer { outcome, number },
             signature: r.take()?,
         })
     }
@@ -310,7 +360,7 @@ impl SignedReceipt {
         verify(
             key,
             self.context,
-            self.outcome,
+            self.answer,
             &self.signing_bytes(),
             &self.signature,
         )
@@ -337,14 +387,14 @@ impl Reader<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedReceipt {
     context: ReceiptContext,
-    outcome: DeliveryOutcome,
+    answer: Answer,
 }
 impl VerifiedReceipt {
     pub fn context(&self) -> ReceiptContext {
         self.context
     }
     pub fn outcome(&self) -> DeliveryOutcome {
-        self.outcome
+        self.answer.outcome
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,8 +436,10 @@ pub struct DeliveryTracker {
     event: EventKey,
     membership: [u8; 32],
     hash: [u8; 32],
-    /// The highest outcome which each receiver has signed.
-    targets: Vec<(ExpectedReceiver, Option<DeliveryOutcome>)>,
+    /// The answer of each receiver, as [`Answer`] orders them.
+    targets: Vec<(ExpectedReceiver, Option<Answer>)>,
+    /// What receivers had said when they were withdrawn. It is only counted.
+    withdrawn: Vec<(DeviceId, DeliveryOutcome)>,
 }
 impl DeliveryTracker {
     pub fn new(
@@ -417,6 +469,7 @@ impl DeliveryTracker {
             membership: event.context().membership,
             hash: event.envelope_hash(),
             targets: Vec::new(),
+            withdrawn: Vec::new(),
         }
     }
     /// Count on one more receiver. Repeating it changes nothing, but a device never has two
@@ -427,13 +480,20 @@ impl DeliveryTracker {
             Some(_) => Err(ReceiptError::DuplicateTarget),
             None if self.targets.len() >= MAX_TARGETS => Err(ReceiptError::Capacity),
             None => {
+                self.withdrawn
+                    .retain(|(device, _)| *device != target.device);
                 self.targets.push((target, None));
                 Ok(())
             }
         }
     }
-    /// Stop counting on a receiver whose session has ended or which is no longer a member.
+    /// Expect nothing more of a receiver, whose session or connection has ended: it takes no more
+    /// receipts and does not keep the event from being complete. What it has signed stays true and
+    /// is still counted.
     pub fn withdraw(&mut self, device: DeviceId) {
+        if let Some(outcome) = self.outcome(device) {
+            self.withdrawn.push((device, outcome));
+        }
         self.targets.retain(|(t, _)| t.device != device);
     }
     pub fn observe(&mut self, receipt: &VerifiedReceipt) -> Result<ReceiptDecision, ReceiptError> {
@@ -450,34 +510,36 @@ impl DeliveryTracker {
         if target.session != c.receiver_session {
             return Err(ReceiptError::WrongContext);
         }
-        if !receipt.outcome().replaces(*known) {
+        if !receipt.answer.replaces(*known) {
             return Ok(ReceiptDecision::Duplicate);
         }
-        *known = Some(receipt.outcome());
+        *known = Some(receipt.answer);
         Ok(ReceiptDecision::New)
     }
     pub fn progress(&self) -> DeliveryProgress {
         DeliveryProgress {
             expected: self.targets.len(),
-            applied: self.outcomes(0).applied,
+            applied: self.targets.iter().filter(|(_, a)| is_applied(a)).count(),
         }
     }
     /// The last word of the receiver; None if it is not expected or said nothing yet.
     pub fn outcome(&self, device: DeviceId) -> Option<DeliveryOutcome> {
         let target = self.targets.iter().find(|(t, _)| t.device == device);
-        target.and_then(|(_, outcome)| *outcome)
+        target.and_then(|(_, answer)| answer.map(Answer::outcome))
     }
     pub fn is_applied(&self, device: DeviceId) -> Option<bool> {
         self.targets
             .iter()
             .find(|(t, _)| t.device == device)
-            .map(|(_, outcome)| *outcome == Some(DeliveryOutcome::Applied))
+            .map(|(_, answer)| is_applied(answer))
     }
-    /// Counts over this many members, whether or not each is expected.
+    /// Counts over this many members, whether or not each is expected or was withdrawn.
     pub fn outcomes(&self, members: usize) -> OutcomeCounts {
         let mut counts = OutcomeCounts::default();
         let mut said = 0;
-        for outcome in self.targets.iter().filter_map(|(_, outcome)| *outcome) {
+        let answers = self.targets.iter().filter_map(|(_, answer)| *answer);
+        let withdrawn = self.withdrawn.iter().map(|(_, outcome)| *outcome);
+        for outcome in answers.map(Answer::outcome).chain(withdrawn) {
             said += 1;
             match outcome {
                 DeliveryOutcome::Applied => counts.applied += 1,
@@ -489,6 +551,9 @@ impl DeliveryTracker {
         counts.unconfirmed = members.saturating_sub(said);
         counts
     }
+}
+fn is_applied(answer: &Option<Answer>) -> bool {
+    answer.is_some_and(|answer| answer.outcome == DeliveryOutcome::Applied)
 }
 #[cfg(test)]
 mod tests;

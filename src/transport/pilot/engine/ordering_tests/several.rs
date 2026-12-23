@@ -54,14 +54,17 @@ pub(super) fn stop_all(devices: impl IntoIterator<Item = Device>) {
         assert_eq!(device.stop(), Ok(()));
     }
 }
+pub(super) fn records(status: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(status)
+        .unwrap()
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
 impl Device {
     pub(super) fn records(&self) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(self.path("status"))
-            .unwrap()
-            .split_inclusive('\n')
-            .filter(|line| line.ends_with('\n'))
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+        records(&self.path("status"))
     }
     /// The latest state of each link which is not closed.
     pub(super) fn links(&self) -> BTreeMap<u64, String> {
@@ -526,6 +529,10 @@ pub(super) struct Steps<'a, 'b> {
     pub(super) applied: Receiver<String>,
     /// Keeps the replaced ends of `offer` open.
     offered: Vec<Frames>,
+    /// The status records of the session.
+    pub(super) status: std::path::PathBuf,
+    /// Keeps the other ends of later links open.
+    pub(super) kept: Vec<Box<dyn Write + Send>>,
 }
 impl Steps<'_, '_> {
     /// Runs `test` once both links are ready. Returns the texts which devices 2 and 3 were sent.
@@ -581,7 +588,8 @@ impl Steps<'_, '_> {
             roster: Some(roster),
         };
         let mut retry = Retry(Policy::Patient, Default::default());
-        let mut status = Reporter::new(None);
+        let records = directory.path().join("status");
+        let mut status = Reporter::new(Some(File::create(&records).unwrap()));
         let (second, first) = (links.pop().unwrap(), links.pop().unwrap());
         let at = peers.at(&first.peer.key).unwrap();
         let (signing, supervision) = ((signing, None), &mut retry);
@@ -624,6 +632,8 @@ impl Steps<'_, '_> {
             copies,
             applied,
             offered: Vec::new(),
+            status: records,
+            kept: Vec::new(),
         };
         test(&mut steps, &mut c);
         drop(steps);

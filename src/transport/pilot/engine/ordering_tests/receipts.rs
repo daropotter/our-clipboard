@@ -1,26 +1,29 @@
 //! Receipts of the second version in running sessions, and groups in which some members are older.
 use super::several::*;
 use super::*;
-use crate::receipts::{SignedReceipt, SkipReason};
+use crate::receipts::{Answer, SignedReceipt, SkipReason};
 
 /// Applied, buffered, skipped, failed, unconfirmed, and the number of later copies.
 type Counts = [u64; 6];
+/// What a device was told about its copies, each time it learned something new.
+fn deliveries(records: Vec<serde_json::Value>) -> Vec<Counts> {
+    let names = [
+        "applied",
+        "buffered",
+        "skipped",
+        "failed",
+        "unconfirmed",
+        "later_copies",
+    ];
+    records
+        .into_iter()
+        .filter(|record| record["event"] == "delivery_progress")
+        .map(|record| names.map(|name| record[name].as_u64().unwrap()))
+        .collect()
+}
 impl Device {
-    /// What this device was told about its copies, each time it learned something new.
     fn deliveries(&self) -> Vec<Counts> {
-        let names = [
-            "applied",
-            "buffered",
-            "skipped",
-            "failed",
-            "unconfirmed",
-            "later_copies",
-        ];
-        let records = self.records().into_iter();
-        records
-            .filter(|record| record["event"] == "delivery_progress")
-            .map(|record| names.map(|name| record[name].as_u64().unwrap()))
-            .collect()
+        deliveries(self.records())
     }
     fn wait_delivery(&self, counts: Counts) {
         self.until(&format!("{counts:?}"), |d| {
@@ -219,6 +222,49 @@ impl Steps<'_, '_> {
         let at = self.at(3);
         self.session.receive(at)
     }
+    fn deliveries(&self) -> Vec<Counts> {
+        deliveries(records(&self.status))
+    }
+    /// Device 3 connects again in the same session, and this device takes it over as usual. Returns
+    /// what device 3 reads. The probes are left out: the link counts as ready.
+    fn meet_third_again(&mut self, c: &Peer) -> Box<dyn Read + Send> {
+        let ((input, output), (their_input, mut their_output)) = pipes();
+        let (own, clock) = (self.session.own.peer, self.session.protocol.watermark());
+        let theirs = c.protocol.own();
+        let answers = thread::spawn(move || {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Mutex::new(members_up_to(3).store(3, directory.path()).unwrap());
+            let introduction = Introduction {
+                key: theirs.key,
+                session: theirs.session,
+                ttl_ms: TTL,
+                watermark: clock,
+            };
+            let mut input = their_input;
+            let key = members::key(1);
+            exchange::meet(&store, &key, introduction, &mut input, &mut their_output).unwrap();
+            (input, their_output)
+        });
+        let hello = Hello {
+            peer: own,
+            ttl: TTL,
+            watermark: clock,
+        };
+        let end = (self.member.clone(), members::key(3));
+        let link = Link::open_member(input, output, hello, end, Version::Second, None, None);
+        let (link, _) = link.unwrap();
+        let (their_input, their_output) = answers.join().unwrap();
+        // Closing it would end the link.
+        self.kept.push(Box::new(their_output));
+        let now = wire::now().unwrap();
+        self.session.adopt(members::key(3), link, now).unwrap();
+        let at = self.at(3);
+        let channel = &mut self.session.peers.channels[at];
+        assert!(!channel.ready() && channel.resumed);
+        (channel.calibrated, channel.sent_ready, channel.peer_ready) = (true, true, true);
+        assert!(channel.ready());
+        their_input
+    }
     fn told(&self) -> Option<DeliveryOutcome> {
         let device = DeviceId::from_public_key(&members::key(3));
         let out = self.session.outgoing.as_ref();
@@ -261,9 +307,19 @@ impl Steps<'_, '_> {
         });
     }
 }
+/// The first receipt of device 3 for this event.
 fn sign(c: &Peer, context: ReceiptContext, outcome: DeliveryOutcome) -> Vec<u8> {
-    let receipt = c.protocol.sign_receipt(context, outcome);
+    let receipt = c.protocol.sign_receipt(context, Answer::first(outcome));
     receipt.unwrap().to_wire()
+}
+/// The receipts of device 3 for this event, one after the other.
+fn sign_all(c: &Peer, context: ReceiptContext, outcomes: &[DeliveryOutcome]) -> Vec<Vec<u8>> {
+    let mut known = None;
+    let receipts = outcomes.iter().map(|outcome| {
+        known = Some(Answer::after(known, *outcome).unwrap());
+        c.protocol.sign_receipt(context, known.unwrap()).unwrap()
+    });
+    receipts.map(|receipt| receipt.to_wire()).collect()
 }
 /// The context of the current copy at the device which is driven by hand.
 fn at_third(steps: &Steps, c: &Peer) -> ReceiptContext {
@@ -311,7 +367,7 @@ fn a_receiver_says_what_became_of_a_text_after_it_said_buffered() {
     let older = DeliveryOutcome::Skipped(SkipReason::Older);
     let (buffered, failed) = (DeliveryOutcome::Buffered, DeliveryOutcome::Failed);
     type Then = fn(&mut Steps);
-    let cases: [(Then, &[DeliveryOutcome]); 4] = [
+    let cases: [(Then, &[DeliveryOutcome]); 3] = [
         (|_| {}, &[buffered, DeliveryOutcome::Applied]),
         (
             |steps| {
@@ -328,15 +384,6 @@ fn a_receiver_says_what_became_of_a_text_after_it_said_buffered() {
                 steps.session.protocol.drop_pending_from(&key);
             },
             &[buffered, failed],
-        ),
-        (
-            |steps| {
-                let at = steps.at(3);
-                let channel = &mut steps.session.peers.channels[at];
-                channel.reports.send_again();
-            },
-            // Again, as after a reconnection; then the news.
-            &[buffered, buffered, DeliveryOutcome::Applied],
         ),
     ];
     for (then, expected) in cases {
@@ -389,6 +436,7 @@ fn a_retracted_local_copy_does_not_make_a_buffered_text_older() {
         // Its source sends it again after that.
         steps.offer(&event);
         steps.session.receive(at).unwrap();
+        steps.pass_receipts();
         steps.session.set_idle(false).unwrap();
         steps.pass_until(|steps| {
             steps
@@ -401,8 +449,153 @@ fn a_retracted_local_copy_does_not_make_a_buffered_text_older() {
     let (buffered, failed) = (DeliveryOutcome::Buffered, DeliveryOutcome::Failed);
     assert_eq!(
         outcomes(&to_c),
-        [buffered, failed, DeliveryOutcome::Applied]
+        [buffered, failed, buffered, DeliveryOutcome::Applied]
     );
+}
+
+/// Nobody knows what arrived on a connection which is gone.
+#[test]
+fn a_receipt_is_sent_again_on_the_next_connection() {
+    let _alone = alone();
+    let mut again = Vec::new();
+    let [_, to_c] = Steps::run_as(Version::Second, |steps, c| {
+        let at = steps.at(3);
+        steps.session.set_idle(true).unwrap();
+        let event = steps.text_of_third(c, "buffered");
+        steps.offer(&event);
+        steps.session.receive(at).unwrap();
+        steps.pass_receipts();
+        let mut input = steps.meet_third_again(c);
+        steps.pass_receipts();
+        // Closes the link, after what was queued on it.
+        steps.session.peers.channels[at].link = None;
+        again.extend(std::iter::from_fn(|| {
+            wire::read_frame(&mut input, Version::Second).ok()
+        }));
+    });
+    let buffered = [DeliveryOutcome::Buffered];
+    assert_eq!(outcomes(&to_c), buffered);
+    assert_eq!(outcomes(&again), buffered);
+}
+
+/// The receiver could not apply the text, then it became Idle and holds the text.
+#[test]
+fn a_text_buffered_after_a_failure_is_not_sent_again_until_it_is_lost() {
+    let _alone = alone();
+    let (buffered, failed) = (DeliveryOutcome::Buffered, DeliveryOutcome::Failed);
+    let unknown = DeliveryOutcome::Skipped(SkipReason::AgeUnknown);
+    let older = DeliveryOutcome::Skipped(SkipReason::Older);
+    Steps::run_as(Version::Second, |steps, c| {
+        steps.local_copy("current");
+        steps.pass_copy();
+        let context = at_third(steps, c);
+        let history = [failed, buffered, unknown, buffered, failed, older];
+        let receipts = sign_all(c, context, &history);
+        for (number, outcome) in history.into_iter().enumerate() {
+            // Everything before is repeated, too, the latest first.
+            for receipt in receipts[..=number].iter().rev() {
+                steps.take_receipt(receipt.clone()).unwrap();
+                assert_eq!(steps.told(), Some(outcome));
+            }
+            steps.pass_copy();
+            let at = steps.at(3);
+            let sent = steps.session.peers.channels[at].last_sent != Some(0);
+            assert_eq!(sent, !outcome.settled(), "after {outcome:?}");
+        }
+        let (skipped, held, broken) = ([0, 0, 1, 0, 1, 0], [0, 1, 0, 0, 1, 0], [0, 0, 0, 1, 1, 0]);
+        let expected = [broken, held, skipped, held, broken, skipped];
+        assert_eq!(steps.deliveries(), expected);
+    });
+}
+
+/// It said that it had applied the copy, and its connection is closed after that.
+#[test]
+fn a_member_whose_link_is_closed_stays_counted() {
+    let _alone = alone();
+    Steps::run_as(Version::Second, |steps, c| {
+        steps.local_copy("replaced");
+        steps.pass_copy();
+        let earlier = at_third(steps, c);
+        steps.local_copy("current");
+        steps.pass_copy();
+        let applied = DeliveryOutcome::Applied;
+        for context in [at_third(steps, c), earlier] {
+            steps.take_receipt(sign(c, context, applied)).unwrap();
+        }
+        let closed = steps.take_receipt(vec![0; RECEIPT]);
+        assert_eq!(closed, Err(Error::Frame));
+        let (at, now) = (steps.at(3), wire::now().unwrap());
+        steps.session.contain(at, now, closed).unwrap();
+        let out = steps.session.outgoing.as_ref().unwrap();
+        let counts = |tracker: &DeliveryTracker| {
+            let counts = tracker.outcomes(2);
+            (counts.applied, counts.unconfirmed)
+        };
+        assert_eq!(counts(&out.tracker), (1, 1));
+        // Not waited for either.
+        assert_eq!(steps.told(), None);
+        assert_eq!(out.tracker.progress().expected, 1);
+        // Device 2 answers for the earlier copy.
+        let mut second = steps.context_for(&process(2));
+        (second.event, second.envelope_hash) = (earlier.event, earlier.envelope_hash);
+        second.receiver_session = steps.session.peers.channels[steps.at(2)]
+            .known
+            .unwrap()
+            .0
+            .session;
+        let receipt = SignedReceipt::sign(second, Answer::first(applied), &process(2).identity);
+        let receipt = receipt.unwrap().verify_with_trusted_key(&members::key(2));
+        let (tracker, _) = steps.session.ledger.observe(&receipt.unwrap()).unwrap();
+        assert_eq!(counts(tracker), (2, 0));
+    });
+}
+
+/// The same with a real restart. The old text does not reach the new session.
+#[test]
+fn a_member_which_restarts_stays_counted_and_is_not_sent_the_copy_again() {
+    let _alone = alone();
+    let relay = Harness::new();
+    let mut devices = start_all_with(3, &relay, LASTING);
+    devices[2].go_idle();
+    devices[0].copy("applied before the restart");
+    devices[1].holds("applied before the restart");
+    devices[0].wait_delivery([1, 1, 0, 0, 0, 0]);
+    devices.remove(1).stop().unwrap();
+    let b = start_with(&members_up_to(3), 2, &relay, LASTING);
+    let [a, c] = &devices[..] else { unreachable!() };
+    a.wait("peer_session_replaced", 1);
+    c.end_idle();
+    c.holds("applied before the restart");
+    a.wait_delivery([2, 0, 0, 0, 0, 0]);
+    assert_eq!(a.confirmations().last(), Some(&(1, 1)));
+    b.wait_ready_links(2);
+    assert_eq!((b.content().as_str(), b.count("local_applied")), ("", 0));
+    a.copy("after the restart");
+    b.holds("after the restart");
+    a.wait_delivery([2, 0, 0, 0, 0, 0]);
+    devices.push(b);
+    stop_all(devices);
+}
+
+/// Several copies were made since, and only the first one is answered.
+#[test]
+fn an_answer_says_how_many_copies_were_made_after_its_own() {
+    let _alone = alone();
+    Steps::run_as(Version::Second, |steps, c| {
+        steps.local_copy("answered late");
+        steps.pass_copy();
+        let first = at_third(steps, c);
+        steps.local_copy("second");
+        steps.pass_copy();
+        steps.local_copy("third");
+        steps.pass_copy();
+        let third = at_third(steps, c);
+        for context in [first, third] {
+            let receipt = sign(c, context, DeliveryOutcome::Applied);
+            steps.take_receipt(receipt).unwrap();
+        }
+        assert_eq!(steps.deliveries(), [[1, 0, 0, 0, 1, 2], [1, 0, 0, 0, 1, 0]]);
+    });
 }
 
 #[test]
@@ -416,7 +609,8 @@ fn a_receipt_counts_only_for_its_signer_its_event_and_its_session() {
         // Validly signed, but by a device which is not at the other end.
         let second = process(2);
         let of_second = steps.context_for(&second);
-        let receipt = SignedReceipt::sign(of_second, applied, &second.identity).unwrap();
+        let receipt =
+            SignedReceipt::sign(of_second, Answer::first(applied), &second.identity).unwrap();
         assert_eq!(steps.take_receipt(receipt.to_wire()), Ok(()));
         // About a copy which this device never made, or which another one did.
         let mut unknown = right;
@@ -449,14 +643,16 @@ fn a_receipt_counts_only_for_its_signer_its_event_and_its_session() {
         assert_eq!(steps.told(), None);
 
         // Repeated and late ones change nothing.
-        for (outcome, told) in [
-            (buffered, buffered),
-            (buffered, buffered),
-            (applied, applied),
-            (buffered, applied),
+        let [early, late] = &sign_all(c, right, &[buffered, applied])[..] else {
+            unreachable!()
+        };
+        for (receipt, told) in [
+            (early, buffered),
+            (early, buffered),
+            (late, applied),
+            (early, applied),
         ] {
-            let receipt = sign(c, right, outcome);
-            assert_eq!(steps.take_receipt(receipt), Ok(()));
+            assert_eq!(steps.take_receipt(receipt.clone()), Ok(()));
             assert_eq!(steps.told(), Some(told));
         }
     });
@@ -480,6 +676,7 @@ fn late_receipts_count_for_one_more_ttl_and_no_longer() {
         assert_eq!(steps.session.ledger.len(), 1);
         let buffered = sign(c, context, DeliveryOutcome::Buffered);
         steps.take_receipt(buffered).unwrap();
+        assert_eq!(steps.deliveries(), [[0, 1, 0, 0, 1, 0]]);
         steps.session.publish(created + 2 * ttl - 1).unwrap();
         assert_eq!(steps.session.ledger.len(), 1);
         steps.session.publish(created + 2 * ttl).unwrap();
@@ -487,6 +684,7 @@ fn late_receipts_count_for_one_more_ttl_and_no_longer() {
         // Unknown by now. Nothing is sent or applied for it.
         let applied = sign(c, context, DeliveryOutcome::Applied);
         assert_eq!(steps.take_receipt(applied), Ok(()));
+        assert_eq!(steps.deliveries().len(), 1);
         steps.pass_text();
         assert!(steps.applied.try_recv().is_err());
     });
@@ -525,50 +723,73 @@ fn receipts_for_replaced_copies_count_within_the_limit() {
     });
 }
 
-/// Neither side carries anything over to the new head: not a receipt which waits to be sent, and
-/// not the copy which one is still on its way for.
+/// Neither side carries anything over to the new head: no receipt which waits to be sent, and no
+/// copy which one is still on its way for. Device 2 stays a member.
 #[test]
 fn a_membership_change_ends_what_is_outstanding() {
     let _alone = alone();
-    let [_, to_c] = Steps::run_as(Version::Second, |steps, c| {
+    let sent = Steps::run_as(Version::Second, |steps, c| {
         steps.local_copy("replaced");
         steps.pass_copy();
         let earlier = at_third(steps, c);
         steps.local_copy("current");
+        steps.pass_copy();
         let current = at_third(steps, c);
         assert_eq!(steps.session.ledger.len(), 1);
-        steps.session.set_idle(true).unwrap();
-        let event = steps.text_of_third(c, "buffered");
-        steps.offer(&event);
-        let at = steps.at(3);
-        steps.session.receive(at).unwrap();
-        steps.pass_receipts();
-        assert_eq!(steps.session.peers.channels[at].reports.len(), 1);
-        // As after a new connection.
-        steps.session.peers.channels[at].reports.send_again();
+        for seed in [2, 3] {
+            // Only what waits matters here, not what it is about.
+            let own = steps.session.protocol.own();
+            let context = ReceiptContext {
+                receiver: DeviceId::from_public_key(&own.key),
+                receiver_session: own.session,
+                ..current
+            };
+            let answer = Answer::first(DeliveryOutcome::Applied);
+            let receipt = steps
+                .session
+                .protocol
+                .sign_receipt(context, answer)
+                .unwrap();
+            let at = steps.at(seed);
+            let reports = &mut steps.session.peers.channels[at].reports;
+            reports.record(&receipt, u64::MAX);
+            assert_eq!(reports.len(), 1);
+        }
 
         steps.remove_third();
         // Stored, but not followed yet: nothing is read or sent any more.
         let receipt = sign(c, earlier, DeliveryOutcome::Applied);
         steps.offer_frame(Kind::Receipt, receipt);
+        let at = steps.at(3);
         steps.session.receive(at).unwrap();
         assert!(steps.link(3).incoming.try_recv().is_ok(), "was read");
         steps.session.send(wire::now().unwrap()).unwrap();
 
+        assert!(steps.session.outgoing.is_some());
         steps.session.follow(wire::now().unwrap()).unwrap();
         assert!(steps.session.ledger.is_empty() && steps.session.outgoing.is_none());
         assert!(steps.session.peers.at(&members::key(3)).is_none());
-        let reports = |c: &Channel| c.reports.is_empty();
-        assert!(steps.session.peers.channels.iter().all(reports));
-        let key = members::key(3);
+        let at = steps.at(2);
+        assert!(steps.session.peers.channels[at].reports.is_empty());
+        // Device 2 signs under the old head what it could not send before.
+        let session = steps.session.peers.channels[at].known.unwrap().0.session;
         for context in [earlier, current] {
-            let receipt = sign(c, context, DeliveryOutcome::Applied);
-            let receipt = SignedReceipt::from_wire(&receipt).unwrap();
-            let receipt = receipt.verify_with_trusted_key(&key).unwrap();
-            assert!(steps.session.ledger.observe(&receipt).is_none());
+            let second = process(2).identity;
+            let context = ReceiptContext {
+                receiver: second.id(),
+                receiver_session: session,
+                ..context
+            };
+            let answer = Answer::first(DeliveryOutcome::Applied);
+            let receipt = SignedReceipt::sign(context, answer, &second).unwrap();
+            let receipt = receipt.verify_with_trusted_key(&members::key(2)).unwrap();
+            steps.session.confirmed(at, &receipt).unwrap();
         }
+        assert!(steps.deliveries().is_empty());
     });
-    assert_eq!(kinds(&to_c, Kind::Receipt), 1, "sent for the old head");
+    for frames in sent {
+        assert_eq!(kinds(&frames, Kind::Receipt), 0, "sent for the old head");
+    }
 }
 
 /// By hand as a member of the second version.
@@ -592,7 +813,10 @@ fn invalid_receipts_close_only_the_link_of_their_sender_and_unknown_frames_none(
         // Not a receipt.
         (|_| (Kind::Receipt, vec![0; RECEIPT]), true),
         // The receipt of the first version does not exist here.
-        (|_| (Kind::Applied, vec![0; RECEIPT - 1]), true),
+        (
+            |_| (Kind::Applied, vec![0; crate::receipts::RECEIPT_BYTES]),
+            true,
+        ),
         // About nothing that is known.
         (
             |c| {

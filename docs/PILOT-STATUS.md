@@ -170,10 +170,12 @@ client writes how many of all other members said what so far:
 - `later_copies`: how many copies were made here after this one; 0 is the latest one. Members have
   one more TTL after the first to say what became of a copy, also of one which was replaced.
 
-The five counts add up to the number of other members. Each member counts once. `applied` replaces
-any other answer, and `skipped` or `failed` replaces `buffered`; otherwise the first one stays. So a
-copy which failed first and then expired stays `failed`. These are the words of the members about themselves: a signature proves who said it, not
-that it is true. Nothing is stored; a restart or a change of the membership ends all of it. An
+The five counts add up to the number of other members. Each member counts once, with its
+latest answer: a copy can be buffered, fail and be buffered again. Once it is applied, or skipped for
+good, only `applied` can still replace that. A member which restarts, or whose connection is closed
+for invalid data, stays counted with what it said before; a copy which it only held in memory is
+then gone, although it still counts as `buffered`. These are the words of the members about
+themselves: a signature proves who said it, not that it is true. Nothing is stored; a restart or a change of the membership ends all of it. An
 approved pair does not write this record.
 
 The schema carries no text, text length/hash, event/device/session IDs, names,

@@ -501,6 +501,35 @@ pub(super) fn delay_ms(failures: u32, jitter: u8) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Endless frames which a later version may have added.
+    struct Flood(Arc<std::sync::atomic::AtomicUsize>);
+    impl Read for Flood {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            const FRAME: &[u8; 10] = b"OCdf\x01\x80\0\0\0\0";
+            for byte in buffer.iter_mut() {
+                *byte = FRAME[self.0.fetch_add(1, Ordering::Relaxed) % FRAME.len()];
+            }
+            Ok(buffer.len())
+        }
+    }
+    #[test]
+    fn ignored_frames_wait_for_the_session_like_all_others() {
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (incoming_tx, incoming) = mpsc::sync_channel(1);
+        let input = Flood(read.clone());
+        let reader = thread::spawn(move || {
+            read_frames(input, Version::Second, incoming_tx, Default::default())
+        });
+        for taken in 1..=5 {
+            let frame = incoming.recv().unwrap();
+            assert_eq!(frame, Ok((Kind::Ignored, Vec::new())));
+            thread::sleep(Duration::from_millis(20));
+            // One in the queue and one which waits for room there.
+            assert!(read.load(Ordering::Relaxed) <= (taken + 2) * 10);
+        }
+        drop(incoming);
+        reader.join().unwrap();
+    }
     #[test]
     fn only_the_same_public_key_and_session_can_resume() {
         let a = SigningPeer::new().unwrap().public();
