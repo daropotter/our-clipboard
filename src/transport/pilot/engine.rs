@@ -4,7 +4,7 @@
 use super::super::peer_protocol::{Protocol, Settings};
 use super::channel::{Channel, Held, Outcome, Own};
 use super::gate::SessionGate;
-use super::group::{self, Roster};
+use super::group::Roster;
 use super::link::{self, Failure, Link, Reconnector, Supervision};
 use super::status::{Event as StatusEvent, Reporter, State as StatusState};
 use super::*;
@@ -12,7 +12,8 @@ use crate::{
     client::control::Control,
     events::SignedTextEvent,
     freshness::{
-        ClockError, ClockEstimate, ClockPolicy, ClockReply, DeliveryDecision, Freshness, pair_group,
+        ClockError, ClockEstimate, ClockPolicy, ClockReply, DeliveryDecision, Freshness, Reach,
+        WallClock, pair_group,
     },
     identity::DeviceId,
     receipts::{DeliveryTracker, ReceiptDecision},
@@ -38,6 +39,9 @@ const DRIFT_HORIZON_MS: u64 = 2 * wire::CLOCK_SAMPLE_LIFETIME_MS;
 const GRANULARITY_MARGIN_MULTIPLIER: u64 = 8;
 const APPLY_RETRY_INTERVAL_MS: u64 = 250;
 const SEND_RETRY_INTERVAL_MS: u64 = 500;
+/// Every refusal of a clock, also by versions with a limit relative to their own clock, means a
+/// larger lead than this.
+const SUSPICIOUS_LEAD: u64 = 1 << 32;
 const FIRST_CONTACT_POLL: Duration = Duration::from_millis(50);
 /// How long after a copy was made it is sent.
 fn send_holdback_ms(o: &Config) -> u64 {
@@ -63,6 +67,8 @@ pub(super) struct Config {
     pub control: Option<Control>,
     /// Stay Idle unless the system session is confirmed Active.
     pub session_idle: bool,
+    /// See [`Own::wall`].
+    pub wall: WallClock,
 }
 impl Config {
     /// The final state of a session which has to end now.
@@ -76,7 +82,7 @@ impl Config {
 /// Apply the hello of a replacement transport. A new peer session retires the old
 /// one: neither its clock estimate nor a publication made towards it survives, so
 /// nothing copied before this point is sent to the restarted peer. With `others`, the
-/// publication goes on to them.
+/// publication goes on to them. The clock of the hello is for [`Session::hear`].
 fn resume_peer(
     protocol: &mut Protocol,
     link: &Link,
@@ -93,7 +99,6 @@ fn resume_peer(
         let device = DeviceId::from_public_key(&link.peer.key);
         withdraw(protocol, outgoing, device, others)?;
     }
-    protocol.observe_watermark(link.watermark)?;
     Ok(replaced)
 }
 /// The current publication is not for this device any more.
@@ -260,6 +265,13 @@ pub(super) fn run_linked(
 ) -> Result<()> {
     let now = wire::now()?;
     let own = Own::new(&signing, durable.as_ref(), o, now);
+    let initial = match initial.check_date(&own.wall) {
+        Ok(initial) => initial,
+        Err(failure) => {
+            say_beyond_date(o.role, None, status)?;
+            return Err(failure.error());
+        }
+    };
     let channel = Channel::new(0, o.role.into(), initial.peer.key, reconnect, now);
     let peers = Peers {
         channels: vec![channel],
@@ -311,6 +323,7 @@ impl Own {
             // Nothing was published under this session yet; only durable state has a clock.
             watermark: Arc::new(AtomicU64::new(durable.map_or(0, PeerState::watermark))),
             end: o.seconds.map_or(u64::MAX, |seconds| now + seconds * 1000),
+            wall: o.wall.clone(),
         }
     }
 }
@@ -342,8 +355,13 @@ impl Peers {
             }
             self.follow(now, status)?;
             for at in 0..self.channels.len() {
-                let Outcome::Met(link) = self.channels[at].dial(own, now, supervision)? else {
-                    continue;
+                let link = match self.channels[at].dial(own, now, supervision)? {
+                    Outcome::Met(link) => link,
+                    Outcome::Failed(Failure::ClockBeyondDate) => {
+                        self.beyond_date(at, status)?;
+                        continue;
+                    }
+                    _ => continue,
                 };
                 // As for each later link: the exchange may have changed who the peers are, and
                 // another connection may have moved the head since.
@@ -412,6 +430,15 @@ impl Peers {
         roster.fill(&mut self.channels, now);
         Ok(closed)
     }
+    /// Say once per connection, or once for all refused ones in a row, why nothing passes.
+    fn beyond_date(&mut self, at: usize, status: &mut Reporter) -> Result<()> {
+        let channel = &mut self.channels[at];
+        if std::mem::replace(&mut channel.announced_beyond, true) {
+            return Ok(());
+        }
+        let link = self.roster.is_some().then_some(channel.id);
+        say_beyond_date(&channel.name, link, status)
+    }
     fn overall(&self, supervision: &dyn Supervision) -> (StatusState, Option<u64>) {
         let links: Vec<_> = self.channels.iter().map(|c| (c.id, c.joined)).collect();
         supervision.overall(&links)
@@ -463,10 +490,8 @@ impl<'a> Session<'a> {
         let now = wire::now()?;
         let settings = settings(own.peer, first.peer, first.context, o)?;
         let mut protocol = Protocol::without_peers(signing, settings, durable)?;
-        let admitted = protocol
-            .admit_member(first.peer)
-            .and_then(|_| protocol.observe_watermark(first.watermark));
-        own.watermark.store(protocol.watermark(), Ordering::Relaxed);
+        let admitted = protocol.admit_member(first.peer).map(|_| ());
+        let stated = first.watermark;
         let channel = &mut peers.channels[at];
         channel.attach(first, now);
         channel.since = now;
@@ -493,6 +518,8 @@ impl<'a> Session<'a> {
             next_retry: now,
             announced_sync: false,
         };
+        let admitted = admitted.and_then(|()| session.hear(at, stated));
+        session.publish_clock();
         // Other members can still be met.
         session.contain(at, now, admitted)?;
         Ok(session)
@@ -510,6 +537,7 @@ impl<'a> Session<'a> {
                 );
                 return Ok(());
             }
+            self.check_own_clock(now)?;
             if !self.connections(now)? {
                 eprintln!("[{role}] Pilot peer disconnected; session ended, no replay on restart.");
                 return Ok(());
@@ -522,9 +550,7 @@ impl<'a> Session<'a> {
             let system_idle = gate.as_mut().is_some_and(|gate| gate.idle(role));
             self.set_idle(marker_idle || system_idle)?;
             // Admissions, local copies and peer watermarks all move the clock.
-            self.own
-                .watermark
-                .store(self.protocol.watermark(), Ordering::Relaxed);
+            self.publish_clock();
             // Publish control changes before processing any resulting clipboard application.
             self.report()?;
             for at in 0..self.peers.channels.len() {
@@ -563,6 +589,44 @@ impl<'a> Session<'a> {
             self.send(now)?;
         }
         eprintln!("[{role}] Pilot duration ended; temporary session buffers discarded.");
+        Ok(())
+    }
+    /// For the hellos of later connections.
+    fn publish_clock(&self) {
+        let clock = self.protocol.watermark();
+        self.own.watermark.store(clock, Ordering::Relaxed);
+    }
+    /// A peer states its clock, in its hello or in an event which it has signed. Taken over now, or
+    /// later if this computer's time does not allow it yet. What is [`Reach::Beyond`] has been
+    /// refused before.
+    fn hear(&mut self, at: usize, clock: u64) -> Result<()> {
+        match self.peers.channels[at].hear(clock, &self.own.wall) {
+            Some(clock) => self.protocol.observe_watermark(clock),
+            None => self.peers.beyond_date(at, self.status),
+        }
+    }
+    /// Peers can never raise the own clock this far. The date of this computer was set back, or a
+    /// stored clock is from a time when its date was wrong; or its date is wrong only now. Each
+    /// time the way out is the same: continue from a plausible clock, and learn from the next
+    /// hellos how far those of the others are. As long as the date is wrong those are refused.
+    fn check_own_clock(&mut self, now: u64) -> Result<()> {
+        if self.own.wall.reach(self.protocol.watermark()) != Reach::Beyond {
+            return Ok(());
+        }
+        discard(&mut self.protocol, &mut self.outgoing)?;
+        self.protocol.forget_beyond(self.own.wall.ceiling())?;
+        self.publish_clock();
+        for channel in &mut self.peers.channels {
+            if channel.link.is_some() {
+                channel.reset(now);
+                self.supervision.connected(channel.id);
+            }
+        }
+        self.status.event(StatusEvent::OwnClockLowered)?;
+        eprintln!(
+            "[{}] LOGICAL CLOCK LOWERED: it was beyond what this computer's date and time allow, so the date is wrong now or was wrong before. Check it. Connections are made again; unconfirmed text is not resent.",
+            self.role
+        );
         Ok(())
     }
     fn report(&mut self) -> Result<()> {
@@ -610,6 +674,9 @@ impl<'a> Session<'a> {
                     // The peer may be removed or on another branch.
                     self.forget(at, now)?;
                 }
+                Outcome::Failed(Failure::ClockBeyondDate) => {
+                    self.peers.beyond_date(at, self.status)?;
+                }
                 Outcome::Failed(_) => {}
             }
         }
@@ -618,6 +685,18 @@ impl<'a> Session<'a> {
     fn disconnected(&mut self, at: usize, now: u64) -> Result<()> {
         let group = self.peers.roster.is_some();
         let channel = &mut self.peers.channels[at];
+        // The peer cannot say why it left. No peer refuses a smaller lead.
+        if !channel.ready()
+            && channel.told.saturating_sub(channel.heard) > SUSPICIOUS_LEAD
+            && !std::mem::replace(&mut channel.announced_own_lead, true)
+        {
+            self.status
+                .link_event(group, channel.id, StatusEvent::OwnClockFarAhead)?;
+            eprintln!(
+                "[{}] CLOCK: the other computer has closed the connection, maybe because this device's logical clock is too far ahead for it. Check this computer's date and time and those of the other one, and use the same version on both.",
+                channel.name
+            );
+        }
         // Meeting a member costs both devices more than failing to reach it.
         channel.unready_drops = if group && !channel.ready() {
             channel.unready_drops.saturating_add(1)
@@ -734,11 +813,15 @@ impl<'a> Session<'a> {
             Ok(replaced) => replaced,
             Err(error) => return self.contain(at, now, Err(error)),
         };
-        let (device, name, told) = (channel.device, channel.name.clone(), link.told);
+        let (device, name) = (channel.device, channel.name.clone());
+        let (told, stated) = (link.told, link.watermark);
         channel.attach(link, now);
         channel.resumed = known;
         channel.announced_resume = false;
         self.supervision.connected(channel.id);
+        let heard = self.hear(at, stated);
+        self.contain(at, now, heard)?;
+        let channel = &mut self.peers.channels[at];
         if replaced || !known {
             // A session which this one has not met before gets only what is copied from now on.
             channel.since = now;
@@ -979,10 +1062,18 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         let lamport = event.context().lamport;
-        if self.peers.roster.is_some()
-            && !group::plausible_clock(lamport, self.protocol.watermark())
-        {
-            return Err(Error::Frame);
+        let reach = self.own.wall.reach(lamport);
+        if reach != Reach::Allowed {
+            if !self.protocol.is_from(event, peer) {
+                return Err(Error::Frame);
+            }
+            if reach == Reach::Beyond {
+                self.peers.beyond_date(at, self.status)?;
+                return Err(Error::Frame);
+            }
+            // The peer repeats the event, and its clock is taken over when it is due.
+            eprintln!("[{name}] Peer event skipped: its logical clock is not allowed yet.");
+            return self.hear(at, lamport);
         }
         if !self.peers.channels[at].ready() {
             return self.protocol.observe_event_clock(event, peer);
@@ -1070,6 +1161,9 @@ impl<'a> Session<'a> {
     /// Clock probes, and the word that this end is ready.
     fn greet(&mut self, at: usize, now: u64) -> Result<()> {
         let channel = &mut self.peers.channels[at];
+        if let Some(clock) = channel.due(&self.own.wall) {
+            self.protocol.observe_watermark(clock)?;
+        }
         let Some((peer, _)) = channel.known.filter(|_| channel.link.is_some()) else {
             return Ok(());
         };
@@ -1079,12 +1173,18 @@ impl<'a> Session<'a> {
                 channel.probes.sent(probe, now);
             }
         }
+        // While the clock of its hello has to wait, own copies could be ordered before what the
+        // peer has seen of this device.
         if !channel.sent_ready
+            && channel.ahead.is_none()
             && channel.calibrated
             && let Some(estimate) = &channel.estimate
             && self.protocol.ready(estimate)?
         {
             channel.sent_ready = channel.queue(Kind::Ready, vec![1])?;
+        }
+        if channel.ready() {
+            channel.announced_own_lead = false;
         }
         if channel.ready() && !self.announced_sync {
             eprintln!(
@@ -1139,9 +1239,7 @@ impl<'a> Session<'a> {
         self.protocol.record_local(&event).inspect_err(|_e| {
             eprintln!("[{role}] Local order commit failed.");
         })?;
-        self.own
-            .watermark
-            .store(self.protocol.watermark(), Ordering::Relaxed);
+        self.publish_clock();
         let mut tracker = self.protocol.receipts(&event)?;
         for channel in &mut self.peers.channels {
             channel.last_sent = None;
@@ -1266,6 +1364,18 @@ impl<'a> Session<'a> {
         Ok(())
     }
 }
+/// `link` only in a group.
+pub(super) fn say_beyond_date(
+    name: &str,
+    link: Option<link::LinkId>,
+    status: &mut Reporter,
+) -> Result<()> {
+    eprintln!(
+        "[{name}] CLOCK: the logical clock of the other device is beyond what this computer's date and time allow, so its text is not accepted. Check the date and time on both computers."
+    );
+    let event = StatusEvent::PeerClockBeyondDate;
+    status.link_event(link.is_some(), link.unwrap_or(0), event)
+}
 fn verified(name: &str) {
     eprintln!(
         "[{name}] GROUP MEMBER VERIFIED: inner TLS was authenticated by a current member's device key, and both devices have the same group membership."
@@ -1369,6 +1479,7 @@ mod tests {
             pause_file: Some(pause.to_str().unwrap().into()),
             control: None,
             session_idle: false,
+            wall: WallClock::at(1_800_000_000_000),
         });
         let (input, mut to_engine) = std::io::pipe().unwrap();
         let (mut from_engine, output) = std::io::pipe().unwrap();

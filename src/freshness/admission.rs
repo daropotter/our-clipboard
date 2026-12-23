@@ -120,6 +120,16 @@ impl Admission {
     pub fn observe_watermark(&mut self, watermark: u64) -> Result<(), AdmissionError> {
         self.clock.observe_watermark(watermark)
     }
+    /// The own clock was found to be beyond `ceiling`: this computer's date was set back, or is
+    /// wrong now. Forgets every value above it and continues from the highest one which is left, at
+    /// least from `sequence`. The session and sequence watermarks stay, so nothing can be
+    /// replayed. The clock is now lower than what peers may have seen, so the caller must end all
+    /// connections: the next hello of each peer raises it above everything that peer holds.
+    pub(super) fn forget_beyond(&mut self, ceiling: u64, sequence: u64) {
+        self.winner.take_if(|winner| winner.order.0 > ceiling);
+        let seen = self.replay.forget_beyond(ceiling);
+        self.clock.value = sequence.max(self.winner_clock()).max(seen);
+    }
     pub fn winner_source(&self) -> Option<DeviceId> {
         self.winner.as_ref().map(|w| w.order.1)
     }

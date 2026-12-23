@@ -461,6 +461,13 @@ impl Protocol {
             .observe_watermark(watermark)
             .map_err(receive_error)
     }
+    /// The own clock is implausible by this computer's date. The caller must first discard its
+    /// publication, and end every connection: see [`crate::freshness::Admission`].
+    pub fn forget_beyond(&mut self, ceiling: u64) -> Result<()> {
+        self.delivery
+            .forget_beyond(ceiling)
+            .map_err(|_| Error::Worker)
+    }
     /// Current Lamport clock, advertised in the next hello.
     pub fn watermark(&self) -> u64 {
         self.delivery.clock()
@@ -474,6 +481,7 @@ impl Protocol {
     /// the event itself is refused by age or arrives before this end is ready.
     /// Otherwise a later local copy could rank below what the peer already holds.
     /// This never makes the event acceptable: replay and winner stay as they are.
+    /// The caller has judged the clock by [`crate::freshness::WallClock::reach`].
     /// `peer` is the device at the other end of the connection the event came from: nobody
     /// speaks for another member.
     pub fn observe_event_clock(
@@ -481,20 +489,21 @@ impl Protocol {
         event: &SignedTextEvent,
         peer: &PublicPeer,
     ) -> Result<()> {
-        let context = event.context();
+        let lamport = event.context().lamport;
         // An admitted event has already moved the clock beyond its own.
-        if context.lamport <= self.watermark() {
+        if lamport <= self.watermark() || !self.is_from(event, peer) {
             return Ok(());
         }
+        self.observe_watermark(lamport)
+    }
+    /// Whether the current session of this peer has signed the event.
+    pub fn is_from(&self, event: &SignedTextEvent, peer: &PublicPeer) -> bool {
+        let context = event.context();
         let current = self.incoming_binding(peer);
-        if context.group != current.group
-            || context.membership != current.membership
-            || context.session != current.source_session
-            || event.verify_with_trusted_key(&peer.key).is_err()
-        {
-            return Ok(());
-        }
-        self.observe_watermark(context.lamport)
+        context.group == current.group
+            && context.membership == current.membership
+            && context.session == current.source_session
+            && event.verify_with_trusted_key(&peer.key).is_ok()
     }
     /// The last recorded local event was dropped before it was ever sent.
     pub fn retract_unpublished(&mut self) -> Result<()> {

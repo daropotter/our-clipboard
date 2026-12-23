@@ -76,6 +76,10 @@ impl Supervision for Backoff {
                 State::PeerRejected,
                 "the other end did not authenticate as the approved peer",
             ),
+            Failure::ClockBeyondDate => (
+                State::PeerRejected,
+                "the other end's logical clock is beyond this computer's date and time; check them on both computers",
+            ),
             Failure::Protocol => (
                 State::PeerRejected,
                 "invalid protocol data; check that both sides run the same revision",

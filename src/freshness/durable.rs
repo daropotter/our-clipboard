@@ -288,6 +288,15 @@ impl DurableAdmission {
         }
         self.commit(next, self.sequence)
     }
+    /// See [`Admission::forget_beyond`]. In one commit; the stored state is as valid as before.
+    pub fn forget_beyond(&mut self, ceiling: u64) -> Result<(), StateError> {
+        self.healthy()?;
+        let mut next = self.state.clone();
+        next.forget_beyond(ceiling, self.sequence);
+        self.commit(next, self.sequence)?;
+        self.local = None;
+        Ok(())
+    }
     pub fn admit(
         &mut self,
         event: &VerifiedTextEvent<'_>,

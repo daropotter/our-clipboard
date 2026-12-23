@@ -7,8 +7,10 @@ use crate::{
 };
 mod admission;
 mod buffer;
+mod ceiling;
 mod delivery;
 pub use buffer::{BufferError, BufferedDelivery};
+pub use ceiling::{Reach, WallClock};
 mod durable;
 pub use delivery::{DeliveryDecision, DeliveryError, DeliveryReceiver};
 #[cfg(feature = "clipboard")]

@@ -65,6 +65,12 @@ pub(super) enum Event {
     ClockRoundTripTooLong,
     /// The link is ready, but slower than the TTL of its texts allows.
     TtlTooShortForLink,
+    /// The peer's logical clock is above what this computer's date and time allow.
+    PeerClockBeyondDate,
+    /// A peer has probably refused this device, whose logical clock is far ahead of its own.
+    OwnClockFarAhead,
+    /// This device's logical clock was above what its date and time allow, and was lowered.
+    OwnClockLowered,
 }
 #[derive(Serialize)]
 #[serde(untagged)]

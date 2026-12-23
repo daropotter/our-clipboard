@@ -47,6 +47,9 @@ impl DeliveryReceiver {
     pub fn observe_watermark(&mut self, watermark: u64) -> Result<(), StateError> {
         self.state.observe_watermark(watermark)
     }
+    pub fn forget_beyond(&mut self, ceiling: u64) -> Result<(), StateError> {
+        self.state.forget_beyond(ceiling)
+    }
     pub fn clock(&self) -> u64 {
         self.state.clock()
     }

@@ -6,28 +6,29 @@ use std::{collections::BTreeMap, sync::MutexGuard};
 
 /// Each of these tests runs several devices with many threads and timed exchanges. Together they
 /// would starve each other, and the rest of the suite, on a small machine.
-fn alone() -> MutexGuard<'static, ()> {
+pub(super) fn alone() -> MutexGuard<'static, ()> {
     static ALONE: Mutex<()> = Mutex::new(());
     ALONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 /// Devices 1 to `count`, each added by the founder.
-fn members_up_to(count: u8) -> Mode {
+pub(super) fn members_up_to(count: u8) -> Mode {
     (3..=count).fold(group(), |mode, seed| {
         next(&mode, |head| {
             members::join(head, members::OWNER, seed, seed == 3)
         })
     })
 }
-const PATIENT: How = How {
+pub(super) const PATIENT: How = How {
     policy: Policy::Patient,
     sample_lifetime_ms: None,
+    wrong_by_ms: 0,
     cut_off: None,
     gate: Gate::Off,
 };
 fn start(mode: &Mode, seed: u8, relay: &Harness) -> Device {
     start_with(mode, seed, relay, How::default())
 }
-fn start_with(mode: &Mode, seed: u8, relay: &Harness, how: How) -> Device {
+pub(super) fn start_with(mode: &Mode, seed: u8, relay: &Harness, how: How) -> Device {
     let any_other = if seed == 1 { 2 } else { 1 };
     Device::open(how, mode, seed, any_other, None, Some(relay))
 }
@@ -39,7 +40,7 @@ fn start_all(count: u8, relay: &Harness) -> Vec<Device> {
     }
     devices
 }
-fn stop_all(devices: impl IntoIterator<Item = Device>) {
+pub(super) fn stop_all(devices: impl IntoIterator<Item = Device>) {
     // Those which are stopped later see their peers leave; none may fail for it.
     for device in devices {
         assert_eq!(device.stop(), Ok(()));
@@ -55,11 +56,14 @@ impl Device {
             .collect()
     }
     /// The latest state of each link which is not closed.
-    fn links(&self) -> BTreeMap<u64, String> {
+    pub(super) fn links(&self) -> BTreeMap<u64, String> {
         let mut links = BTreeMap::new();
         for record in self.records() {
-            if let Some(link) = record["link"].as_u64() {
-                links.insert(link, record["link_state"].as_str().unwrap().to_owned());
+            // An event of a link has no state.
+            if let (Some(link), Some(state)) =
+                (record["link"].as_u64(), record["link_state"].as_str())
+            {
+                links.insert(link, state.to_owned());
             }
         }
         links.retain(|_, state| state != "ended");
@@ -77,13 +81,13 @@ impl Device {
             thread::sleep(Duration::from_millis(5));
         }
     }
-    fn wait_ready_links(&self, count: usize) {
+    pub(super) fn wait_ready_links(&self, count: usize) {
         self.until(&format!("{count} ready links"), |device| {
             let links = device.links();
             links.values().filter(|state| *state == "ready").count() == count
         });
     }
-    fn wait_link(&self, state: &str) {
+    pub(super) fn wait_link(&self, state: &str) {
         self.until(state, |device| device.links().values().any(|s| s == state));
     }
     /// How many of how many members had applied a copy, each time one said so.
@@ -99,13 +103,13 @@ impl Device {
             })
             .collect()
     }
-    fn holds(&self, text: &str) {
+    pub(super) fn holds(&self, text: &str) {
         self.until(text, |device| device.content() == text);
     }
-    fn content(&self) -> String {
+    pub(super) fn content(&self) -> String {
         self.content.lock().unwrap().clone()
     }
-    fn count(&self, value: &str) -> usize {
+    pub(super) fn count(&self, value: &str) -> usize {
         let records = self.records();
         records.iter().filter(|r| r["event"] == value).count()
     }
@@ -309,15 +313,24 @@ fn a_fork_with_one_member_leaves_the_other_link_working() {
 
 /// Connects as device 3 to device 1.
 fn third_by_hand(mode: &Mode, relay: &Harness) -> (Peer, impl Sized + use<>) {
+    by_hand_as(3, 1, mode, relay)
+}
+/// Connects as device `seed` to device `peer`.
+pub(super) fn by_hand_as(
+    seed: u8,
+    peer: u8,
+    mode: &Mode,
+    relay: &Harness,
+) -> (Peer, impl Sized + use<>) {
     let (input, output, guard) = outbound::connect_pair(
-        &mode.end(&process(3), 1),
+        &mode.end(&process(seed), peer),
         &relay.url,
         &relay.token,
         relay.outer.clone(),
     )
     .unwrap();
     let streams: Streams = (Box::new(input), Box::new(output));
-    (Peer::meet(mode, 3, streams, || {}), guard)
+    (Peer::meet(mode, seed, streams, || {}), guard)
 }
 
 /// Each of these ends the session of a pair.
@@ -379,10 +392,16 @@ fn invalid_data_from_one_member_closes_only_its_link() {
 #[test]
 fn an_absurd_clock_in_the_first_hello_is_refused_and_the_others_are_still_met() {
     let _alone = alone();
-    for clock in [u64::MAX, 1 << 40] {
+    let next_day = WallClock::at(date(24 * 60 * 60 * 1000)).ceiling();
+    // Much less is too much for a computer whose date is back at 1970.
+    for (clock, wrong_by_ms) in [(u64::MAX, 0), (next_day, 0), (1 << 40, -(TODAY as i64))] {
         let relay = Harness::new();
         let mode = members_up_to(3);
-        let a = start_with(&mode, 1, &relay, PATIENT);
+        let how = How {
+            wrong_by_ms,
+            ..PATIENT
+        };
+        let a = start_with(&mode, 1, &relay, how);
         let own = process(3);
         let (mut input, mut output, _guard) = outbound::connect_pair(
             &mode.end(&own, 1),
@@ -492,17 +511,17 @@ fn a_member_which_missed_one_copy_loses_at_most_its_first_one() {
 type Frames = std::sync::mpsc::SyncSender<Result<(Kind, Vec<u8>)>>;
 /// The session of device 1 with devices 2 and 3, run step by step on the test's own thread, so
 /// that a test decides what happens between two steps.
-struct Steps<'a, 'b> {
-    session: &'a mut Session<'b>,
+pub(super) struct Steps<'a, 'b> {
+    pub(super) session: &'a mut Session<'b>,
     member: Arc<Member>,
     copies: Sender<&'static str>,
-    applied: Receiver<String>,
+    pub(super) applied: Receiver<String>,
     /// Keeps the replaced ends of `offer` open.
     offered: Vec<Frames>,
 }
 impl Steps<'_, '_> {
     /// Runs `test` once both links are ready. Returns the texts which devices 2 and 3 were sent.
-    fn run(test: impl FnOnce(&mut Steps, &mut Peer)) -> [Vec<String>; 2] {
+    pub(super) fn run(test: impl FnOnce(&mut Steps, &mut Peer)) -> [Vec<String>; 2] {
         let mode = members_up_to(3);
         let directory = tempfile::tempdir().unwrap();
         let signing = process(1);
@@ -597,7 +616,7 @@ impl Steps<'_, '_> {
             texts
         })
     }
-    fn at(&self, seed: u8) -> usize {
+    pub(super) fn at(&self, seed: u8) -> usize {
         self.session.peers.at(&members::key(seed)).unwrap()
     }
     fn link(&mut self, seed: u8) -> &mut Link {
@@ -605,7 +624,7 @@ impl Steps<'_, '_> {
         self.session.peers.channels[at].link.as_mut().unwrap()
     }
     /// The event is the next frame of device 3, already received by this device.
-    fn offer(&mut self, event: &SignedTextEvent) {
+    pub(super) fn offer(&mut self, event: &SignedTextEvent) {
         let (sender, incoming) = std::sync::mpsc::sync_channel(1);
         sender.send(Ok((Kind::Event, event.to_wire()))).unwrap();
         self.link(3).incoming = incoming;
@@ -637,7 +656,7 @@ impl Steps<'_, '_> {
         self.session.local_copy().unwrap();
     }
     /// What a round of the session does with text, once the regular time to send has come.
-    fn pass_text(&mut self) {
+    pub(super) fn pass_text(&mut self) {
         let at = self.at(3);
         self.session.receive(at).unwrap();
         let out = self.session.outgoing.as_ref();
@@ -800,32 +819,4 @@ fn a_member_which_drops_every_connection_before_text_can_pass_is_met_less_and_le
         let delays = [true, false, false, false, false, false, false].map(&mut delay);
         assert_eq!(delays, [250, 250, 500, 1000, 2000, 4000, 4000]);
     });
-}
-
-/// Known and not wanted: replacing the limit on clock leads is a protocol decision. One valid
-/// event is enough to take device 1 out of reach of the clock of device 2, see docs/CLIENT.md.
-#[test]
-fn one_event_at_the_clock_limit_separates_two_other_members() {
-    let _alone = alone();
-    let relay = Harness::new();
-    let mode = members_up_to(3);
-    let a = start_with(&mode, 1, &relay, PATIENT);
-    let b = start_with(&mode, 2, &relay, PATIENT);
-    a.wait_ready_links(1);
-    b.wait_ready_links(1);
-    let (mut c, _guard) = third_by_hand(&mode, &relay);
-    c.synchronize();
-    a.wait_ready_links(2);
-    c.protocol.observe_watermark((1 << 32) - 1).unwrap();
-    let event = c.copy("as far ahead as allowed");
-    assert_eq!(event.context().lamport, 1 << 32);
-    c.send(&event);
-    a.holds("as far ahead as allowed");
-    a.copy("refused by b");
-    b.wait_link("peer_rejected");
-    assert_eq!(b.content(), "");
-    // Device 1 goes on with device 3.
-    let theirs = c.event();
-    assert_eq!(theirs.context().lamport, (1 << 32) + 2);
-    stop_all([a, b]);
 }

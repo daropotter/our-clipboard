@@ -290,13 +290,14 @@ magic and version, capability flags (none defined yet), session TTL, application
 public key, session and the sender's Lamport clock. Unknown versions or flags and
 malformed input end the connection. Each side raises its own clock to the peer's
 value, never lowers it (for a named peer it starts from the stored clock and the
-raised value is saved). The hello is not wire compatible with revisions before
+raised value is saved). A value beyond
+[what the computer's date allows](CLIENT.md#the-logical-clock-and-the-date) is refused. The hello is not wire compatible with revisions before
 it was introduced: update both computers.
 
 A local copy takes its place in the order, a Lamport value, when it is made. If it
 is dropped before it was ever sent, because it expired, Idle began, a newer copy
 replaced it or the peer restarted, it gives that place up: it no longer outranks
-the peer's next copy. The clock itself never goes back. An event
+the peer's next copy. The clock itself does not go back. An event
 which the receiver refuses by age still raises the receiver's clock, so its next
 copy is ordered after that event. Copies made on both sides at nearly the same
 time are concurrent: the same one of them wins on both computers. This changes no

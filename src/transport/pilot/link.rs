@@ -2,6 +2,7 @@
 use super::group::Member;
 use super::status::State as StatusState;
 use super::*;
+use crate::freshness::{Reach, WallClock};
 use outbound::{RelayError, RelayLifetime, RelayParts};
 use std::sync::{
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -27,7 +28,8 @@ pub(super) struct Link {
     writer: SyncSender<(Kind, Vec<u8>)>,
     fault: Arc<AtomicU8>,
     _guard: Option<RelayLifetime>,
-    /// Peer's Lamport clock from this transport generation's hello.
+    /// Peer's Lamport clock from this transport generation's hello. Not judged yet: whoever takes
+    /// the link over does that, see [`Link::check_date`].
     pub watermark: u64,
     /// Peer session and TTL from the same hello.
     pub peer: PublicPeer,
@@ -170,6 +172,13 @@ impl Link {
             hello,
         ))
     }
+    /// Refuses the link if the peer's Lamport clock cannot be right by this computer's date.
+    pub fn check_date(self, wall: &WallClock) -> std::result::Result<Self, Failure> {
+        match wall.reach(self.watermark) {
+            Reach::Allowed | Reach::Soon => Ok(self),
+            Reach::Beyond => Err(Failure::ClockBeyondDate),
+        }
+    }
     pub fn failure(&self) -> Option<Error> {
         match self.fault.load(Ordering::Relaxed) {
             0 => None,
@@ -248,6 +257,8 @@ pub(crate) enum Failure {
     AccessDenied,
     /// The peer did not authenticate as the pinned one.
     PeerRejected,
+    /// The peer's Lamport clock is beyond what this computer's date and time allow.
+    ClockBeyondDate,
     /// Invalid data from the peer or relay, for example another revision.
     Protocol,
     /// The two devices' group memberships have forked.
@@ -263,6 +274,7 @@ impl Failure {
             Self::Transport | Self::Capacity | Self::Timeout => Error::Io,
             Self::AccessDenied
             | Self::PeerRejected
+            | Self::ClockBeyondDate
             | Self::MembershipConflict
             | Self::MembershipRefused => Error::Authentication,
             Self::Protocol => Error::Frame,

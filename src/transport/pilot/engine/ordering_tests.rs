@@ -17,12 +17,19 @@ use std::{
     sync::mpsc::{Receiver, Sender, channel},
 };
 
+mod ceiling;
 mod gated;
 mod several;
 
 const WAIT: Duration = Duration::from_secs(20);
 /// Long enough that a busy test machine still delivers within it.
 const TTL: u32 = 3000;
+
+/// What the right clocks show when a test starts. The real date is never used.
+const TODAY: u64 = 1_800_000_000_000;
+fn date(wrong_by_ms: i64) -> u64 {
+    TODAY.checked_add_signed(wrong_by_ms).unwrap()
+}
 
 thread_local! {
     static FAKE: RefCell<Option<Fake>> = const { RefCell::new(None) };
@@ -154,6 +161,8 @@ enum Policy {
 struct How {
     policy: Policy,
     sample_lifetime_ms: Option<u64>,
+    /// How far the date of this computer is off, in milliseconds.
+    wrong_by_ms: i64,
     /// A group member which this device cannot reach.
     cut_off: Option<u8>,
     gate: Gate,
@@ -178,6 +187,11 @@ impl Supervision for Retry {
             _ if self.0 == Policy::Pilot => return None,
             Failure::MembershipConflict => StatusState::MembershipConflict,
             Failure::MembershipRefused => StatusState::MembershipRefused,
+            // Soon enough to see that a corrected date is all it takes.
+            Failure::ClockBeyondDate => {
+                self.1.insert(link, StatusState::PeerRejected);
+                return Some(500);
+            }
             _ => StatusState::PeerRejected,
         };
         self.1.insert(link, state);
@@ -200,6 +214,8 @@ struct Device {
     content: Arc<Mutex<String>>,
     /// Whether the session has opened its clipboard.
     opened: Arc<AtomicBool>,
+    /// The date and time of this computer.
+    wall: WallClock,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
 impl Device {
@@ -235,7 +251,9 @@ impl Device {
             pause_file: Some(path("pause").to_str().unwrap().into()),
             control: None,
             session_idle: !matches!(how.gate, Gate::Off),
+            wall: WallClock::at(date(how.wrong_by_ms)),
         };
+        let wall = config.wall.clone();
         let status = File::create(path("status")).unwrap();
         let signing = process(seed);
         let member = mode
@@ -327,6 +345,7 @@ impl Device {
             applied,
             content,
             opened,
+            wall,
             thread: Some(thread),
         }
     }
@@ -429,6 +448,7 @@ fn by_hand() -> Config {
         pause_file: None,
         control: None,
         session_idle: false,
+        wall: WallClock::at(TODAY),
     }
 }
 fn introduction(own: &SigningPeer) -> Introduction {
