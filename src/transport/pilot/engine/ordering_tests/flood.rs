@@ -714,6 +714,9 @@ fn two_members_stay_connected_while_a_third_one_floods_one_of_them() {
         c.synchronize();
         a.wait_ready_links(2);
         b.wait_ready_links(1);
+        // Its events claim to be 300 ms old. Before that they would be older than the session, and
+        // nobody is told of a clock which only such an event had.
+        pass(700);
         let mut flood = Flood::start(c, a.logical_clock.clone());
         flood.wait(2);
         for (from_b, from_a) in [("b1", "a1"), ("b2", "a2"), ("b3", "a3"), ("b4", "a4")] {
