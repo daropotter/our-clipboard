@@ -653,7 +653,8 @@ fn only_the_latest_unsent_local_event_can_be_retracted() {
     let key = DeviceIdentity::generate().unwrap();
     f.receiver = key.id();
     let mut state = DurableAdmission::initialize(dir.path(), f.gate(), 1).unwrap();
-    let mut local = |state: &mut DurableAdmission| {
+    state.activate_authenticated_source(f.source()).unwrap();
+    let local = |state: &mut DurableAdmission| {
         let (sequence, lamport) = state.reserve_publication().unwrap();
         let event = SignedTextEvent::sign(
             EventContext {
@@ -692,10 +693,10 @@ fn only_the_latest_unsent_local_event_can_be_retracted() {
     let verified = newer
         .verify_with_trusted_key(&f.source.public_key())
         .unwrap();
-    assert!(matches!(
+    assert_eq!(
         state.admit(&verified, &f.estimate(), 50_001),
         Ok(AdmissionDecision::WinnerSelected)
-    ));
+    );
     assert_eq!(state.retract_unpublished(), Ok(false));
     assert_eq!(state.winner_source(), Some(f.source.id()));
 }

@@ -171,7 +171,7 @@ fn only_in<'a>(of: &'a RevisionBody, other: &RevisionBody) -> Vec<&'a Member> {
 }
 
 /// Judges a join or a removal against its accepted parent, and names the removed device.
-fn judge(
+pub(super) fn judge(
     child: &RevisionBody,
     parent: &RevisionBody,
     policy: ChainPolicy,
@@ -361,7 +361,7 @@ impl<'a> Chain<'a> {
     }
 
     /// `from` and its ancestors, newest first; nothing if `from` is not accepted.
-    fn lineage(&self, from: RevisionId) -> impl Iterator<Item = RevisionId> + '_ {
+    pub(super) fn lineage(&self, from: RevisionId) -> impl Iterator<Item = RevisionId> + '_ {
         std::iter::successors(self.accepted.contains_key(&from).then_some(from), |id| {
             self.accepted[id].body.parents.first().copied()
         })

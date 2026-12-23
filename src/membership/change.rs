@@ -1,0 +1,205 @@
+//! The changes a device can propose today: founding a group and adding one device to it.
+//!
+//! Both devices of a pairing build the body of a join **themselves**, with [`join_body`], from the
+//! parent revision, the new device and the values of the pairing. The body received from the other
+//! device only has to be equal, so there is no field which one side chose and the other missed.
+use super::{
+    chain::{Rejection, Status},
+    store::{MembershipStore, StoreError, check_join},
+    *,
+};
+use std::collections::BTreeSet;
+
+const CHANGE_DOMAIN: &[u8] = b"our-clipboard/pairing-change/v1\0";
+
+/// The product has one right, managing members: adding and removing together.
+pub const MANAGES_MEMBERS: Rights = Rights {
+    may_add: true,
+    may_remove: true,
+};
+pub const NO_RIGHTS: Rights = Rights {
+    may_add: false,
+    may_remove: false,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeError {
+    /// The name or label is too long or holds a control character.
+    InvalidText,
+    RandomUnavailable,
+    /// The membership history has forked; a person has to resolve that first.
+    Conflict,
+    /// This device may not make the change at its own head.
+    Refused(Rejection),
+    Store(StoreError),
+}
+impl ChangeError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::InvalidText => {
+                "Names and labels have at most 64 bytes and no control characters; a group needs a name."
+            }
+            Self::RandomUnavailable => "Secure random numbers are unavailable.",
+            Self::Conflict => "The group has conflicting membership changes; nobody can be added.",
+            Self::Refused(Rejection::SignerLacksRight) => {
+                "This device may not manage members of its group."
+            }
+            Self::Refused(rejection) => rejection.message(),
+            Self::Store(error) => error.message(),
+        }
+    }
+}
+impl From<StoreError> for ChangeError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// Whether `label` may be a device label.
+pub fn valid_label(label: &str) -> bool {
+    valid_display_text(label, MAX_LABEL_BYTES)
+}
+
+/// The first revision of a new group, whose only member is this device.
+pub fn found(identity: &DeviceIdentity, name: &str, label: &str) -> Result<Revision, ChangeError> {
+    if name.trim().is_empty() || !valid_display_text(name, MAX_GROUP_NAME_BYTES) {
+        return Err(ChangeError::InvalidText);
+    }
+    let mut entropy = [0; 32];
+    getrandom::fill(&mut entropy).map_err(|_| ChangeError::RandomUnavailable)?;
+    let key = identity.public_key();
+    let body = RevisionBody {
+        kind: RevisionKind::Genesis,
+        group: None,
+        height: 0,
+        parents: vec![],
+        entropy: Some(entropy),
+        pairing_request: [0; 16],
+        pairing_binding: [0; 32],
+        name: name.into(),
+        aliases: vec![],
+        members: vec![Member {
+            key,
+            rights: MANAGES_MEMBERS,
+            label: label.into(),
+        }],
+        leave_notices: vec![],
+        signers: vec![key],
+    };
+    body.sign(identity)
+        .and_then(|signature| Revision::assemble(body, vec![signature]))
+        .map_err(|_| ChangeError::InvalidText)
+}
+
+/// The change this device offers to the next device it pairs with: to be added after `head`, with
+/// `rights`. Fixed before the partner is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinOffer {
+    pub(crate) group: GroupId,
+    pub(crate) name: String,
+    pub(crate) approver_label: String,
+    pub(crate) head: RevisionId,
+    pub(crate) rights: Rights,
+    /// Everybody at `head`.
+    pub(crate) members: BTreeSet<[u8; 32]>,
+    /// No further device fits. An earlier, interrupted join can still be finished.
+    pub(crate) full: bool,
+}
+impl JoinOffer {
+    pub fn new(
+        store: &MembershipStore,
+        approver: [u8; 32],
+        rights: Rights,
+    ) -> Result<Self, ChangeError> {
+        let head = store.head()?;
+        let chain = store.chain()?;
+        if chain.status() != Status::Head(head) {
+            return Err(ChangeError::Conflict);
+        }
+        let body = chain.revision(head).ok_or(StoreError::InvalidState)?;
+        let own = body
+            .members
+            .iter()
+            .find(|member| member.key == approver)
+            .ok_or(ChangeError::Refused(Rejection::SignerNotAMember))?;
+        if !own.rights.may_add {
+            return Err(ChangeError::Refused(Rejection::SignerLacksRight));
+        }
+        if rights.may_add && !own.rights.may_add || rights.may_remove && !own.rights.may_remove {
+            return Err(ChangeError::Refused(Rejection::RightsNotGrantable));
+        }
+        Ok(Self {
+            group: store.group(),
+            name: body.name.clone(),
+            approver_label: own.label.clone(),
+            head,
+            rights,
+            members: body.members.iter().map(|member| member.key).collect(),
+            full: body.members.len() >= MAX_MEMBERS
+                || store.revisions()?.len() >= chain::MAX_CHAIN_REVISIONS,
+        })
+    }
+    /// Refuses new devices from `limit` members on. An interrupted join can still be finished.
+    pub fn limit_members(&mut self, limit: usize) {
+        self.full |= self.members.len() >= limit;
+    }
+    pub fn is_full(&self) -> bool {
+        self.full
+    }
+    pub(crate) fn commitment(&self, nonce: &[u8]) -> [u8; 32] {
+        commitment(nonce, self.group, self.head, self.rights)
+    }
+}
+
+/// Fixes a join before its content may be shown. The parent revision names the exact member list,
+/// and with the new device itself, whose key and label the pairing also binds, the whole result.
+///
+/// It reveals nothing: a revision ID covers the 32 random bytes of the genesis revision, directly
+/// or through its parents, so nobody can find it by trying likely member lists.
+pub(crate) fn commitment(
+    nonce: &[u8],
+    group: GroupId,
+    head: RevisionId,
+    rights: Rights,
+) -> [u8; 32] {
+    let content = [nonce, &group.0, &head.0, &[rights.to_wire()]].concat();
+    hash(CHANGE_DOMAIN, &content)
+}
+
+/// The only allowed body for adding `joiner` after `parent` in one pairing.
+pub(crate) fn join_body(
+    group: GroupId,
+    parent: &RevisionBody,
+    joiner: Member,
+    approver: [u8; 32],
+    (request, binding): ([u8; 16], [u8; 32]),
+) -> Result<RevisionBody, ChangeError> {
+    let mut signers = vec![joiner.key, approver];
+    signers.sort();
+    let mut members = parent.members.clone();
+    members.push(joiner);
+    members.sort_by_key(|member| member.key);
+    let body = RevisionBody {
+        kind: RevisionKind::Join,
+        group: Some(group),
+        height: parent.height.saturating_add(1),
+        parents: vec![
+            parent
+                .id()
+                .map_err(|_| ChangeError::Store(StoreError::InvalidState))?,
+        ],
+        entropy: None,
+        pairing_request: request,
+        pairing_binding: binding,
+        name: parent.name.clone(),
+        aliases: parent.aliases.clone(),
+        members,
+        leave_notices: vec![],
+        signers,
+    };
+    // Also refuses a device which is already in the list, and a list which is too long.
+    body.validate()
+        .map_err(|_| ChangeError::Refused(Rejection::WrongMemberChange))?;
+    check_join(&body, parent).map_err(ChangeError::Refused)?;
+    Ok(body)
+}

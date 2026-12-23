@@ -254,6 +254,27 @@ fn message_sizes_are_enforced_in_both_directions() {
     }
 }
 #[test]
+fn only_a_verified_partner_may_send_more_and_stay_longer() {
+    let h = Harness::new();
+    let limits = (LIMITS.0, Duration::from_secs(3));
+    let (mut a, mut b) = meet(&h, &device(), &device(), limits);
+    let large = vec![7; MAX_AUTHENTICATED_MESSAGE];
+    let (key_a, key_b) = (a.own_key(), b.own_key());
+    assert_eq!(a.authenticated(key_a), Err(EnrollError::PeerSetup));
+    assert_eq!(a.send(&large), Err(EnrollError::InvalidMessage));
+    a.authenticated(key_b).unwrap();
+    b.authenticated(key_a).unwrap();
+    a.send(&large).unwrap();
+    assert_eq!(b.receive().unwrap(), large);
+    let larger = vec![7; MAX_AUTHENTICATED_MESSAGE + 1];
+    assert_eq!(a.send(&larger), Err(EnrollError::InvalidMessage));
+    thread::sleep(limits.1 + Duration::from_millis(200));
+    exchange(&mut a, &mut b);
+    // What has ended cannot be extended.
+    let (mut a, b) = meet(&h, &device(), &device(), (LIMITS.0, Duration::ZERO));
+    assert_eq!(a.authenticated(b.own_key()), Err(EnrollError::Timeout));
+}
+#[test]
 fn a_message_in_pieces_is_kept_between_short_waits() {
     let h = Harness::new();
     let (mut a, mut b) = meet(&h, &device(), &device(), LIMITS);
@@ -445,14 +466,21 @@ fn a_number_never_leads_to_a_pair_room() {
     assert!(approved.join().unwrap());
 }
 
-/// The whole dialogue as the commands run it: two users, the relay and real time.
+/// Everything the commands do with an open channel: two users, the relay and real time.
 #[cfg(feature = "os-keyring")]
 #[test]
-fn a_dialogue_over_the_relay_shows_the_code_once_and_nowhere_else() {
+fn a_device_joins_a_group_over_the_relay_and_the_code_is_shown_once() {
     use crate::{
         freshness::STATE_TEST_LOCK,
+        membership::{
+            change::{JoinOffer, MANAGES_MEMBERS, found},
+            pending::LocalGroup,
+            store::MembershipStore,
+        },
         pairing::{
-            cli::{Terminal, drive},
+            cli::{Terminal, change_group, drive},
+            commit::Outcome,
+            hello::Plan,
             limits::{Limiter, Policy, SystemClock},
             session::Role,
         },
@@ -490,7 +518,7 @@ fn a_dialogue_over_the_relay_shows_the_code_once_and_nowhere_else() {
     let (joining, starting) = (device(), device());
     let limits = (LIMITS.0, CHANNEL_LIFETIME);
     let (typer, displayer) = meet(&h, &joining, &starting, limits);
-    let user = |mut channel: EnrollmentChannel, role| {
+    let user = |mut channel: EnrollmentChannel, role, identity: Arc<DeviceIdentity>| {
         let (screen, notes) = (Screen::default(), Screen::default());
         let (keys, lines) = mpsc::channel();
         let mut terminal = Terminal::new(screen.clone(), notes.clone(), lines);
@@ -502,8 +530,30 @@ fn a_dialogue_over_the_relay_shows_the_code_once_and_nowhere_else() {
                 let private = std::fs::Permissions::from_mode(0o700);
                 std::fs::set_permissions(profile.path(), private).unwrap();
             }
-            let mut limiter = Limiter::open(profile.path(), Policy::DEFAULT, SystemClock).unwrap();
-            drive(&mut channel, &mut limiter, role, &mut terminal)
+            let (path, own) = (profile.path(), identity.public_key());
+            let mut limiter = Limiter::open(path, Policy::DEFAULT, SystemClock).unwrap();
+            let (plan, local) = if role == Role::Displayer {
+                let genesis = found(&identity, "Home", "desk").unwrap();
+                let group = genesis.body().group_id().unwrap();
+                let store = MembershipStore::initialize(path, own, group, &[genesis]).unwrap();
+                let offer = JoinOffer::new(&store, own, MANAGES_MEMBERS).unwrap();
+                (
+                    Plan::Add(offer.clone()),
+                    (LocalGroup::Member(store), Some(offer)),
+                )
+            } else {
+                let label = "laptop".into();
+                (Plan::Join { label }, (LocalGroup::None, None))
+            };
+            let met = drive(&mut channel, &mut limiter, role, plan, &mut terminal);
+            let met = met.expect("the right code");
+            let peer = met.peer_key();
+            let device = (&*identity, path);
+            let outcome = change_group(&mut channel, device, local, met, &mut terminal);
+            let LocalGroup::Member(store) = LocalGroup::open(path, own).unwrap() else {
+                panic!("not a member: {outcome:?}")
+            };
+            (peer, outcome.unwrap(), store.head().unwrap())
         });
         let enter = move |text: &str| {
             let line = Zeroizing::new(format!("{text}\n").into_bytes());
@@ -511,8 +561,9 @@ fn a_dialogue_over_the_relay_shows_the_code_once_and_nowhere_else() {
         };
         (screen, notes, enter, dialogue)
     };
-    let (t_screen, t_notes, t_enter, t_dialogue) = user(typer, Role::Typer);
-    let (d_screen, d_notes, d_enter, d_dialogue) = user(displayer, Role::Displayer);
+    let (t_screen, t_notes, t_enter, t_dialogue) = user(typer, Role::Typer, joining.clone());
+    let (d_screen, d_notes, d_enter, d_dialogue) =
+        user(displayer, Role::Displayer, starting.clone());
     for (notes, enter) in [(&t_notes, &t_enter as &dyn Fn(&str)), (&d_notes, &d_enter)] {
         notes.wait_for("yes or no", 1);
         enter("yes");
@@ -528,15 +579,35 @@ fn a_dialogue_over_the_relay_shows_the_code_once_and_nowhere_else() {
     }
     t_notes.wait_for("six-digit", 2);
     t_enter(&code);
-    let at_t = t_dialogue.join().unwrap().unwrap();
-    let at_d = d_dialogue.join().unwrap().unwrap();
-    assert_eq!(at_t.peer_key(), starting.public_key());
-    assert_eq!(at_d.peer_key(), joining.public_key());
-    assert_eq!(at_t.pairing_binding(), at_d.pairing_binding());
+    let list = |notes: &Screen| {
+        let text = notes.wait_for("yes or no", 2);
+        let from = text.rfind("Members: 2").expect("the exact list");
+        text[from..].to_owned()
+    };
+    for (notes, enter) in [(&t_notes, &t_enter as &dyn Fn(&str)), (&d_notes, &d_enter)] {
+        let list = list(notes);
+        for name in ["\"desk\"", "\"laptop\""] {
+            assert!(list.contains(name));
+        }
+        for device in [&joining, &starting] {
+            assert!(list.contains(&device.id().fingerprint()));
+        }
+        enter("yes");
+    }
+    let at_t = t_dialogue.join().unwrap();
+    let at_d = d_dialogue.join().unwrap();
+    assert_eq!(at_t.0, starting.public_key());
+    assert_eq!(at_d.0, joining.public_key());
+    assert_eq!(at_t.1, Outcome::Joined);
+    assert_eq!(at_d.1, Outcome::Added { confirmed: true });
+    assert_eq!(at_t.2, at_d.2, "the same head");
 
     assert_eq!(d_screen.text(), shown);
     assert_eq!(t_screen.text(), "");
     let relayed = h.capture.lock().unwrap();
+    for hidden in [&b"laptop"[..], b"desk", &starting.public_key()] {
+        assert!(!relayed.windows(hidden.len()).any(|w| w == hidden));
+    }
     for seen in [
         t_notes.text().as_bytes(),
         d_notes.text().as_bytes(),

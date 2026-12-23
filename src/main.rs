@@ -70,7 +70,7 @@ fn help() -> String {
     if cfg!(feature = "os-keyring") {
         text.push_str("\n\nIdentity (system credential store):\n  identity init [--profile name]\n  identity show [--profile name]\n  peer --help    Explicit local peer trust/show commands");
         text.push_str(
-            "\n  pair --help    EXPERIMENTAL check of another device with a six-digit code",
+            "\n  group --help   EXPERIMENTAL group of devices: create, show\n  pair --help    EXPERIMENTAL adding of a device to a group with a six-digit code",
         );
     }
     text
@@ -112,6 +112,8 @@ fn run(args: &[String]) -> Result<String, &'static str> {
         ["doctor", "--clipboard"] => clipboard_doctor(),
         #[cfg(feature = "os-keyring")]
         ["peer", rest @ ..] => our_clipboard::peer_trust::run(&rest.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+        #[cfg(feature = "os-keyring")]
+        ["group", rest @ ..] => our_clipboard::membership::cli::run(&rest.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
         #[cfg(feature = "os-keyring")]
         ["pair", rest @ ..] => our_clipboard::pairing::cli::run(&rest.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
         #[cfg(feature = "os-keyring")]
