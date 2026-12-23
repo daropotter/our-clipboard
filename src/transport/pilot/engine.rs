@@ -896,11 +896,12 @@ impl<'a> Session<'a> {
     /// only not needed. A pair has no other source. In a group that source may have been removed
     /// since, but its copy still wins. After a copy of the peer has `lost`, a later own copy may have
     /// told it the clock already. It has still missed the one of the other member, and will miss
-    /// the next one.
+    /// the next one. That holds for the same clock as well, where the device ID decides: whoever
+    /// had heard of the other copy would have made its own after it.
     fn notice_behind(&mut self, at: usize, lost: bool) {
         let group = self.peers.roster.is_some();
         let channel = &mut self.peers.channels[at];
-        let missed = lost && channel.copied < channel.others;
+        let missed = lost && channel.copied <= channel.others;
         if group && !channel.behind && (missed || channel.knows < self.protocol.winner_clock()) {
             eprintln!(
                 "[{}] CLOCK: this member does not know the latest order; telling it from now on.",
@@ -1310,7 +1311,7 @@ impl<'a> Session<'a> {
             self.hold(at, event)?;
             return self.protocol.observe_event_clock(event, peer);
         }
-        if self.protocol.winner_clock() == lamport {
+        if self.protocol.is_winner(event) {
             for (_, other) in (self.peers.channels.iter_mut().enumerate()).filter(|(i, _)| *i != at)
             {
                 other.others = other.others.max(lamport);

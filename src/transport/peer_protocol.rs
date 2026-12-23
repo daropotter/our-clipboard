@@ -532,6 +532,11 @@ impl Protocol {
     pub fn winner_clock(&self) -> u64 {
         self.delivery.winner_clock()
     }
+    /// Whether this is the copy which currently wins here. Another one can have the same clock.
+    pub fn is_winner(&self, event: &SignedTextEvent) -> bool {
+        self.winner_clock() == event.context().lamport
+            && self.delivery.winner_hash() == Some(event.envelope_hash())
+    }
     /// Raise the clock to that of an event from this current peer session, even if
     /// the event itself is refused by age or arrives before this end is ready.
     /// Otherwise a later local copy could rank below what the peer already holds.

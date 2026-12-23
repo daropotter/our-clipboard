@@ -487,11 +487,16 @@ fn a_member_which_missed_copies_of_another_one_is_brought_up_to_date() {
     stop_all([a, b, c]);
 }
 
-/// The same, but device 2 is behind by one copy only. Its next one would still tie with the
-/// winner, and lose if its device ID is the lower one.
+/// The same, but the member is behind by one copy only, or its first copy has the very same clock as
+/// the one it missed. It has the lower device ID, so it loses each time that the clocks are equal.
 #[test]
 fn a_member_which_missed_one_copy_loses_at_most_its_first_one() {
     let _alone = alone();
+    for before in [2, 1] {
+        loses_at_most_its_first_copy(before);
+    }
+}
+fn loses_at_most_its_first_copy(before: usize) {
     let relay = Harness::new();
     let mode = members_up_to(3);
     let id = |seed| DeviceId::from_public_key(&members::key(seed));
@@ -507,11 +512,17 @@ fn a_member_which_missed_one_copy_loses_at_most_its_first_one() {
     behind.wait_ready_links(1);
     ahead.wait_ready_links(1);
     c.wait_ready_links(2);
-    for text in ["missed 1", "missed 2"] {
-        ahead.copy(text);
-        c.holds(text);
-    }
-    behind.copy("behind by one");
+    let missed = ["missed 1", "missed 2"];
+    let copied = |texts: &[&'static str]| {
+        for text in texts {
+            ahead.copy(text);
+            c.holds(text);
+        }
+    };
+    copied(&missed[..before]);
+    behind.copy("lost");
+    behind.until("the answer", |d| d.count("delivery_progress") == 1);
+    copied(&missed[before..]);
     // That of "missed 2".
     behind.has_heard_of(2);
     assert_eq!(c.content(), "missed 2");

@@ -247,6 +247,44 @@ fn an_own_copy_does_not_hide_that_a_member_was_behind() {
         });
     }
 }
+/// Of two copies with the same clock the one of the higher device ID wins. The copies need not have
+/// been made at the same time: device 2 has only not heard of the other one.
+#[test]
+fn a_member_which_loses_only_by_its_device_id_was_behind_as_well() {
+    let _alone = alone();
+    let id = |seed| DeviceId::from_public_key(&members::key(seed));
+    assert!(id(2) < id(3));
+    for (version, own_copy) in [
+        (Version::First, false),
+        (Version::Second, false),
+        (Version::First, true),
+        (Version::Second, true),
+    ] {
+        Steps::run_ends(members_up_to(3), version, |steps, b, c| {
+            steps.raise(c);
+            let clock = steps.session.protocol.winner_clock();
+            if own_copy {
+                steps.local_copy("replaces it");
+                steps.while_other(|| b.is_sent("replaces it"));
+            }
+            let event = event_at(b, clock, "the same clock");
+            wire::send(&mut b.output, Kind::Event, &event.to_wire()).unwrap();
+            steps.judges_second(|steps| steps.second().copied == clock);
+            assert!(steps.second().behind);
+            // It did not win, so device 3 has missed nothing.
+            let third = steps.at(3);
+            assert_eq!(steps.session.peers.channels[third].others, 0);
+            // The next one would lose in the same way.
+            let next = steps.session.protocol.winner_clock() + 1;
+            b.protocol.observe_watermark(next - 1).unwrap();
+            steps.raise_to(c, next);
+            steps.tells(b);
+            steps.copy_of_second(b, "the next one");
+            steps.applies("the next one");
+            assert!(steps.is_linked());
+        });
+    }
+}
 /// A source does not repeat a copy once it was told that this one is too old. The copy which would
 /// have told it the clock stays here, because Idle begins.
 #[test]
