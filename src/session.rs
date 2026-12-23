@@ -131,6 +131,9 @@ impl ClipboardSession {
             };
             // Applying received data can race a queued notification. Check after reading too.
             match self.is_own() {
+                // The text may belong to a later owner, whose own notification is still
+                // queued. Returning it for both would publish one local copy twice.
+                Ok(false) if self.watcher.superseded()? => {}
                 Ok(false) => return Ok(Some(text)),
                 Ok(true) | Err(STALLED) => {}
                 Err(message) => return Err(message),
