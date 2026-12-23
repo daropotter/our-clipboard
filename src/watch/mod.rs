@@ -101,6 +101,16 @@ impl Watcher {
         }
     }
 
+    /// Whether a later change, which `wait` will still report, has already replaced
+    /// the last one. Only X11 names the owner in a notification; others return false.
+    pub(crate) fn superseded(&self) -> Result<bool, &'static str> {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.superseded(),
+            _ => Ok(false),
+        }
+    }
+
     /// Wait for a native selection change, bounded by a local deadline.
     /// This drains native events; it does not poll clipboard contents.
     pub fn wait(&mut self, timeout: Duration) -> Result<bool, &'static str> {

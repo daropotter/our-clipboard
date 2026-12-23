@@ -15,6 +15,7 @@ struct Fake {
     /// Until then every native access is busy.
     held_until: Instant,
     content: &'static str,
+    superseded: bool,
     read_error: Option<&'static str>,
     writes: VecDeque<WriteError>,
     written: Vec<String>,
@@ -27,6 +28,7 @@ impl Fake {
             changes: 0,
             held_until: now,
             content: "",
+            superseded: false,
             read_error: None,
             writes: VecDeque::new(),
             written: Vec::new(),
@@ -65,6 +67,9 @@ impl Native for Fake {
     fn is_own(&mut self) -> Result<bool, &'static str> {
         self.attempt()?;
         Ok(false)
+    }
+    fn superseded(&mut self) -> Result<bool, &'static str> {
+        Ok(std::mem::take(&mut self.superseded))
     }
     fn read(&mut self) -> Result<String, &'static str> {
         self.attempt()?;
@@ -237,4 +242,15 @@ fn a_received_value_never_replaces_an_unread_local_copy() {
     let outcome = observe(&mut fake, &mut retry, CALL);
     assert_eq!(outcome, Ok(Some("copied during the write".into())));
     assert!(fake.written.is_empty());
+}
+
+#[test]
+fn a_copy_already_replaced_is_left_to_its_own_notification() {
+    let (mut fake, mut retry) = (Fake::new(), Retry::default());
+    fake.copy("replaced");
+    fake.copy("latest");
+    fake.superseded = true;
+    let outcome = poll(&mut fake, &mut retry, CALL * 3);
+    assert_eq!(outcome, Ok(Some("latest".into())));
+    assert_eq!(poll(&mut fake, &mut retry, CALL * 3), Ok(None));
 }

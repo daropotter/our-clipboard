@@ -53,6 +53,8 @@ trait Native {
     fn pause(&mut self, duration: Duration);
     fn changed(&mut self, timeout: Duration) -> Result<bool, &'static str>;
     fn is_own(&mut self) -> Result<bool, &'static str>;
+    /// Whether a later change, still to be reported, has replaced the last one.
+    fn superseded(&mut self) -> Result<bool, &'static str>;
     fn read(&mut self) -> Result<String, &'static str>;
     fn write(&mut self, text: &str) -> Result<(), WriteError>;
 }
@@ -119,6 +121,9 @@ impl Native for Adapters {
         }
         Err(error)
     }
+    fn superseded(&mut self) -> Result<bool, &'static str> {
+        self.watcher.superseded()
+    }
     fn read(&mut self) -> Result<String, &'static str> {
         self.clipboard.get_text()
     }
@@ -169,6 +174,9 @@ fn current(native: &mut impl Native) -> Result<Option<String>, &'static str> {
     };
     // Applying received data can race a queued notification. Check after reading too.
     match native.is_own() {
+        // The text may belong to a later owner, whose own notification is still
+        // queued. Returning it for both would publish one local copy twice.
+        Ok(false) if native.superseded()? => Ok(None),
         Ok(false) => Ok(Some(text)),
         Ok(true) | Err(STALLED) => Ok(None),
         Err(message) => Err(message),
