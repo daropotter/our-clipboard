@@ -176,6 +176,9 @@ def settled(name):
         assert "Head: " not in at_b and "NOT a member" in at_b
         shown, typed = meet((a, name), (b, name))
         results = [pairing.finish(0 if has_b else 2) for pairing in (shown, typed)]
+        if not has_b:
+            assert "Pairing ended. Nothing changed on this device." in results[0]["notes"]
+            assert "member" not in results[0]["notes"], "The member was told the other device's result"
         for result in results:
             assert "yes or no" not in result["notes"] and "Pairing code" not in result["screen"]
         at_a, at_b = a.group("show", profile=name), b.group("show", profile=name)
@@ -265,6 +268,13 @@ try:
     # Both have the group now.
     for pairing in meet((a, "first"), (b, "first")):
         assert "in the same group already" in pairing.finish(2)["notes"]
+    # Until members tell each other about changes, neither of them can add a third device.
+    for computer, other in (a, b), (b, a):
+        other.identity("third")
+        member, joiner = meet((computer, "first"), (other, "third"))
+        assert "at most two" in member.finish(2)["notes"]
+        joiner.finish(2)
+        assert members(computer.group("show", profile="first")) == lists[0]
     print("Passed: wrong, wrong, right code; both approved one list and show the same head.", flush=True)
 
     # The member can also be the one who types, and need not share its right. Its new member may
@@ -361,7 +371,9 @@ try:
             outcomes.append((victim, outcome))
     for victim, expected in (0, {"discarded", "finished"}), (1, {"nothing", "discarded", "finished", "same head"}):
         seen = {outcome for who, outcome in outcomes if who == victim}
-        assert seen <= expected and "finished" in seen, (victim, seen)
+        # Each outcome needs its own calls. Without the file sync of a pending join there is no
+        # "nothing" for the new device, and without its directory sync no "discarded".
+        assert seen == expected, (victim, seen)
     counts = sorted((("member", "new device")[who], outcome, n) for (who, outcome), n in Counter(outcomes).items())
     print(f"Passed: {len(outcomes)} deaths while writing, each followed by one state on both: {counts}", flush=True)
 

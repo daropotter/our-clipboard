@@ -25,7 +25,7 @@ Usage: our-clipboard group create --name NAME [--label LABEL] [--profile PROFILE
        our-clipboard group cancel-join [--profile PROFILE]
 
 create       Found a group with this device as its only member. One group per profile.
-show         Print the group, its members and any conflict or pending join. Changes nothing.
+show         Print the group, its members and any conflict or pending join. Changes no membership.
 cancel-join  Forget a join which was approved here but never completed.
 
 NAME is the group's name and LABEL this device's name in the member list. Other members see
@@ -145,6 +145,8 @@ fn create(
     Ok(format!("Group created.\n{text}"))
 }
 
+const STILL_LISTED: &str = "If the other device had already stored the join, its member list still names this device, and joining that group again is refused until a member removes it. Removing members is not available yet.";
+
 fn cancel_join(profile: &Path, own: [u8; 32]) -> Result<String, &'static str> {
     let damaged = match LocalGroup::open(profile, own) {
         Ok(LocalGroup::Member(_)) => {
@@ -159,9 +161,13 @@ fn cancel_join(profile: &Path, own: [u8; 32]) -> Result<String, &'static str> {
         return Err("No join is pending in this profile.");
     }
     if damaged {
-        return Ok("Unusable data of a pending join discarded; see 'group show'.".into());
+        return Ok(format!(
+            "Unusable data of a pending join discarded; see 'group show'.\n{STILL_LISTED}"
+        ));
     }
-    Ok("Pending join discarded. This device is not a member.\nIf the other device had already stored the join, its member list still names this device, and joining that group again is refused until a member removes it. Removing members is not available yet.".into())
+    Ok(format!(
+        "Pending join discarded. This device is not a member.\n{STILL_LISTED}"
+    ))
 }
 
 pub fn run(args: &[String]) -> Result<String, &'static str> {

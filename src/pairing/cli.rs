@@ -16,6 +16,7 @@ use crate::{
         change::{JoinOffer, MANAGES_MEMBERS, NO_RIGHTS, valid_label},
         cli::{describe, member_lines},
         pending::{LocalGroup, PendingJoin},
+        store::{MembershipStore, StoreError},
     },
     transport::outbound::{
         self, AccessToken,
@@ -54,14 +55,24 @@ On the computer with the group:
 On the computer which joins:
   --label LABEL             Its name in the member list, seen by all members
 
-If a join was interrupted after you had approved it, pair the same two computers again: it is
+For now a group has at most two devices, because members do not yet tell each other about
+changes. If a join was interrupted after you had approved it, pair the same two computers again: it is
 finished without a new code.
 
 Requires a terminal, an existing system-store identity and OUR_CLIPBOARD_RELAY_TOKEN.
 Type 'cancel' to stop. Clipboard synchronization does not use the group yet.";
 const POLL: Duration = Duration::from_millis(50);
+/// Before a question, input has to pause this long, so that a line which was typed before it is not
+/// still on its way from the terminal.
+const QUIET: Duration = Duration::from_millis(50);
+/// But a question is not held back longer than this by somebody who keeps typing.
+const MAX_QUIET: Duration = Duration::from_secs(1);
 /// Longest line looked at; every valid answer is far shorter.
 const MAX_LINE: usize = 64;
+
+/// Members do not tell each other about changes yet. In a larger group two of them could store
+/// different member lists, and nobody would notice.
+const MAX_GROUP: usize = 2;
 
 struct Options {
     /// Typed by the user of `pair join`.
@@ -163,6 +174,8 @@ pub(crate) struct Terminal<S: Write, N: Write> {
     notes: N,
     lines: Receiver<Line>,
     question: Question,
+    /// The user cancelled, or the input ended, before a question.
+    cancelled: bool,
 }
 impl<S: Write, N: Write> Terminal<S, N> {
     pub(crate) fn new(screen: S, notes: N, lines: Receiver<Line>) -> Self {
@@ -171,6 +184,7 @@ impl<S: Write, N: Write> Terminal<S, N> {
             notes,
             lines,
             question: Question::None,
+            cancelled: false,
         }
     }
     // The dialogue has its own time limits, so a terminal which is gone only ends its input.
@@ -178,12 +192,30 @@ impl<S: Write, N: Write> Terminal<S, N> {
         let _ = writeln!(self.notes, "{text}");
         let _ = self.notes.flush();
     }
+    /// Asks after everything the answer depends on has been shown. Earlier input is no answer: only
+    /// a wish to cancel is kept.
+    fn ask(&mut self, question: Question, text: &str) {
+        let until = Instant::now() + MAX_QUIET;
+        while let Ok(line) = self.lines.recv_timeout(QUIET) {
+            self.cancelled |= is_cancel(&line);
+            if line.is_none() || Instant::now() >= until {
+                break;
+            }
+        }
+        while let Ok(line) = self.lines.try_recv() {
+            self.cancelled |= is_cancel(&line);
+        }
+        self.question = question;
+        self.note(text);
+    }
     fn show(&mut self, output: &Output) {
         match output {
             Output::AskApproval(partner) => {
-                self.question = Question::Approval;
                 self.note(&introduction(partner));
-                self.note("Continue with this device? Type yes or no (60 seconds):");
+                self.ask(
+                    Question::Approval,
+                    "Continue with this device? Type yes or no (60 seconds):",
+                );
             }
             Output::ShowCode(code) => {
                 let _ = writeln!(self.screen, "Pairing code: {}", code.digits());
@@ -194,8 +226,10 @@ impl<S: Write, N: Write> Terminal<S, N> {
                 );
             }
             Output::AskCode => {
-                self.question = Question::Code;
-                self.note("Type the six-digit code shown on the other computer:");
+                self.ask(
+                    Question::Code,
+                    "Type the six-digit code shown on the other computer:",
+                );
             }
             Output::WrongCode { tries_left } => {
                 self.note(&format!("Wrong code. Tries left: {tries_left}."));
@@ -204,11 +238,17 @@ impl<S: Write, N: Write> Terminal<S, N> {
         }
     }
     fn ask_change(&mut self, change: &Change, own: &[u8; 32]) {
-        self.question = Question::Approval;
         self.note(&consequences(change, own));
+        self.ask(
+            Question::Approval,
+            "Approve EXACTLY this member list? Type yes or no (5 minutes):",
+        );
     }
     /// The next answer to the current question. Anything typed before its question is dropped.
     fn event(&mut self) -> Option<Event> {
+        if std::mem::take(&mut self.cancelled) {
+            return Some(Event::Cancel);
+        }
         while let Ok(line) = self.lines.try_recv() {
             if is_cancel(&line) {
                 return Some(Event::Cancel);
@@ -267,12 +307,12 @@ fn consequences(change: &Change, own: &[u8; 32]) -> String {
     } = change;
     let group = body.group.map(|group| group.fingerprint());
     let effect = if joiner == own {
-        "This device joins the group. All its members can later exchange clipboard text with this device, and members who manage members can add further devices without asking you."
+        "This device joins the group. Its members can later exchange clipboard text with this device, and members who manage members will be able to add further devices without asking you."
     } else {
-        "The new device joins your group. All members accept it without being asked and can later exchange clipboard text with it."
+        "The new device joins your group and can later exchange clipboard text with its members."
     };
     format!(
-        "\nGroup {:?} after this change (it had {earlier} before):\n{}\n{}\n{effect}\nApprove EXACTLY this member list? Type yes or no (5 minutes):",
+        "\nGroup {:?} after this change (it had {earlier} before):\n{}\n{}\n{effect}",
         body.name,
         group.unwrap_or_default(),
         member_lines(&body.members, own, Some(joiner)),
@@ -372,7 +412,8 @@ fn plan(group: &LocalGroup, own: [u8; 32], options: &Options) -> Result<Plan, &'
             } else {
                 NO_RIGHTS
             };
-            let offer = JoinOffer::new(store, own, rights).map_err(|e| e.message())?;
+            let mut offer = JoinOffer::new(store, own, rights).map_err(|e| e.message())?;
+            offer.limit_members(MAX_GROUP);
             Ok(Plan::Add(offer))
         }
         _ if options.manage_members.is_some() => {
@@ -393,6 +434,11 @@ fn plan(group: &LocalGroup, own: [u8; 32], options: &Options) -> Result<Plan, &'
     }
 }
 
+fn is_member(store: &MembershipStore, key: &[u8; 32]) -> Result<bool, StoreError> {
+    let head = store.head()?;
+    Ok(store.chain()?.trusted_members(head).contains(key))
+}
+
 /// The membership change which follows the dialogue.
 pub(crate) fn change_group(
     channel: &mut EnrollmentChannel,
@@ -402,9 +448,12 @@ pub(crate) fn change_group(
     terminal: &mut Terminal<impl Write, impl Write>,
 ) -> Result<Outcome, CommitFailure> {
     let verified = met.peer_key();
-    channel
-        .authenticated(verified)
-        .map_err(CommitFailure::Channel)?;
+    let unknown = matches!((&group, &met), (LocalGroup::Member(_), Met::Resumed(_)));
+    if !unknown {
+        channel
+            .authenticated(verified)
+            .map_err(CommitFailure::Channel)?;
+    }
     let now = Instant::now();
     match (group, met) {
         (LocalGroup::Member(mut store), Met::Paired(paired)) => {
@@ -413,6 +462,12 @@ pub(crate) fn change_group(
             drive_commit(channel, commit, terminal)
         }
         (LocalGroup::Member(mut store), Met::Resumed(resumed)) => {
+            // Until here this key was only proven, not known.
+            if is_member(&store, &verified)? {
+                channel
+                    .authenticated(verified)
+                    .map_err(CommitFailure::Channel)?;
+            }
             let commit = Commit::deliver(&mut store, identity, resumed, now);
             drive_commit(channel, commit, terminal)
         }
@@ -494,8 +549,12 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
     }
 
     terminal.note("EXPERIMENTAL pairing. Type cancel to stop.");
-    if matches!(plan, Plan::Finish { .. }) {
-        terminal.note("A join is pending; this will only finish it.");
+    match &plan {
+        Plan::Finish { .. } => terminal.note("A join is pending; this will only finish it."),
+        Plan::Add(offer) if offer.is_full() => terminal.note(
+            "This group takes no further device yet; this can only finish an interrupted join.",
+        ),
+        _ => {}
     }
     let (role, number) = match options.number {
         Some(number) => (Role::Typer, number),

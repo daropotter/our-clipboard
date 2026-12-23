@@ -113,7 +113,11 @@ fn a_pending_join_is_never_shown_as_membership_and_can_be_discarded() {
     pending.save(path).unwrap();
     std::fs::write(path.join("membership/pending-join"), b"damaged").unwrap();
     let text = cancel_join(path, own).unwrap();
-    assert!(text.starts_with("Unusable") && !text.contains("member."));
+    assert!(
+        text.starts_with("Unusable")
+            && !text.contains("not a member")
+            && text.contains("still names")
+    );
     assert!(matches!(LocalGroup::open(path, own), Ok(LocalGroup::None)));
     create(path, &identity, "Mine", "").unwrap();
 }

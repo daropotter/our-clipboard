@@ -55,13 +55,15 @@ fingerprint and one device label.
 
 ## What joining means
 
-- Every member accepts the new device without being asked. Unless it was added with
-  `--manage-members no`, it can later add and remove members itself.
+- **For now a group has at most two devices.** Members do not tell each other about changes yet.
+  In a larger group the others would not learn of a new member, two members could store different
+  lists, and `group show` would report no conflict on either computer. So `pair` refuses a third
+  device. This limit goes away when members exchange changes.
+- `group show` prints what **this** computer has stored. It does not ask the other one.
+- Unless a device was added with `--manage-members no`, it will be able to add and remove members
+  itself, and the others will accept that without being asked.
 - Rights cannot be changed, members cannot be removed, and a device cannot leave yet.
 - Two groups cannot be merged; a device in a group cannot join another one.
-- Without a connection to the others, two members can add devices at the same time. `group show`
-  then reports a conflict, and neither list is chosen automatically. Nobody can be added
-  until it is resolved, which is not possible yet.
 
 ## If a join is interrupted
 
@@ -82,8 +84,8 @@ device whose key was confirmed with the code, together with later changes by mem
 two says that it did **not** see a confirmation, look at `group show` on the other one.
 
 `group cancel-join` forgets a pending join. Prefer pairing the two again: if the other computer had
-stored the join, its list keeps naming this device, and joining that group again is refused until
-members can be removed.
+stored the join, its list keeps naming this device. That group then has its two devices: it takes
+neither this one again nor another one until members can be removed.
 
 ## Limits
 

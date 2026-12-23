@@ -82,6 +82,7 @@ fn only_the_member_decides_rights_and_only_the_joiner_its_label() {
     };
     let (all, no) = (rights(MANAGES_MEMBERS), rights(NO_RIGHTS));
     let member = LocalGroup::Member(store);
+    // The operating limit of two members leaves room here.
     assert_eq!(plan(&member, own, &options("")), all);
     assert_eq!(plan(&member, own, &options("--manage-members yes")), all);
     assert_eq!(plan(&member, own, &options("--manage-members no")), no);
@@ -93,6 +94,65 @@ fn names_from_the_other_device_cannot_disguise_the_screen() {
         label: "a\u{202e}b\" (this device)".into(),
     });
     assert!(!text.contains('\u{202e}') && text.contains(r#""a\u{202e}b\" (this device)""#));
+}
+/// The history is sent and checked after the last look at the input.
+#[test]
+fn nothing_typed_before_the_exact_list_approves_it() {
+    let genesis =
+        crate::membership::change::found(&DeviceIdentity::from_test_seed(1), "Home", "desk");
+    let change = Change {
+        body: genesis.unwrap().body().clone(),
+        joiner: [2; 32],
+        earlier: 1,
+    };
+    let (mut terminal, sender) = typed(&["yes\n", "\n", " YES\n"]);
+    terminal.ask_change(&change, &[1; 32]);
+    assert!(terminal.event().is_none(), "approved unseen");
+    // Also a line which the reading thread passes on only while the question is being prepared.
+    let late = sender.clone();
+    let reader = thread::spawn(move || {
+        thread::sleep(QUIET / 5);
+        late.send(Some(Zeroizing::new(b"yes\n".to_vec()))).unwrap();
+    });
+    terminal.ask_change(&change, &[1; 32]);
+    reader.join().unwrap();
+    assert!(terminal.event().is_none(), "approved unseen");
+    let yes = || Some(Zeroizing::new(b"yes\n".to_vec()));
+    sender.send(yes()).unwrap();
+    assert!(matches!(terminal.event(), Some(Event::Approve)));
+    let notes = String::from_utf8(std::mem::take(&mut terminal.notes)).unwrap();
+    assert!(notes.find("Members: 1") < notes.find("Type yes or no"));
+
+    // The other questions as well; a wish to stop is never lost, also not behind an answer.
+    for output in [Output::AskApproval(joins()), Output::AskCode] {
+        let (mut terminal, sender) = typed(&["yes\n", "123456\n"]);
+        terminal.show(&output);
+        assert!(terminal.event().is_none());
+        for line in [Some(Zeroizing::new(b"cancel\n".to_vec())), None] {
+            sender.send(line).unwrap();
+            sender.send(yes()).unwrap();
+            terminal.show(&output);
+            assert!(matches!(terminal.event(), Some(Event::Cancel)));
+            while terminal.event().is_some() {}
+        }
+    }
+}
+#[test]
+fn a_group_of_two_takes_nobody_else_yet() {
+    let offer = |members: &[u8]| {
+        let mut offer = JoinOffer {
+            group: crate::membership::GroupId([3; 32]),
+            name: "Home".into(),
+            approver_label: "desk".into(),
+            head: crate::membership::RevisionId([5; 32]),
+            rights: MANAGES_MEMBERS,
+            members: members.iter().map(|m| [*m; 32]).collect(),
+            full: false,
+        };
+        offer.limit_members(MAX_GROUP);
+        offer.is_full()
+    };
+    assert!(!offer(&[1]) && offer(&[1, 2]) && offer(&[1, 2, 3]));
 }
 #[test]
 fn long_lines_and_the_end_of_input_are_bounded() {

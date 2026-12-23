@@ -35,7 +35,8 @@ subprocess.run(["python3", "/credential_probe.py", "--record-owner"], **quiet)
 class Command:
     """`pair ...` in its own terminal, with standard error apart from it.
 
-    `die_at_sync` kills it at that call which would write to disk, as a power failure might.
+    `die_at_sync` kills it at that call. This tests the end of the process and the order of the
+    calls, not a power failure: the kernel still writes what the process had written.
     """
 
     def __init__(self, number, args, die_at_sync):
