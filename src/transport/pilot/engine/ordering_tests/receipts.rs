@@ -34,9 +34,9 @@ impl Device {
     /// Its source was told that it holds the text. What was on its way by then still arrives; after
     /// that the text comes no more. The device says each time that it buffers a copy.
     fn is_not_sent_it_again(&self) {
-        thread::sleep(Duration::from_millis(SEND_RETRY_INTERVAL_MS));
+        pass(SEND_RETRY_INTERVAL_MS);
         let sent = self.count("peer_buffered_idle");
-        thread::sleep(Duration::from_millis(3 * SEND_RETRY_INTERVAL_MS));
+        pass(3 * SEND_RETRY_INTERVAL_MS);
         assert_eq!(
             self.count("peer_buffered_idle"),
             sent,
@@ -104,7 +104,7 @@ fn a_member_which_stays_idle_says_that_the_buffered_text_has_expired() {
     a.wait("local_event_expired", 1);
     c.end_idle();
     c.wait_ready_links(2);
-    thread::sleep(Duration::from_millis(3 * SEND_RETRY_INTERVAL_MS));
+    pass(3 * SEND_RETRY_INTERVAL_MS);
     assert_eq!(c.content(), "");
     stop_all(devices);
 }
@@ -229,6 +229,8 @@ impl Steps<'_, '_> {
     /// Device 3 connects again in this session, the same one or that of a restart, and this device takes it over as usual. Returns
     /// what device 3 reads. The probes are left out: the link counts as ready.
     fn meet_third_again(&mut self, theirs: PublicPeer) -> Box<dyn Read + Send> {
+        // It copied something before that, not at this very moment.
+        pass(1);
         let ((input, output), (their_input, mut their_output)) = pipes();
         let (own, clock) = (self.session.own.peer, self.session.protocol.watermark());
         let answers = thread::spawn(move || {
@@ -933,13 +935,8 @@ fn a_membership_change_ends_what_is_outstanding() {
 /// By hand as a member of the second version.
 fn third(mode: &Mode, relay: &Harness) -> (Peer, impl Sized + use<>) {
     let end = ApprovedPair::in_group(process(3).identity, members::group(), members::key(1));
-    let (input, output, guard) =
-        outbound::connect_pair(&end.unwrap(), &relay.url, &relay.token, relay.outer.clone())
-            .unwrap();
-    assert!(outbound::second_group_version(&input).unwrap());
-    let streams: Streams = (Box::new(input), Box::new(output));
-    let mut peer = Peer::meet(mode, 3, streams, || {});
-    peer.version = Version::Second;
+    let (peer, guard) = Peer::dial(&end.unwrap(), mode, 3, relay);
+    assert!(peer.version == Version::Second);
     (peer, guard)
 }
 #[test]
@@ -989,7 +986,7 @@ fn invalid_receipts_close_only_the_link_of_their_sender_and_unknown_frames_none(
         if closes {
             a.wait_link("peer_rejected");
         } else {
-            thread::sleep(Duration::from_millis(300));
+            pass(300);
             a.wait_ready_links(2);
         }
         assert_eq!(a.deliveries(), [] as [Counts; 0]);

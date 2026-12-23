@@ -42,7 +42,32 @@ backend_env = {}
 # A copy must reach its receiver and be committed there within this time. The sender uses
 # about 300 ms of it, so 1000 ms left 700 ms for the disk, which a CI runner once exceeded.
 ttl_ms = 30000 if reconnect_mode == "stale" else 3000
-relay_port = 8443 if external or wayland_mode else 443
+# An external relay runs in another container, where its process cannot be held. Its clients
+# therefore connect through a forwarder of this fixture, which can.
+external_port = 8443
+relay_port = 8444 if external else 8443 if wayland_mode else 443
+FORWARDER = """
+import asyncio, sys
+async def copy(reader, writer):
+    try:
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+        writer.write_eof()
+    except OSError:
+        writer.close()
+async def forward(reader, writer):
+    try:
+        far_reader, far_writer = await asyncio.open_connection("127.0.0.1", int(sys.argv[2]))
+        await asyncio.gather(copy(reader, far_writer), copy(far_reader, writer))
+        far_writer.close()
+    finally:
+        writer.close()
+async def main():
+    server = await asyncio.start_server(forward, "127.0.0.1", int(sys.argv[1]))
+    await server.serve_forever()
+asyncio.run(main())
+"""
 children = []
 handles = []
 
@@ -181,19 +206,26 @@ with tempfile.TemporaryDirectory() as directory:
         env = dict(os.environ, OUR_CLIPBOARD_RELAY_TOKEN=token, XDG_SESSION_TYPE="x11")
         env.pop("WAYLAND_DISPLAY", None)
         env.pop("WAYLAND_SOCKET", None)
+        def accepts(port):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                    return True
+            except OSError:
+                return False
         server = None
-        if not external:
+        if external:
+            wait_for(lambda: accepts(external_port), name="external-relay-listening")
+            forwarder = spawn([sys.executable, "-c", FORWARDER, str(relay_port), str(external_port)],
+                              log=root / "forwarder.log")
+            named_processes["forwarder"] = forwarder
+        else:
             server = spawn([binary, "relay", "--listen", f"127.0.0.1:{relay_port}", "--tls-cert", str(cert),
                             "--tls-key", str(key)], env=env, log=root / "relay.log")
             named_processes["relay"] = server
         def listening():
             if server is not None and server.poll() is not None:
                 raise AssertionError("Relay exited")
-            try:
-                with socket.create_connection(("127.0.0.1", relay_port), timeout=0.1):
-                    return True
-            except OSError:
-                return False
+            return accepts(relay_port)
         wait_for(listening, name="relay-listening")
         def relay_connected():
             """Whether a client has an established connection to the relay."""
@@ -653,15 +685,14 @@ with tempfile.TemporaryDirectory() as directory:
             # The sender repeats an unconfirmed copy every 500 ms. A repeat right after the resume
             # can be applied instead of the buffered copy, so hold the relay until that is applied.
             # Both pilots keep running: a stopped one would lose its login1 state and go Idle.
-            if server is not None:
-                server.send_signal(signal.SIGSTOP)
+            held = forwarder if external else server
+            held.send_signal(signal.SIGSTOP)
             try:
                 time.sleep(0.1)  # A repeat which already left the relay still arrives while Idle.
                 leave_idle(idle_receiver)
                 wait_for(lambda: inspect(idle_display, "inspect-request"), name="fresh-idle-event-applied")
             finally:
-                if server is not None:
-                    server.send_signal(signal.SIGCONT)
+                held.send_signal(signal.SIGCONT)
             wait_for(lambda: status(root / f"{active_sender}.log").count("Peer confirmed application.") == 2, name="fresh-idle-event-receipt")
             # Manual Pause ends the authenticated session; unlike Idle it cannot resume.
             enter_idle("a")
@@ -788,8 +819,10 @@ with tempfile.TemporaryDirectory() as directory:
         print("Structured status passed: JSON-only output, readiness/Idle/reconnect/terminal states and verified application receipts")
         step("application-counts")
         logs = status(root / "a.log") + status(root / "b.log")
-        assert logs.count("Applied peer event.") == expected_apps, "Unexpected repeated application/echo"
-        assert logs.count("Applied pending peer event.") == expected_pending, "Buffered value was not applied exactly once"
+        direct, pending = logs.count("Applied peer event."), logs.count("Applied pending peer event.")
+        counts = f"{direct} direct and {pending} buffered applications, expected {expected_apps} and {expected_pending}"
+        assert direct + pending == expected_apps + expected_pending, "Unexpected repeated application/echo: " + counts
+        assert pending == expected_pending, "A repetition was applied instead of the buffered value: " + counts
         if wayland_mode and logind_fixture:
             # Last, because it ends the compositor: the session was found through it.
             system_state("a", "active")
@@ -823,7 +856,7 @@ with tempfile.TemporaryDirectory() as directory:
             except Exception:
                 print("Private credential fixture metadata: probe unavailable", file=sys.stderr)
         # Application statuses contain only public fingerprints and static operation names.
-        for name in ("a.log", "b.log", "pair-victim-a.log", "pair-victim-b.log", "relay.log", "compositor.log"):
+        for name in ("a.log", "b.log", "pair-victim-a.log", "pair-victim-b.log", "relay.log", "forwarder.log", "compositor.log"):
             if (root / name).exists():
                 print(status(root / name), file=sys.stderr)
         raise

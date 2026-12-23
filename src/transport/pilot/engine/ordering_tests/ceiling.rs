@@ -94,7 +94,7 @@ fn no_event_moves_the_clock_past_the_ceiling() {
         let wall = steps.session.own.wall.clone();
         for _ in 0..3 {
             let event = copy_at(c, wall.ceiling(), "highest");
-            thread::sleep(Duration::from_millis(300));
+            pass(300);
             steps.offer(&event);
             steps.pass_text();
             assert_eq!(steps.applied.try_recv().as_deref(), Ok("highest"));
@@ -108,7 +108,7 @@ fn no_event_moves_the_clock_past_the_ceiling() {
 
         // Allowed in a minute: skipped, and neither taken over nor an offence.
         let soon = copy_at(c, later(60_000), "soon");
-        thread::sleep(Duration::from_millis(300));
+        pass(300);
         steps.offer(&soon);
         steps.pass_text();
         assert!(steps.applied.try_recv().is_err());
@@ -145,7 +145,7 @@ fn an_own_clock_is_lowered_only_if_waiting_cannot_make_it_plausible() {
     Steps::run(|steps, c| {
         let wall = steps.session.own.wall.clone();
         let event = copy_at(c, wall.ceiling(), "highest");
-        thread::sleep(Duration::from_millis(300));
+        pass(300);
         steps.offer(&event);
         steps.pass_text();
         let clock = steps.session.protocol.watermark();
@@ -389,7 +389,7 @@ fn a_copy_made_right_after_the_clock_was_lowered_is_not_sent_to_a_peer_met_befor
         steps.local_copy("ordinary");
         steps.pass_text();
         let event = copy_at(c, wall.ceiling(), "highest");
-        thread::sleep(Duration::from_millis(300));
+        pass(300);
         steps.offer(&event);
         // Without the round which sends: nobody confirms the ordinary copy here, so it would be
         // repeated if the storage took longer than SEND_RETRY_INTERVAL_MS since the last one.
@@ -399,7 +399,7 @@ fn a_copy_made_right_after_the_clock_was_lowered_is_not_sent_to_a_peer_met_befor
         let now = wire::now().unwrap();
         steps.session.check_own_clock(now).unwrap();
         steps.local_copy("too early");
-        thread::sleep(Duration::from_millis(5));
+        pass(5);
         // Device 3 is met again in the same session.
         let ((input, output), (their_input, mut their_output)) = pipes();
         let end = (steps.member.clone(), members::key(3));

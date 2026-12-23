@@ -32,7 +32,7 @@ fn idle_and_unknown_observations_keep_the_clipboard_closed_and_buffer_until_expi
         } else {
             State::Idle
         });
-        thread::sleep(Duration::from_millis(200));
+        pass(200);
         assert!(!a.opened.load(Ordering::Relaxed), "{initial:?}");
         assert!(a.applied.try_recv().is_err());
 
@@ -47,10 +47,10 @@ fn idle_and_unknown_observations_keep_the_clipboard_closed_and_buffer_until_expi
         a.wait("idle", 2);
         b.copy("expires while locked");
         a.wait("peer_buffered_idle", 2);
-        thread::sleep(Duration::from_millis(u64::from(TTL) + 500));
+        pass(u64::from(TTL) + 500);
         assert!(a.applied.try_recv().is_err(), "wrote while Idle");
         observe(State::Active);
-        thread::sleep(Duration::from_millis(500));
+        pass(500);
         assert!(a.applied.try_recv().is_err(), "applied expired text");
         b.copy("after the unlock");
         assert_eq!(a.receives().as_deref(), Some("after the unlock"));
