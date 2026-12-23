@@ -212,3 +212,56 @@ fn slow_callers_are_cut_off() {
     let _waiting: Vec<_> = (0..4).map(|_| raw(directory.path())).collect();
     status(directory.path());
 }
+/// A client whose socket cannot be reached still runs, and a command must not say otherwise.
+#[test]
+fn a_client_which_cannot_be_reached_is_not_reported_as_absent() {
+    let directory = profile();
+    let path = directory.path().join(SOCKET);
+    let endpoint = open(directory.path()).unwrap();
+    fs::remove_file(&path).unwrap();
+    let unreachable = |step: &str| {
+        let asked = call(directory.path(), Request::Status);
+        assert!(matches!(asked, Err(CallError::Failed(_))), "{step}");
+    };
+    unreachable("no socket");
+    drop(UnixListener::bind(&path).unwrap());
+    unreachable("nobody listens");
+    drop(endpoint);
+    assert_eq!(
+        call(directory.path(), Request::Status),
+        Err(CallError::NotRunning)
+    );
+}
+/// Like a suspended client: the queue fills up, and no call may wait for longer than its limit.
+#[test]
+fn a_full_queue_neither_blocks_a_caller_nor_means_that_nobody_runs() {
+    let directory = profile();
+    let _lock = claim(directory.path()).unwrap();
+    let path = directory.path().join(SOCKET);
+    let listener = UnixListener::bind(&path).unwrap();
+    // SAFETY: the descriptor is a bound socket and open. This only shortens its queue.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+    let mut waiting = Vec::new();
+    while let Ok(stream) = connect(&path) {
+        waiting.push(stream);
+        assert!(waiting.len() < 100, "the queue has no limit");
+    }
+    let started = Instant::now();
+    let asked = call(directory.path(), Request::Status);
+    assert!(matches!(asked, Err(CallError::Failed(_))));
+    assert!(started.elapsed() < CALL);
+}
+/// Commands which look for a client never keep one from starting.
+#[test]
+fn a_start_outlasts_the_short_locks_of_commands() {
+    let directory = profile();
+    drop(open(directory.path()).unwrap());
+    let lock = crate::private::open_lock(&directory.path().join(LOCK), false).unwrap();
+    lock.try_lock_shared().unwrap();
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        drop(lock);
+    });
+    open(directory.path()).unwrap();
+    release.join().unwrap();
+}

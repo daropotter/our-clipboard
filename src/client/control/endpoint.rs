@@ -99,10 +99,7 @@ impl Endpoint {
         if !directory_is_private(&checked) {
             return Err(DIRECTORY);
         }
-        let lock = lock_file(directory, LOCK).map_err(|error| match error {
-            StateError::Busy => IN_USE,
-            _ => FAILED,
-        })?;
+        let lock = claim(directory)?;
         let path = directory.join(SOCKET);
         if !fits(&path) {
             eprintln!("CONTROL: {TOO_LONG}");
@@ -113,8 +110,9 @@ impl Endpoint {
         }
         if socket_metadata(&path)?.is_some() {
             // Every client holds the lock, so nobody should answer.
-            match UnixStream::connect(&path) {
+            match connect(&path) {
                 Ok(_) => return Err(IN_USE),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Err(IN_USE),
                 Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
                     fs::remove_file(&path).map_err(|_| FAILED)?;
                 }
@@ -123,29 +121,32 @@ impl Endpoint {
         }
         // Never replaces an entry: whatever appeared at the path by now makes this fail.
         let listener = UnixListener::bind(&path).map_err(|_| FAILED)?;
-        // Until here the mode of the directory alone keeps others out.
-        let socket = fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .ok()
-            .and_then(|()| socket_metadata(&path).ok().flatten())
-            .filter(|socket| socket.permissions().mode() & 0o077 == 0);
-        let unchanged = fs::symlink_metadata(directory).is_ok_and(|now| same(&now, &checked));
-        let (Some(socket), true, Ok(())) = (socket, unchanged, listener.set_nonblocking(true))
-        else {
-            return Err(FAILED);
+        // Removes the socket again if anything below fails.
+        let mut listening = Listening {
+            socket: socket_metadata(&path)?.ok_or(FAILED)?,
+            path,
+            ended: Arc::new(AtomicBool::new(false)),
+            thread: None,
         };
-        let ended = Arc::new(AtomicBool::new(false));
-        let stop = ended.clone();
+        // Until here the mode of the directory alone keeps others out.
+        fs::set_permissions(&listening.path, fs::Permissions::from_mode(0o600))
+            .and_then(|()| listener.set_nonblocking(true))
+            .map_err(|_| FAILED)?;
+        let private = socket_metadata(&listening.path)?.is_some_and(|now| {
+            same(&now, &listening.socket) && now.permissions().mode() & 0o077 == 0
+        });
+        let unchanged = fs::symlink_metadata(directory).is_ok_and(|now| same(&now, &checked));
+        if !private || !unchanged {
+            return Err(FAILED);
+        }
+        let stop = listening.ended.clone();
         let thread = thread::Builder::new()
             .name("control".into())
             .spawn(move || serve(&listener, &control, &stop))
             .map_err(|_| FAILED)?;
+        listening.thread = Some(thread);
         Ok(Self {
-            _listening: Some(Listening {
-                path,
-                socket,
-                ended,
-                thread: Some(thread),
-            }),
+            _listening: Some(listening),
             _lock: lock,
         })
     }
@@ -162,6 +163,42 @@ impl Drop for Listening {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
+
+/// The lock of the one client of a profile. A command which finds no working socket also holds it
+/// for a moment ([`running`]), so a busy lock is asked for again before it counts.
+fn claim(directory: &Path) -> Result<File, &'static str> {
+    let until = Instant::now() + Duration::from_millis(200);
+    loop {
+        match lock_file(directory, LOCK) {
+            Ok(lock) => return Ok(lock),
+            Err(StateError::Busy) if Instant::now() < until => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(StateError::Busy) => return Err(IN_USE),
+            Err(_) => return Err(FAILED),
+        }
+    }
+}
+/// Whether a client holds the profile, whatever its socket looks like. Creates nothing.
+fn running(directory: &Path) -> bool {
+    // Commands do not exclude each other.
+    crate::private::open_lock(&directory.join(LOCK), false)
+        .is_ok_and(|lock| matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+}
+/// Connect without ever waiting: `WouldBlock` if the queue of a live socket is full.
+#[cfg(target_os = "linux")]
+fn connect(path: &Path) -> io::Result<UnixStream> {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, socket_with};
+    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+    let socket = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
+    rustix::net::connect(&socket, &SocketAddrUnix::new(path)?)?;
+    Ok(socket.into())
+}
+/// macOS does not wait here. It refuses a caller when the queue is full, as if nobody listened.
+#[cfg(target_os = "macos")]
+fn connect(path: &Path) -> io::Result<UnixStream> {
+    UnixStream::connect(path)
 }
 
 /// One caller at a time; the others wait in the kernel's queue of bounded length.
@@ -207,14 +244,24 @@ fn answer(stream: &UnixStream, owner: u32, control: &Control) -> io::Result<()> 
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CallError {
-    /// There is no client: no socket, or one which nobody serves.
+    /// Nobody serves a socket, and nobody holds the lock.
     NotRunning,
     Failed(&'static str),
 }
 /// Ask the client of a profile.
 pub(super) fn call(directory: &Path, request: Request) -> Result<Answer, CallError> {
-    const NO_ANSWER: CallError =
-        CallError::Failed("The client did not answer; it may be ending. Try again.");
+    const NO_ANSWER: CallError = CallError::Failed(
+        "The client did not answer; it may be busy, suspended or ending. Try again.",
+    );
+    let nobody = || {
+        if running(directory) {
+            CallError::Failed(
+                "A client holds this profile, but its control socket cannot be reached. It may be starting, ending or suspended, or control.sock was removed; then restart the client.",
+            )
+        } else {
+            CallError::NotRunning
+        }
+    };
     match fs::symlink_metadata(directory) {
         Ok(metadata) if directory_is_private(&metadata) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -233,10 +280,11 @@ pub(super) fn call(directory: &Path, request: Request) -> Result<Answer, CallErr
         return Err(CallError::Failed(TOO_LONG));
     }
     if socket_metadata(&path).map_err(CallError::Failed)?.is_none() {
-        return Err(CallError::NotRunning);
+        return Err(nobody());
     }
-    let stream = UnixStream::connect(&path).map_err(|e| match e.kind() {
-        ErrorKind::ConnectionRefused | ErrorKind::NotFound => CallError::NotRunning,
+    let stream = connect(&path).map_err(|e| match e.kind() {
+        ErrorKind::ConnectionRefused | ErrorKind::NotFound => nobody(),
+        ErrorKind::WouldBlock => NO_ANSWER,
         _ => CallError::Failed("The control socket could not be used."),
     })?;
     if peer_user(&stream).ok() != Some(user()) {

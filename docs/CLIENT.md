@@ -252,6 +252,10 @@ What it protects against:
   neither followed nor removed. So is a linked profile directory, or one open to others.
 - **Imitation:** the command checks that you own the other end before it sends anything.
 
+If the lock is held but the socket cannot be reached, for example because the client is
+suspended or the file was deleted, the command fails with exit code 2 instead of saying that
+no client runs.
+
 A socket path can have only about 100 bytes. With a longer one the client prints `CONTROL:`
 and runs without a socket.
 
