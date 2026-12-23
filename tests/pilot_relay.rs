@@ -12,6 +12,10 @@ use support::{Process, relay, states};
 
 fn pilot(directory: &Path, side: &str, port: u16, token: &str) -> Process {
     std::fs::write(directory.join(format!("idle-{side}")), []).unwrap();
+    spawn(directory, side, port, token, &[])
+}
+
+fn spawn(directory: &Path, side: &str, port: u16, token: &str, extra: &[&str]) -> Process {
     let mut command = Command::new(env!("CARGO_BIN_EXE_our-clipboard"));
     command
         .current_dir(directory)
@@ -28,12 +32,55 @@ fn pilot(directory: &Path, side: &str, port: u16, token: &str) -> Process {
         .args(["--pause-file", &format!("pause-{side}")])
         .args(["--max-drift-ppm", "1000", "--clock-granularity-ms", "1"])
         .args(["--ttl-ms", "1000", "--seconds", "120"])
+        .args(extra)
         .env("OUR_CLIPBOARD_RELAY_TOKEN", token)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET")
         .env_remove("XDG_SESSION_TYPE");
     Process::spawn(command)
+}
+
+/// Deliver both public offers and confirm both fingerprints.
+fn exchange_offers(root: &Path, a: &mut Process, b: &mut Process) {
+    let fingerprint = |process: &mut Process| {
+        let line = process.line("Own PUBLIC offer saved. Fingerprint: ");
+        line.rsplit_once(": ").unwrap().1.to_owned()
+    };
+    let (own_a, own_b) = (fingerprint(a), fingerprint(b));
+    // Deliver each public offer whole, as a file transfer would.
+    for (from, to) in [("a", "b"), ("b", "a")] {
+        let part = root.join("transfer.part");
+        std::fs::copy(root.join(format!("{from}.offer")), &part).unwrap();
+        std::fs::rename(part, root.join(format!("{to}.received"))).unwrap();
+    }
+    writeln!(a.stdin(), "{own_b}").unwrap();
+    writeln!(b.stdin(), "{own_a}").unwrap();
+}
+
+/// The runner session is unlocked and on the console, so the binary with the
+/// option leaves Idle and opens the clipboard. The peer keeps its Idle marker.
+#[cfg(windows)]
+#[test]
+#[ignore = "opens the clipboard of a disposable Windows runner"]
+fn windows_session_idle_reaches_ready_on_the_runner() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let token = "a".repeat(64);
+    let (_relay, port) = relay(root, &token);
+    let mut a = spawn(root, "a", port, &token, &["--windows-session-idle"]);
+    let mut b = pilot(root, "b", port, &token);
+    exchange_offers(root, &mut a, &mut b);
+
+    a.line("System session: Active");
+    a.line("READY:");
+    std::fs::write(root.join("pause-a"), []).unwrap();
+    let (status, out, errors) = a.finish();
+    assert!(status.success(), "{errors}");
+    assert!(states(&out).iter().any(|state| state == "ready"), "{out}");
+    assert!(!errors.contains("WINDOWS:"), "{errors}");
+    let (status, _, errors) = b.finish();
+    assert!(status.success(), "{errors}");
 }
 
 #[test]
@@ -60,19 +107,7 @@ fn two_pilot_processes_connect_calibrate_and_exit_without_a_clipboard() {
     let mut a = pilot(root, "a", port, &token);
     let mut b = pilot(root, "b", port, &token);
 
-    let fingerprint = |process: &mut Process| {
-        let line = process.line("Own PUBLIC offer saved. Fingerprint: ");
-        line.rsplit_once(": ").unwrap().1.to_owned()
-    };
-    let (own_a, own_b) = (fingerprint(&mut a), fingerprint(&mut b));
-    // Deliver each public offer whole, as a file transfer would.
-    for (from, to) in [("a", "b"), ("b", "a")] {
-        let part = root.join("transfer.part");
-        std::fs::copy(root.join(format!("{from}.offer")), &part).unwrap();
-        std::fs::rename(part, root.join(format!("{to}.received"))).unwrap();
-    }
-    writeln!(a.stdin(), "{own_b}").unwrap();
-    writeln!(b.stdin(), "{own_a}").unwrap();
+    exchange_offers(root, &mut a, &mut b);
 
     // Hello, both clock calibrations, the quiet period and both Ready frames.
     a.line("SYNCHRONIZED:");

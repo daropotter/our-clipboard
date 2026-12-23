@@ -3,6 +3,7 @@
 //! output; nothing here parses arguments or establishes the first connection.
 use super::super::peer_protocol::{Protocol, Settings};
 use super::channel::{Channel, Outcome, Own};
+use super::gate::SessionGate;
 use super::group::{self, Roster};
 use super::link::{self, Failure, Link, Reconnector, Supervision};
 use super::status::{Event as StatusEvent, Reporter, State as StatusState};
@@ -46,10 +47,8 @@ pub(super) struct Config {
     pub experimental_wayland: bool,
     pub idle_file: Option<String>,
     pub pause_file: Option<String>,
-    #[cfg(target_os = "linux")]
-    pub logind_idle: bool,
-    #[cfg(target_os = "macos")]
-    pub macos_session_idle: bool,
+    /// Stay Idle unless the system session is confirmed Active.
+    pub session_idle: bool,
 }
 /// Apply the hello of a replacement transport. A new peer session retires the old
 /// one: neither its clock estimate nor a publication made towards it survives, so
@@ -477,14 +476,7 @@ impl<'a> Session<'a> {
     }
     fn run(mut self) -> Result<()> {
         let (o, role) = (self.o, self.role);
-        #[cfg(target_os = "linux")]
-        let lock_monitor = o.logind_idle.then(crate::logind::Monitor::new);
-        #[cfg(target_os = "macos")]
-        let lock_monitor = o
-            .macos_session_idle
-            .then(crate::macos_session::Monitor::new);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let mut last_system_state = None;
+        let mut gate = SessionGate::open(o.session_idle);
         while wire::now()? < self.own.end {
             let now = wire::now()?;
             if idle_requested(o.pause_file.as_deref())? {
@@ -504,30 +496,7 @@ impl<'a> Session<'a> {
                     "[{role}] Idle marker unavailable; stopping before further clipboard access."
                 );
             })?;
-            #[cfg(target_os = "linux")]
-            let system_idle = if let Some(monitor) = &lock_monitor {
-                let state = monitor.state();
-                if last_system_state != Some(state) {
-                    eprintln!("[{role}] System session: {state:?}; unknown state keeps Idle.");
-                    last_system_state = Some(state);
-                }
-                state != crate::logind::State::Active
-            } else {
-                false
-            };
-            #[cfg(target_os = "macos")]
-            let system_idle = if let Some(monitor) = &lock_monitor {
-                let state = monitor.state();
-                if last_system_state != Some(state) {
-                    eprintln!("[{role}] System session: {state:?}; unknown state keeps Idle.");
-                    last_system_state = Some(state);
-                }
-                state != crate::macos_session::State::Active
-            } else {
-                false
-            };
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let system_idle = false;
+            let system_idle = gate.as_mut().is_some_and(|gate| gate.idle(role));
             self.set_idle(marker_idle || system_idle)?;
             // Admissions, local copies and peer watermarks all move the clock.
             self.own
@@ -1242,10 +1211,7 @@ mod tests {
             experimental_wayland: false,
             idle_file: Some(idle.to_str().unwrap().into()),
             pause_file: Some(pause.to_str().unwrap().into()),
-            #[cfg(target_os = "linux")]
-            logind_idle: false,
-            #[cfg(target_os = "macos")]
-            macos_session_idle: false,
+            session_idle: false,
         });
         let (input, mut to_engine) = std::io::pipe().unwrap();
         let (mut from_engine, output) = std::io::pipe().unwrap();

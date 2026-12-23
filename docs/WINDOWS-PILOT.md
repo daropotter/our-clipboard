@@ -4,18 +4,32 @@ The relay pilot starts on Windows in a limited, experimental form. It has not
 run on desktop Windows, and no exchange between two real Windows clipboards has
 been tested.
 
-**The pilot does not detect screen lock or session changes on Windows.** It keeps
-reading and replacing the clipboard of its session while the computer is locked.
-Use it only while you watch it, and end it (`--pause-file`, or stop the process)
-before leaving the computer. A console warning at start says the same.
+**Without `--windows-session-idle` the pilot does not detect screen lock or
+session changes on Windows.** It keeps reading and replacing the clipboard of its
+session while the computer is locked. A console warning at start says so.
+
+## Session gate
+
+`--windows-session-idle` (launch file: `"windows_session_idle": true`) is opt-in,
+like the gates of the other systems. It keeps the pilot Idle unless the
+[observer](#lock-state-observer) reports `Active`; `Unknown` counts as Idle. While
+Idle the clipboard is neither initialized nor read or written, incoming text is
+buffered only until its original TTL ends, and a copy which was not sent yet is
+dropped. The session and its connection stay. After `Active` returns, only text
+copied from then on is sent. It prints `System session: ...` lines with the state
+only.
+
+The gate has not been seen reacting to a real lock. Use the pilot only while you
+watch it, and end it (`--pause-file`, or stop the process) before leaving the
+computer.
 
 ## Lock-state observer
 
 `our-clipboard doctor --session` and `doctor --session --watch --duration SECONDS
 [--json]` ([usage](OUTBOUND-PILOT.md#watching-session-state-across-lock-and-sleep))
-report the state of the caller's own Windows session. **This is a diagnostic. The
-pilot does not use it yet.** It reads Terminal Services session information and
-never the clipboard; it prints no user, domain, station or session identifiers.
+report the state of the caller's own Windows session. The session gate uses the
+same observer. It reads Terminal Services session information and never the
+clipboard; it prints no user, domain, station or session identifiers.
 
 | Observation | Result |
 | --- | --- |
@@ -38,7 +52,7 @@ behaviour of desktop Windows are untested.
 pilot](OUTBOUND-PILOT.md): fresh unsigned or device-signed offers, saved peers,
 `--approved-pair` and `pilot --config` launch files. Also `--relay-ca`,
 `--reconnect`, `--status-json` (stdout carries status records only),
-`--idle-file`, `--pause-file`, `--seconds` and `--ttl-ms`.
+`--windows-session-idle`, `--idle-file`, `--pause-file`, `--seconds` and `--ttl-ms`.
 
 The clipboard adapter is used by the same session code as on the other systems.
 A clipboard that another program holds open can still end the session.
@@ -87,7 +101,7 @@ Manager, so the fingerprint does not change) and approve the peers again.
 | --- | --- |
 | `--ssh`, `--stdio` | SSH mode supports Linux and macOS only. |
 | `client run`, `client relay`, `client consent` | The persistent client requires a lock gate, which Windows does not have yet. |
-| `--logind-idle`, `--macos-session-idle` | Other systems' session gates. The pilot has no Windows gate yet and no substitute. |
+| `--logind-idle`, `--macos-session-idle` | Other systems' session gates; use `--windows-session-idle`. |
 
 ## What CI checks
 
@@ -99,7 +113,13 @@ loopback exchange offers, confirm fingerprints, connect, calibrate both clocks,
 report status and exit. The `native-identity (windows-2025)` job does the same
 with two identity profiles in Credential Manager, saved peers and launch files.
 All of these pilots hold an Idle marker from the start, so **none opens a
-clipboard**. `tests/cli.rs` checks the refusals and the session diagnostics.
+clipboard**. The `native-clipboard (windows-2025)` job runs a real pilot with
+`--windows-session-idle` until it opens the runner clipboard, and a session loop
+with the real gate and clipboard which exchanges text with a test clipboard in
+both directions. Tests with injected observations check on every system that
+`Idle` and `Unknown` never open the clipboard, and buffering, expiry and resume.
+The hosted runner is always unlocked, so **no lock or unlock has been observed**.
+`tests/cli.rs` checks the refusals and the session diagnostics.
 
 The observer's policy tests run on every system. The `native-clipboard
 (windows-2025)` job also checks that the native reader reports the runner session
@@ -114,7 +134,6 @@ that rewrites access lists, is untested.
 | Step | Content |
 | --- | --- |
 | W3 | Two pilots with two real clipboards, in two window stations. |
-| W5 | An opt-in session gate in the pilot, using the observer. |
 | W6 | Bounded retry when another program holds the clipboard. |
 | Physical testing | Lock, sleep, user switching, RDP and real applications on Windows 11 x64. |
 

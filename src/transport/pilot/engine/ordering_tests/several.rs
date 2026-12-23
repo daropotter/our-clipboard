@@ -21,6 +21,7 @@ const PATIENT: How = How {
     policy: Policy::Patient,
     sample_lifetime_ms: None,
     cut_off: None,
+    gate: Gate::Off,
 };
 fn start(mode: &Mode, seed: u8, relay: &Harness) -> Device {
     start_with(mode, seed, relay, How::default())

@@ -426,6 +426,8 @@ Sources for the implemented distinction:
 On Linux/X11 relay pilots, append `--logind-idle` to observe the session containing
 this process through the system D-Bus `org.freedesktop.login1` service. It is
 opt-in and unsupported on macOS/Windows; there is no silent fallback there.
+Windows has its own `--windows-session-idle`; see [the Windows
+pilot](WINDOWS-PILOT.md#session-gate).
 No listener, root access, lock command, inhibitor or change to the desktop is
 installed. Without the flag, the existing supervised behavior stays unchanged.
 
@@ -610,7 +612,7 @@ same binding, polling, cache age and confirmation rules as the pilot:
 ./target/debug/our-clipboard doctor --session --watch --duration 600
 ```
 
-macOS, Linux/X11 and Windows (where only these diagnostics use the observer; see
+macOS, Linux/X11 and Windows (see
 [the Windows pilot](WINDOWS-PILOT.md)). `--duration` is required (1–3600 seconds); the command
 exits 0 when it elapses. It never reads or writes the clipboard, opens a network
 connection or uses the credential store. It prints no session data, names, paths
