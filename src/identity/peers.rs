@@ -113,15 +113,7 @@ fn profile_lock(
 }
 fn private_directory(path: &Path, create: bool) -> Result<(), PeerPinError> {
     if create {
-        let builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = builder;
-            builder.mode(0o700);
-            builder
-        };
-        match builder.create(path) {
+        match crate::private::create_directory(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(_) => return Err(PeerPinError::Configuration),
@@ -137,12 +129,8 @@ fn private_directory(path: &Path, create: bool) -> Result<(), PeerPinError> {
     if !meta.file_type().is_dir() {
         return Err(PeerPinError::Configuration);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 {
-            return Err(PeerPinError::Configuration);
-        }
+    if !crate::private::is_private(path, &meta) {
+        return Err(PeerPinError::Configuration);
     }
     Ok(())
 }
@@ -167,7 +155,7 @@ fn load_at(
         return Err(PeerPinError::Configuration);
     }
     let mut b = Vec::new();
-    File::open(path)
+    crate::private::open(&path)
         .map_err(|_| PeerPinError::Configuration)?
         .take((MAX_BYTES + 1) as u64)
         .read_to_end(&mut b)
@@ -193,8 +181,7 @@ fn remember_at(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(PeerPinError::Configuration),
     }
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(&directory).map_err(|_| PeerPinError::Configuration)?;
+    let mut tmp = crate::private::temp_in(&directory).map_err(|_| PeerPinError::Configuration)?;
     tmp.write_all(&encode(owner, name, peer))
         .and_then(|_| tmp.as_file().sync_all())
         .map_err(|_| PeerPinError::Configuration)?;
@@ -239,7 +226,8 @@ mod tests {
         let (_guard, pin) = storage::lock(root, "local").unwrap();
         let mut b = b"OCIP\x01".to_vec();
         b.extend(owner.public_key());
-        fs::write(pin, b).unwrap();
+        fs::write(&pin, b).unwrap();
+        crate::private::restrict(&pin).unwrap();
     }
     #[test]
     fn immutable_named_approval_is_bound_to_owner_name_and_every_byte() {

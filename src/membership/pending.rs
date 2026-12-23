@@ -11,7 +11,7 @@ use super::{
 };
 use crate::freshness;
 use std::{
-    fs::{self, File},
+    fs,
     io::{Read, Write},
     path::Path,
 };
@@ -71,8 +71,7 @@ impl PendingJoin {
         let mut bytes = [&MAGIC[..], &self.owner, &self.approver].concat();
         bytes.extend(self.body.to_bytes().map_err(|_| StoreError::InvalidState)?);
         bytes.extend(hash(DIGEST_DOMAIN, &bytes));
-        let mut file =
-            tempfile::NamedTempFile::new_in(&directory).map_err(|_| StoreError::Storage)?;
+        let mut file = crate::private::temp_in(&directory).map_err(|_| StoreError::Storage)?;
         file.write_all(&bytes)
             .and_then(|()| file.as_file().sync_all())
             .map_err(|_| StoreError::Storage)?;
@@ -88,7 +87,7 @@ impl PendingJoin {
         }
         let limit = HEAD + MAX_REVISION_BYTES + DIGEST;
         let mut bytes = Vec::new();
-        File::open(&path)
+        crate::private::open(&path)
             .map_err(|_| StoreError::Storage)?
             .take(limit as u64 + 1)
             .read_to_end(&mut bytes)

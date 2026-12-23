@@ -32,11 +32,7 @@ impl Relay {
         let key_path = directory.path().join("relay.key");
         std::fs::write(&cert, certificate.pem()).unwrap();
         std::fs::write(&key_path, key.serialize_pem()).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        crate::private::restrict(&key_path).unwrap();
         let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap()
             .local_addr()

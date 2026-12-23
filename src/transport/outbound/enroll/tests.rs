@@ -524,12 +524,7 @@ fn a_device_joins_a_group_over_the_relay_and_the_code_is_shown_once() {
         let mut terminal = Terminal::new(screen.clone(), notes.clone(), lines);
         let dialogue = thread::spawn(move || {
             let profile = tempfile::tempdir().unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let private = std::fs::Permissions::from_mode(0o700);
-                std::fs::set_permissions(profile.path(), private).unwrap();
-            }
+            crate::private::restrict(profile.path()).unwrap();
             let (path, own) = (profile.path(), identity.public_key());
             let mut limiter = Limiter::open(path, Policy::DEFAULT, SystemClock).unwrap();
             let (plan, local) = if role == Role::Displayer {

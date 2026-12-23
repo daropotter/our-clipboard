@@ -12,12 +12,7 @@ fn device(seed: u8) -> DeviceIdentity {
 }
 fn profile() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let private = std::fs::Permissions::from_mode(0o700);
-        std::fs::set_permissions(directory.path(), private).unwrap();
-    }
+    crate::private::restrict(directory.path()).unwrap();
     directory
 }
 fn add(parent: &Revision, group: GroupId, seed: u8, rights: Rights) -> Revision {

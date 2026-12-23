@@ -58,11 +58,7 @@ struct Device {
 impl Device {
     fn new() -> Self {
         let profile = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(profile.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        crate::private::restrict(profile.path()).unwrap();
         let clock = TestClock {
             now: Rc::new(Cell::new(1_800_000_000_000)),
             fault: Rc::default(),

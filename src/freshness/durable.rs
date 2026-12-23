@@ -2,7 +2,7 @@
 use super::*;
 use rusqlite::{Connection, OpenFlags, params};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     path::Path,
 };
 const MAX_SOURCES: usize = 1024;
@@ -73,14 +73,7 @@ impl DurableAdmission {
             return Err(StateError::InvalidState);
         }
         let path = directory.join(DATABASE);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options.open(&path).map_err(|e| {
+        crate::private::create_new(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 StateError::AlreadyExists
             } else {
@@ -443,7 +436,9 @@ fn existing_database(directory: &Path) -> Result<std::path::PathBuf, StateError>
     let path = directory.join(DATABASE);
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StateError::Missing),
-        Ok(m) if m.file_type().is_file() => Ok(path),
+        Ok(m) if m.file_type().is_file() && crate::private::windows_acl_allows(&path, false) => {
+            Ok(path)
+        }
         _ => Err(StateError::InvalidState),
     }
 }
@@ -507,12 +502,8 @@ pub(crate) fn private_directory(directory: &Path) -> Result<(), StateError> {
     if !metadata.file_type().is_dir() {
         return Err(StateError::InvalidDirectory);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(StateError::InvalidDirectory);
-        }
+    if !crate::private::is_private(directory, &metadata) {
+        return Err(StateError::InvalidDirectory);
     }
     Ok(())
 }
@@ -527,14 +518,7 @@ pub(crate) fn lock_file(directory: &Path, name: &str) -> Result<File, StateError
     if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_file()) {
         return Err(StateError::InvalidDirectory);
     }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(path).map_err(|_| StateError::Storage)?;
+    let file = crate::private::open_lock(&path, true).map_err(|_| StateError::Storage)?;
     file.try_lock().map_err(|e| match e {
         std::fs::TryLockError::WouldBlock => StateError::Busy,
         _ => StateError::Storage,
@@ -547,12 +531,7 @@ mod tests;
 /// Uses only temporary metadata and synthetic identities; never opens the user's state/store.
 pub fn probe() -> Result<String, StateError> {
     let directory = tempfile::tempdir().map_err(|_| StateError::Storage)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
-            .map_err(|_| StateError::Storage)?;
-    }
+    crate::private::restrict(directory.path()).map_err(|_| StateError::Storage)?;
     let receiver = DeviceIdentity::generate()
         .map_err(|_| StateError::Storage)?
         .id();

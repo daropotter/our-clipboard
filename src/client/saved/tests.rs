@@ -6,15 +6,8 @@ const TOKEN: &[u8] = b"synthetic-relay-token-0123456789-abcdef";
 
 /// A profile directory as `identity init` leaves it.
 fn profile(root: &Path, name: &str) {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(root.join(name)).unwrap();
-    File::create(root.join(name).join("identity.lock")).unwrap();
+    crate::private::create_directory(&root.join(name)).unwrap();
+    crate::private::create_new(&root.join(name).join("identity.lock")).unwrap();
 }
 fn relay() -> Relay {
     Relay {

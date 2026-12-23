@@ -9,11 +9,7 @@ impl BootClock for Clock {
 }
 fn setup() -> (tempfile::TempDir, Fixture, DeliveryReceiver) {
     let dir = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    crate::private::restrict(dir.path()).unwrap();
     let f = Fixture::new();
     let mut receiver =
         DeliveryReceiver::new(DurableAdmission::initialize(dir.path(), f.receiver(0), 2).unwrap());

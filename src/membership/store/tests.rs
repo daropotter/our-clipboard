@@ -12,8 +12,7 @@ fn serial() -> MutexGuard<'static, ()> {
 }
 fn profile() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    mode(directory.path(), 0o700);
+    crate::private::restrict(directory.path()).unwrap();
     directory
 }
 #[cfg(unix)]
@@ -431,8 +430,7 @@ fn a_crash_inside_a_transaction_leaves_the_last_committed_state() {
     for length in [0, 1, 512, log.len() / 2, log.len() - 1] {
         fs::write(database(directory.path()), &torn).unwrap();
         fs::write(journal(directory.path()), &log[..length]).unwrap();
-        #[cfg(unix)]
-        mode(&journal(directory.path()), 0o600);
+        crate::private::restrict(&journal(directory.path())).unwrap();
         if let Ok(store) = open(directory.path()) {
             assert_eq!(state(&store), saved, "journal length {length}");
         }
@@ -450,8 +448,7 @@ fn every_interrupted_creation_step_is_recoverable() {
         freshness::create_private(&membership).unwrap();
         if leftover {
             fs::write(database(directory.path()), []).unwrap();
-            #[cfg(unix)]
-            mode(&database(directory.path()), 0o600);
+            crate::private::restrict(&database(directory.path())).unwrap();
         }
         assert_eq!(open_error(directory.path()), E::NotInitialized);
         create(directory.path(), &history).unwrap();

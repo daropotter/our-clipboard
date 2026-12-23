@@ -69,6 +69,9 @@ fn read_private(root: &Path, profile: &str, name: &str) -> Result<Option<Vec<u8>
         if meta.file_type().is_dir() != is_directory || meta.file_type().is_symlink() {
             return Err(FILES);
         }
+        if !crate::private::windows_acl_allows(&path, is_directory) {
+            return Err(FILES);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -80,7 +83,7 @@ fn read_private(root: &Path, profile: &str, name: &str) -> Result<Option<Vec<u8>
         }
     }
     let mut bytes = Vec::new();
-    File::open(directory.join(name))
+    crate::private::open(&directory.join(name))
         .map_err(|_| FILES)?
         .take(MAX_SETTINGS + 1)
         .read_to_end(&mut bytes)
@@ -92,7 +95,7 @@ fn read_private(root: &Path, profile: &str, name: &str) -> Result<Option<Vec<u8>
 }
 /// Atomic replacement, mode 0600. The caller holds the profile lock.
 fn write_private(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), &'static str> {
-    let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|_| FILES)?;
+    let mut file = crate::private::temp_in(directory).map_err(|_| FILES)?;
     file.write_all(bytes)
         .and_then(|_| file.as_file().sync_all())
         .map_err(|_| FILES)?;
