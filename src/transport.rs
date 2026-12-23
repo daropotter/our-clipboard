@@ -493,6 +493,9 @@ const SESSION_UNKNOWN: &str = "macOS session state is Unknown; clipboard access 
 #[cfg(all(feature = "clipboard", target_os = "linux"))]
 const SESSION_UNKNOWN: &str =
     "Linux/X11 session state is Unknown; clipboard access would remain Idle.";
+#[cfg(all(feature = "clipboard", windows))]
+const SESSION_UNKNOWN: &str =
+    "Windows session state is Unknown; clipboard access would remain Idle.";
 
 /// Read only macOS session metadata; never initializes the clipboard or transport.
 #[cfg(all(feature = "clipboard", target_os = "macos"))]
@@ -529,9 +532,23 @@ pub fn logind_session_probe() -> std::result::Result<String, &'static str> {
     }
 }
 
-/// Keep one pilot session monitor and print its transitions for a bounded time.
+/// Read Windows Terminal Services metadata of the caller's own session.
+#[cfg(all(feature = "clipboard", windows))]
+pub fn windows_session_probe() -> std::result::Result<String, &'static str> {
+    match crate::windows_session::probe() {
+        crate::windows_session::State::Unknown => Err(SESSION_UNKNOWN),
+        state => Ok(format!(
+            "Windows session state: {state:?}. No clipboard data accessed."
+        )),
+    }
+}
+
+/// Keep one session monitor and print its transitions for a bounded time.
 /// Never initializes the clipboard, the credential store or a network transport.
-#[cfg(all(feature = "clipboard", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "clipboard",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub fn session_watch(args: &[String]) -> std::result::Result<String, &'static str> {
     use crate::session_watch::{self, Failure};
     let (seconds, json) = watch_options(args)?;
@@ -542,6 +559,8 @@ pub fn session_watch(args: &[String]) -> std::result::Result<String, &'static st
     };
     #[cfg(target_os = "macos")]
     let monitor = crate::macos_session::Monitor::new();
+    #[cfg(windows)]
+    let monitor = crate::windows_session::Monitor::new();
     let mut environment = session_watch::System::new(|| monitor.observe());
     session_watch::run(
         &mut environment,
@@ -557,7 +576,10 @@ pub fn session_watch(args: &[String]) -> std::result::Result<String, &'static st
     Ok(String::new())
 }
 
-#[cfg(all(feature = "clipboard", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "clipboard",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 fn watch_options(args: &[String]) -> std::result::Result<(u64, bool), &'static str> {
     const USAGE: &str = "Usage: our-clipboard doctor --session --watch --duration SECONDS [--json] (1-3600 seconds).";
     let (mut seconds, mut json) = (None, false);

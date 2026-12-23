@@ -610,7 +610,8 @@ same binding, polling, cache age and confirmation rules as the pilot:
 ./target/debug/our-clipboard doctor --session --watch --duration 600
 ```
 
-macOS and Linux/X11 only. `--duration` is required (1–3600 seconds); the command
+macOS, Linux/X11 and Windows (where only these diagnostics use the observer; see
+[the Windows pilot](WINDOWS-PILOT.md)). `--duration` is required (1–3600 seconds); the command
 exits 0 when it elapses. It never reads or writes the clipboard, opens a network
 connection or uses the credential store. It prints no session data, names, paths
 or audit identifiers. An unsupported or unavailable session fails with the same
@@ -632,7 +633,8 @@ UTC wall clock, then the event.
   `binding_lost` (the pinned login1 owner/session or audit session is gone),
   `query_failed`, `unverified` (incomplete, foreign or inconsistent data),
   `source_unavailable`, `starting`, `stale` (cache expired) or `confirming`
-  (Linux: an interrupted Active is waiting for a second sample). A lost binding
+  (Linux and Windows: Active is waiting for a second sample; Windows also holds
+  it back for two seconds after sleep). A lost binding
   is never replaced; restart the command to bind again.
 - `gap` means the watch itself did not run for more than one second:
   `suspended_ms` is the part the machine spent asleep (0 is a stall or a stopped

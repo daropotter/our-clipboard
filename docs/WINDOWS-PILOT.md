@@ -9,6 +9,29 @@ reading and replacing the clipboard of its session while the computer is locked.
 Use it only while you watch it, and end it (`--pause-file`, or stop the process)
 before leaving the computer. A console warning at start says the same.
 
+## Lock-state observer
+
+`our-clipboard doctor --session` and `doctor --session --watch --duration SECONDS
+[--json]` ([usage](OUTBOUND-PILOT.md#watching-session-state-across-lock-and-sleep))
+report the state of the caller's own Windows session. **This is a diagnostic. The
+pilot does not use it yet.** It reads Terminal Services session information and
+never the clipboard; it prints no user, domain, station or session identifiers.
+
+| Observation | Result |
+| --- | --- |
+| A query fails or returns too little data | `Unknown` (`query_failed`) |
+| Session 0, a session other than the process's own, two reads that differ, or a lock flag that is neither locked nor unlocked | `Unknown` (`unverified`) |
+| A verified session other than the first one seen | `Unknown` (`binding_lost`) |
+| Locked; any connect state but active (including disconnected); any protocol but console (including RDP) | `Idle` |
+| Active, unlocked, console, in two samples at least 75 ms apart | `Active` |
+
+A sample expires after 300 ms. After sleep or hibernation `Active` is withheld
+for two seconds, in case Windows reports "unlocked" before it applies the lock;
+both that assumption and the length are untested. The observer needs the Remote
+Desktop Services service. Only the unlocked console case has been seen on a real
+system (the hosted runner). Locked, unlock, sleep, user switching, RDP and every
+behaviour of desktop Windows are untested.
+
 ## What works
 
 `our-clipboard pilot --replace-clipboard --relay ...` as in [the outbound
@@ -63,8 +86,8 @@ Manager, so the fingerprint does not change) and approve the peers again.
 | Request | Reason |
 | --- | --- |
 | `--ssh`, `--stdio` | SSH mode supports Linux and macOS only. |
-| `client run`, `client relay`, `client consent` | The persistent client requires lock detection, which Windows does not have yet. |
-| `--logind-idle`, `--macos-session-idle` | Other systems' session gates. There is no Windows gate and no substitute. |
+| `client run`, `client relay`, `client consent` | The persistent client requires a lock gate, which Windows does not have yet. |
+| `--logind-idle`, `--macos-session-idle` | Other systems' session gates. The pilot has no Windows gate yet and no substitute. |
 
 ## What CI checks
 
@@ -76,7 +99,11 @@ loopback exchange offers, confirm fingerprints, connect, calibrate both clocks,
 report status and exit. The `native-identity (windows-2025)` job does the same
 with two identity profiles in Credential Manager, saved peers and launch files.
 All of these pilots hold an Idle marker from the start, so **none opens a
-clipboard**. `tests/cli.rs` checks the refusals.
+clipboard**. `tests/cli.rs` checks the refusals and the session diagnostics.
+
+The observer's policy tests run on every system. The `native-clipboard
+(windows-2025)` job also checks that the native reader reports the runner session
+as unlocked, on the console and `Active`.
 
 The hosted runner is elevated. Behaviour under an ordinary account on desktop
 Windows, with redirected or network profile directories, or with security software
@@ -87,7 +114,7 @@ that rewrites access lists, is untested.
 | Step | Content |
 | --- | --- |
 | W3 | Two pilots with two real clipboards, in two window stations. |
-| W4, W5 | Lock-state observer and an opt-in session gate. |
+| W5 | An opt-in session gate in the pilot, using the observer. |
 | W6 | Bounded retry when another program holds the clipboard. |
 | Physical testing | Lock, sleep, user switching, RDP and real applications on Windows 11 x64. |
 

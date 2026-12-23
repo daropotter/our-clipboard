@@ -373,9 +373,9 @@ fn macos_session_option_never_falls_back_on_another_os() {
     assert!(!offer.exists());
 }
 
-#[cfg(all(feature = "clipboard", target_os = "macos"))]
+#[cfg(all(feature = "clipboard", any(target_os = "macos", windows)))]
 #[test]
-fn macos_session_diagnostics_never_claim_clipboard_delivery() {
+fn session_diagnostics_never_claim_clipboard_delivery() {
     let output = cli(&["doctor", "--session"]);
     if output.status.success() {
         let status = String::from_utf8(output.stdout).unwrap();
@@ -935,7 +935,10 @@ fn experimental_wayland_is_explicit_native_only_and_rejects_logind() {
     assert!(!own.exists() && !peer.exists());
 }
 
-#[cfg(all(feature = "clipboard", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "clipboard",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 #[test]
 fn session_watch_requires_a_bounded_duration_before_observing() {
     for extra in [
@@ -965,9 +968,9 @@ fn session_watch_requires_a_bounded_duration_before_observing() {
     }
 }
 
-#[cfg(all(feature = "clipboard", target_os = "macos"))]
+#[cfg(all(feature = "clipboard", any(target_os = "macos", windows)))]
 #[test]
-fn macos_session_watch_is_bounded_and_needs_no_clipboard() {
+fn session_watch_is_bounded_and_needs_no_clipboard() {
     let output = cli(&[
         "doctor",
         "--session",
@@ -987,7 +990,7 @@ fn macos_session_watch_is_bounded_and_needs_no_clipboard() {
                 .contains(r#""event":"ended""#)
         );
     } else {
-        // Outside a GUI login: the same error as the point-in-time diagnostic.
+        // No usable GUI session: the same error as the point-in-time diagnostic.
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         assert_eq!(output.stderr, cli(&["doctor", "--session"]).stderr);

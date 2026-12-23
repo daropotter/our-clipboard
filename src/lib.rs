@@ -25,10 +25,12 @@ pub mod receipts;
 pub mod session;
 #[cfg(all(
     feature = "clipboard",
-    any(target_os = "linux", target_os = "macos", test)
+    any(target_os = "linux", target_os = "macos", windows, test)
 ))]
 mod session_watch;
 pub mod text;
 pub mod transport;
 #[cfg(feature = "clipboard")]
 pub mod watch;
+#[cfg(all(feature = "clipboard", any(windows, test)))]
+mod windows_session;
