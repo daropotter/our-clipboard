@@ -96,8 +96,8 @@ separately; configuration files cannot select them.
 Optional fields are `seconds` (default 300), `ttl_ms` (default 30000), `relay_ca`,
 `idle_file`, `pause_file`, `reconnect`, `logind_idle`, `macos_session_idle` and
 `windows_session_idle`.
-Optional `experimental_wayland` explicitly selects the Linux native data-control
-[experimental relay pilot](WAYLAND-PILOT.md); its default is false.
+`experimental_wayland` is deprecated: Linux still accepts it, without any effect but
+a notice, because a [Wayland session](WAYLAND-PILOT.md) needs no option any more.
 Optional `status_json` enables [structured runtime status](PILOT-STATUS.md).
 Optional booleans default to false. Numeric bounds and duration-versus-quiet-period
 checks are shared with the existing CLI. Native observation flags retain their

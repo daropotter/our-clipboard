@@ -17,8 +17,8 @@ Both computers connect out to WSS/443; neither needs SSH or a listening socket.
 A [separately hosted relay](docs/RELAY-HOSTING.md), transport access credential and independent peer
 fingerprint confirmations are required. Signed events, original TTL and receiver
 ACKs remain active. Wait for both READY statuses before copying.
-An [experimental native Wayland data-control pilot](docs/WAYLAND-PILOT.md) is
-available by explicit opt-in, with Sway↔X11 and KWin↔X11 WSS fixtures.
+In a [Wayland session](docs/WAYLAND-PILOT.md) it uses the compositor's data-control
+protocol, tested with headless Sway and KWin. GNOME offers none and is refused.
 The optional [SSH pilot](docs/PILOT.md) is available only where policy allows it.
 A limited [Windows relay pilot](docs/WINDOWS-PILOT.md) runs, including identity
 profiles, saved peers and launch files. It reacts to screen lock only with

@@ -112,8 +112,7 @@ def launch_file(name, side, *, peer="remote", saved=False, group=None, prefix="p
     if group:
         for field in ("approved_pair", "peer_name"):
             del data[field]
-        data.update(group=True, identity_profile=f"{group}-{side}", idle_file=f"{name}.idle",
-                    experimental_wayland=WAYLAND and side == "a")
+        data.update(group=True, identity_profile=f"{group}-{side}", idle_file=f"{name}.idle")
     if not saved:
         data.update(relay=relay_url(), relay_ca="relay.pem")
     settings.write_text(json.dumps(data))

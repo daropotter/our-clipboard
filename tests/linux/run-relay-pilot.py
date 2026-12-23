@@ -195,6 +195,11 @@ with tempfile.TemporaryDirectory() as directory:
             except OSError:
                 return False
         wait_for(listening, name="relay-listening")
+        def relay_connected():
+            """Whether a client has an established connection to the relay."""
+            rows = [line.split() for table in ("tcp", "tcp6")
+                    for line in Path("/proc/net/" + table).read_text().splitlines()[1:]]
+            return any(int(row[2].rsplit(":", 1)[1], 16) == relay_port and row[3] == "01" for row in rows)
         def stop_relay():
             assert server is not None and not external, "Fault injection must stay private"
             server.terminate()
@@ -509,8 +514,6 @@ with tempfile.TemporaryDirectory() as directory:
                     at = args.index(option)
                     del args[at:at + 2]
                 args.append("--approved-pair")
-            if wayland_mode and side == "a":
-                args.append("--experimental-wayland")
             if signed_offers:
                 args.extend(["--identity-profile", "pilot-" + side])
             if named_peers:
@@ -527,6 +530,7 @@ with tempfile.TemporaryDirectory() as directory:
                     "idle_file": f"{side}.idle", "pause_file": f"{side}.pause", "seconds": 45,
                     "ttl_ms": ttl_ms, "max_drift_ppm": 1000, "clock_granularity_ms": 1,
                     "reconnect": bool(reconnect_mode), "status_json": True,
+                    # Deprecated, without effect: existing launch files keep working.
                     "experimental_wayland": wayland_mode and side == "a",
                 }
                 if approved_pair:
@@ -565,13 +569,14 @@ with tempfile.TemporaryDirectory() as directory:
                                   log=root / f"{side}.log", json_log=root / f"{side}.jsonl")
             named_processes["pilot-" + side] = clients[side]
         if wayland_mode:
+            step("missing-compositor-refused")
             denied_env = display_environment(":91", env)
-            denied_env.pop("OUR_CLIPBOARD_RELAY_TOKEN", None)
+            denied_env["WAYLAND_DISPLAY"] = "missing-wayland-socket"  # DISPLAY still names a reachable X11 server.
             denied = subprocess.run([binary, "pilot", "--replace-clipboard", "--relay", f"wss://localhost:{relay_port}/our-clipboard/v1",
                                      "--room", room, "--side", "a", "--offer", str(root / "denied.offer"),
                                      "--peer-offer", str(root / "missing.offer"), "--max-drift-ppm", "1000", "--clock-granularity-ms", "1"],
                                     env=denied_env, capture_output=True, timeout=5)
-            assert denied.returncode == 2 and b"explicit --experimental-wayland" in denied.stderr, "Wayland opt-in was not required"
+            assert denied.returncode == 2 and b"compositor not reachable" in denied.stderr, "Missing compositor was not refused"
             assert not (root / "denied.offer").exists(), "Rejected Wayland request published an offer"
         if approved_pair:
             for client in clients.values():
@@ -614,7 +619,7 @@ with tempfile.TemporaryDirectory() as directory:
             expected_apps, expected_pending, expected_exit = run(
                 root, clients, mode=reconnect_mode, stop_relay=stop_relay, restart_relay=restart_relay,
                 seed=seed, inspect=inspect, status=status, wait_for=wait_for, step=step, pause=pause_client,
-                kill_client=kill_client, start_client=start_client)
+                kill_client=kill_client, start_client=start_client, relay_connected=relay_connected)
         else:
             expected_apps, expected_pending, expected_exit = 3, 1, 0
             idle_receiver, active_sender = ("a", "b") if wayland_mode else ("b", "a")
@@ -687,8 +692,9 @@ with tempfile.TemporaryDirectory() as directory:
             assert "listen(" not in (root / f"{side}.trace").read_text(), "Endpoint tried to listen"
         if wayland_mode:
             assert "X11-unix" not in (root / "a.trace").read_text(), "Wayland pilot connected to X11"
-            assert "Experimental native Wayland data-control session initialized." in status(root / "a.log"), "No native data-control session"
-            print("Experimental Wayland/X11 pilot passed with data-control, a reachable unused X11 display and no XWayland fallback")
+            assert f"Clipboard changes come from Wayland {os.environ['OUR_CLIPBOARD_TEST_PROTOCOL']}." in status(root / "a.log"), "No native data-control session"
+            assert ("DEPRECATED: --experimental-wayland" in status(root / "a.log")) == launch_config, "Wrong deprecation notice"
+            print("Wayland/X11 pilot passed with data-control, a reachable unused X11 display and no XWayland fallback")
         step("untrusted-peer-rejected")
         bad_args = ["strace", "-f", "-qq", "-e", "trace=listen,connect", "-o", str(root / "bad.trace"),
                      binary, "pilot", "--replace-clipboard", "--relay", f"wss://localhost:{relay_port}/our-clipboard/v1",

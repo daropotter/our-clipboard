@@ -8,9 +8,9 @@ end to end. The relay cannot read clipboard text or issue a valid peer identity.
 This is a supervised two-computer pilot. A separate reachable relay is required;
 this repository does not provision hosting or silently choose a public provider.
 
-For an explicitly enabled native Linux data-control endpoint, see the
-[experimental Wayland pilot](WAYLAND-PILOT.md). Its tested scope is narrower than
-general compositor support.
+A Linux endpoint can also run in a [Wayland session](WAYLAND-PILOT.md) whose
+compositor offers data-control. Its tested scope is narrower than general compositor
+support.
 
 ## Relay operator
 

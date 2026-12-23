@@ -252,3 +252,40 @@ fn unavailable_display_never_uses_another_gnome_session() {
     );
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires a disposable graphical session; checks GNOME only"]
+fn pilot_refuses_a_compositor_without_data_control() {
+    if our_clipboard::clipboard::TextClipboard::new()
+        .unwrap()
+        .backend_name()
+        != "GNOME Shell adapter"
+    {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let executable = std::env::var_os("OUR_CLIPBOARD_TEST_CLI")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_our-clipboard").into());
+    let output = Command::new(executable)
+        .args(["pilot", "--replace-clipboard", "--side", "a"])
+        .args(["--relay", "wss://relay.invalid/our-clipboard/v1"])
+        .args(["--room", &"1".repeat(64)])
+        .arg("--offer")
+        .arg(directory.path().join("own.offer"))
+        .arg("--peer-offer")
+        .arg(directory.path().join("peer.offer"))
+        .args(["--max-drift-ppm", "1000", "--clock-granularity-ms", "1"])
+        .env_remove("OUR_CLIPBOARD_RELAY_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    // The working adapter of this project must not stand in for the protocol.
+    assert!(
+        error.contains("neither ext-data-control-v1 nor wlr-data-control-unstable-v1"),
+        "{error}"
+    );
+    assert!(!directory.path().join("own.offer").exists());
+}
