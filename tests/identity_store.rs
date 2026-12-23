@@ -311,9 +311,9 @@ fn windows_pilots_run_with_identity_profiles_and_launch_files() {
     finish(a, b);
 
     // Saved peers, from the offers just exchanged.
-    for i in 0..2 {
+    for (i, profile) in profiles.iter().enumerate() {
         let other = 1 - i;
-        let mut command = call(&["peer", "trust", "--profile", &profiles[i]]);
+        let mut command = call(&["peer", "trust", "--profile", profile]);
         command
             .args(["--name", "remote", "--room", &room])
             .args(["--side", sides[other]])

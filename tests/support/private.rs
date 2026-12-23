@@ -16,8 +16,19 @@ pub fn protect(path: &Path) {
     assert!(whoami.status.success());
     let user = String::from_utf8(whoami.stdout).unwrap().trim().to_owned();
     let grant = format!("{user}:F");
+    // TEMPORARY CI diagnostic.
+    let show = |step: &str| {
+        let shown = Command::new(system.join("icacls.exe"))
+            .arg(path)
+            .output()
+            .unwrap();
+        eprintln!("DIAG {step} {}", String::from_utf8_lossy(&shown.stdout));
+    };
+    show("before");
     for arguments in [
         vec!["/setowner", user.as_str()],
+        // Drops entries set on the file itself, which the next step would keep.
+        vec!["/reset"],
         vec!["/inheritance:r", "/grant:r", grant.as_str()],
     ] {
         let done = Command::new(system.join("icacls.exe"))
@@ -30,5 +41,6 @@ pub fn protect(path: &Path) {
             "icacls {arguments:?}: {}",
             String::from_utf8_lossy(&done.stdout)
         );
+        show(arguments[0]);
     }
 }
