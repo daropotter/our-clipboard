@@ -217,7 +217,7 @@ jobs:
       - run: docker build -t our-clipboard-tests -f tests/linux/Dockerfile .
       - run: docker build -t our-clipboard-relay-tests -f tests/linux/Dockerfile.relay .
       - run: docker build -t our-clipboard-signed-relay-tests -f tests/identity/Dockerfile.relay .
-      - name: Foreground client with late and restarted peers, relay faults and refusals
+      - name: Foreground client with late and restarted peers, relay faults, refusals and a group session
         run: |
           docker run --rm --network none -e OUR_CLIPBOARD_TEST_SCENARIO=client \
             -v "$PWD/target/debug/our-clipboard:/pilot:ro" \
@@ -263,6 +263,16 @@ jobs:
             -v "$PWD/tests/linux/run-relay-pilot.py:/run-relay-pilot.py:ro" \
             -v "$PWD/tests/linux/reconnect_scenario.py:/reconnect_scenario.py:ro" \
             -v "$PWD/tests/identity/preflight_scenario.py:/preflight_scenario.py:ro" \
+            -v "$PWD/tests/identity/peer_pin_scenario.py:/peer_pin_scenario.py:ro" \
+            -v "$PWD/tests/identity/run-relay.sh:/run-signed-relay.sh:ro" \
+            ${{ matrix.image }} bash /run-signed-relay.sh /pilot /helper
+      - name: Experimental group session between Wayland and X11
+        if: matrix.compositor == 'sway'
+        run: |
+          docker run --rm --user tester --network none -e OUR_CLIPBOARD_TEST_SCENARIO=group -e OUR_CLIPBOARD_TEST_WAYLAND=1 \
+            -v "$PWD/target/debug/our-clipboard:/pilot:ro" \
+            -v "$PWD/target/debug/examples/synthetic-clipboard-sync:/helper:ro" \
+            -v "$PWD/tests/identity/client_scenario.py:/client_scenario.py:ro" \
             -v "$PWD/tests/identity/peer_pin_scenario.py:/peer_pin_scenario.py:ro" \
             -v "$PWD/tests/identity/run-relay.sh:/run-signed-relay.sh:ro" \
             ${{ matrix.image }} bash /run-signed-relay.sh /pilot /helper

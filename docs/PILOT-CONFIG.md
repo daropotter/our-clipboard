@@ -87,7 +87,9 @@ path check and reports the selected session setup.
 The JSON object requires `version: 1`, `relay` (which a [foreground client with a saved relay](CLIENT.md#saved-relay-and-consent) may omit), `identity_profile`, `peer_name`,
 `max_drift_ppm` and `clock_granularity_ms`. It also requires `room`, `side`,
 `offer` and `peer_offer`, unless `approved_pair` is true, which forbids them.
-Only signed mode with an explicitly selected peer approval is supported by launch
+A [group session](CLIENT.md#group-session-experimental) sets `group: true` instead of
+`approved_pair` and forbids `peer_name` and the offer fields; only `client run` accepts it.
+Otherwise, only signed mode with an explicitly selected peer approval is supported by launch
 files. The existing ephemeral/interactive/SSH command-line modes remain available
 separately; configuration files cannot select them.
 

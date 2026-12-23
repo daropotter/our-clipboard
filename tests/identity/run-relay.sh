@@ -22,7 +22,7 @@ PY
 # owner, so a later daemon death is reported as such and not only as "locked".
 export OUR_CLIPBOARD_KEYRING_OWNER_FILE="$XDG_RUNTIME_DIR/keyring-owner"
 python3 /credential_probe.py --record-owner
-if [ "${OUR_CLIPBOARD_TEST_SCENARIO:-}" = client ]; then
+if [[ "${OUR_CLIPBOARD_TEST_SCENARIO:-}" =~ ^(client|group)$ ]]; then
     exec python3 /client_scenario.py "$1" "$2"
 fi
 export OUR_CLIPBOARD_TEST_SIGNED_OFFERS=1

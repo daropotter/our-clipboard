@@ -2,12 +2,15 @@
 """`client run` end to end: private keyring, real WSS relay and two X11 clipboards.
 
 Every process, key, approval and clipboard belongs to this disposable container.
+With OUR_CLIPBOARD_TEST_SCENARIO=group only the group part runs. OUR_CLIPBOARD_TEST_WAYLAND=1
+then gives side a the native clipboard of a private headless Sway instead of X11.
 """
 import hashlib
 import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import secrets
 import signal
@@ -24,6 +27,9 @@ binary, helper = sys.argv[1:3]
 PORT = 443
 TTL_MS = 15000
 DISPLAYS = {"a": ":91", "b": ":92"}
+GROUP_ONLY = os.environ.get("OUR_CLIPBOARD_TEST_SCENARIO") == "group"
+WAYLAND = os.environ.get("OUR_CLIPBOARD_TEST_WAYLAND") == "1"
+wayland_env = {}
 children, handles = [], []
 current_step = "setup"
 root = None
@@ -62,6 +68,8 @@ def display_env(display, base):
     env = dict(base, DISPLAY=display, XDG_SESSION_TYPE="x11")
     env.pop("WAYLAND_DISPLAY", None)
     env.pop("WAYLAND_SOCKET", None)
+    if display == DISPLAYS["a"]:
+        env.update(wayland_env)
     return env
 
 
@@ -84,13 +92,18 @@ def relay_url():
     return f"wss://127.0.0.1:{PORT}/our-clipboard/v1"
 
 
-def launch_file(name, side, *, peer="remote", saved=False):
+def launch_file(name, side, *, peer="remote", saved=False, group=False):
     settings = root / f"{name}.json"
     data = {
         "version": 1, "approved_pair": True, "identity_profile": "pilot-" + side, "peer_name": peer,
         "max_drift_ppm": 1000, "clock_granularity_ms": 1, "ttl_ms": TTL_MS,
         "pause_file": f"{name}.pause", "status_json": True,
     }
+    if group:
+        for field in ("approved_pair", "peer_name"):
+            del data[field]
+        data.update(group=True, identity_profile="group-" + side, idle_file=f"{name}.idle",
+                    experimental_wayland=WAYLAND and side == "a")
     if not saved:
         data.update(relay=relay_url(), relay_ca="relay.pem")
     settings.write_text(json.dumps(data))
@@ -100,10 +113,10 @@ def launch_file(name, side, *, peer="remote", saved=False):
 
 class Client:
     """One `client run` under strace; `name` keeps its files apart."""
-    def __init__(self, name, side, env, *, peer="remote", saved=False):
+    def __init__(self, name, side, env, *, peer="remote", saved=False, group=False):
         """`saved`: no relay in the launch file and no consent flag."""
         self.name, self.side = name, side
-        settings = launch_file(name, side, peer=peer, saved=saved)
+        settings = launch_file(name, side, peer=peer, saved=saved, group=group)
         self.trace = root / f"{name}.trace"
         self.log_path = root / f"{name}.log"
         self.status_path = root / f"{name}.jsonl"
@@ -380,6 +393,163 @@ def scenario(env, relay):
     client.pause()
 
 
+class Terminal:
+    """One `pair` command and its user. The screen may show the code, so it is never reported."""
+    def __init__(self, name, args, env):
+        self.log_path = root / f"{name}.log"
+        self.leader, follower = pty.openpty()
+        self.shown = ""
+        with open(self.log_path, "wb") as log:
+            self.process = subprocess.Popen([binary, "pair", *args], env=env, stdin=follower, stdout=follower,
+                                            stderr=log, start_new_session=True)
+        children.append(self.process)
+        os.close(follower)
+
+    def read(self):
+        while select.select([self.leader], [], [], 0)[0]:
+            try:
+                self.shown += os.read(self.leader, 4096).decode(errors="replace")
+            except OSError:  # the command has ended
+                return
+
+    def screen(self, pattern, what):
+        def check():
+            self.read()
+            return re.search(pattern, self.shown)
+        wait_for(check, what, 20)
+        return re.search(pattern, self.shown)[1]
+
+    def answer(self, question, text, times=1):
+        wait_for(lambda: self.log_path.read_text().count(question) >= times, f"question '{question}' x{times}", 20)
+        os.write(self.leader, text.encode() + b"\n")
+
+    def finish(self):
+        def ended():
+            self.read()
+            return self.process.poll() is not None
+        wait_for(ended, "end of pairing", 20)
+        assert self.process.returncode == 0, f"{current_step}: pairing exit {self.process.returncode}"
+        os.close(self.leader)
+
+
+def group_scenario(env):
+    """Two members of one group, with no peer approval on either side."""
+    config = Path(env["OUR_CLIPBOARD_CONFIG_DIR"])
+
+    def cli(*args, code=0):
+        result = subprocess.run([binary, *args], env=env, capture_output=True, text=True, timeout=30)
+        assert result.returncode == code, f"{current_step}: {' '.join(args[:2])} exit {result.returncode}: {result.stderr}"
+        return result.stdout + result.stderr
+
+    def refused(name, side):
+        settings = str(launch_file(name, side, group=True))
+        result = subprocess.run([binary, "client", "run", "--config", settings, "--replace-clipboard"],
+                                env=display_env(DISPLAYS[side], env), capture_output=True, text=True, timeout=30)
+        assert result.returncode == 2, f"{current_step}: exit {result.returncode}"
+        return result.stderr
+
+    def head(side):
+        return re.search(r"Head: ([0-9a-f]{64})", cli("group", "show", "--profile", "group-" + side))[1]
+
+    step("group-needs-a-second-member")
+    for side in "ab":
+        cli("identity", "init", "--profile", "group-" + side)
+    assert "no group" in refused("b-no-group", "b").lower()
+    cli("group", "create", "--name", "Home", "--label", "desk", "--profile", "group-a")
+    assert "no other device yet" in refused("a-alone", "a")
+
+    step("group-pairing")
+    at_relay = ["--relay", relay_url(), "--relay-ca", str(root / "relay.pem")]
+    start = Terminal("pair-start", ["start", *at_relay, "--profile", "group-a"], env)
+    number = start.screen(r"Connection number: (\w{4}-\w{4})\r?\n", "connection number")
+    join = Terminal("pair-join", ["join", number, *at_relay, "--profile", "group-b", "--label", "laptop"], env)
+    for user in (start, join):
+        user.answer("yes or no", "yes")
+    join.answer("Type the six-digit code", start.screen(r"Pairing code: (\d{6})\r?\n", "pairing code"))
+    for user in (start, join):
+        user.answer("yes or no", "yes", times=2)
+    for user in (start, join):
+        user.finish()
+    agreed = head("a")
+    assert head("b") == agreed, "members disagree after pairing"
+
+    step("group-start")
+    seed("a", "seed-request")
+    seed("b", "seed-response")
+    wait_for(lambda: inspect("a", "inspect-request") and inspect("b", "inspect-response"), "startup clipboards")
+    a = Client("group-a", "a", env, group=True)
+    b = Client("group-b", "b", env, group=True)
+    for client in (a, b):
+        client.wait_state("ready", 60)
+        assert client.log("GROUP MEMBER VERIFIED:") == 1, f"{current_step}: {client.name} met no member"
+        assert client.log("SAVED PEER VERIFIED") == 0, f"{current_step}: {client.name} used an approval"
+    assert not [p for side in "ab" for p in (config / f"group-{side}").rglob("*.pin")], "a peer approval exists"
+    assert inspect("a", "inspect-request") and inspect("b", "inspect-response"), "startup contents propagated"
+
+    step("group-copies-both-ways")
+    copies_both_ways(a, b)
+
+    step("group-profile-has-one-session")
+    assert "already uses this profile" in refused("a-second", "a")
+
+    step("group-idle")
+    marker = root / "group-b.idle"
+    marker.touch()
+    b.wait_log("IDLE:")
+    applied = b.log("Applied peer event.")
+    seed("a", "seed-request")
+    b.wait_log("Peer event buffered while Idle")
+    assert inspect("b", "inspect-response"), "Idle event wrote the clipboard"
+    assert b.log("Applied peer event.") == applied, f"{current_step}: applied while Idle"
+    marker.unlink()
+    wait_for(lambda: inspect("b", "inspect-request"), "buffered copy after Idle", TTL_MS / 1000)
+    b.wait_log("Applied pending peer event.")
+
+    step("group-relay-restart")
+    relay.stop()
+    a.wait_log("DISCONNECTED:")
+    b.wait_log("DISCONNECTED:")
+    selected = b.log("New local copy selected.")
+    seed("b", "seed-response")
+    b.wait_log("New local copy selected.", selected + 1)
+    relay.start()
+    wait_for(lambda: inspect("a", "inspect-response"), "offline copy after relay restart", TTL_MS / 1000)
+    a.wait_log("RECONNECTED:")
+    b.wait_log("RECONNECTED:")
+    for client in (a, b):
+        assert client.log("Authenticated pilot connected.") == 1, f"{current_step}: session was recreated"
+        assert client.log("PEER SESSION REPLACED:") == 0, f"{current_step}: peer session changed"
+    copies_both_ways(a, b)
+
+    step("group-peer-restart")
+    b.kill()
+    a.wait_log("DISCONNECTED:", 2)
+    seed("b", "seed-response")
+    selected = a.log("New local copy selected.")
+    seed("a", "seed-request")
+    a.wait_log("New local copy selected.", selected + 1)
+    b = Client("group-b-restarted", "b", env, group=True)
+    a.wait_log("PEER SESSION REPLACED:", 1, 60)
+    a.wait_log("RECONNECTED:", 2, 60)
+    b.wait_state("ready", 60)
+    time.sleep(1)
+    assert inspect("b", "inspect-response"), "pre-restart text reached the restarted member"
+    assert b.log("Applied") == 0 and b.log("Peer event") == 0, f"{current_step}: backlog was sent"
+    copies_both_ways(a, b)
+    assert a.log("Authenticated pilot connected.") == 1, f"{current_step}: survivor recreated its session"
+
+    step("group-pause")
+    a.pause()
+    b.pause()
+    for client in (a, b):
+        assert client.log("GROUP MEMBERSHIP") == 0, f"{current_step}: equal heads were not accepted as such"
+    assert head("a") == head("b") == agreed, "synchronizing changed the membership"
+    if WAYLAND:
+        assert "X11-unix" not in a.trace.read_text(), "the Wayland member connected to X11"
+    print("Group scenario passed: pairing, copies both ways, Idle, relay restart, member restart and Pause"
+          + (" between Sway and X11." if WAYLAND else "."))
+
+
 class Saved:
     """The saved-state commands; every output is kept to search it for tokens."""
     def __init__(self, env):
@@ -578,7 +748,21 @@ with tempfile.TemporaryDirectory() as directory:
     try:
         assert os.environ.get("OUR_CLIPBOARD_PRIVATE_KEYRING_BUS") == "1", "private keyring required"
         for side, display in DISPLAYS.items():
-            spawn(["Xvfb", display, "-screen", "0", "1280x720x24", "-nolisten", "tcp"])
+            if WAYLAND and side == "a":
+                runtime = root / "wayland-runtime"
+                runtime.mkdir(mode=0o700)
+                native = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_SESSION_TYPE="wayland", WLR_BACKENDS="headless",
+                              WLR_LIBINPUT_NO_DEVICES="1", WLR_RENDERER="pixman")
+                for variable in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
+                    native.pop(variable, None)
+                spawn(["sway", "--unsupported-gpu", "--config", "/dev/null"], env=native, log=root / "compositor.log")
+                sockets = lambda: [p.name for p in runtime.glob("wayland-*") if p.is_socket()]
+                wait_for(sockets, "compositor socket")
+                # The other side's X11 display stays reachable: falling back to it must not happen.
+                wayland_env.update(XDG_RUNTIME_DIR=str(runtime), XDG_SESSION_TYPE="wayland",
+                                   WAYLAND_DISPLAY=sockets()[0], DISPLAY=DISPLAYS["b"])
+            else:
+                spawn(["Xvfb", display, "-screen", "0", "1280x720x24", "-nolisten", "tcp"])
             wait_for(lambda: inspect(side, "check-display"), "display ready")
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-days", "1",
                         "-keyout", str(root / "relay.key"), "-out", str(root / "relay.pem"), "-subj", "/CN=localhost",
@@ -590,9 +774,13 @@ with tempfile.TemporaryDirectory() as directory:
         env = dict(os.environ, OUR_CLIPBOARD_RELAY_TOKEN=token)
         relay = Relay(env, token)
         relay.start()
-        step("approve-peers")
-        approve(env)
-        scenario(env, relay)
+        if not GROUP_ONLY:
+            step("approve-peers")
+            approve(env)
+            scenario(env, relay)
+        group_scenario(env)
+        if GROUP_ONLY:
+            raise SystemExit(0)
         saved_settings(env, relay, token)
         print("Client scenario passed: late peer, killed waiter, relay restart with original TTL, token change, "
               "peer restart, wrong pin, unapproved key, wrong token backoff, saved relay token and consent, "
