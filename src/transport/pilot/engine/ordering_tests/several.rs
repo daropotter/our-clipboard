@@ -553,7 +553,14 @@ impl Steps<'_, '_> {
         version: Version,
         test: impl FnOnce(&mut Steps, &mut Peer),
     ) -> [Vec<(Kind, Vec<u8>)>; 2] {
-        let mode = members_up_to(3);
+        Self::run_in(members_up_to(3), version, test)
+    }
+    /// The same in this group. Members other than devices 2 and 3 are away.
+    pub(super) fn run_in(
+        mode: Mode,
+        version: Version,
+        test: impl FnOnce(&mut Steps, &mut Peer),
+    ) -> [Vec<(Kind, Vec<u8>)>; 2] {
         let directory = tempfile::tempdir().unwrap();
         let signing = process(1);
         let store = mode.store(1, directory.path()).unwrap();
@@ -616,9 +623,10 @@ impl Steps<'_, '_> {
             opened: Default::default(),
         }));
         let until = Instant::now() + WAIT;
-        while !session.peers.channels.iter().all(Channel::ready) {
+        let met = [2, 3].map(|seed| session.peers.at(&members::key(seed)).unwrap());
+        while !met.iter().all(|at| session.peers.channels[*at].ready()) {
             assert!(Instant::now() < until, "never ready");
-            for at in 0..2 {
+            for at in met {
                 session.receive(at).unwrap();
                 session.greet(at, wire::now().unwrap()).unwrap();
             }
