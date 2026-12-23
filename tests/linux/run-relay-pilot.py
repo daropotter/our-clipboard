@@ -38,6 +38,9 @@ if wayland_mode and (external or logind_fixture or os.geteuid() == 0):
 if compositor not in {"sway", "kwin"} or (compositor != "sway" and not wayland_mode):
     raise SystemExit("Unsupported compositor fixture configuration")
 backend_env = {}
+# A copy must reach its receiver and be committed there within this time. The sender uses
+# about 300 ms of it, so 1000 ms left 700 ms for the disk, which a CI runner once exceeded.
+ttl_ms = 30000 if reconnect_mode == "stale" else 3000
 relay_port = 8443 if external or wayland_mode else 443
 children = []
 handles = []
@@ -448,7 +451,7 @@ with tempfile.TemporaryDirectory() as directory:
                     binary, "pilot", "--replace-clipboard", "--status-json", "--relay", f"wss://localhost:{relay_port}/our-clipboard/v1",
                     "--relay-ca", str(cert), "--room", room, "--side", side,
                     "--offer", str(root / f"{side}.offer"), "--peer-offer", str(root / f"{peer}-for-{side}.offer"),
-                    "--seconds", "90" if reconnect_mode == "stale" else "45" if reconnect_mode else "14", "--ttl-ms", "30000" if reconnect_mode == "stale" else "3000" if reconnect_mode else "1000", "--idle-file", str(root / f"{side}.idle"), "--pause-file", str(root / f"{side}.pause"), "--max-drift-ppm", "1000",
+                    "--seconds", "90" if reconnect_mode == "stale" else "45" if reconnect_mode else "20", "--ttl-ms", str(ttl_ms), "--idle-file", str(root / f"{side}.idle"), "--pause-file", str(root / f"{side}.pause"), "--max-drift-ppm", "1000",
                     "--clock-granularity-ms", "1"]
             if approved_pair:
                 for option in ("--room", "--side", "--offer", "--peer-offer"):
@@ -471,7 +474,7 @@ with tempfile.TemporaryDirectory() as directory:
                     "room": room, "side": side, "identity_profile": "pilot-" + side, "peer_name": "remote",
                     "offer": f"{side}.offer", "peer_offer": f"{peer}-for-{side}.offer", "relay_ca": "relay.pem",
                     "idle_file": f"{side}.idle", "pause_file": f"{side}.pause", "seconds": 45,
-                    "ttl_ms": 3000, "max_drift_ppm": 1000, "clock_granularity_ms": 1,
+                    "ttl_ms": ttl_ms, "max_drift_ppm": 1000, "clock_granularity_ms": 1,
                     "reconnect": bool(reconnect_mode), "status_json": True,
                     "experimental_wayland": wayland_mode and side == "a",
                 }
@@ -493,14 +496,21 @@ with tempfile.TemporaryDirectory() as directory:
             clients[side] = spawn(args, env=launches[side][1], stdin=subprocess.PIPE,
                                   log=root / f"{side}.log", json_log=root / f"{side}.jsonl")
             named_processes["pilot-" + side] = clients[side]
+        def signal_client(side, number):
+            """Signal the pilot itself: strace is only its parent."""
+            pilots = []
+            for stat in Path("/proc").glob("[0-9]*/stat"):
+                try:
+                    parent = stat.read_text().rsplit(")", 1)[1].split()[1]
+                except (FileNotFoundError, ProcessLookupError):
+                    continue  # An unrelated process ended meanwhile.
+                if parent == str(clients[side].pid):
+                    pilots.append(int(stat.parent.name))
+            assert len(pilots) == 1, "Traced pilot not found"
+            os.kill(pilots[0], number)
         def kill_client(side):
             """Crash one pilot and keep what its first process wrote."""
-            tracer = clients[side].pid
-            # SIGKILL the pilot itself: killing strace would only detach from it.
-            pilots = [int(stat.parent.name) for stat in Path("/proc").glob("[0-9]*/stat")
-                      if stat.read_text().rsplit(")", 1)[1].split()[1] == str(tracer)]
-            assert len(pilots) == 1, "Traced pilot not found"
-            os.kill(pilots[0], signal.SIGKILL)
+            signal_client(side, signal.SIGKILL)
             clients[side].wait(timeout=5)
             assert "listen(" not in (root / f"{side}.trace").read_text(), "Endpoint tried to listen"
             for suffix in ("log", "jsonl"):
@@ -575,7 +585,7 @@ with tempfile.TemporaryDirectory() as directory:
             seed(source_display, "seed-response")
             wait_for(lambda: "Peer event buffered while Idle" in status(root / f"{idle_receiver}.log"), name="idle-event-buffered")
             assert inspect(idle_display, "inspect-request"), "Idle remote event wrote clipboard"
-            time.sleep(1.4)
+            time.sleep(ttl_ms / 1000 + 0.4)
             leave_idle(idle_receiver)
             wait_for(lambda: "ACTIVE:" in status(root / f"{idle_receiver}.log"), name="idle-resumed")
             time.sleep(0.4)
@@ -591,8 +601,15 @@ with tempfile.TemporaryDirectory() as directory:
             seed(source_display, "seed-request")
             wait_for(lambda: status(root / f"{idle_receiver}.log").count("Peer event buffered while Idle") > buffered_before, name="fresh-idle-event-buffered")
             assert inspect(idle_display, "inspect-response"), "Idle buffer wrote before resume"
-            leave_idle(idle_receiver)
-            wait_for(lambda: inspect(idle_display, "inspect-request"), name="fresh-idle-event-applied")
+            # The sender repeats an unconfirmed copy every 500 ms. A repeat right after the resume
+            # can be applied instead of the buffered copy, so hold the sender until that is applied.
+            signal_client(active_sender, signal.SIGSTOP)
+            try:
+                time.sleep(0.1)  # A repeat already on its way still arrives while Idle.
+                leave_idle(idle_receiver)
+                wait_for(lambda: inspect(idle_display, "inspect-request"), name="fresh-idle-event-applied")
+            finally:
+                signal_client(active_sender, signal.SIGCONT)
             wait_for(lambda: status(root / f"{active_sender}.log").count("Peer confirmed application.") == 2, name="fresh-idle-event-receipt")
             # Manual Pause ends the authenticated session; unlike Idle it cannot resume.
             enter_idle("a")
