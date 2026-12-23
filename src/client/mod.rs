@@ -97,7 +97,7 @@ fn session_options(args: &[&str], saved: &dyn Saved) -> Result<(Vec<String>, boo
                 .iter()
                 .any(|o| o == "--approved-pair" || o == "--group")
             {
-                return Err("Client launch files need \"approved_pair\": true.");
+                return Err("Client launch files need \"approved_pair\": true or \"group\": true.");
             }
             if options.iter().any(|o| o == "--seconds") {
                 return Err("The client has no duration; remove \"seconds\" from the launch file.");
