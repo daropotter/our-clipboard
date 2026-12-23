@@ -4,11 +4,14 @@ use super::super::{group::Member, outbound::tests::Harness};
 use super::*;
 use crate::{
     events::SessionId,
-    freshness::{ReceiverBinding, ReceiverSession},
+    freshness::{
+        ReceiverBinding, ReceiverSession,
+        scenario::{self, pass},
+    },
     identity::DeviceIdentity,
     membership::{
         Revision,
-        exchange::{self, Introduction},
+        exchange::{self, ExchangeError, Introduction},
         store::{MembershipStore, tests as members},
     },
 };
@@ -30,11 +33,16 @@ const TTL: u32 = 3000;
 
 /// What the right clocks show when a test starts. The real date is never used.
 const TODAY: u64 = 1_800_000_000_000;
+/// What a clock which is wrong by this much shows now. A device which starts later in a test is
+/// not further behind for it.
 fn date(wrong_by_ms: i64) -> u64 {
-    TODAY.checked_add_signed(wrong_by_ms).unwrap()
+    let now = RIGHT.with(WallClock::unix_ms);
+    now.checked_add_signed(wrong_by_ms).unwrap()
 }
 
 thread_local! {
+    /// The right date and time in the test on this thread.
+    static RIGHT: WallClock = WallClock::at(TODAY);
     static FAKE: RefCell<Option<Fake>> = const { RefCell::new(None) };
     static SAMPLE_LIFETIME_MS: Cell<Option<u64>> = const { Cell::new(None) };
 }
@@ -326,7 +334,9 @@ impl Device {
             unreported: false,
             opened: opened.clone(),
         };
+        let clock = scenario::clock();
         let thread = thread::spawn(move || {
+            clock.enter();
             match how.gate {
                 Gate::Off => FAKE.set(Some(fake)),
                 Gate::Injected(state) => {
@@ -483,7 +493,7 @@ fn by_hand() -> Config {
         pause_file: None,
         control: None,
         session_idle: false,
-        wall: WallClock::at(TODAY),
+        wall: WallClock::at(date(0)),
     }
 }
 fn introduction(own: &SigningPeer) -> Introduction {
@@ -503,18 +513,21 @@ struct Peer {
     input: Box<dyn Read + Send>,
     output: Box<dyn Write + Send>,
     /// How long each clock reply is on its way.
-    reply_delay: Duration,
+    reply_delay_ms: u64,
     version: Version,
 }
 impl Peer {
     /// `before_hello` runs once the session's hello has arrived and before this
     /// end answers it, so the session cannot have adopted the transport yet.
-    fn meet(
+    fn meet(mode: &Mode, seed: u8, streams: Streams, before_hello: impl FnOnce()) -> Self {
+        Self::try_meet(mode, seed, streams, before_hello).unwrap()
+    }
+    fn try_meet(
         mode: &Mode,
         seed: u8,
         (mut input, mut output): Streams,
         before_hello: impl FnOnce(),
-    ) -> Self {
+    ) -> std::result::Result<Self, ExchangeError> {
         let own = process(seed);
         let directory = tempfile::tempdir().unwrap();
         let (hello, context) = match mode.store(seed, directory.path()) {
@@ -532,7 +545,8 @@ impl Peer {
             }
             Some(store) => {
                 let mut first = [0; exchange::HELLO_BYTES];
-                input.read_exact(&mut first).unwrap();
+                let read = input.read_exact(&mut first);
+                read.map_err(|_| ExchangeError::Transport)?;
                 before_hello();
                 let peer = if seed == 1 { 2 } else { 1 };
                 let (hello, head) = exchange::meet(
@@ -541,8 +555,7 @@ impl Peer {
                     introduction(&own),
                     &mut first.chain(&mut input),
                     &mut output,
-                )
-                .unwrap();
+                )?;
                 let context = Context {
                     group: members::group().0,
                     membership: head.0,
@@ -561,13 +574,46 @@ impl Peer {
         let settings = settings(own.public(), hello.peer, context, &by_hand()).unwrap();
         let mut protocol = Protocol::with_settings(own, hello.peer, settings, None).unwrap();
         protocol.observe_watermark(hello.watermark).unwrap();
-        Self {
+        Ok(Self {
             protocol,
             session: hello.peer,
             input,
             output,
-            reply_delay: Duration::ZERO,
+            reply_delay_ms: 0,
             version: Version::First,
+        })
+    }
+    /// Meet a device of this group at the relay. As between two real devices that can take more
+    /// than one attempt: one of the device's ends after [`RECONNECT_WINDOW`], and the relay finds
+    /// out only when somebody joins who then has nobody at the other end. On a slow machine a test
+    /// gets here just then.
+    fn dial(
+        end: &ApprovedPair,
+        mode: &Mode,
+        seed: u8,
+        relay: &Harness,
+    ) -> (Self, outbound::RelayLifetime) {
+        let until = Instant::now() + WAIT;
+        loop {
+            let (url, outer) = (&relay.url, relay.outer.clone());
+            match outbound::connect_pair(end, url, &relay.token, outer) {
+                Ok((input, output, guard)) => {
+                    let second = outbound::second_group_version(&input).unwrap();
+                    let streams: Streams = (Box::new(input), Box::new(output));
+                    match Self::try_meet(mode, seed, streams, || {}) {
+                        Ok(mut peer) => {
+                            if second {
+                                peer.version = Version::Second;
+                            }
+                            return (peer, guard);
+                        }
+                        Err(error) => assert_eq!(error, ExchangeError::Transport),
+                    }
+                }
+                Err(error) => assert_eq!(error, outbound::RelayError::Transport),
+            }
+            assert!(Instant::now() < until, "never met");
+            thread::sleep(Duration::from_millis(20));
         }
     }
     /// Answer the session until it says it is ready, then say so as well.
@@ -588,7 +634,7 @@ impl Peer {
             match self.read().unwrap() {
                 (Kind::Request, bytes) => {
                     let reply = self.protocol.clock_reply(&bytes, &self.session).unwrap();
-                    thread::sleep(self.reply_delay);
+                    pass(self.reply_delay_ms);
                     wire::send(&mut self.output, Kind::Reply, &reply).unwrap();
                 }
                 (Kind::Ready, _) => break,
@@ -599,7 +645,7 @@ impl Peer {
     fn send(&mut self, event: &SignedTextEvent) {
         // Repeated like the session does: the first may still be of uncertain age.
         for _ in 0..3 {
-            thread::sleep(Duration::from_millis(200));
+            pass(200);
             // A session which already ended reports its own error at the join.
             let _ = wire::send(&mut self.output, Kind::Event, &event.to_wire());
         }
@@ -629,7 +675,7 @@ fn an_event_faster_than_the_clock_sample_is_held_and_applied_once(mode: Mode) {
     let (ours, theirs) = pipes();
     let a = Device::start(&mode, 1, 2, Some(ours), None);
     let mut b = Peer::meet(&mode, 2, theirs, || {});
-    b.reply_delay = Duration::from_millis(800);
+    b.reply_delay_ms = 800;
     b.synchronize();
     a.wait("ready", 1);
     // An older one is replaced, not applied later.
@@ -637,15 +683,12 @@ fn an_event_faster_than_the_clock_sample_is_held_and_applied_once(mode: Mode) {
         let event = b.copy(text);
         wire::send(&mut b.output, Kind::Event, &event.to_wire()).unwrap();
     }
-    let sent = Instant::now();
+    let sent = wire::now().unwrap();
     assert_eq!(a.receives().as_deref(), Some("held"));
     // By its sample the event could come from the future for this long.
-    let waited = sent.elapsed();
-    assert!(
-        waited >= Duration::from_millis(700),
-        "judged after {waited:?}"
-    );
-    thread::sleep(Duration::from_millis(600));
+    let waited = wire::now().unwrap() - sent;
+    assert!(waited >= 700, "judged after {waited} ms");
+    pass(600);
     assert!(a.applied.try_recv().is_err(), "applied again");
     // A held event ends with the connection, as any text which was not applied yet.
     let event = b.copy("lost");
@@ -706,7 +749,7 @@ fn a_restarted_peer_wins_over_copies_made_in_its_quiet_period(mode: Mode) {
         b.wait("ready", 1);
         a.wait("ready", 2);
         // Longer than the TTL: nothing is in flight in either direction.
-        thread::sleep(Duration::from_millis(u64::from(TTL) + 500));
+        pass(u64::from(TTL) + 500);
         b.copy("fresh from the restarted side");
         assert_eq!(
             a.receives().as_deref(),
@@ -792,10 +835,10 @@ fn an_expired_clock_sample_skips_peer_text_without_ending_the_session(mode: Mode
             a.wait("peer_buffered_idle", 1);
         }
         // The last sample was taken before this end was ready, on a slow machine only just before.
-        thread::sleep(Duration::from_millis(SAMPLE_LIFETIME_MS + 100));
+        pass(SAMPLE_LIFETIME_MS + 100);
         let event = b.copy("arrives after the sample expired");
         b.send(&event);
-        thread::sleep(Duration::from_millis(300));
+        pass(300);
         assert!(a.applied.try_recv().is_err(), "applied text of unknown age");
         a.stop()
     });
@@ -820,7 +863,7 @@ fn simultaneous_copies_converge_on_one_text(mode: Mode) {
     ];
     for (apart_ms, from_a, from_b) in rounds {
         a.copy(from_a);
-        thread::sleep(Duration::from_millis(apart_ms));
+        pass(apart_ms);
         b.copy(from_b);
         let until = Instant::now() + WAIT / 2;
         while content(&a) != content(&b) {
@@ -830,13 +873,11 @@ fn simultaneous_copies_converge_on_one_text(mode: Mode) {
         let agreed = content(&a);
         assert!([from_a, from_b].contains(&agreed.as_str()));
         // Longer than the send retry: a repeated event changes nothing.
-        thread::sleep(Duration::from_millis(SEND_RETRY_INTERVAL_MS + 200));
+        pass(SEND_RETRY_INTERVAL_MS + 200);
         assert_eq!([content(&a), content(&b)], [agreed.clone(), agreed]);
     }
     a.copy("first");
-    while content(&b) != "first" {
-        thread::sleep(Duration::from_millis(5));
-    }
+    b.holds("first");
     b.copy("second");
     assert!(std::iter::from_fn(|| a.receives()).any(|text| text == "second"));
     a.stop().unwrap();
@@ -974,11 +1015,10 @@ fn a_new_head_moves_the_running_session_and_keeps_its_order() {
     let streams: Streams = (Box::new(input), Box::new(output));
     let mut b = Peer::meet(&later(), 2, streams, || a.copy("copied under the old head"));
     a.wait("membership_updated", 1);
-    let updated = Instant::now();
+    let updated = wire::now().unwrap();
     b.await_ready();
-    let waited = updated.elapsed();
-    let quiet_period = Duration::from_millis(TTL.into());
-    assert!(waited < quiet_period, "a new quiet period: {waited:?}");
+    let waited = wire::now().unwrap() - updated;
+    assert!(waited < u64::from(TTL), "a new quiet period: {waited} ms");
     b.synchronize_after_ready();
     a.wait("ready", 2);
     // Its first event under the new head is ordered after everything before it.

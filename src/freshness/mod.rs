@@ -25,7 +25,9 @@ mod exchange;
 mod native_clock;
 pub use admission::{Admission, AdmissionDecision, AdmissionError, LamportClock};
 pub use exchange::{ClockBinding, ClockProbe, ClockReply, ClockRequest};
-pub use native_clock::{BootClock, SystemBootClock};
+#[cfg(all(test, feature = "clipboard"))]
+pub(crate) use native_clock::scenario;
+pub use native_clock::{BootClock, SessionClock, SystemBootClock};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClockError {
     Unavailable,

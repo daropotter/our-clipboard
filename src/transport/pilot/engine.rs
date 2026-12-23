@@ -1591,7 +1591,13 @@ mod ordering_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{freshness::Freshness, identity::DeviceIdentity};
+    use crate::{
+        freshness::{
+            Freshness,
+            scenario::{self, pass},
+        },
+        identity::DeviceIdentity,
+    };
     use std::time::Instant;
 
     /// The same device in a new process: stable key, fresh application session.
@@ -1646,9 +1652,13 @@ mod tests {
         .unwrap()
         .0
     }
+    /// Sessions which exist by now accept what is copied after this.
+    fn pass_quiet_period() {
+        pass(u64::from(wire::TTL) + 100);
+    }
     fn delivered(to: &mut Protocol, from: &Protocol, event: &SignedTextEvent) -> DeliveryDecision {
         // Age the sample beyond clock granularity and probe uncertainty.
-        thread::sleep(Duration::from_millis(100));
+        pass(100);
         let estimate = estimate(to, from);
         to.receive_idle(event, &from.own(), &estimate)
             .unwrap()
@@ -1742,12 +1752,12 @@ mod tests {
 
     #[test]
     fn a_replaced_peer_session_leaves_nothing_to_apply_or_resend() {
+        let _time = scenario::by_hand();
         let (a, b) = (process(1), process(2));
         let (a_public, b_public) = (a.public(), b.public());
         let mut a = Protocol::new(a, b_public).unwrap();
         let mut b = Protocol::new(b, a_public).unwrap();
-        a.wait_ready().unwrap();
-        b.wait_ready().unwrap();
+        pass_quiet_period();
         // A's copy is still unconfirmed and well within its TTL.
         let mut unconfirmed = outgoing(&mut a);
         // B's second event is waiting in A's Idle buffer.
@@ -1796,7 +1806,7 @@ mod tests {
         a.set_idle(true).unwrap();
         // The source's Lamport watermark still orders the new session.
         let behind = publish(&mut b);
-        thread::sleep(Duration::from_millis(100));
+        pass(100);
         assert_eq!(
             a.receive_idle(&behind, &restarted_public, &current),
             Err(Error::Frame)
@@ -1814,16 +1824,17 @@ mod tests {
 
     #[test]
     fn a_restarted_peer_never_accepts_text_copied_before_its_session() {
+        let _time = scenario::by_hand();
         let (a, b) = (process(1), process(2));
         let (a_public, b_public) = (a.public(), b.public());
         let mut a = Protocol::new(a, b_public).unwrap();
-        a.wait_ready().unwrap();
+        pass_quiet_period();
         let backlog = publish(&mut a);
         let restarted = process(2);
         let restarted_public = restarted.public();
         let mut b = Protocol::new(restarted, a_public).unwrap();
         a.replace_peer_session(restarted_public).unwrap();
-        b.wait_ready().unwrap();
+        pass_quiet_period();
         b.set_idle(true).unwrap();
         assert_eq!(
             delivered(&mut b, &a, &backlog),

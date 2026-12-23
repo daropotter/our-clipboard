@@ -94,11 +94,11 @@ impl WallClock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::freshness::{BootClock, SystemBootClock};
+    use crate::freshness::{BootClock, SessionClock};
     use std::sync::atomic::{AtomicI64, Ordering};
 
     pub(super) fn boot_ms() -> u64 {
-        SystemBootClock.now_ms().unwrap()
+        SessionClock.now_ms().unwrap()
     }
     impl WallClock {
         /// Shows `unix_ms` now and goes on from there. Clones are the same clock.
