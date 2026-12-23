@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import secrets
 import signal
 import socket
@@ -78,23 +80,36 @@ def seed(side, mode):
     spawn(args, env=env)
 
 
+def relay_url():
+    return f"wss://127.0.0.1:{PORT}/our-clipboard/v1"
+
+
+def launch_file(name, side, *, peer="remote", saved=False):
+    settings = root / f"{name}.json"
+    data = {
+        "version": 1, "approved_pair": True, "identity_profile": "pilot-" + side, "peer_name": peer,
+        "max_drift_ppm": 1000, "clock_granularity_ms": 1, "ttl_ms": TTL_MS,
+        "pause_file": f"{name}.pause", "status_json": True,
+    }
+    if not saved:
+        data.update(relay=relay_url(), relay_ca="relay.pem")
+    settings.write_text(json.dumps(data))
+    settings.chmod(0o600)
+    return settings
+
+
 class Client:
     """One `client run` under strace; `name` keeps its files apart."""
-    def __init__(self, name, side, env, *, peer="remote"):
+    def __init__(self, name, side, env, *, peer="remote", saved=False):
+        """`saved`: no relay in the launch file and no consent flag."""
         self.name, self.side = name, side
-        settings = root / f"{name}.json"
-        settings.write_text(json.dumps({
-            "version": 1, "relay": f"wss://127.0.0.1:{PORT}/our-clipboard/v1", "relay_ca": "relay.pem",
-            "approved_pair": True, "identity_profile": "pilot-" + side, "peer_name": peer,
-            "max_drift_ppm": 1000, "clock_granularity_ms": 1, "ttl_ms": TTL_MS,
-            "pause_file": f"{name}.pause", "status_json": True,
-        }))
-        settings.chmod(0o600)
+        settings = launch_file(name, side, peer=peer, saved=saved)
         self.trace = root / f"{name}.trace"
         self.log_path = root / f"{name}.log"
         self.status_path = root / f"{name}.jsonl"
+        consent = [] if saved else ["--replace-clipboard"]
         self.process = spawn(["strace", "-f", "-qq", "-e", "trace=listen,connect", "-o", str(self.trace),
-                              binary, "client", "run", "--config", str(settings), "--replace-clipboard"],
+                              binary, "client", "run", "--config", str(settings), *consent],
                              env=display_env(DISPLAYS[side], env), log=self.log_path, out=self.status_path)
 
     def log(self, label):
@@ -365,6 +380,199 @@ def scenario(env, relay):
     client.pause()
 
 
+class Saved:
+    """The saved-state commands; every output is kept to search it for tokens."""
+    def __init__(self, env):
+        self.env = {k: v for k, v in env.items() if k != "OUR_CLIPBOARD_RELAY_TOKEN"}
+        self.outputs = []
+
+    def run(self, *args, code=0, data=None, env=None):
+        result = subprocess.run([binary, *args], env=env or self.env, input=data,
+                                stdin=subprocess.DEVNULL if data is None else None,
+                                capture_output=True, timeout=30)
+        output = result.stdout.decode() + result.stderr.decode()
+        self.outputs.append(output)
+        assert result.returncode == code, f"{current_step}: {' '.join(args[:3])} exit {result.returncode}: {output}"
+        return output
+
+    def terminal(self, *args, prompt, answer, code=0):
+        """Run with a real terminal; returns everything the terminal showed."""
+        leader, follower = pty.openpty()
+        child = subprocess.Popen([binary, *args], env=self.env, stdin=follower, stdout=follower,
+                                 stderr=follower, start_new_session=True)
+        children.append(child)
+        os.close(follower)
+        shown, answered, end = b"", False, time.monotonic() + 30
+        while time.monotonic() < end:
+            if select.select([leader], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(leader, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                shown += chunk
+            if not answered and prompt.encode() in shown:
+                os.write(leader, answer.encode())
+                answered = True
+            if child.poll() is not None and not select.select([leader], [], [], 0)[0]:
+                break
+        assert child.wait(timeout=5) == code, f"{current_step}: exit {child.returncode}: {shown!r}"
+        os.close(leader)
+        self.outputs.append(shown.decode(errors="replace"))
+        return self.outputs[-1]
+
+
+def assert_token_nowhere(tokens, saved, clients, env):
+    """Arguments, environments, outputs, logs and every file the client writes."""
+    texts = list(saved.outputs)
+    for process in Path("/proc").glob("[0-9]*"):
+        try:
+            texts.append(process.joinpath("cmdline").read_bytes().decode(errors="replace"))
+            if process.joinpath("exe").resolve() == Path(binary).resolve():
+                command = process.joinpath("cmdline").read_bytes().split(b"\0")
+                if b"relay" not in command[1:2]:  # the relay server needs its own token
+                    texts.append(process.joinpath("environ").read_bytes().decode(errors="replace"))
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            pass
+    for client in clients:
+        texts += [client.log_path.read_text(), client.status_path.read_text()]
+    for path in Path(env["OUR_CLIPBOARD_CONFIG_DIR"]).rglob("*"):
+        if path.is_file():
+            texts.append(path.read_bytes().decode(errors="replace"))
+    for token in tokens:
+        assert not any(token in text for text in texts), f"{current_step}: relay token exposed"
+
+
+def keyring_lock():
+    """Lock the private default collection; nothing here can unlock it again."""
+    def call(method, *args):
+        return subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.secrets",
+                               "--object-path", "/org/freedesktop/secrets", "--method",
+                               "org.freedesktop.Secret.Service." + method, *args],
+                              capture_output=True, text=True, timeout=10, check=True).stdout
+    collection = call("ReadAlias", "default").split("'")[1]
+    assert collection in call("Lock", f"['{collection}']"), "collection not locked"
+
+
+def saved_settings(env, relay, token):
+    saved = Saved(env)
+    config = Path(env["OUR_CLIPBOARD_CONFIG_DIR"])
+    wrong_token = secrets.token_hex(32)
+    profile = ["--profile", "pilot-a"]
+    set_a = ["client", "relay", "set", *profile, "--relay", relay_url(), "--relay-ca", str(root / "relay.pem")]
+
+    step("save-relay-and-consent")
+    assert "Relay token: not stored" in saved.run("client", "relay", "show", *profile)
+    saved.run("client", "relay", "set", *profile, "--relay", relay_url(), "--token", token, code=2)
+    saved.run(*set_a, data=b"short\n", code=2)
+    assert not (config / "pilot-a" / "relay.json").exists(), "invalid token was saved"
+    # Side a types the token at a terminal, side b uses an owner-only file.
+    shown = saved.terminal(*set_a, prompt="Relay token (not shown):", answer=token + "\n")
+    assert "stored in the system credential store" in shown, shown
+    token_file = root / "token"
+    token_file.write_text(token + "\n")
+    token_file.chmod(0o644)
+    set_b = ["client", "relay", "set", "--profile", "pilot-b", "--relay", relay_url(),
+             "--relay-ca", str(root / "relay.pem"), "--token-file", str(token_file)]
+    saved.run(*set_b, code=2)
+    token_file.chmod(0o600)
+    saved.run(*set_b)
+    token_file.unlink()
+    for side in "ab":
+        shown = saved.run("client", "relay", "show", "--profile", "pilot-" + side)
+        assert relay_url() in shown and "Relay token: stored in the system credential store" in shown, shown
+    for side in "ab":
+        grant = ["client", "consent", "grant", "--profile", "pilot-" + side]
+        saved.run(*grant, data=b"yes\n", code=2)
+        saved.terminal(*grant, prompt="Type yes", answer="no\n", code=2)
+        assert "not remembered" in saved.run("client", "consent", "show", "--profile", "pilot-" + side)
+        config_alone = ["client", "run", "--config", str(launch_file("refused", side, saved=True))]
+        assert "consent" in saved.run(*config_alone, code=2)
+        saved.terminal(*grant, prompt="Type yes", answer="yes\n")
+        assert "consent: remembered" in saved.run("client", "consent", "show", "--profile", "pilot-" + side)
+
+    step("run-from-saved-state")
+    relay.stop()
+    relay.start()
+    seed("a", "seed-request")
+    seed("b", "seed-response")
+    wait_for(lambda: inspect("a", "inspect-request") and inspect("b", "inspect-response"), "reseeded clipboards")
+    a = Client("a-saved", "a", saved.env, saved=True)
+    b = Client("b-saved", "b", saved.env, saved=True)
+    a.wait_state("ready", 60)
+    b.wait_state("ready", 60)
+    copies_both_ways(a, b)
+    for client in (a, b):
+        assert client.log("Relay token: read from the credential store.") == 1
+        assert client.log("using the consent remembered") == 1
+    assert_token_nowhere([token], saved, [a, b], env)
+    a.pause()
+    b.pause()
+    for name in ("a-saved", "b-saved"):
+        (root / f"{name}.pause").unlink()
+
+    step("stored-token-is-bound-to-its-address")
+    other = ["client", "run", "--identity-profile", "pilot-a", "--peer-name", "remote", "--max-drift-ppm", "1000",
+             "--clock-granularity-ms", "1", "--relay", "wss://localhost:443/our-clipboard/v1"]
+    assert "another relay address" in saved.run(*other, code=2)
+
+    step("wrong-stored-token")
+    saved.run(*set_a, data=wrong_token.encode())
+    client = Client("a-wrong-stored", "a", saved.env, saved=True)
+    client.wait_state("relay_access_denied")
+    client.wait_log("run `our-clipboard client relay set`")
+    client.pause()
+    # The environment still overrides the store.
+    client = Client("a-override", "a", dict(saved.env, OUR_CLIPBOARD_RELAY_TOKEN=token), saved=True)
+    client.wait_state("waiting_for_peer")
+    assert client.log("Relay token: read from the credential store.") == 0
+    client.pause()
+
+    step("revoked-and-copied-consent")
+    record = (config / "pilot-b" / "clipboard-consent").read_bytes()
+    saved.run("client", "consent", "revoke", "--profile", "pilot-b")
+    config_alone = ["client", "run", "--config", str(launch_file("refused", "b", saved=True))]
+    assert "consent" in saved.run(*config_alone, code=2)
+    target = config / "pilot-b" / "clipboard-consent"
+    target.write_bytes((config / "pilot-a" / "clipboard-consent").read_bytes())
+    target.chmod(0o600)
+    assert "invalid for this device" in saved.run("client", "consent", "show", "--profile", "pilot-b")
+    assert "consent is not valid" in saved.run(*config_alone, code=2)
+    target.write_bytes(record)
+    assert "consent: remembered" in saved.run("client", "consent", "show", "--profile", "pilot-b")
+
+    step("forget")
+    saved.run("client", "relay", "forget", *profile)
+    shown = saved.run("client", "relay", "show", *profile)
+    assert "Relay address: not saved" in shown and "Relay token: not stored" in shown, shown
+    assert not (config / "pilot-a" / "relay.json").exists()
+    config_alone = ["client", "run", "--config", str(launch_file("refused", "a", saved=True))]
+    assert 'no "relay"' in saved.run(*config_alone, code=2)
+    with_relay = ["client", "run", "--config", str(launch_file("refused", "a"))]
+    assert "OUR_CLIPBOARD_RELAY_TOKEN" in saved.run(*with_relay, code=2)
+    saved.run("client", "relay", "forget", *profile)
+
+    step("missing-credential-service")
+    before = sorted(p.relative_to(config) for p in config.rglob("*"))
+    no_bus = dict(saved.env, DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(root / "no-bus"))
+    run_b = ["client", "run", "--config", str(launch_file("refused", "b", saved=True))]
+    for args in (["client", "relay", "show", "--profile", "pilot-b"], run_b,
+                 ["client", "relay", "forget", "--profile", "pilot-b"]):
+        assert "unavailable or locked" in saved.run(*args, env=no_bus, code=2)
+    saved.run(*set_a, data=token.encode(), env=no_bus, code=2)
+    assert sorted(p.relative_to(config) for p in config.rglob("*") if p.name != "refused") == before
+
+    step("locked-collection")
+    keyring_lock()
+    for args in (["client", "relay", "show", "--profile", "pilot-b"], run_b,
+                 ["client", "relay", "forget", "--profile", "pilot-b"]):
+        assert "unavailable or locked" in saved.run(*args, code=2)
+    assert (config / "pilot-b" / "relay.json").exists(), "a failed removal dropped the address"
+    assert sorted(p.relative_to(config) for p in config.rglob("*") if p.name != "refused") == before
+    assert_token_nowhere([token, wrong_token], saved, [client], env)
+
+
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     try:
@@ -385,8 +593,10 @@ with tempfile.TemporaryDirectory() as directory:
         step("approve-peers")
         approve(env)
         scenario(env, relay)
+        saved_settings(env, relay, token)
         print("Client scenario passed: late peer, killed waiter, relay restart with original TTL, token change, "
-              "peer restart, wrong pin, unapproved key, wrong token backoff and no listen syscall.")
+              "peer restart, wrong pin, unapproved key, wrong token backoff, saved relay token and consent, "
+              "their removal, missing and locked credential service and no listen syscall.")
     except Exception:
         # Statuses and diagnostics are content-free.
         print("client scenario failed at step: " + current_step, file=sys.stderr)

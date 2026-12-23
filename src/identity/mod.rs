@@ -12,6 +12,13 @@ mod storage;
 pub use peers::{PeerPinError, validate_peer_name};
 #[cfg(feature = "os-keyring")]
 pub use peers::{load_peer, remember_peer};
+#[cfg(all(test, feature = "clipboard"))]
+pub(crate) use storage::memory::Memory;
+#[cfg(all(feature = "os-keyring", feature = "clipboard"))]
+pub(crate) use storage::secret_store;
+#[cfg(any(all(feature = "os-keyring", feature = "clipboard"), test))]
+#[cfg_attr(not(feature = "clipboard"), allow(unused_imports))]
+pub(crate) use storage::{SecretStore, lock_directory, validate_profile};
 #[cfg(feature = "os-keyring")]
 pub use storage::{manage, open_existing, profile_directory};
 

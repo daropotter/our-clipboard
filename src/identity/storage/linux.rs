@@ -92,4 +92,19 @@ impl SecretStore for Store {
     fn save(&self, secret: &[u8]) -> Result<(), IdentityError> {
         self.write(secret).map_err(|_| IdentityError::StorageFailed)
     }
+    /// Removes every matching item: a duplicate must not survive a removal.
+    fn delete(&self) -> Result<(), IdentityError> {
+        (|| {
+            let found = self.service.search_items(self.attributes())?;
+            if !found.locked.is_empty() {
+                self.service
+                    .unlock_all(&found.locked.iter().collect::<Vec<_>>())?;
+            }
+            for item in found.unlocked.iter().chain(&found.locked) {
+                item.delete()?;
+            }
+            Ok::<_, secret_service::Error>(())
+        })()
+        .map_err(|_| IdentityError::Unavailable)
+    }
 }

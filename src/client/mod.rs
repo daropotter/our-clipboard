@@ -1,9 +1,17 @@
 //! `client run`: one approved pair in the foreground until it is interrupted.
 //! The process only connects out. Every start is a new application session.
 mod backoff;
+mod commands;
 mod contact;
 #[cfg(test)]
 mod loopback_tests;
+#[cfg(any(feature = "os-keyring", test))]
+mod saved;
+mod stored;
+
+#[cfg(feature = "os-keyring")]
+pub(crate) use stored::saved_relay;
+pub(crate) use stored::{has_saved_relay, stored_token, verify_consent};
 
 use crate::transport::pilot::host::Host;
 use std::{path::Path, time::Duration};
@@ -14,26 +22,26 @@ const PEER_WAIT: Duration = Duration::from_secs(110);
 /// Bound of one TCP connect; a Pause marker is not noticed during it.
 const TCP_WAIT: Duration = Duration::from_secs(5);
 
-const HELP: &str = "Usage: our-clipboard client run --config FILE --replace-clipboard\n       our-clipboard client run --replace-clipboard --relay wss://HOST/our-clipboard/v1 --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N [--ttl-ms 30000] [--relay-ca FILE] [--idle-file FILE] [--pause-file FILE] [--logind-idle] [--macos-session-idle] [--experimental-wayland] [--status-json]\n\nRuns one approved pair in the foreground until interrupted. Requires OUR_CLIPBOARD_RELAY_TOKEN, an initialized identity profile and a saved peer approval on both computers; there are no offers and no duration. The first connection and lost transport are retried; a refused relay credential or peer is retried slowly. --config takes a pilot launch file with \"approved_pair\": true and without \"seconds\". Clipboard consent is required on every start. A Pause marker ends the client. See docs/CLIENT.md.";
+const HELP: &str = "Usage: our-clipboard client run --config FILE [--replace-clipboard]\n       our-clipboard client run [--replace-clipboard] [--relay wss://HOST/our-clipboard/v1] --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N [--ttl-ms 30000] [--relay-ca FILE] [--idle-file FILE] [--pause-file FILE] [--logind-idle] [--macos-session-idle] [--experimental-wayland] [--status-json]\n       our-clipboard client relay set|show|forget [--profile PROFILE] ...\n       our-clipboard client consent grant|show|revoke [--profile PROFILE]\n\nRuns one approved pair in the foreground until interrupted. Requires an initialized identity profile and a saved peer approval on both computers; there are no offers and no duration. The relay token is OUR_CLIPBOARD_RELAY_TOKEN, or the one saved by client relay set. --replace-clipboard is required unless remembered by client consent grant. The first connection and lost transport are retried; a refused relay credential or peer is retried slowly. --config takes a pilot launch file with \"approved_pair\": true and without \"seconds\"; its \"relay\" may be left out when one is saved. A Pause marker ends the client. See docs/CLIENT.md.";
 
 pub fn run(args: &[String]) -> Result<String, &'static str> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let options = match args.as_slice() {
         ["--help" | "-h"] | ["run", "--help" | "-h"] => return Ok(HELP.into()),
         ["run", options @ ..] => options,
+        ["relay", rest @ ..] => return commands::relay(rest),
+        ["consent", rest @ ..] => return commands::consent(rest),
         _ => return Err("Usage: our-clipboard client run ...; see our-clipboard client --help."),
     };
-    let options = session_options(options)?;
+    let (options, remembered) = session_options(options, &stored::Profile)?;
     // Identity profiles are refused on Windows until their files can be checked.
     if cfg!(windows) {
-        return Err(
-            "The client is not supported on Windows yet: owner-only access to identity and approval files is not verified. See docs/WINDOWS-PILOT.md.",
-        );
+        return Err(WINDOWS);
     }
-    let Some(mut host) = Host::open(&options, PEER_WAIT, TCP_WAIT)? else {
+    let Some(mut host) = Host::open(&options, PEER_WAIT, TCP_WAIT, remembered)? else {
         return Ok(paused_message(&options));
     };
-    let mut supervision = backoff::Backoff::new(host.role());
+    let mut supervision = backoff::Backoff::new(host.role()).stored_token(host.stored_token());
     match contact::first(&mut host, &mut supervision) {
         Ok(Some(link)) => host.run(link, &mut supervision)?,
         Ok(None) => {
@@ -47,6 +55,7 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
     }
     Ok(String::new())
 }
+const WINDOWS: &str = "The client is not supported on Windows yet: owner-only access to identity and approval files is not verified. See docs/WINDOWS-PILOT.md.";
 /// Stdout carries only status records when they were requested.
 fn paused_message(options: &[String]) -> String {
     if options.iter().any(|o| o == "--status-json") {
@@ -55,18 +64,31 @@ fn paused_message(options: &[String]) -> String {
         "PAUSED: client not started; remove the marker to start a new session.".into()
     }
 }
-/// The equivalent approved-pair pilot options. Modes, offers and durations are
-/// not client settings, whether typed or read from a launch file.
-fn session_options(args: &[&str]) -> Result<Vec<String>, &'static str> {
+/// What earlier explicit commands saved for a profile. Nothing here reads the
+/// credential store or a secret.
+trait Saved {
+    /// Whether a consent record exists; `Host::open` verifies it.
+    fn consent(&self, profile: &str) -> bool;
+    fn relay(&self, profile: &str) -> Result<Option<stored::Relay>, &'static str>;
+}
+fn value<'a>(options: &'a [String], name: &str) -> Option<&'a str> {
+    let at = options.iter().position(|o| o == name)?;
+    options.get(at + 1).map(String::as_str)
+}
+/// The equivalent approved-pair pilot options, and whether their consent is the
+/// remembered one. Modes, offers and durations are not client settings, whether
+/// typed or read from a launch file.
+fn session_options(args: &[&str], saved: &dyn Saved) -> Result<(Vec<String>, bool), &'static str> {
+    const CONFIG_ONLY: &str = "Client --config takes only FILE and --replace-clipboard, which may be left out only after `client consent grant`.";
+    let explicit = args.contains(&"--replace-clipboard");
     let file = match args {
-        ["--config", file, "--replace-clipboard"] | ["--replace-clipboard", "--config", file] => {
-            Some(*file)
-        }
-        _ if args.contains(&"--config") => {
-            return Err("Client --config takes only FILE and --replace-clipboard.");
-        }
+        ["--config", file, "--replace-clipboard"]
+        | ["--replace-clipboard", "--config", file]
+        | ["--config", file] => Some(*file),
+        _ if args.contains(&"--config") => return Err(CONFIG_ONLY),
         _ => None,
     };
+    let mut remembered = false;
     let mut options = match file {
         Some(file) => {
             let mut options = crate::transport::pilot::host::launch_options(Path::new(file))?;
@@ -77,7 +99,14 @@ fn session_options(args: &[&str]) -> Result<Vec<String>, &'static str> {
                 return Err("The client has no duration; remove \"seconds\" from the launch file.");
             }
             options.retain(|o| o != "--reconnect");
-            // Present explicitly in the caller's arguments above.
+            if !explicit {
+                remembered = value(&options, "--identity-profile")
+                    .is_some_and(|profile| saved.consent(profile));
+                if !remembered {
+                    return Err(CONFIG_ONLY);
+                }
+            }
+            // Present in the caller's arguments above, or remembered.
             options.push("--replace-clipboard".into());
             options
         }
@@ -99,16 +128,38 @@ fn session_options(args: &[&str]) -> Result<Vec<String>, &'static str> {
                     "The client always reconnects an approved pair; it takes no duration, offers, room, side or SSH options.",
                 );
             }
-            if !args.contains(&"--relay") {
-                return Err("The client needs --config FILE or --relay with its saved peer.");
-            }
             let mut options: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            if !explicit
+                && value(&options, "--identity-profile")
+                    .is_some_and(|profile| saved.consent(profile))
+            {
+                remembered = true;
+                options.push("--replace-clipboard".into());
+            }
             options.push("--approved-pair".into());
             options
         }
     };
+    let relay = match value(&options, "--identity-profile") {
+        Some(profile) => saved.relay(profile)?,
+        None => None,
+    };
+    if !options.iter().any(|o| o == "--relay") {
+        let Some(relay) = &relay else {
+            return Err("The client needs --config FILE, --relay or a saved relay.");
+        };
+        options.extend(["--relay".into(), relay.url.clone()]);
+    }
+    // A saved CA belongs to the saved address only.
+    if let Some(relay) = relay
+        && let Some(ca) = relay.ca
+        && value(&options, "--relay") == Some(relay.url.as_str())
+        && !options.iter().any(|o| o == "--relay-ca")
+    {
+        options.extend(["--relay-ca".into(), ca]);
+    }
     options.push("--reconnect".into());
-    Ok(options)
+    Ok((options, remembered))
 }
 
 #[cfg(test)]
@@ -123,6 +174,60 @@ mod tests {
         "--peer-name",
         "remote",
     ];
+    #[derive(Default)]
+    struct Fake {
+        consent: bool,
+        relay: Option<stored::Relay>,
+    }
+    impl Saved for Fake {
+        fn consent(&self, _: &str) -> bool {
+            self.consent
+        }
+        fn relay(&self, _: &str) -> Result<Option<stored::Relay>, &'static str> {
+            Ok(self.relay.clone())
+        }
+    }
+    fn session_options(args: &[&str]) -> Result<Vec<String>, &'static str> {
+        super::session_options(args, &Fake::default()).map(|(options, _)| options)
+    }
+    #[test]
+    fn saved_settings_fill_only_what_was_not_given() {
+        let url = "wss://saved.invalid/our-clipboard/v1";
+        let saved = Fake {
+            consent: true,
+            relay: Some(stored::Relay {
+                url: url.into(),
+                ca: Some("/saved/ca.pem".into()),
+            }),
+        };
+        let base = ["--identity-profile", "workstation", "--peer-name", "remote"];
+        let (options, remembered) = super::session_options(&base, &saved).unwrap();
+        assert!(remembered && options.iter().any(|o| o == "--replace-clipboard"));
+        assert_eq!(value(&options, "--relay"), Some(url));
+        assert_eq!(value(&options, "--relay-ca"), Some("/saved/ca.pem"));
+        // Explicit values win, and the saved CA does not follow another address.
+        let mut args = base.to_vec();
+        args.extend([
+            "--replace-clipboard",
+            "--relay",
+            "wss://other.invalid/our-clipboard/v1",
+        ]);
+        let (options, remembered) = super::session_options(&args, &saved).unwrap();
+        assert!(!remembered);
+        assert_eq!(options.iter().filter(|o| *o == "--relay").count(), 1);
+        assert_eq!(value(&options, "--relay-ca"), None);
+        let mut args = base.to_vec();
+        args.extend(["--relay", url, "--relay-ca", "mine.pem"]);
+        let (options, _) = super::session_options(&args, &saved).unwrap();
+        assert_eq!(value(&options, "--relay-ca"), Some("mine.pem"));
+        assert_eq!(options.iter().filter(|o| *o == "--relay-ca").count(), 1);
+        // Without consent nothing adds the flag; the pilot parser then refuses.
+        let mut args = base.to_vec();
+        args.extend(["--relay", url]);
+        let options = session_options(&args).unwrap();
+        assert!(!options.iter().any(|o| o == "--replace-clipboard"));
+        assert!(session_options(&base).is_err(), "no relay at all");
+    }
     #[test]
     fn a_client_is_always_a_reconnecting_approved_pair() {
         let options = session_options(DIRECT).unwrap();
@@ -163,6 +268,13 @@ mod tests {
         let options = session_options(&["--config", file, "--replace-clipboard"]).unwrap();
         assert_eq!(options.iter().filter(|o| *o == "--reconnect").count(), 1);
         assert!(session_options(&["--config", file]).is_err(), "no consent");
+        let consented = Fake {
+            consent: true,
+            relay: None,
+        };
+        let (options, remembered) =
+            super::session_options(&["--config", file], &consented).unwrap();
+        assert!(remembered && options.iter().any(|o| o == "--replace-clipboard"));
         assert!(
             session_options(&["--config", file, "--replace-clipboard", "--status-json"]).is_err()
         );
