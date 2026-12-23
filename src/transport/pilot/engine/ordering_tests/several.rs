@@ -696,11 +696,13 @@ impl Steps<'_, '_> {
     /// As if device 3 had sent the event when it was too young, and it can be judged now.
     pub(super) fn hold(&mut self, event: SignedTextEvent) {
         let at = self.at(3);
-        let peer = self.session.peers.channels[at].known.unwrap().0;
+        let peer = self.session.peers.channels[at].source.known.unwrap().0;
         let protocol = &mut self.session.protocol;
         protocol.observe_event_clock(&event, &peer).unwrap();
-        self.session.peers.channels[at].held = Some(Held {
+        let channel = &mut self.session.peers.channels[at];
+        channel.source.held = Some(Held {
             event: Arc::new(event),
+            arrival: Arrival::direct(channel),
             since: wire::now().unwrap(),
             next_check: 0,
         });
@@ -780,7 +782,7 @@ fn a_held_event_is_not_applied_once_its_connection_has_ended() {
             steps.pass_text();
             assert_eq!(steps.applied.try_recv().is_err(), ended);
             let at = steps.at(3);
-            assert!(steps.session.peers.channels[at].held.is_none());
+            assert!(steps.session.peers.channels[at].source.held.is_none());
         }
     });
 }
@@ -798,7 +800,7 @@ fn a_local_copy_wins_over_an_event_which_is_still_held() {
         steps.local_copy("a later local copy");
         steps.pass_text();
         assert!(steps.applied.try_recv().is_err());
-        assert!(steps.session.peers.channels[at].held.is_none());
+        assert!(steps.session.peers.channels[at].source.held.is_none());
     });
     assert!(
         sent.iter()

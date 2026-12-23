@@ -5,7 +5,7 @@ use super::*;
 
 /// An event of the current session of this peer, made without its disk. It is old enough that its
 /// age does not stand in the way. The clock is also its sequence, which only has to rise.
-fn event_at(peer: &Peer, clock: u64, text: &str) -> SignedTextEvent {
+pub(super) fn event_at(peer: &Peer, clock: u64, text: &str) -> SignedTextEvent {
     let context = crate::events::EventContext {
         group: members::group().0,
         membership: peer.protocol.membership(),
@@ -100,7 +100,7 @@ impl Steps<'_, '_> {
         self.session.adopt(key, link, wire::now().unwrap()).unwrap();
     }
     /// Rounds of the session until `other` is done at the other end.
-    fn while_other(&mut self, other: impl FnOnce() + Send) {
+    pub(super) fn while_other(&mut self, other: impl FnOnce() + Send) {
         let until = Instant::now() + WAIT;
         let clock = scenario::clock();
         thread::scope(|scope| {
@@ -142,7 +142,7 @@ impl Steps<'_, '_> {
         }
     }
     /// Receives from device 2 and sends nothing.
-    fn judges_second(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
+    pub(super) fn judges_second(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
         let (at, until) = (self.at(2), Instant::now() + WAIT);
         while !done(self) {
             assert!(Instant::now() < until, "not received");
@@ -222,7 +222,7 @@ fn a_member_which_was_behind_once_is_told_every_time_and_its_next_copies_win() {
         Steps::run_ends(members_up_to(3), version, |steps, b, c| {
             steps.raise(c);
             steps.copy_of_second(b, "behind");
-            steps.until("not noticed", |steps| steps.second().behind);
+            steps.until("not noticed", |steps| steps.second().source.behind);
             for text in ["first", "second", "third"] {
                 steps.tells(b);
                 for _ in 0..2 {
@@ -255,7 +255,7 @@ fn an_own_copy_does_not_hide_that_a_member_was_behind() {
             // Made before that one arrived.
             let event = event_at(b, 1, "behind");
             wire::send(&mut b.output, Kind::Event, &event.to_wire()).unwrap();
-            steps.judges_second(|steps| steps.second().behind);
+            steps.judges_second(|steps| steps.second().source.behind);
             steps.raise(c);
             steps.tells(b);
             steps.copy_of_second(b, "the next one");
@@ -285,11 +285,11 @@ fn a_member_which_loses_only_by_its_device_id_was_behind_as_well() {
             }
             let event = event_at(b, clock, "the same clock");
             wire::send(&mut b.output, Kind::Event, &event.to_wire()).unwrap();
-            steps.judges_second(|steps| steps.second().copied == clock);
-            assert!(steps.second().behind);
+            steps.judges_second(|steps| steps.second().source.copied == clock);
+            assert!(steps.second().source.behind);
             // It did not win, so device 3 has missed nothing.
             let third = steps.at(3);
-            assert_eq!(steps.session.peers.channels[third].others, 0);
+            assert_eq!(steps.session.peers.channels[third].source.others, 0);
             // The next one would lose in the same way.
             let next = steps.session.protocol.winner_clock() + 1;
             b.protocol.observe_watermark(next - 1).unwrap();
@@ -317,7 +317,7 @@ fn a_member_is_told_the_clock_even_if_it_says_nothing_more() {
             steps.second().peer_ready = true;
             steps.second().last_sent = Some(u64::MAX);
             steps.copy_of_second(b, "behind");
-            steps.judges_second(|steps| steps.second().behind);
+            steps.judges_second(|steps| steps.second().source.behind);
             steps.session.set_idle(true).unwrap();
             assert!(steps.session.outgoing.is_none());
             steps.tells(b);
@@ -357,7 +357,7 @@ fn the_clock_is_stated_only_to_who_needs_it_and_not_too_often() {
         // As far as this device knows, it may have heard of that from device 3.
         at(steps, 10_000, false);
         steps.copy_of_second(b, "behind");
-        steps.judges_second(|steps| steps.second().behind);
+        steps.judges_second(|steps| steps.second().source.behind);
         at(steps, 10_000, true);
         at(steps, 20_000, false);
         steps.raise(c);
@@ -398,7 +398,7 @@ fn only_the_clock_which_the_next_copy_needs_is_stated() {
             assert_eq!(steps.session.protocol.watermark(), highest);
             steps.copy_of_second(b, "behind");
             steps.until("not told", |steps| steps.second().last_statement.is_some());
-            assert_eq!(steps.second().knows, winner);
+            assert_eq!(steps.second().source.knows, winner);
             let mut stated = None;
             steps.while_other(|| stated = Some(b.event().context().lamport));
             assert_eq!(stated, Some(winner));
@@ -482,10 +482,10 @@ fn a_member_whose_buffered_copy_was_replaced_is_told_the_clock() {
         steps.session.set_idle(true).unwrap();
         steps.copy_of_second(b, "buffered");
         steps.judges_second(|steps| steps.session.protocol.pending_source().is_some());
-        assert!(!steps.second().behind);
+        assert!(!steps.second().source.behind);
         steps.raise(c);
         steps.tells(b);
-        assert!(steps.second().behind);
+        assert!(steps.second().source.behind);
     });
 }
 /// It could lower its clock again after its hello has left. Then its copies say so.
@@ -497,7 +497,7 @@ fn what_a_member_stated_in_its_hello_does_not_count_against_a_copy_which_is_behi
         steps.meet_again(&members_up_to(3), b, |steps| steps.raise(c));
         let winner = steps.session.protocol.winner_clock();
         assert!(steps.second().told < winner && winner < 1000);
-        assert!(!steps.second().behind);
+        assert!(!steps.second().source.behind);
         steps.while_other(|| b.synchronize());
         steps.until("never ready", |steps| steps.second().ready());
         let event = event_at(b, winner - 1, "behind");

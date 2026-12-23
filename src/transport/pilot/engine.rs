@@ -2,10 +2,11 @@
 //! Idle/Pause and reconnect, with one peer or with every other member of a group. The runner supplies the streams, settings and status
 //! output; nothing here parses arguments or establishes the first connection.
 use super::super::peer_protocol::{Protocol, Retried, Settings, Version};
-use super::channel::{Channel, Held, Outcome, Own};
+use super::channel::{Channel, Outcome, Own};
 use super::gate::SessionGate;
 use super::group::Roster;
 use super::link::{self, Failure, Link, Reconnector, Supervision};
+use super::source::{Arrival, Held};
 use super::status::{Event as StatusEvent, Reporter, State as StatusState};
 use super::*;
 use crate::{
@@ -402,6 +403,14 @@ impl Peers {
     fn at(&self, key: &[u8; 32]) -> Option<usize> {
         self.channels.iter().position(|channel| channel.key == *key)
     }
+    /// Where this link is now, for an event which arrived on it.
+    fn link(&self, id: link::LinkId) -> Option<usize> {
+        self.channels.iter().position(|c| c.id == id)
+    }
+    /// Where the source of an event is now.
+    fn source(&self, device: DeviceId) -> Option<usize> {
+        self.channels.iter().position(|c| c.device == device)
+    }
     /// Whether this link was agreed on at the head which is followed now, with a device which is
     /// trusted there. A pair has no membership.
     fn current(&self, link: &Link) -> bool {
@@ -443,7 +452,7 @@ impl Peers {
             // Kept, so that each attempt shows why nobody may be met.
             let (id, name) = (self.channels[at].id, self.channels[at].name.clone());
             let mut kept = Channel::new(id, name, key, None, now);
-            kept.known = self.channels[at].known;
+            kept.source.known = self.channels[at].source.known;
             roster.renew(&mut kept);
             closed.push(std::mem::replace(&mut self.channels[at], kept));
         }
@@ -642,7 +651,7 @@ impl<'a> Session<'a> {
         self.publish_clock();
         for channel in &mut self.peers.channels {
             channel.lowered = true;
-            (channel.copied, channel.others) = (0, 0);
+            channel.source.clock_lowered();
             if channel.link.is_some() {
                 channel.reset(now);
                 self.supervision.connected(channel.id);
@@ -814,8 +823,7 @@ impl<'a> Session<'a> {
         self.ledger.clear();
         self.protocol.rebind_membership(head)?;
         for channel in &mut self.peers.channels {
-            channel.estimate = None;
-            channel.reports.clear();
+            channel.source.head_moved();
             if channel.link.is_some() {
                 channel.reset(now);
                 self.supervision.connected(channel.id);
@@ -848,11 +856,11 @@ impl<'a> Session<'a> {
         }
         let others = self.peers.channels.len() > 1;
         let channel = &mut self.peers.channels[at];
-        let known = channel.known.is_some();
+        let known = channel.source.known.is_some();
         let replaced = resume_peer(
             &mut self.protocol,
             &link,
-            &mut channel.estimate,
+            &mut channel.source.estimate,
             &mut self.outgoing,
             others,
         );
@@ -878,7 +886,7 @@ impl<'a> Session<'a> {
         }
         if replaced {
             // They are about events of the old session.
-            self.peers.channels[at].reports.clear();
+            self.peers.channels[at].source.reports.clear();
             self.status.event(StatusEvent::PeerSessionReplaced)?;
             eprintln!(
                 "[{name}] PEER SESSION REPLACED: the approved peer restarted; its old session is retired and unconfirmed text is not resent."
@@ -906,13 +914,14 @@ impl<'a> Session<'a> {
     fn notice_behind(&mut self, at: usize, lost: bool) {
         let group = self.peers.roster.is_some();
         let channel = &mut self.peers.channels[at];
-        let missed = lost && channel.copied <= channel.others;
-        if group && !channel.behind && (missed || channel.knows < self.protocol.winner_clock()) {
+        let source = &mut channel.source;
+        let missed = lost && source.copied <= source.others;
+        if group && !source.behind && (missed || source.knows < self.protocol.winner_clock()) {
             eprintln!(
                 "[{}] CLOCK: this member does not know the latest order; telling it from now on.",
                 channel.name
             );
-            channel.behind = true;
+            source.behind = true;
         }
     }
     /// Tell those members the clock while they are connected, without text. The connection is never
@@ -930,10 +939,10 @@ impl<'a> Session<'a> {
             let lately = channel
                 .last_statement
                 .is_some_and(|last| now.saturating_sub(last) < CLOCK_STATEMENT_INTERVAL_MS);
-            if !channel.behind
+            if !channel.source.behind
                 || lately
                 || !channel.ready()
-                || channel.knows >= winner
+                || channel.source.knows >= winner
                 || leaving.is_some_and(|created| created >= channel.since)
             {
                 continue;
@@ -1033,11 +1042,12 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
-    /// One message of a peer. It is only ever checked against that peer's key and session.
+    /// One message of a peer. It is only ever checked against that peer's key and session, except
+    /// for an event, which is judged by those of its source.
     fn frame(&mut self, at: usize, kind: Kind, bytes: &[u8]) -> Result<()> {
         let group = self.peers.roster.is_some();
         let channel = &mut self.peers.channels[at];
-        let Some((peer, _)) = channel.known else {
+        let Some((peer, _)) = channel.source.known else {
             return Err(Error::Setup);
         };
         match kind {
@@ -1057,8 +1067,8 @@ impl<'a> Session<'a> {
                 let now = wire::now()?;
                 match result {
                     Ok(estimate) => {
-                        channel.estimate =
-                            Some(estimate.keeping_best_of(channel.estimate.as_ref()));
+                        let source = &mut channel.source;
+                        source.estimate = Some(estimate.keeping_best_of(source.estimate.as_ref()));
                         channel.calibrated = true;
                         channel.last_verified_clock = now;
                         channel.probes.accepted(now);
@@ -1090,7 +1100,8 @@ impl<'a> Session<'a> {
             }
             Kind::Event => {
                 let event = SignedTextEvent::from_wire(bytes).map_err(|_| Error::Frame)?;
-                return self.event(at, &peer, &Arc::new(event));
+                let arrival = Arrival::direct(channel);
+                return self.event(arrival, &Arc::new(event));
             }
             Kind::Applied => {
                 if let Some(receipt) = self.protocol.read_applied(bytes, &peer) {
@@ -1169,14 +1180,16 @@ impl<'a> Session<'a> {
             self.notice_behind(at, true);
         }
         let channel = &mut self.peers.channels[at];
-        let Some((_, ttl)) = channel.known.filter(|_| channel.version == Version::Second) else {
+        let known = channel.source.known;
+        let Some((_, ttl)) = known.filter(|_| channel.version == Version::Second) else {
             return Ok(());
         };
-        if let Some(answer) = channel.reports.next(&context.envelope_hash, outcome) {
+        let reports = &mut channel.source.reports;
+        if let Some(answer) = reports.next(&context.envelope_hash, outcome) {
             let receipt = self.protocol.sign_receipt(context, answer)?;
             // Not older than its TTL now, and its source listens for one more.
             let until = wire::now()? + 2 * u64::from(ttl);
-            channel.reports.record(&receipt, until);
+            reports.record(&receipt, until);
             channel.send_receipts()?;
         }
         Ok(())
@@ -1191,7 +1204,7 @@ impl<'a> Session<'a> {
             .pending_receipt_context()
             .map(|context| context.envelope_hash);
         for at in 0..self.peers.channels.len() {
-            let reports = &mut self.peers.channels[at].reports;
+            let reports = &mut self.peers.channels[at].source.reports;
             reports.prune(now);
             let lost: Vec<_> = reports
                 .buffered()
@@ -1208,12 +1221,12 @@ impl<'a> Session<'a> {
     }
     /// Keep the latest event which is too young to be judged. Its source repeats an event only
     /// while it is connected and not Idle.
-    fn hold(&mut self, at: usize, event: &Arc<SignedTextEvent>) -> Result<()> {
+    fn hold(&mut self, at: usize, arrival: Arrival, event: &Arc<SignedTextEvent>) -> Result<()> {
         let now = wire::now()?;
         let channel = &mut self.peers.channels[at];
+        let held = &mut channel.source.held;
         let lamport = event.context().lamport;
-        if channel
-            .held
+        if held
             .as_ref()
             .is_none_or(|held| held.event.context().lamport < lamport)
         {
@@ -1221,37 +1234,57 @@ impl<'a> Session<'a> {
                 "[{}] Peer event held until its age is certain.",
                 channel.name
             );
-            channel.held = Some(Held {
+            *held = Some(Held {
                 event: event.clone(),
+                arrival,
                 since: now,
                 next_check: now + APPLY_RETRY_INTERVAL_MS,
             });
         }
         Ok(())
     }
-    /// Treat a held event like one which arrives now: every check is made again. The connection
-    /// may have ended since the start of this round, and the event ends with it.
+    /// Treat the held event of this source like one which arrives now: every check is made again.
+    /// The connection which brought it may have ended since the start of this round, and the event
+    /// ends with it.
     fn judge_held(&mut self, at: usize) -> Result<()> {
         let now = wire::now()?;
-        let channel = &mut self.peers.channels[at];
-        if channel.link.as_ref().is_none_or(|l| l.failure().is_some()) {
-            channel.held = None;
-        }
-        let (Some(held), Some((peer, _))) = (&mut channel.held, channel.known) else {
+        let Some(held) = &self.peers.channels[at].source.held else {
+            return Ok(());
+        };
+        let arrival = held.arrival;
+        let link = (self.peers.link(arrival.link)).map(|link| &self.peers.channels[link]);
+        let open =
+            |channel: &&Channel| channel.link.as_ref().is_some_and(|l| l.failure().is_none());
+        let wrote = link.filter(open).map(|channel| channel.wrote);
+        let slot = &mut self.peers.channels[at].source.held;
+        let (Some(held), Some(wrote)) = (&mut *slot, wrote) else {
+            *slot = None;
             return Ok(());
         };
         if now.saturating_sub(held.since) >= u64::from(held.event.context().ttl_ms) {
-            channel.held = None;
+            *slot = None;
             return Ok(());
         }
-        if now < held.next_check || channel.wrote {
+        if now < held.next_check || wrote {
             return Ok(());
         }
         held.next_check = now + APPLY_RETRY_INTERVAL_MS;
         let event = held.event.clone();
-        self.event(at, &peer, &event)
+        self.event(arrival, &event)
     }
-    fn event(&mut self, at: usize, peer: &PublicPeer, event: &Arc<SignedTextEvent>) -> Result<()> {
+    /// Judge an event by the key, session and clock of its source. `at` is the link it arrived on,
+    /// `from` its source: a refusal as invalid concerns the first, everything else the second.
+    fn event(&mut self, arrival: Arrival, event: &Arc<SignedTextEvent>) -> Result<()> {
+        let (Some(at), Some(from)) = (
+            self.peers.link(arrival.link),
+            self.peers.source(arrival.source),
+        ) else {
+            return Err(Error::Setup);
+        };
+        let Some((peer, _)) = self.peers.channels[from].source.known else {
+            return Err(Error::Setup);
+        };
+        let peer = &peer;
         let name = self.peers.channels[at].name.clone();
         if self.protocol.is_former(event) {
             eprintln!("[{name}] Peer event skipped: signed under an earlier membership.");
@@ -1297,7 +1330,7 @@ impl<'a> Session<'a> {
             // Not possible just now. The peer repeats the event.
             return self.protocol.observe_event_clock(event, peer);
         }
-        let Some(estimate) = &self.peers.channels[at].estimate else {
+        let Some(estimate) = &self.peers.channels[from].source.estimate else {
             return self.protocol.observe_event_clock(event, peer);
         };
         let result = if self.idle {
@@ -1313,19 +1346,20 @@ impl<'a> Session<'a> {
             eprintln!("[{name}] Receive admission failed.");
         })?;
         if result == Some(DeliveryDecision::Skipped(Freshness::TooYoung)) {
-            self.hold(at, event)?;
+            self.hold(from, arrival, event)?;
             return self.protocol.observe_event_clock(event, peer);
         }
         if self.protocol.is_winner(event) {
-            for (_, other) in (self.peers.channels.iter_mut().enumerate()).filter(|(i, _)| *i != at)
-            {
-                other.others = other.others.max(lamport);
+            for (i, channel) in self.peers.channels.iter_mut().enumerate() {
+                if i != from {
+                    channel.source.others = channel.source.others.max(lamport);
+                }
             }
         }
-        let channel = &mut self.peers.channels[at];
-        channel.knows = channel.knows.max(lamport);
-        channel.copied = channel.copied.max(lamport);
-        let held = &mut channel.held;
+        let source = &mut self.peers.channels[from].source;
+        source.knows = source.knows.max(lamport);
+        source.copied = source.copied.max(lamport);
+        let held = &mut source.held;
         if held
             .as_ref()
             .is_some_and(|held| held.event.context().lamport <= lamport)
@@ -1333,20 +1367,20 @@ impl<'a> Session<'a> {
             *held = None;
         }
         if let Some(outcome) = DeliveryOutcome::of(result) {
-            if self.peers.channels[at].version == Version::Second {
+            if self.peers.channels[from].version == Version::Second {
                 let context = self.protocol.receipt_context(event);
-                self.acknowledge(at, context, outcome)?;
+                self.acknowledge(from, context, outcome)?;
             } else if outcome == DeliveryOutcome::Skipped(SkipReason::Older) {
-                self.notice_behind(at, true);
+                self.notice_behind(from, true);
             }
         }
         match result {
             Some(
                 d @ (DeliveryDecision::Applied { .. } | DeliveryDecision::AlreadyApplied { .. }),
             ) => {
-                if self.peers.channels[at].version == Version::First {
+                if self.peers.channels[from].version == Version::First {
                     let receipt = self.protocol.receipt_bytes(event, peer, d)?;
-                    self.peers.channels[at].queue(Kind::Applied, receipt)?;
+                    self.peers.channels[from].queue(Kind::Applied, receipt)?;
                 }
                 if matches!(d, DeliveryDecision::Applied { .. }) {
                     self.status.event(StatusEvent::LocalApplied)?;
@@ -1398,7 +1432,8 @@ impl<'a> Session<'a> {
             }
         }
         let channel = &mut self.peers.channels[at];
-        let Some((peer, _)) = channel.known.filter(|_| channel.link.is_some()) else {
+        let known = channel.source.known;
+        let Some((peer, _)) = known.filter(|_| channel.link.is_some()) else {
             return Ok(());
         };
         if channel.probes.due(now) {
@@ -1412,7 +1447,7 @@ impl<'a> Session<'a> {
         if !channel.sent_ready
             && channel.ahead.is_none()
             && channel.calibrated
-            && let Some(estimate) = &channel.estimate
+            && let Some(estimate) = &channel.source.estimate
             && self.protocol.ready(estimate)?
         {
             channel.sent_ready = channel.queue(Kind::Ready, vec![1])?;
@@ -1430,7 +1465,8 @@ impl<'a> Session<'a> {
         // Said and not enforced: a link this near to its limit may still pass some texts.
         if channel.ready()
             && !channel.announced_short_ttl
-            && let (Some(estimate), Some((_, ttl))) = (&channel.estimate, channel.known)
+            && let (Some(estimate), Some((_, ttl))) =
+                (&channel.source.estimate, channel.source.known)
             && estimate
                 .age_on_arrival_ms(send_holdback_ms(self.o), now)
                 .is_ok_and(|age| age >= u64::from(ttl.min(self.o.ttl)))
@@ -1497,8 +1533,10 @@ impl<'a> Session<'a> {
         self.at_head(|session| {
             session.pending(now)?;
             for at in 0..session.peers.channels.len() {
+                let held = session.peers.channels[at].source.held.as_ref();
+                let link = held.and_then(|held| session.peers.link(held.arrival.link));
                 let result = session.judge_held(at);
-                session.contain(at, now, result)?;
+                session.contain(link.unwrap_or(at), now, result)?;
             }
             Ok(())
         })
@@ -1511,12 +1549,12 @@ impl<'a> Session<'a> {
         }
         self.next_retry = now + APPLY_RETRY_INTERVAL_MS;
         let source = self.protocol.pending_source();
-        let channels = &self.peers.channels;
-        let Some(at) = channels.iter().position(|c| Some(c.device) == source) else {
+        let Some(at) = source.and_then(|source| self.peers.source(source)) else {
             return Ok(());
         };
-        let channel = &channels[at];
-        let (Some(estimate), Some((peer, _))) = (&channel.estimate, channel.known) else {
+        let channel = &self.peers.channels[at];
+        let source = &channel.source;
+        let (Some(estimate), Some((peer, _))) = (&source.estimate, source.known) else {
             return Ok(());
         };
         let Some(context) = self.protocol.pending_receipt_context() else {
@@ -1673,7 +1711,7 @@ fn verified(name: &str) {
 }
 /// Count on a receipt of the peer's current session.
 fn expect(tracker: &mut DeliveryTracker, channel: &Channel) -> Result<()> {
-    match channel.known {
+    match channel.source.known {
         Some((peer, _)) => tracker.expect(peer.into()).map_err(|_| Error::Worker),
         None => Ok(()),
     }

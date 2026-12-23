@@ -1,15 +1,16 @@
 //! One peer as the running session sees it: its transport, if there is one, the attempts to get a
 //! new one, and everything which is known about this peer alone. A pair has one channel; a group
-//! has one for each other member. What they share stays with the session.
+//! has one for each other member. What they share stays with the session. What is known about the
+//! peer as the source of events, and not about the link to it, is apart: see [`Source`].
 use super::engine::Config;
 use super::link::{self, Attempt, Failure, Link, LinkId, Reconnector, Supervision};
 use super::probe::ProbeSchedule;
+use super::source::Source;
 use super::*;
 use crate::{
     events::SignedTextEvent,
-    freshness::{ClockEstimate, Reach, WallClock},
+    freshness::{Reach, WallClock},
     identity::DeviceId,
-    receipts::ReceiptOutbox,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,13 +24,6 @@ pub(super) struct Own {
     /// Only for the plausibility of Lamport clocks, never for the age of text.
     pub wall: WallClock,
 }
-/// Text of the peer whose age is not certain yet.
-pub(super) struct Held {
-    pub event: Arc<SignedTextEvent>,
-    /// It was created before this, so its TTL has passed at the latest one TTL later.
-    pub since: u64,
-    pub next_check: u64,
-}
 /// What became of an attempt.
 pub(super) enum Outcome {
     Pending,
@@ -42,8 +36,10 @@ pub(super) struct Channel {
     pub id: LinkId,
     /// Diagnostic prefix only.
     pub name: String,
+    /// The member at the other end, which is also the source below.
     pub key: [u8; 32],
     pub device: DeviceId,
+    pub source: Source,
     /// None if this peer cannot be met again after a disconnection.
     pub relay: Option<Arc<Reconnector>>,
     /// Ends the attempts of a peer which is no longer to be met.
@@ -55,12 +51,9 @@ pub(super) struct Channel {
     pub next_attempt: u64,
     /// How many connections in a row were lost before text could pass on them.
     pub unready_drops: u32,
-    /// The peer's session, with its TTL, once it was met in this run.
-    pub known: Option<(PublicPeer, u32)>,
     /// Nothing which was copied before this may be sent to the peer.
     pub since: u64,
     pub probes: ProbeSchedule,
-    pub estimate: Option<ClockEstimate>,
     pub last_verified_clock: u64,
     pub calibrated: bool,
     pub sent_ready: bool,
@@ -69,14 +62,6 @@ pub(super) struct Channel {
     pub last_sent: Option<u64>,
     /// The peer was told this Lamport clock of ours.
     pub told: u64,
-    /// The peer's next copy is ordered after this: it was told this clock, or has made a copy at it.
-    /// Its hello does not count, since it can lower its clock after that.
-    pub knows: u64,
-    /// The clocks of its own latest copy, and of the latest one of any other member which won here.
-    pub copied: u64,
-    pub others: u64,
-    /// The peer was found not to know the order, which goes on without it. It is told from then on.
-    pub behind: bool,
     /// When it was last told outside of a hello.
     pub last_statement: Option<u64>,
     /// The peer's clock of its last hello.
@@ -91,17 +76,12 @@ pub(super) struct Channel {
     pub announced_beyond: bool,
     /// Whether it was said that the peer may refuse the own clock.
     pub announced_own_lead: bool,
-    /// Its latest event, if that is too young to be judged. At most one.
-    pub held: Option<Held>,
-    /// An event of the peer has moved the clock in this round, which is a disk commit.
+    /// An event from this link has moved the clock in this round, which is a disk commit.
     pub wrote: bool,
     /// Whether it was said that the TTL is too short for this link.
     pub announced_short_ttl: bool,
     /// Of the latest connection. It belongs to the peer's software, so it is constant for its session.
     pub version: wire::Version,
-    /// What this device has said and has yet to say about events of the peer, on a connection of
-    /// the second version.
-    pub reports: ReceiptOutbox,
     pub resumed: bool,
     pub announced_resume: bool,
 }
@@ -118,6 +98,7 @@ impl Channel {
             name,
             key,
             device: DeviceId::from_public_key(&key),
+            source: Source::default(),
             relay,
             cancel: None,
             link: None,
@@ -125,31 +106,23 @@ impl Channel {
             joined: false,
             next_attempt: 0,
             unready_drops: 0,
-            known: None,
             since: now,
             probes: ProbeSchedule::new(now),
-            estimate: None,
             last_verified_clock: now,
             calibrated: false,
             sent_ready: false,
             peer_ready: false,
             last_sent: None,
             told: 0,
-            knows: 0,
-            copied: 0,
-            others: 0,
-            behind: false,
             last_statement: None,
             heard: 0,
             ahead: None,
             lowered: false,
             announced_beyond: false,
             announced_own_lead: false,
-            held: None,
             wrote: false,
             announced_short_ttl: false,
             version: wire::Version::First,
-            reports: ReceiptOutbox::default(),
             resumed: false,
             announced_resume: false,
         }
@@ -179,7 +152,7 @@ impl Channel {
     /// The peer is told this clock, which it takes over.
     pub fn tell(&mut self, clock: u64) {
         self.told = self.told.max(clock);
-        self.knows = self.knows.max(clock);
+        self.source.knows = self.source.knows.max(clock);
     }
     /// Send the receipts which the peer has not been sent on this connection.
     pub fn send_receipts(&mut self) -> Result<()> {
@@ -187,7 +160,7 @@ impl Channel {
             return Ok(());
         }
         let link = &self.link;
-        self.reports.flush(|receipt| match link {
+        self.source.reports.flush(|receipt| match link {
             Some(link) => link.queue(Kind::Receipt, receipt),
             None => Ok(false),
         })
@@ -214,7 +187,7 @@ impl Channel {
     /// clock estimate of the peer's session stays valid for its own lifetime.
     pub fn reset(&mut self, now: u64) {
         self.link = None;
-        self.held = None;
+        self.source.link_ended();
         self.ahead = None;
         self.announced_short_ttl = false;
         self.joined = false;
@@ -226,14 +199,12 @@ impl Channel {
     }
     pub fn attach(&mut self, link: Link, now: u64) {
         self.reset(now);
-        self.known = Some((link.peer, link.ttl));
+        self.source.met(link.peer, link.ttl, link.told);
         self.told = link.told;
         self.heard = link.watermark;
-        self.knows = link.told;
         self.announced_beyond = false;
         self.last_verified_clock = now;
         self.version = link.version;
-        self.reports.send_again();
         self.link = Some(link);
     }
     /// Without a transport: look at the running attempt, or start one when it is due.
@@ -266,7 +237,7 @@ impl Channel {
         if now >= self.next_attempt
             && let Some(relay) = &self.relay
         {
-            if self.known.is_some() {
+            if self.source.known.is_some() {
                 eprintln!(
                     "[{}] RECONNECTING: checking the pinned peer on a new transport.",
                     self.name
@@ -278,14 +249,14 @@ impl Channel {
                 own.peer,
                 own.ttl,
                 own.watermark.clone(),
-                match self.known {
+                match self.source.known {
                     Some((peer, _)) => relay.tls.resume_expectation(peer),
                     None => ExpectedPeer {
                         key: self.key,
                         session: None,
                     },
                 },
-                self.known,
+                self.source.known,
                 Duration::from_millis(own.end.saturating_sub(now)),
             ));
         }
