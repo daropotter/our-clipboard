@@ -1,6 +1,7 @@
 # Foreground client
 
-`client run` keeps one approved pair connected until you interrupt it. It uses
+`client run` keeps one approved pair, or experimentally the two devices of a
+[group](#group-session-experimental), connected until you interrupt it. It uses
 the same session, age, quiet-period, Idle/Pause and receipt rules as the relay
 pilot, with [approved-pair](OUTBOUND-PILOT.md#approved-pair-sessions-without-offers)
 authentication: no offers, room, side or duration. It only connects out and
@@ -99,6 +100,39 @@ slow retry and a hint to run `relay set` again. A running client keeps the token
 and consent it started with: restart it after `relay set`, and stop it to apply
 `revoke` or `forget`.
 
+## Group session (experimental)
+
+Instead of an approved pair, `client run` can connect the two devices of a
+[group](PAIRING.md). No peer approval is needed or read. Pair the computers
+first, then replace `"approved_pair"` and `"peer_name"` in the launch file with
+`"group": true` on both, or type `--group` instead of `--peer-name NAME`:
+
+```sh
+our-clipboard client run --group --replace-clipboard \
+  --relay wss://relay.example/our-clipboard/v1 --identity-profile workstation \
+  --max-drift-ppm 1000 --clock-granularity-ms 1
+```
+
+- Only the key of a current member can connect. The stored member list is read
+  again for every connection.
+- On each connection the two devices compare their membership first. The one
+  which is behind receives the missing signed changes, checks them and stores
+  them. Only then can any text pass.
+- If a running session gets a newer membership this way, it continues. A buffered
+  event and an unconfirmed copy are dropped; copy the text again.
+- If the two memberships exclude each other, or one device is not a member, no
+  text passes. The status is `membership_conflict` or `membership_refused`, and
+  the client says why. There is no command to resolve a conflict yet.
+- One group session at a time can use a profile, and no approved-pair or
+  signed-offer session beside it. `group` and `pair` report the membership as in
+  use while it runs.
+- A group has no TTL of its own. The limit is 30 seconds, and `--ttl-ms` makes it
+  shorter on this device.
+- The group must have exactly two devices. `pilot` and `pilot preflight` do not
+  support groups.
+
+The protocol has not been reviewed by anyone outside the project.
+
 ## While it runs
 
 - Start the two computers in any order, any time apart. A waiting client stays
@@ -120,6 +154,7 @@ and consent it started with: restart it after `relay set`, and stop it to apply
 | Relay unreachable, connection lost, relay capacity | `backoff` | 250 ms | 15 s |
 | Relay TLS or access credential refused | `relay_access_denied` | 30 s | 5 min |
 | The other end does not authenticate as the approved peer, or sends invalid protocol data | `peer_rejected` | 30 s | 5 min |
+| The group memberships conflict, or one was refused (`--group` only) | `membership_conflict`, `membership_refused` | 30 s | 5 min |
 | Nobody else arrived during one wait | `waiting_for_peer` | 250 ms | 250 ms |
 
 Delays double after each failure, and up to a quarter is taken off at random.
@@ -155,4 +190,8 @@ access token, a restarted peer, a wrong approval, an unapproved key and a wrong
 token, with no `listen` system call. It then saves relay settings and consent,
 runs from them alone, and checks refusals after removal and with a missing or
 locked credential service, and that no argument, environment, log or file holds
-the token.
+the token. The same script pairs two devices with a code and runs a group session
+between them: copies both ways, Idle, a relay restart, a restarted member and
+Pause, on X11 and between Sway and X11. A member which is behind and a membership
+conflict are tested only in memory and over a loopback relay, because no command
+can create them with two devices yet.

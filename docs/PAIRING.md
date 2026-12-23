@@ -4,9 +4,10 @@ A **group** is a signed list of devices which trust each other. `group create` f
 `pair start` and `pair join` add a second computer to it with a six-digit code. Both computers
 only connect out to your [relay](RELAY-HOSTING.md).
 
-**No clipboard synchronization uses the group yet.** Joining a group saves no peer approval and
-changes none; to synchronize today, use [local approvals](PEER-TRUST.md). The protocol has not been
-reviewed by anyone outside the project.
+The two devices of a group can synchronize their clipboards with the experimental
+[`client run --group`](CLIENT.md#group-session-experimental). Joining a group saves no peer
+approval and changes none, and [approved pairs](PEER-TRUST.md) work without a group. The protocol
+has not been reviewed by anyone outside the project.
 
 ## Use
 
@@ -55,10 +56,9 @@ fingerprint and one device label.
 
 ## What joining means
 
-- **For now a group has at most two devices.** Members do not tell each other about changes yet.
-  In a larger group the others would not learn of a new member, two members could store different
-  lists, and `group show` would report no conflict on either computer. So `pair` refuses a third
-  device. This limit goes away when members exchange changes.
+- **For now a group has at most two devices.** A device exchanges membership changes and text with
+  only one other. In a larger group some members would not learn of a new one. So `pair` refuses a
+  third device.
 - `group show` prints what **this** computer has stored. It does not ask the other one.
 - Unless a device was added with `--manage-members no`, it will be able to add and remove members
   itself, and the others will accept that without being asked.

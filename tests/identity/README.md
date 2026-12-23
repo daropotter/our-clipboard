@@ -57,6 +57,14 @@ It needs the images of the `relay-container` CI job and `target/debug/our-clipbo
 Linux. `OUR_CLIPBOARD_TEST_CLI`, `OUR_CLIPBOARD_TEST_RELAY_IMAGE` and
 `OUR_CLIPBOARD_TEST_CLIENT_IMAGE` select others.
 
+## Client and group fixture
+
+`client_scenario.py` runs inside the signed-pilot container through `run-relay.sh`, with
+`OUR_CLIPBOARD_TEST_SCENARIO=client` for everything or `group` for the group session alone.
+With `group`, `OUR_CLIPBOARD_TEST_WAYLAND=1` and the non-root `tester` user, one of the two
+members uses a private headless Sway. A failure names its step; the script never prints a
+pairing code.
+
 ## The `gnome-keyring-daemon` registration race
 
 An intermittent unavailable/locked-store failure seen in CI was traced to a

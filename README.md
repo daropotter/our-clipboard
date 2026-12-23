@@ -349,8 +349,9 @@ under development.
 
 `group create` founds a group of trusted devices. `pair start` and `pair join` add a computer to
 it over the relay: a six-digit code confirms the two devices, then both users approve the exact
-member list. `group show` prints it. Clipboard synchronization does not use the group yet, and
-approved peers do not change. See [the guide](docs/PAIRING.md) for use, limits, interrupted
+member list. `group show` prints it. `client run --group` then synchronizes the clipboards of
+the two devices; see [group sessions](docs/CLIENT.md#group-session-experimental). Approved
+peers do not change. See [the guide](docs/PAIRING.md) for use, limits, interrupted
 joins and what is checked.
 
 ## Explicit local peer approvals
