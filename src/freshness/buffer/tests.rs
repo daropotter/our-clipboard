@@ -73,7 +73,8 @@ fn expiry_close_and_invalid_inputs_never_replay_payload() {
     );
     assert!(b.pending_source().is_some());
     clock.0.set(80_000);
-    b.maintain(&estimate, &clock).unwrap();
+    let dropped = b.maintain(&estimate, &clock);
+    assert_eq!(dropped, Ok(Some(Freshness::Expired)));
     assert_eq!(b.pending_source(), None);
     b.set_idle(false).unwrap();
     assert_eq!(b.retry_pending(&estimate, &clock, |_| panic!()), Ok(None));
@@ -114,6 +115,26 @@ fn failed_write_retries_identical_envelope_and_capacity_precedes_mutation() {
     );
     assert_eq!(b.delivery.reserve_publication(), Ok((1, 1)));
 }
+/// Whoever answers for the event must not call it expired: with a better sample it can be fresh.
+#[test]
+fn a_buffered_event_dropped_for_an_uncertain_age_is_not_called_expired() {
+    let _l = STATE_TEST_LOCK.lock().unwrap();
+    let (_d, f, mut b) = setup();
+    let clock = Clock(Cell::new(50_001));
+    let key = f.source.public_key();
+    let e = f.event(1, 1, 60_000, 1);
+    b.set_idle(true).unwrap();
+    b.receive(&e, &key, &f.estimate(), &clock, |_| panic!())
+        .unwrap();
+    let wide = f.slow_estimate();
+    let verified = e.verify_with_trusted_key(&key).unwrap();
+    let uncertain = (50_001..90_000)
+        .find(|now| b.delivery.assess(&verified, &wide, *now) == Ok(Freshness::Uncertain))
+        .unwrap();
+    clock.0.set(uncertain);
+    assert_eq!(b.maintain(&wide, &clock), Ok(Some(Freshness::Uncertain)));
+    assert_eq!(b.pending_source(), None);
+}
 /// A wider clock sample can make a buffered event look too young for a while. It is not lost.
 #[test]
 fn a_buffered_event_survives_a_wider_sample_until_its_age_is_certain_again() {
@@ -130,7 +151,7 @@ fn a_buffered_event_survives_a_wider_sample_until_its_age_is_certain_again() {
     b.set_idle(true).unwrap();
     b.receive(&e, &key, &f.estimate(), &clock, |_| panic!())
         .unwrap();
-    b.maintain(&wide, &clock).unwrap();
+    assert_eq!(b.maintain(&wide, &clock), Ok(None));
     b.set_idle(false).unwrap();
     let retried = b.retry_pending(&wide, &clock, |_| panic!());
     assert_eq!(retried, too_young.map(Some));

@@ -38,7 +38,8 @@ RELAY_URL = "wss://relay:8443/our-clipboard/v1"
 # A record of the status stream has exactly one of these sets of fields.
 RECORDS = [{"version", "state"}, {"version", "state", "retry_in_ms"}, {"version", "event"},
            {"version", "link", "link_state"}, {"version", "link", "link_state", "retry_in_ms"},
-           {"version", "event", "applied", "expected"}, {"version", "link", "event"}]
+           {"version", "event", "applied", "expected"}, {"version", "link", "event"},
+           {"version", "event", "applied", "buffered", "skipped", "failed", "unconfirmed", "later_copies"}]
 
 
 class Container:
@@ -111,7 +112,7 @@ class Node(Container):
         return {names[key]: states.get(number) for number, key in numbers.items()}
 
     def confirmations(self):
-        return [(r["applied"], r["expected"]) for r in self.records() if "applied" in r]
+        return [(r["applied"], r["expected"]) for r in self.records() if "expected" in r]
 
     def events(self, name):
         return sum(r.get("event") == name for r in self.records())

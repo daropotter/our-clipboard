@@ -176,7 +176,12 @@ class Client:
         wait_for(check, f"{self.name} links {expected}", seconds)
 
     def confirmations(self):
-        return [(r["applied"], r["expected"]) for r in self.records() if "applied" in r]
+        return [(r["applied"], r["expected"]) for r in self.records() if "expected" in r]
+
+    def deliveries(self):
+        """Applied, buffered and unconfirmed members, each time one said something new."""
+        return [(r["applied"], r["buffered"], r["unconfirmed"]) for r in self.records()
+                if r.get("event") == "delivery_progress"]
 
     def relay_connections(self):
         lines = self.trace.read_text().splitlines()
@@ -196,7 +201,9 @@ class Client:
             assert set(record) in ({"version", "state"}, {"version", "state", "retry_in_ms"},
                                    {"version", "event"}, {"version", "link", "link_state"},
                                    {"version", "link", "link_state", "retry_in_ms"},
-                                   {"version", "event", "applied", "expected"}), f"{current_step}: unexpected fields"
+                                   {"version", "event", "applied", "expected"},
+                                   {"version", "event", "applied", "buffered", "skipped", "failed",
+                                    "unconfirmed", "later_copies"}), f"{current_step}: unexpected fields"
         for text in ("Synthetic Our Clipboard", "Synthetic reply"):
             assert not self.log(text) and text not in self.status_path.read_text(), f"{current_step}: text logged"
 
@@ -644,12 +651,19 @@ def group_scenario(env):
     seed("a", "seed-request")
     d.wait_log("Peer event buffered while Idle")
     wait_for(lambda: (2, 3) in a.confirmations()[before:], "receipts of two members", 8)
+    wait_for(lambda: (2, 1, 0) in a.deliveries(), "the receipt of the paused member", 8)
+    time.sleep(0.5)
+    # What was sent before a knew is there by now.
+    sent = d.log("Peer event buffered while Idle")
     time.sleep(1)
     assert a.confirmations()[before:] == [(1, 3), (2, 3)], f"{current_step}: a paused member confirmed"
+    assert a.deliveries()[-1] == (2, 1, 0), f"{current_step}: the paused member did not say so"
+    assert d.log("Peer event buffered while Idle") == sent, f"{current_step}: the text was repeated"
     assert inspect("d", "inspect-response"), "Idle event wrote the clipboard"
     marker.unlink()
     wait_for(lambda: a.confirmations()[before:] == [(1, 3), (2, 3), (3, 3)], "the last receipt", TTL_MS / 1000)
     assert inspect("d", "inspect-request"), "buffered copy was confirmed but not applied"
+    assert a.deliveries()[-1] == (3, 0, 0), f"{current_step}: not everybody applied the copy"
 
     step("group-one-refused-link")
     # c and d each add a device without knowing of the other's, which splits the history. a and b

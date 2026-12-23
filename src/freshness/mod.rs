@@ -9,7 +9,7 @@ mod admission;
 mod buffer;
 mod ceiling;
 mod delivery;
-pub use buffer::{BufferError, BufferedDelivery};
+pub use buffer::{BufferError, BufferedDelivery, PendingEvent};
 pub use ceiling::{Reach, WallClock};
 mod durable;
 pub use delivery::{DeliveryDecision, DeliveryError, DeliveryReceiver};

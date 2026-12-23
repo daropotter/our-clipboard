@@ -175,6 +175,9 @@ impl DurableAdmission {
     pub fn winner_clock(&self) -> u64 {
         self.state.winner_clock()
     }
+    pub fn winner_hash(&self) -> Option<[u8; 32]> {
+        self.state.winner.as_ref().map(|winner| winner.hash)
+    }
     fn healthy(&self) -> Result<(), StateError> {
         if self.poisoned {
             Err(StateError::Poisoned)

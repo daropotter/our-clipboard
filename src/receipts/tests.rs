@@ -580,3 +580,116 @@ fn only_an_outcome_which_a_repetition_can_change_is_not_settled() {
     }
     assert_eq!(DeliveryOutcome::of(None), Some(DeliveryOutcome::Failed));
 }
+fn numbered(source: &DeviceIdentity, sequence: u64) -> SignedTextEvent {
+    let context = EventContext {
+        sequence,
+        lamport: sequence,
+        ..event(source).context()
+    };
+    SignedTextEvent::sign(context, "numbered", source).unwrap()
+}
+#[test]
+fn the_ledger_keeps_a_limited_number_of_events_for_a_limited_time() {
+    let [source, receiver] = [(); 2].map(|_| DeviceIdentity::generate().unwrap());
+    let mut ledger = DeliveryLedger::default();
+    let count = MAX_ENDED_EVENTS as u64 + 3;
+    let events: Vec<_> = (1..=count).map(|n| numbered(&source, n)).collect();
+    let verified = |event: &SignedTextEvent, outcome| {
+        let key = source.public_key();
+        let receipt = signed(
+            &event.verify_with_trusted_key(&key).unwrap(),
+            &receiver,
+            outcome,
+        );
+        receipt
+            .verify_with_trusted_key(&receiver.public_key())
+            .unwrap()
+    };
+    let target = ExpectedReceiver {
+        device: receiver.id(),
+        session: SESSION,
+    };
+    for (event, copy) in events.iter().zip(1..) {
+        let key = source.public_key();
+        let event = event.verify_with_trusted_key(&key).unwrap();
+        let tracker = DeliveryTracker::new(&event, &[target]).unwrap();
+        ledger.add(tracker, copy, 100 + copy);
+        assert!(ledger.len() <= MAX_ENDED_EVENTS);
+    }
+    // The three oldest had to go.
+    for (event, copy) in events.iter().zip(1..=count) {
+        let receipt = verified(event, DeliveryOutcome::Buffered);
+        let seen = ledger.observe(&receipt).map(|(_, copy)| copy);
+        assert_eq!(seen, (copy > 3).then_some(copy));
+        assert!(ledger.observe(&receipt).is_none(), "counted twice");
+    }
+    let last = &events[count as usize - 1];
+    ledger.prune(100 + count - 1);
+    assert_eq!(ledger.len(), 1);
+    let (tracker, _) = ledger
+        .observe(&verified(last, DeliveryOutcome::Applied))
+        .unwrap();
+    assert_eq!(tracker.outcomes(1).applied, 1);
+    ledger.withdraw(receiver.id());
+    let again = verified(last, DeliveryOutcome::Applied);
+    assert!(ledger.observe(&again).is_none(), "its session has ended");
+    ledger.prune(100 + count);
+    assert!(ledger.is_empty());
+}
+#[test]
+fn the_outbox_sends_each_answer_once_and_the_latest_again_on_a_new_connection() {
+    let [source, receiver] = [(); 2].map(|_| DeviceIdentity::generate().unwrap());
+    let say = |outbox: &mut ReceiptOutbox, n, outcome, until| {
+        let event = numbered(&source, n);
+        let event = event.verify_with_trusted_key(&source.public_key()).unwrap();
+        if let Some(answer) = outbox.next(&event.envelope_hash(), outcome) {
+            let context = context(&event, &receiver);
+            let receipt = SignedReceipt::sign(context, answer, &receiver).unwrap();
+            outbox.record(&receipt, until);
+        }
+    };
+    let outcomes = |outbox: &mut ReceiptOutbox, room: usize| {
+        let mut sent = Vec::new();
+        let send = |wire: Vec<u8>| {
+            if sent.len() < room {
+                sent.push(SignedReceipt::from_wire(&wire).unwrap());
+                return Ok::<_, ()>(true);
+            }
+            Ok(false)
+        };
+        outbox.flush(send).unwrap();
+        let said = |r: &SignedReceipt| (r.context.event.sequence, r.answer.outcome);
+        sent.iter().map(said).collect::<Vec<_>>()
+    };
+    let (buffered, applied) = (DeliveryOutcome::Buffered, DeliveryOutcome::Applied);
+    let mut outbox = ReceiptOutbox::default();
+    for _ in 0..2 {
+        say(&mut outbox, 1, buffered, 100);
+    }
+    say(&mut outbox, 2, buffered, 100);
+    // What did not fit is kept.
+    assert_eq!(outcomes(&mut outbox, 1), [(1, buffered)]);
+    assert_eq!(outcomes(&mut outbox, 9), [(2, buffered)]);
+    assert_eq!(outcomes(&mut outbox, 9), []);
+    say(&mut outbox, 1, applied, 500);
+    say(&mut outbox, 1, skipped(SkipReason::Older), 500);
+    assert_eq!(outcomes(&mut outbox, 9), [(1, applied)]);
+    let waiting: Vec<_> = outbox.buffered().map(|c| c.event.sequence).collect();
+    assert_eq!(waiting, [2]);
+    // Lost and buffered again: the source has to hear of both.
+    let failed = DeliveryOutcome::Failed;
+    say(&mut outbox, 2, failed, 500);
+    assert_eq!(outcomes(&mut outbox, 9), [(2, failed)]);
+    say(&mut outbox, 2, buffered, 500);
+    assert_eq!(outcomes(&mut outbox, 9), [(2, buffered)]);
+    outbox.send_again();
+    assert_eq!(outcomes(&mut outbox, 9), [(1, applied), (2, buffered)]);
+    // A later receipt does not renew the time for the event.
+    outbox.prune(100);
+    assert!(outbox.is_empty());
+    for n in 1..=MAX_REPORTED_EVENTS as u64 + 2 {
+        say(&mut outbox, n, buffered, 100);
+        assert!(outbox.len() <= MAX_REPORTED_EVENTS);
+    }
+    assert_eq!(outcomes(&mut outbox, 99)[0], (3, buffered));
+}

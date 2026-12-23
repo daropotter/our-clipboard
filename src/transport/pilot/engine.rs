@@ -1,7 +1,7 @@
 //! One application session: hello, admission, buffering, application receipts,
 //! Idle/Pause and reconnect, with one peer or with every other member of a group. The runner supplies the streams, settings and status
 //! output; nothing here parses arguments or establishes the first connection.
-use super::super::peer_protocol::{Protocol, Settings};
+use super::super::peer_protocol::{Protocol, Retried, Settings, Version};
 use super::channel::{Channel, Held, Outcome, Own};
 use super::gate::SessionGate;
 use super::group::Roster;
@@ -16,7 +16,10 @@ use crate::{
         WallClock, pair_group,
     },
     identity::DeviceId,
-    receipts::{DeliveryTracker, ReceiptDecision},
+    receipts::{
+        DeliveryLedger, DeliveryOutcome, DeliveryTracker, ReceiptContext, ReceiptDecision,
+        VerifiedReceipt,
+    },
     session::{ClipboardSession, NativeSession},
 };
 use std::{
@@ -121,6 +124,8 @@ struct Outgoing {
     send_after: u64,
     /// Handed to a transport, so a peer can learn its place in the order.
     published: bool,
+    /// Its number among the copies of this session.
+    copy: u64,
 }
 /// Drop the current publication. One which never left takes no place in the order:
 /// no peer can know about it, and its next copy would be ranked as older.
@@ -478,6 +483,9 @@ struct Session<'a> {
     supervision: &'a mut dyn Supervision,
     status: &'a mut Reporter,
     outgoing: Option<Outgoing>,
+    /// Group only: earlier copies, for receipts which are still on their way.
+    ledger: DeliveryLedger,
+    copies: u64,
     clipboard: Option<Box<dyn NativeSession>>,
     idle: bool,
     next_retry: u64,
@@ -521,6 +529,8 @@ impl<'a> Session<'a> {
             supervision,
             status,
             outgoing: None,
+            ledger: DeliveryLedger::default(),
+            copies: 0,
             clipboard: None,
             idle: false,
             next_retry: now,
@@ -747,7 +757,22 @@ impl<'a> Session<'a> {
         self.protocol.drop_pending_from(&key);
         self.withdraw(device)
     }
+    /// Stop sending the current copy, whose text goes with it. Members may still say for one more
+    /// TTL what became of it. For a pair that ends at once.
+    fn retire(&mut self) -> Result<()> {
+        if self.peers.roster.is_some()
+            && let Some(out) = self.outgoing.take_if(|out| out.published)
+        {
+            let context = out.event.context();
+            let until = context.created_boot_ms + 2 * u64::from(context.ttl_ms);
+            self.ledger.add(out.tracker, out.copy, until);
+        }
+        discard(&mut self.protocol, &mut self.outgoing)
+    }
+    /// Expect nothing more from the current session or connection of this device. What it has said
+    /// about the copies stays counted.
     fn withdraw(&mut self, device: DeviceId) -> Result<()> {
+        self.ledger.withdraw(device);
         let others = self.peers.channels.iter().any(|c| c.device != device);
         withdraw(&mut self.protocol, &mut self.outgoing, device, others)
     }
@@ -768,9 +793,12 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         discard(&mut self.protocol, &mut self.outgoing)?;
+        // Receipts are bound to the head as well, in both directions.
+        self.ledger.clear();
         self.protocol.rebind_membership(head)?;
         for channel in &mut self.peers.channels {
             channel.estimate = None;
+            channel.reports.clear();
             if channel.link.is_some() {
                 channel.reset(now);
                 self.supervision.connected(channel.id);
@@ -832,6 +860,8 @@ impl<'a> Session<'a> {
             self.withdraw(device)?;
         }
         if replaced {
+            // They are about events of the old session.
+            self.peers.channels[at].reports.clear();
             self.status.event(StatusEvent::PeerSessionReplaced)?;
             eprintln!(
                 "[{name}] PEER SESSION REPLACED: the approved peer restarted; its old session is retired and unconfirmed text is not resent."
@@ -881,7 +911,7 @@ impl<'a> Session<'a> {
         self.idle = requested;
         // Never publish a retained local copy after a pause; already queued frames
         // cannot be recalled. Fresh native changes are required after resuming.
-        discard(&mut self.protocol, &mut self.outgoing)?;
+        self.retire()?;
         eprintln!(
             "[{}] {}",
             self.role,
@@ -990,28 +1020,112 @@ impl<'a> Session<'a> {
                 return self.event(at, &peer, &Arc::new(event));
             }
             Kind::Applied => {
-                let Some(out) = &mut self.outgoing else {
-                    return Ok(());
-                };
-                let decision = self
-                    .protocol
-                    .observe_receipt(bytes, &peer, &mut out.tracker);
-                if decision == Ok(ReceiptDecision::New) {
-                    let progress = out.tracker.progress();
-                    self.status.confirmed(group.then_some(progress))?;
-                    eprintln!("[{}] Peer confirmed application.", channel.name);
-                    let everyone = self
-                        .peers
-                        .channels
-                        .iter()
-                        .all(|c| out.tracker.is_applied(c.device) == Some(true));
-                    if everyone {
-                        self.outgoing = None;
-                    }
+                if let Some(receipt) = self.protocol.read_applied(bytes, &peer) {
+                    self.confirmed(at, &receipt)?;
                 }
             }
             Kind::Ignored => {}
-            Kind::Receipt | Kind::Retry | Kind::Rejected => return Err(Error::Frame),
+            Kind::Receipt => {
+                if let Some(receipt) = self.protocol.read_receipt(bytes, &peer)? {
+                    self.confirmed(at, &receipt)?;
+                }
+            }
+            Kind::Retry | Kind::Rejected => return Err(Error::Frame),
+        }
+        Ok(())
+    }
+    /// The peer says what became of a copy of this device. A receipt for a copy which is not known
+    /// any more, or which says nothing new, changes nothing.
+    fn confirmed(&mut self, at: usize, receipt: &VerifiedReceipt) -> Result<()> {
+        let group = self.peers.roster.is_some();
+        let members = self.peers.channels.len();
+        let name = &self.peers.channels[at].name;
+        let current = self.outgoing.as_mut().map(|out| {
+            let decision = out.tracker.observe(receipt);
+            (decision, &out.tracker)
+        });
+        let (counts, later_copies) = match current {
+            Some((Ok(ReceiptDecision::New), tracker)) => {
+                if receipt.outcome() == DeliveryOutcome::Applied {
+                    self.status.confirmed(group.then_some(tracker.progress()))?;
+                    eprintln!("[{name}] Peer confirmed application.");
+                }
+                (tracker.outcomes(members), 0)
+            }
+            Some((Ok(ReceiptDecision::Duplicate), _)) => return Ok(()),
+            _ => match self.ledger.observe(receipt) {
+                Some((tracker, copy)) => {
+                    if receipt.outcome() == DeliveryOutcome::Applied {
+                        eprintln!(
+                            "[{name}] Peer confirmed application of a copy which is no longer sent."
+                        );
+                    }
+                    (tracker.outcomes(members), self.copies - copy)
+                }
+                None => return Ok(()),
+            },
+        };
+        if receipt.outcome() != DeliveryOutcome::Applied {
+            eprintln!(
+                "[{name}] Peer did not apply the copy: {:?}.",
+                receipt.outcome()
+            );
+        }
+        if group {
+            self.status.delivery(counts, later_copies)?;
+        }
+        if self.outgoing.as_ref().is_some_and(|out| {
+            let mut channels = self.peers.channels.iter();
+            channels.all(|c| out.tracker.is_applied(c.device) == Some(true))
+        }) {
+            self.outgoing = None;
+        }
+        Ok(())
+    }
+    /// Tell the source of an event what became of it, once that is news. If there is no room now,
+    /// [`Self::send_receipts`] does it. On a connection of the first version there is no such
+    /// receipt.
+    fn acknowledge(
+        &mut self,
+        at: usize,
+        context: ReceiptContext,
+        outcome: DeliveryOutcome,
+    ) -> Result<()> {
+        let channel = &mut self.peers.channels[at];
+        let Some((_, ttl)) = channel.known.filter(|_| channel.version == Version::Second) else {
+            return Ok(());
+        };
+        if let Some(answer) = channel.reports.next(&context.envelope_hash, outcome) {
+            let receipt = self.protocol.sign_receipt(context, answer)?;
+            // Not older than its TTL now, and its source listens for one more.
+            let until = wire::now()? + 2 * u64::from(ttl);
+            channel.reports.record(&receipt, until);
+            channel.send_receipts()?;
+        }
+        Ok(())
+    }
+    /// A source which was told that its text is buffered here does not send it again. So it has to
+    /// learn when that text is gone, however that happened. While the newest local copy can still be
+    /// retracted, it is not known yet which of the two is the older one.
+    fn send_receipts(&mut self, now: u64) -> Result<()> {
+        let undecided = self.outgoing.as_ref().is_some_and(|out| !out.published);
+        let pending = self
+            .protocol
+            .pending_receipt_context()
+            .map(|context| context.envelope_hash);
+        for at in 0..self.peers.channels.len() {
+            let reports = &mut self.peers.channels[at].reports;
+            reports.prune(now);
+            let lost: Vec<_> = reports
+                .buffered()
+                .filter(|context| !undecided && Some(context.envelope_hash) != pending)
+                .collect();
+            let result = lost.into_iter().try_for_each(|context| {
+                let outcome = self.protocol.outcome_of_lost(&context.envelope_hash);
+                self.acknowledge(at, context, outcome)
+            });
+            let result = result.and_then(|()| self.peers.channels[at].send_receipts());
+            self.contain(at, now, result)?;
         }
         Ok(())
     }
@@ -1118,12 +1232,20 @@ impl<'a> Session<'a> {
         {
             *held = None;
         }
+        if self.peers.channels[at].version == Version::Second
+            && let Some(outcome) = DeliveryOutcome::of(result)
+        {
+            let context = self.protocol.receipt_context(event);
+            self.acknowledge(at, context, outcome)?;
+        }
         match result {
             Some(
                 d @ (DeliveryDecision::Applied { .. } | DeliveryDecision::AlreadyApplied { .. }),
             ) => {
-                let receipt = self.protocol.receipt_bytes(event, peer, d)?;
-                self.peers.channels[at].queue(Kind::Applied, receipt)?;
+                if self.peers.channels[at].version == Version::First {
+                    let receipt = self.protocol.receipt_bytes(event, peer, d)?;
+                    self.peers.channels[at].queue(Kind::Applied, receipt)?;
+                }
                 if matches!(d, DeliveryDecision::Applied { .. }) {
                     self.status.event(StatusEvent::LocalApplied)?;
                     eprintln!("[{name}] Applied peer event.");
@@ -1159,7 +1281,11 @@ impl<'a> Session<'a> {
         };
         for channel in &mut self.peers.channels {
             // A broken link is noticed where it is read.
-            out.published |= channel.publish(&out.event).unwrap_or(false);
+            if channel.publish(&out.event).unwrap_or(false) {
+                out.published = true;
+                // It may confirm before the regular send, and does so only once.
+                expect(&mut out.tracker, channel)?;
+            }
         }
         Ok(())
     }
@@ -1246,7 +1372,8 @@ impl<'a> Session<'a> {
         };
         self.status.event(StatusEvent::LocalCopySelected)?;
         eprintln!("[{role}] New local copy selected.");
-        discard(&mut self.protocol, &mut self.outgoing)?;
+        self.retire()?;
+        self.copies += 1;
         let event = self.protocol.sign(&text)?;
         self.protocol.record_local(&event).inspect_err(|_e| {
             eprintln!("[{role}] Local order commit failed.");
@@ -1266,6 +1393,7 @@ impl<'a> Session<'a> {
             tracker,
             send_after,
             published: false,
+            copy: self.copies,
         });
         Ok(())
     }
@@ -1295,10 +1423,17 @@ impl<'a> Session<'a> {
         let (Some(estimate), Some((peer, _))) = (&channel.estimate, channel.known) else {
             return Ok(());
         };
+        let Some(context) = self.protocol.pending_receipt_context() else {
+            return Ok(());
+        };
         let session = match &mut self.clipboard {
             Some(session) if !self.idle && channel.ready() => session,
             _ => {
-                let result = self.protocol.maintain(estimate);
+                let result = match self.protocol.maintain(estimate) {
+                    Ok(Some(outcome)) => self.acknowledge(at, context, outcome),
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                };
                 return self.contain(at, now, result);
             }
         };
@@ -1308,29 +1443,50 @@ impl<'a> Session<'a> {
             .inspect_err(|_e| {
                 eprintln!("[{}] Pending-event maintenance failed.", channel.name);
             });
-        let result = result.and_then(|retried| match retried {
-            Some((
-                event,
-                decision @ (DeliveryDecision::Applied { .. }
-                | DeliveryDecision::AlreadyApplied { .. }),
-            )) => {
-                let receipt = self.protocol.receipt_bytes(&event, &peer, decision)?;
-                channel.queue(Kind::Applied, receipt)?;
-                if matches!(decision, DeliveryDecision::Applied { .. }) {
-                    self.status.event(StatusEvent::LocalApplied)?;
-                }
-                eprintln!("[{}] Applied pending peer event.", channel.name);
-                Ok(())
-            }
-            _ => Ok(()),
-        });
+        let result = result.and_then(|retried| self.retried(at, &peer, context, retried));
         self.contain(at, now, result)
     }
-    fn send(&mut self, now: u64) -> Result<()> {
-        self.at_head(|session| session.publish(now))
+    /// A buffered event was tried again.
+    fn retried(
+        &mut self,
+        at: usize,
+        peer: &PublicPeer,
+        context: ReceiptContext,
+        retried: Retried,
+    ) -> Result<()> {
+        let outcome = match &retried {
+            Retried::Nothing => None,
+            Retried::Dropped(outcome) => Some(*outcome),
+            Retried::Tried(_, decision) => DeliveryOutcome::of(*decision),
+        };
+        if let Retried::Tried(event, Some(decision)) = &retried
+            && outcome == Some(DeliveryOutcome::Applied)
+        {
+            let channel = &self.peers.channels[at];
+            if channel.version == Version::First {
+                let receipt = self.protocol.receipt_bytes(event, peer, *decision)?;
+                channel.queue(Kind::Applied, receipt)?;
+            }
+            if matches!(decision, DeliveryDecision::Applied { .. }) {
+                self.status.event(StatusEvent::LocalApplied)?;
+            }
+            eprintln!("[{}] Applied pending peer event.", channel.name);
+        }
+        match outcome {
+            Some(outcome) => self.acknowledge(at, context, outcome),
+            None => Ok(()),
+        }
     }
-    /// Send the current publication to every member which is ready and has not confirmed it.
+    fn send(&mut self, now: u64) -> Result<()> {
+        self.at_head(|session| {
+            session.send_receipts(now)?;
+            session.publish(now)
+        })
+    }
+    /// Send the current publication to every member which is ready, until its receipt says that
+    /// this is pointless.
     fn publish(&mut self, now: u64) -> Result<()> {
+        self.ledger.prune(now);
         let ttl = u64::from(self.o.ttl);
         if self
             .outgoing
@@ -1341,7 +1497,7 @@ impl<'a> Session<'a> {
                 .outgoing
                 .as_ref()
                 .is_some_and(|out| out.tracker.progress().complete());
-            discard(&mut self.protocol, &mut self.outgoing)?;
+            self.retire()?;
             // Members which were away the whole time do not count.
             if !confirmed {
                 self.status.event(StatusEvent::LocalEventExpired)?;
@@ -1356,7 +1512,8 @@ impl<'a> Session<'a> {
                 break;
             };
             let channel = &mut self.peers.channels[at];
-            if out.tracker.is_applied(channel.device) == Some(true)
+            let outcome = out.tracker.outcome(channel.device);
+            if outcome.is_some_and(DeliveryOutcome::settled)
                 || channel
                     .last_sent
                     .is_some_and(|last| now.saturating_sub(last) < SEND_RETRY_INTERVAL_MS)
@@ -1457,6 +1614,7 @@ mod tests {
             tracker,
             send_after: 0,
             published: true,
+            copy: 1,
         })
     }
     /// A replacement transport on which the peer only said hello.

@@ -25,18 +25,24 @@ pub(super) const PATIENT: How = How {
     stored_clock: 0,
     cut_off: None,
     gate: Gate::Off,
+    first_version_only: false,
     ttl: None,
 };
-fn start(mode: &Mode, seed: u8, relay: &Harness) -> Device {
+pub(super) fn start(mode: &Mode, seed: u8, relay: &Harness) -> Device {
     start_with(mode, seed, relay, How::default())
 }
 pub(super) fn start_with(mode: &Mode, seed: u8, relay: &Harness, how: How) -> Device {
     let any_other = if seed == 1 { 2 } else { 1 };
     Device::open(how, mode, seed, any_other, None, Some(relay))
 }
-fn start_all(count: u8, relay: &Harness) -> Vec<Device> {
+pub(super) fn start_all(count: u8, relay: &Harness) -> Vec<Device> {
+    start_all_with(count, relay, How::default())
+}
+pub(super) fn start_all_with(count: u8, relay: &Harness, how: How) -> Vec<Device> {
     let mode = members_up_to(count);
-    let devices: Vec<_> = (1..=count).map(|seed| start(&mode, seed, relay)).collect();
+    let devices: Vec<_> = (1..=count)
+        .map(|seed| start_with(&mode, seed, relay, how))
+        .collect();
     for device in &devices {
         device.wait_ready_links(usize::from(count) - 1);
     }
@@ -48,14 +54,17 @@ pub(super) fn stop_all(devices: impl IntoIterator<Item = Device>) {
         assert_eq!(device.stop(), Ok(()));
     }
 }
+pub(super) fn records(status: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(status)
+        .unwrap()
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
 impl Device {
-    fn records(&self) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(self.path("status"))
-            .unwrap()
-            .split_inclusive('\n')
-            .filter(|line| line.ends_with('\n'))
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+    pub(super) fn records(&self) -> Vec<serde_json::Value> {
+        records(&self.path("status"))
     }
     /// The latest state of each link which is not closed.
     pub(super) fn links(&self) -> BTreeMap<u64, String> {
@@ -71,7 +80,7 @@ impl Device {
         links.retain(|_, state| state != "ended");
         links
     }
-    fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
+    pub(super) fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
         let until = Instant::now() + WAIT;
         while !done(self) {
             let running = !self.thread.as_ref().unwrap().is_finished();
@@ -93,7 +102,7 @@ impl Device {
         self.until(state, |device| device.links().values().any(|s| s == state));
     }
     /// How many of how many members had applied a copy, each time one said so.
-    fn confirmations(&self) -> Vec<(u64, u64)> {
+    pub(super) fn confirmations(&self) -> Vec<(u64, u64)> {
         self.records()
             .iter()
             .filter(|record| record["event"] == "peer_application_confirmed")
@@ -520,10 +529,30 @@ pub(super) struct Steps<'a, 'b> {
     pub(super) applied: Receiver<String>,
     /// Keeps the replaced ends of `offer` open.
     offered: Vec<Frames>,
+    /// The status records of the session.
+    pub(super) status: std::path::PathBuf,
+    /// Keeps the other ends of later links open.
+    pub(super) kept: Vec<Box<dyn Write + Send>>,
 }
 impl Steps<'_, '_> {
     /// Runs `test` once both links are ready. Returns the texts which devices 2 and 3 were sent.
     pub(super) fn run(test: impl FnOnce(&mut Steps, &mut Peer)) -> [Vec<String>; 2] {
+        Self::run_as(Version::First, test).map(|frames| {
+            let events = frames.into_iter().filter(|(kind, _)| *kind == Kind::Event);
+            events
+                .map(|(_, bytes)| {
+                    let event = SignedTextEvent::from_wire(&bytes).unwrap();
+                    let key = members::key(1);
+                    event.verify_with_trusted_key(&key).unwrap().text().into()
+                })
+                .collect()
+        })
+    }
+    /// The same with links of this version. Returns every frame which devices 2 and 3 were sent.
+    pub(super) fn run_as(
+        version: Version,
+        test: impl FnOnce(&mut Steps, &mut Peer),
+    ) -> [Vec<(Kind, Vec<u8>)>; 2] {
         let mode = members_up_to(3);
         let directory = tempfile::tempdir().unwrap();
         let signing = process(1);
@@ -538,6 +567,7 @@ impl Steps<'_, '_> {
             let mode = mode.clone();
             ends.push(thread::spawn(move || {
                 let mut peer = Peer::meet(&mode, seed, theirs, || {});
+                peer.version = version;
                 peer.synchronize();
                 peer
             }));
@@ -547,7 +577,7 @@ impl Steps<'_, '_> {
                 watermark: 0,
             };
             let end = (member.clone(), members::key(seed));
-            let link = Link::open_member(input, output, hello, end, Version::First, None, None);
+            let link = Link::open_member(input, output, hello, end, version, None, None);
             links.push(link.unwrap().0);
         }
         let mut roster = Roster::new(member.clone(), None).unwrap();
@@ -558,7 +588,8 @@ impl Steps<'_, '_> {
             roster: Some(roster),
         };
         let mut retry = Retry(Policy::Patient, Default::default());
-        let mut status = Reporter::new(None);
+        let records = directory.path().join("status");
+        let mut status = Reporter::new(Some(File::create(&records).unwrap()));
         let (second, first) = (links.pop().unwrap(), links.pop().unwrap());
         let at = peers.at(&first.peer.key).unwrap();
         let (signing, supervision) = ((signing, None), &mut retry);
@@ -601,40 +632,35 @@ impl Steps<'_, '_> {
             copies,
             applied,
             offered: Vec::new(),
+            status: records,
+            kept: Vec::new(),
         };
         test(&mut steps, &mut c);
         drop(steps);
         // Closes the links, after what was queued on them.
         drop(session);
-        [&mut b, &mut c].map(|peer| {
-            let mut texts = Vec::new();
-            while let Ok((kind, bytes)) = wire::read_any(&mut peer.input) {
-                if kind == Kind::Event {
-                    let event = SignedTextEvent::from_wire(&bytes).unwrap();
-                    let key = members::key(1);
-                    texts.push(event.verify_with_trusted_key(&key).unwrap().text().into());
-                }
-            }
-            texts
-        })
+        [&mut b, &mut c].map(|peer| std::iter::from_fn(|| peer.read().ok()).collect())
     }
     pub(super) fn at(&self, seed: u8) -> usize {
         self.session.peers.at(&members::key(seed)).unwrap()
     }
-    fn link(&mut self, seed: u8) -> &mut Link {
+    pub(super) fn link(&mut self, seed: u8) -> &mut Link {
         let at = self.at(seed);
         self.session.peers.channels[at].link.as_mut().unwrap()
     }
     /// The event is the next frame of device 3, already received by this device.
     pub(super) fn offer(&mut self, event: &SignedTextEvent) {
+        self.offer_frame(Kind::Event, event.to_wire());
+    }
+    pub(super) fn offer_frame(&mut self, kind: Kind, bytes: Vec<u8>) {
         let (sender, incoming) = std::sync::mpsc::sync_channel(1);
-        sender.send(Ok((Kind::Event, event.to_wire()))).unwrap();
+        sender.send(Ok((kind, bytes))).unwrap();
         self.link(3).incoming = incoming;
         self.offered.push(sender);
     }
     /// Signed by device 3 after everything which this device has seen, and old enough that its
     /// age does not stand in the way.
-    fn text_of_third(&self, c: &mut Peer, text: &str) -> SignedTextEvent {
+    pub(super) fn text_of_third(&self, c: &mut Peer, text: &str) -> SignedTextEvent {
         let clock = self.session.protocol.watermark();
         c.protocol.observe_watermark(clock).unwrap();
         let event = c.copy(text);
@@ -673,7 +699,7 @@ impl Steps<'_, '_> {
         self.session.outgoing.as_ref().unwrap().published
     }
     /// Another connection stores that device 2 has removed device 3.
-    fn remove_third(&self) {
+    pub(super) fn remove_third(&self) {
         let Mode::Group(history) = members_up_to(3) else {
             unreachable!()
         };

@@ -153,6 +153,10 @@ our-clipboard client run --group --replace-clipboard \
   show which connections work.
 - Each member confirms a copy for itself. One which connects while the copy is still
   valid gets it too, if this run has met its session before.
+- A member also says when it holds a copy back while Idle, skips it or fails to apply it. After
+  that the text is sent to it again only if this can help. The
+  [status](PILOT-STATUS.md#what-became-of-a-copy) counts the answers. See also
+  [older versions](#versions-in-a-group).
 - If several members copy at the same time, all of them end with the same text: the
   one which is latest in the common order.
 - If two members cannot reach each other, neither knows how far the order has moved
@@ -172,6 +176,20 @@ our-clipboard client run --group --replace-clipboard \
   shorter on this device.
 - Five devices use 20 relay connections in 10 rooms; a [relay](RELAY-HOSTING.md) has 32
   connections. `pilot` and `pilot preflight` do not support groups.
+
+### Versions in a group
+
+Two members use the newest version of the group protocol which both of them know. Each connection
+has its own, so older and newer versions can be mixed, and the devices can be updated one by one.
+
+| This connection | What passes |
+| --- | --- |
+| Both ends know `our-clipboard-group/2` | A receipt says applied, buffered, skipped or failed. A buffered or finally skipped text is not sent again. |
+| One end is older, whichever it is | Exactly what it was before: only applied text is confirmed, and an unconfirmed one is sent again every half second until its TTL ends. An older member which is Idle counts as `unconfirmed`. |
+
+The names of the versions are part of the TLS handshake, which the device keys sign. A relay can
+read them, but if it changes them, there is no connection. An approved pair and the upgrade of a
+pair to a group are unchanged.
 
 ### The logical clock and the date
 
@@ -406,8 +424,8 @@ the token. The same script pairs two devices with a code and runs a group sessio
 between them: copies both ways, Idle, a relay restart, a restarted member and
 Pause, on X11 and with one member on Sway. Then two more devices join, each added
 by the newest member while the others keep running and learn of it by themselves.
-Every device's copy reaches all others, a paused member's receipt comes later than
-the rest, and a member on another branch of the history is refused while the others
+Every device's copy reaches all others, an Idle member first says that it holds a copy back, gets
+it only once and confirms it later than the rest, and a member on another branch of the history is refused while the others
 go on. It drives `status`, `pause`,
 `resume` and `stop` between two clients of different Unix users and checks that each user, and
 root, is refused by the other's client even when the file modes let it connect. It also turns the approved pair into a group, first interrupted and then
