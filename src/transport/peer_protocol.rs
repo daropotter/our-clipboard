@@ -523,7 +523,7 @@ impl Protocol {
             .forget_beyond(ceiling)
             .map_err(|_| Error::Worker)
     }
-    /// Current Lamport clock, advertised in the next hello or clock statement.
+    /// Current Lamport clock, advertised in the next hello.
     pub fn watermark(&self) -> u64 {
         self.delivery.clock()
     }
@@ -560,20 +560,27 @@ impl Protocol {
             && context.session == current.source_session
             && event.verify_with_trusted_key(&peer.key).is_ok()
     }
-    /// Says how far the clock is, as a hello does, on a connection which is in use. It is an event
+    /// States a clock, as a hello does, on a connection which is in use. It is an event
     /// which every receiver so far refuses by its age and still takes the clock from, see
     /// [`Self::observe_event_clock`]. So no version applies it, and none treats it as invalid unless
     /// it would also refuse a hello with this clock: it claims to be as old as the computer has been running, with the shortest TTL there is.
     /// It has no place in the order. Its sequence means nothing, since no receiver gets as far as
     /// looking at it, and nothing is reserved or stored for it, so that this is possible while Idle.
-    pub fn clock_statement(&self) -> Result<SignedTextEvent> {
+    ///
+    /// Builds from before this function treat it like any other late copy, which has two side
+    /// effects there. It takes the place of a copy of this device which is held because it is too
+    /// young; that one is then applied when it is sent again, or not at all if this device becomes
+    /// Idle before. And on a connection of the second version it is answered with a receipt, which
+    /// is ignored here but takes one of the few places in that peer's list: after many statements
+    /// it may not report any more that it lost a buffered copy.
+    pub fn clock_statement(&self, clock: u64) -> Result<SignedTextEvent> {
         SignedTextEvent::sign(
             EventContext {
                 group: self.settings.group,
                 membership: self.settings.membership,
                 session: self.signing.public.session,
                 sequence: 1,
-                lamport: self.watermark(),
+                lamport: clock,
                 created_unix_ms: 0,
                 created_boot_ms: 0,
                 ttl_ms: 1,

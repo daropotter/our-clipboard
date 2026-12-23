@@ -637,6 +637,7 @@ impl<'a> Session<'a> {
         self.publish_clock();
         for channel in &mut self.peers.channels {
             channel.lowered = true;
+            (channel.copied, channel.others) = (0, 0);
             if channel.link.is_some() {
                 channel.reset(now);
                 self.supervision.connected(channel.id);
@@ -885,7 +886,7 @@ impl<'a> Session<'a> {
             verified(&name);
         }
         if stated < self.protocol.winner_clock() {
-            self.notice_behind(at);
+            self.notice_behind(at, false);
         }
         Ok(())
     }
@@ -893,11 +894,14 @@ impl<'a> Session<'a> {
     /// down does not see how far the clock has moved, and its next copies would lose against an
     /// older one here. Copies made at the same time can look the same; to tell the peer is then
     /// only not needed. A pair has no other source. In a group that source may have been removed
-    /// since, but its copy still wins.
-    fn notice_behind(&mut self, at: usize) {
+    /// since, but its copy still wins. After a copy of the peer has `lost`, a later own copy may have
+    /// told it the clock already. It has still missed the one of the other member, and will miss
+    /// the next one.
+    fn notice_behind(&mut self, at: usize, lost: bool) {
         let group = self.peers.roster.is_some();
         let channel = &mut self.peers.channels[at];
-        if group && !channel.behind && channel.knows < self.protocol.winner_clock() {
+        let missed = lost && channel.copied < channel.others;
+        if group && !channel.behind && (missed || channel.knows < self.protocol.winner_clock()) {
             eprintln!(
                 "[{}] CLOCK: this member does not know the latest order; telling it from now on.",
                 channel.name
@@ -928,7 +932,9 @@ impl<'a> Session<'a> {
             {
                 continue;
             }
-            let statement = self.protocol.clock_statement()?;
+            // Enough for its next copy to win. The own clock can be higher, and so high that a
+            // peer whose date is late has to wait for it or refuses it.
+            let statement = self.protocol.clock_statement(winner)?;
             let channel = &mut self.peers.channels[at];
             match channel.queue(Kind::Event, statement.to_wire()) {
                 Ok(true) => {
@@ -1154,7 +1160,7 @@ impl<'a> Session<'a> {
     ) -> Result<()> {
         // Its next copy may not be ordered after the winner either.
         if outcome == DeliveryOutcome::Skipped(SkipReason::Older) {
-            self.notice_behind(at);
+            self.notice_behind(at, true);
         }
         let channel = &mut self.peers.channels[at];
         let Some((_, ttl)) = channel.known.filter(|_| channel.version == Version::Second) else {
@@ -1304,8 +1310,15 @@ impl<'a> Session<'a> {
             self.hold(at, event)?;
             return self.protocol.observe_event_clock(event, peer);
         }
+        if self.protocol.winner_clock() == lamport {
+            for (_, other) in (self.peers.channels.iter_mut().enumerate()).filter(|(i, _)| *i != at)
+            {
+                other.others = other.others.max(lamport);
+            }
+        }
         let channel = &mut self.peers.channels[at];
         channel.knows = channel.knows.max(lamport);
+        channel.copied = channel.copied.max(lamport);
         let held = &mut channel.held;
         if held
             .as_ref()
@@ -1318,7 +1331,7 @@ impl<'a> Session<'a> {
                 let context = self.protocol.receipt_context(event);
                 self.acknowledge(at, context, outcome)?;
             } else if outcome == DeliveryOutcome::Skipped(SkipReason::Older) {
-                self.notice_behind(at);
+                self.notice_behind(at, true);
             }
         }
         match result {
@@ -1897,7 +1910,7 @@ mod tests {
         a.set_idle(true).unwrap();
         for clock in [100, 200] {
             b.observe_watermark(clock).unwrap();
-            let statement = b.clock_statement().unwrap();
+            let statement = b.clock_statement(clock).unwrap();
             let statement = SignedTextEvent::from_wire(&statement.to_wire()).unwrap();
             assert!(matches!(
                 delivered(&mut a, &b, &statement),

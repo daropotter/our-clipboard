@@ -201,8 +201,14 @@ it the clock as well. The connection stays open, however often another member ra
 What it sends is a signed event of the ordinary format which claims to have been created when the
 computer was started, with a TTL of one millisecond. Its text is only `-`. All versions which know
 groups refuse such an event by its age, so it is never applied, and take over its clock, which has
-always been the rule for a copy which comes too late. Earlier versions can write a line about a
-skipped event for it. An approved pair never needs it.
+always been the rule for a copy which comes too late. It states only the clock of the copy which
+wins on that device, which is all that the next copy needs. An approved pair never sends it.
+
+Builds from before this rule treat the event like any late copy. They can write a line about a
+skipped event. A copy which they hold because it is too young to be judged is replaced by it, and
+applied only when it is sent again. With `our-clipboard-group/2` they also answer it with a
+receipt; after many of them such a build may no longer report that it lost a buffered copy, so
+that this copy stays counted as `buffered`.
 
 ### The logical clock and the date
 

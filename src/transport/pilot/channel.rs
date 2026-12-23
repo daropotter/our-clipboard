@@ -72,6 +72,9 @@ pub(super) struct Channel {
     /// The peer's next copy is ordered after this: it was told this clock, or has made a copy at it.
     /// Its hello does not count, since it can lower its clock after that.
     pub knows: u64,
+    /// The clocks of its own latest copy, and of the latest one of any other member which won here.
+    pub copied: u64,
+    pub others: u64,
     /// The peer was found not to know the order, which goes on without it. It is told from then on.
     pub behind: bool,
     /// When it was last told outside of a hello.
@@ -133,6 +136,8 @@ impl Channel {
             last_sent: None,
             told: 0,
             knows: 0,
+            copied: 0,
+            others: 0,
             behind: false,
             last_statement: None,
             heard: 0,

@@ -114,10 +114,10 @@ impl Device {
             })
             .collect()
     }
-    pub(super) fn hears_the_clock_of(&self, other: &Self) {
-        let clock = |device: &Self| device.clock.load(Ordering::Relaxed);
-        self.until("the clock of the other device", |device| {
-            clock(device) >= clock(other)
+    /// Its next copy is ordered after this clock.
+    pub(super) fn has_heard_of(&self, clock: u64) {
+        self.until(&format!("the clock {clock}"), |device| {
+            device.clock.load(Ordering::Relaxed) >= clock
         });
     }
     pub(super) fn holds(&self, text: &str) {
@@ -473,7 +473,8 @@ fn a_member_which_missed_copies_of_another_one_is_brought_up_to_date() {
         c.holds(text);
     }
     b.copy("behind");
-    b.hears_the_clock_of(&c);
+    // That of "a5".
+    b.has_heard_of(5);
     assert_eq!(c.content(), "a5");
     b.copy("up to date");
     c.holds("up to date");
@@ -511,7 +512,8 @@ fn a_member_which_missed_one_copy_loses_at_most_its_first_one() {
         c.holds(text);
     }
     behind.copy("behind by one");
-    behind.hears_the_clock_of(&c);
+    // That of "missed 2".
+    behind.has_heard_of(2);
     assert_eq!(c.content(), "missed 2");
     behind.copy("a later copy");
     c.holds("a later copy");

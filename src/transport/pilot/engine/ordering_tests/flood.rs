@@ -226,6 +226,27 @@ fn a_member_which_was_behind_once_is_told_every_time_and_its_next_copies_win() {
         });
     }
 }
+/// Its copy loses against one of device 3, but by then a copy of this device has replaced that one and
+/// was sent to device 2. So device 2 knows the winner, and still cannot see what device 3 does.
+#[test]
+fn an_own_copy_does_not_hide_that_a_member_was_behind() {
+    let _alone = alone();
+    for version in [Version::First, Version::Second] {
+        Steps::run_ends(members_up_to(3), version, |steps, b, c| {
+            steps.raise(c);
+            steps.local_copy("replaces it");
+            steps.while_other(|| b.is_sent("replaces it"));
+            // Made before that one arrived.
+            let event = event_at(b, 1, "behind");
+            wire::send(&mut b.output, Kind::Event, &event.to_wire()).unwrap();
+            steps.judges_second(|steps| steps.second().behind);
+            steps.raise(c);
+            steps.tells(b);
+            steps.copy_of_second(b, "the next one");
+            steps.applies("the next one");
+        });
+    }
+}
 /// A source does not repeat a copy once it was told that this one is too old. The copy which would
 /// have told it the clock stays here, because Idle begins.
 #[test]
@@ -305,6 +326,34 @@ fn the_clock_is_stated_only_to_who_needs_it_and_not_too_often() {
     });
     assert_eq!(sent.map(|frames| statements(&frames)), [3, 0]);
 }
+/// Device 3 has raised the own clock to the ceiling with a hello or a statement, without a copy. A
+/// member whose date is late could not take that over, and does not need it.
+#[test]
+fn only_the_clock_which_the_next_copy_needs_is_stated() {
+    let _alone = alone();
+    for version in [Version::First, Version::Second] {
+        Steps::run_ends(members_up_to(3), version, |steps, b, c| {
+            let highest = steps.session.own.wall.ceiling();
+            steps.raise(c);
+            let winner = steps.session.protocol.winner_clock();
+            let statement = c.protocol.clock_statement(highest).unwrap();
+            steps.offer(&statement);
+            let third = steps.at(3);
+            steps.session.receive(third).unwrap();
+            steps.session.take_stated().unwrap();
+            assert_eq!(steps.session.protocol.watermark(), highest);
+            steps.copy_of_second(b, "behind");
+            steps.until("not told", |steps| steps.second().last_statement.is_some());
+            assert_eq!(steps.second().knows, winner);
+            let mut stated = None;
+            steps.while_other(|| stated = Some(b.event().context().lamport));
+            assert_eq!(stated, Some(winner));
+            b.protocol.observe_watermark(winner).unwrap();
+            steps.copy_of_second(b, "the next one");
+            steps.applies("the next one");
+        });
+    }
+}
 /// What the other end makes of it.
 #[test]
 fn a_stated_clock_is_taken_over_as_from_a_hello_and_is_never_text() {
@@ -314,8 +363,7 @@ fn a_stated_clock_is_taken_over_as_from_a_hello_and_is_never_text() {
         let at = steps.at(3);
         let later = |ms: u64| WallClock::at(wall.unix_ms() + ms).ceiling();
         let state = |steps: &mut Steps, c: &mut Peer, clock| {
-            c.protocol.observe_watermark(clock).unwrap();
-            let statement = c.protocol.clock_statement().unwrap();
+            let statement = c.protocol.clock_statement(clock).unwrap();
             assert_eq!(statement.context().lamport, clock);
             steps.offer(&statement);
             steps.session.receive(at)?;
@@ -338,8 +386,7 @@ fn a_stated_clock_is_taken_over_as_from_a_hello_and_is_never_text() {
         steps.session.greet(at, wire::now().unwrap()).unwrap();
         assert_eq!(steps.session.protocol.watermark(), soon);
         // Nobody speaks for another member.
-        let mut context = c.protocol.clock_statement().unwrap().context();
-        context.lamport += 1;
+        let context = c.protocol.clock_statement(soon + 1).unwrap().context();
         let foreign = SignedTextEvent::sign(context, "-", &process(2).identity).unwrap();
         steps.offer(&foreign);
         assert_eq!(steps.session.receive(at), Err(Error::Frame));
@@ -443,10 +490,7 @@ fn a_round_writes_one_event_of_each_member_and_all_stated_clocks_at_once() {
         // Several statements are one write.
         let clock = steps.session.protocol.watermark();
         for more in [20, 30, 10] {
-            c.protocol.observe_watermark(clock + more).unwrap();
-            let mut context = c.protocol.clock_statement().unwrap().context();
-            context.lamport = clock + more;
-            let statement = SignedTextEvent::sign(context, "-", &process(3).identity).unwrap();
+            let statement = c.protocol.clock_statement(clock + more).unwrap();
             sender.send(Ok((Kind::Event, statement.to_wire()))).unwrap();
             steps.session.receive(at).unwrap();
             assert_eq!(steps.session.protocol.watermark(), clock);
@@ -620,9 +664,7 @@ fn two_members_stay_connected_while_a_third_one_floods_one_of_them() {
         }
         assert_eq!([a.lost_links(), b.lost_links()], [0, 0]);
         let last = flood.stop();
-        b.until("the last clock", |b| {
-            b.clock.load(Ordering::Relaxed) >= last
-        });
+        b.has_heard_of(last);
         b.copy("after the flood");
         a.holds("after the flood");
         assert_eq!([b.lost_links(), a.count("peer_session_replaced")], [0, 0]);
