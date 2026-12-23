@@ -207,6 +207,8 @@ pub(super) struct Protocol {
     peer: PublicPeer,
     /// Replaced peer sessions; none of them can become current again.
     retired: Vec<SessionId>,
+    /// Earlier membership heads of this session's group; always empty for a pair.
+    former: Vec<[u8; 32]>,
     delivery: BufferedDelivery,
     settings: Settings,
     ready_at: u64,
@@ -281,6 +283,7 @@ impl Protocol {
             signing,
             peer,
             retired: Vec::new(),
+            former: Vec::new(),
             delivery,
             ready_at: now + u64::from(settings.ttl) + QUIET_BOUNDARY_MARGIN_MS,
             settings,
@@ -311,6 +314,39 @@ impl Protocol {
         self.retired.push(self.peer.session);
         self.peer = peer;
         Ok(true)
+    }
+    pub fn membership(&self) -> [u8; 32] {
+        self.settings.membership
+    }
+    /// The group has a new membership head, at which the peer is still a member. The receiver and
+    /// the peer's session move to it in one step, and a buffered event is dropped. The local
+    /// session with its quiet boundary, the sequences, the Lamport clock and the current winner
+    /// stay. The caller must first discard its publication, and then its clock estimate, which
+    /// belong to the old head.
+    pub fn rebind_membership(&mut self, membership: [u8; 32]) -> Result<()> {
+        self.delivery
+            .rebind_membership(
+                membership,
+                &[SessionBinding {
+                    group: self.settings.group,
+                    membership,
+                    source: DeviceId::from_public_key(&self.peer.key),
+                    session: self.peer.session,
+                }],
+            )
+            .map_err(|_| Error::Worker)?;
+        self.former.push(self.settings.membership);
+        self.settings.membership = membership;
+        Ok(())
+    }
+    /// Whether an event names an earlier membership head. It is dropped without an error, since
+    /// its source may have signed it just before it learned the new one.
+    pub fn is_former(&self, event: &SignedTextEvent) -> bool {
+        self.former.contains(&event.context().membership)
+    }
+    /// Forget a buffered event, because its source may no longer be a member.
+    pub fn drop_pending(&mut self) {
+        self.delivery.drop_pending();
     }
     #[cfg(test)]
     pub fn pending_session(&self) -> Option<SessionId> {

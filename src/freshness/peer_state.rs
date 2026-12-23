@@ -1,4 +1,5 @@
-//! Durable admission location for one approved pair of device keys. Metadata only.
+//! Durable admission location for one approved pair of device keys, or for one membership group.
+//! Metadata only.
 //!
 //! `<profile>/state/<group>/` holds the database. `<profile>/peers/<group>.state`
 //! records, beside the peer approval, that it was created, so that a lost database
@@ -17,6 +18,8 @@ use std::{
 /// migration. It stays small because every commit rewrites all source rows.
 pub const ADMISSION_CAPACITY: usize = 64;
 const RECORD_MAGIC: &[u8; 5] = b"OCAS\x01";
+/// The same for a group, which the record then names instead of a peer key.
+const GROUP_RECORD_MAGIC: &[u8; 5] = b"OCGS\x01";
 const RECORD_BYTES: usize = 5 + 32 + 32;
 
 /// Order-independent identifier of two device keys; the signed event group of a
@@ -46,7 +49,9 @@ pub enum PeerStateStatus {
 
 struct Scope {
     owner: [u8; 32],
-    peer: [u8; 32],
+    magic: &'static [u8; 5],
+    /// The peer key, or the group ID.
+    subject: [u8; 32],
     group: [u8; 32],
     directory: PathBuf,
     peers: PathBuf,
@@ -54,11 +59,23 @@ struct Scope {
 }
 impl Scope {
     fn new(profile: &Path, owner: [u8; 32], peer: [u8; 32]) -> Self {
-        let group = pair_group(owner, peer);
+        Self::with(profile, owner, RECORD_MAGIC, peer, pair_group(owner, peer))
+    }
+    fn of_group(profile: &Path, owner: [u8; 32], group: [u8; 32]) -> Self {
+        Self::with(profile, owner, GROUP_RECORD_MAGIC, group, group)
+    }
+    fn with(
+        profile: &Path,
+        owner: [u8; 32],
+        magic: &'static [u8; 5],
+        subject: [u8; 32],
+        group: [u8; 32],
+    ) -> Self {
         let id = Self::id(group);
         Self {
             owner,
-            peer,
+            magic,
+            subject,
             group,
             directory: profile.join("state").join(&id),
             peers: profile.join("peers"),
@@ -81,19 +98,19 @@ impl Scope {
             .take(RECORD_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| StateError::Storage)?;
-        if bytes.len() != RECORD_BYTES || &bytes[..5] != RECORD_MAGIC {
+        if bytes.len() != RECORD_BYTES || &bytes[..5] != self.magic {
             return Err(StateError::InvalidState);
         }
-        if bytes[5..37] != self.owner || bytes[37..] != self.peer {
+        if bytes[5..37] != self.owner || bytes[37..] != self.subject {
             return Err(StateError::WrongScope);
         }
         Ok(true)
     }
     fn save_record(&self) -> Result<(), StateError> {
         let mut file = crate::private::temp_in(&self.peers).map_err(|_| StateError::Storage)?;
-        file.write_all(RECORD_MAGIC)
+        file.write_all(self.magic)
             .and_then(|_| file.write_all(&self.owner))
-            .and_then(|_| file.write_all(&self.peer))
+            .and_then(|_| file.write_all(&self.subject))
             .and_then(|_| file.as_file().sync_all())
             .map_err(|_| StateError::Storage)?;
         file.persist_noclobber(&self.record)
@@ -142,7 +159,7 @@ pub(crate) fn create_private(directory: &Path) -> Result<(), StateError> {
     durable::private_directory(directory)
 }
 
-/// Exclusive ownership of one pair's state, held from before the handshake so
+/// Exclusive ownership of the state of one pair or group, held from before the handshake so
 /// that the hello can carry the stored clock and a second process is refused.
 pub struct PeerState {
     scope: Scope,
@@ -155,7 +172,17 @@ impl PeerState {
     /// `profile` is the existing private identity profile directory. Creates only
     /// directories and the lock file, never counters.
     pub fn acquire(profile: &Path, owner: [u8; 32], peer: [u8; 32]) -> Result<Self, StateError> {
-        let scope = Scope::new(profile, owner, peer);
+        Self::acquire_scope(profile, Scope::new(profile, owner, peer))
+    }
+    /// The same for all members of a group together, whose sessions share one order.
+    pub fn acquire_group(
+        profile: &Path,
+        owner: [u8; 32],
+        group: [u8; 32],
+    ) -> Result<Self, StateError> {
+        Self::acquire_scope(profile, Scope::of_group(profile, owner, group))
+    }
+    fn acquire_scope(profile: &Path, scope: Scope) -> Result<Self, StateError> {
         durable::private_directory(profile)?;
         create_private(&scope.peers)?;
         if scope.recorded()? && !scope.exists(&scope.directory.join(DATABASE))? {

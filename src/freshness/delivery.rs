@@ -37,6 +37,13 @@ impl DeliveryReceiver {
     ) -> Result<(), StateError> {
         self.state.activate_authenticated_source(binding)
     }
+    pub fn rebind_membership(
+        &mut self,
+        membership: [u8; 32],
+        sources: &[SessionBinding],
+    ) -> Result<(), StateError> {
+        self.state.rebind_membership(membership, sources)
+    }
     pub fn observe_watermark(&mut self, watermark: u64) -> Result<(), StateError> {
         self.state.observe_watermark(watermark)
     }

@@ -9,16 +9,20 @@ struct Launch {
     version: u8,
     /// May be left out when a relay is saved for the identity profile.
     relay: Option<String>,
-    /// Room, side and both offers are required unless `approved_pair` is true,
-    /// which forbids them.
+    /// Room, side and both offers are required unless `approved_pair` or `group` is true,
+    /// which forbid them.
     room: Option<String>,
     side: Option<String>,
     identity_profile: String,
-    peer_name: String,
+    /// Required unless `group` is true, which forbids it.
+    peer_name: Option<String>,
     offer: Option<String>,
     peer_offer: Option<String>,
     #[serde(default)]
     approved_pair: bool,
+    /// Client only.
+    #[serde(default)]
+    group: bool,
     max_drift_ppm: u32,
     clock_granularity_ms: u64,
     seconds: Option<u64>,
@@ -119,12 +123,21 @@ pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str
     if bytes.len() as u64 > MAX_BYTES {
         return Err("Launch file exceeds the 64 KiB limit.");
     }
+    const INVALID: &str = "Invalid launch JSON: unknown/duplicate fields, missing fields or wrong value types. Credentials and consent are not supported.";
     // Never format serde's error: an unknown key or value may itself be a secret.
-    let data: Launch = serde_json::from_slice(&bytes).map_err(|_| "Invalid launch JSON: unknown/duplicate fields, missing fields or wrong value types. Credentials and consent are not supported.")?;
+    let data: Launch = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+    if !data.group && data.peer_name.is_none() {
+        return Err(INVALID);
+    }
     if data.version != 1 {
         return Err("Unsupported launch configuration version.");
     }
-    if !valid_name(&data.identity_profile) || !valid_name(&data.peer_name) {
+    if !valid_name(&data.identity_profile)
+        || data
+            .peer_name
+            .as_deref()
+            .is_some_and(|name| !valid_name(name))
+    {
         return Err(
             "Launch identity profile and peer name must use 1-64 ASCII letters/digits/hyphens/underscores.",
         );
@@ -141,7 +154,6 @@ pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str
     for (key, value) in [
         ("--relay", relay),
         ("--identity-profile", data.identity_profile),
-        ("--peer-name", data.peer_name),
         ("--max-drift-ppm", data.max_drift_ppm.to_string()),
         (
             "--clock-granularity-ms",
@@ -150,7 +162,11 @@ pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str
     ] {
         args.extend([key.to_string(), value]);
     }
-    for (key, value) in [("--room", data.room), ("--side", data.side)] {
+    for (key, value) in [
+        ("--peer-name", data.peer_name),
+        ("--room", data.room),
+        ("--side", data.side),
+    ] {
         if let Some(value) = value {
             args.extend([key.to_string(), value]);
         }
@@ -174,6 +190,7 @@ pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str
     }
     for (key, enabled) in [
         ("--approved-pair", data.approved_pair),
+        ("--group", data.group),
         ("--reconnect", data.reconnect),
         ("--status-json", data.status_json),
         ("--experimental-wayland", data.experimental_wayland),
@@ -359,6 +376,44 @@ mod tests {
         assert!(!args.iter().any(|s| s == "--replace-clipboard"));
         pair["approved_pair"] = false.into();
         save(&path, pair.to_string()).unwrap();
+        assert!(load(&path).is_err());
+    }
+    #[test]
+    fn group_launch_names_no_peer_and_is_not_for_the_pilot() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("launch.json");
+        let mut group = sample();
+        for field in ["room", "side", "offer", "peer_offer", "peer_name"] {
+            group.as_object_mut().unwrap().remove(field);
+        }
+        // Without a group the peer name stays required, with the message it always had.
+        save(&path, group.to_string()).unwrap();
+        let missing = load(&path).unwrap_err();
+        assert!(missing.starts_with("Invalid launch JSON"), "{missing}");
+        group["group"] = true.into();
+        save(&path, group.to_string()).unwrap();
+        let args = load(&path).unwrap();
+        assert!(args.iter().any(|s| s == "--group"));
+        assert!(!args.iter().any(|s| s == "--peer-name"));
+        let file = path.to_str().unwrap().to_owned();
+        for args in [
+            vec![
+                "--config".into(),
+                file.clone(),
+                "--replace-clipboard".into(),
+            ],
+            vec!["preflight".into(), "--file".into(), file],
+        ] {
+            assert_eq!(super::super::run(&args).unwrap_err(), CLIENT_ONLY);
+        }
+        for (field, value) in [("peer_name", "remote"), ("room", &"1".repeat(64))] {
+            let mut mixed = group.clone();
+            mixed[field] = value.into();
+            save(&path, mixed.to_string()).unwrap();
+            assert!(load(&path).is_err(), "accepted {field}");
+        }
+        group["approved_pair"] = true.into();
+        save(&path, group.to_string()).unwrap();
         assert!(load(&path).is_err());
     }
     #[test]

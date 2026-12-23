@@ -14,6 +14,11 @@ pub(crate) enum State {
     RelayAccessDenied,
     /// Client only: what reached the room did not authenticate as the approved peer.
     PeerRejected,
+    /// Client in group mode only: the devices' group memberships have forked.
+    MembershipConflict,
+    /// Client in group mode only: one of the devices is not a member, or its membership state
+    /// was not accepted.
+    MembershipRefused,
     /// Client only: the relay or transport failed.
     Backoff,
     Synchronizing,
@@ -51,6 +56,8 @@ pub(super) enum Event {
     PeerApplicationConfirmed,
     LocalEventExpired,
     PeerSessionReplaced,
+    /// Client in group mode only: the session moved to a newer membership state.
+    MembershipUpdated,
 }
 #[derive(Serialize)]
 #[serde(untagged)]

@@ -252,3 +252,52 @@ fn files_are_owner_only_and_exposed_or_linked_paths_are_rejected() {
     symlink(&moved, &path).unwrap();
     assert_eq!(failure(root.path(), owner, peer), StateError::InvalidState);
 }
+
+#[test]
+fn a_group_has_its_own_state_which_is_never_mistaken_for_a_pair() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = profile();
+    let (owner, group) = (key(), [7; 32]);
+    let gate = || {
+        let mut gate = gate(owner, key());
+        gate.binding.group = group;
+        gate
+    };
+    let acquire = || PeerState::acquire_group(root.path(), owner, group);
+    let state = acquire().unwrap();
+    assert!(matches!(acquire(), Err(StateError::Busy)));
+    assert_eq!(
+        state.open(gate()).unwrap().reserve_publication(),
+        Ok((1, 1))
+    );
+    let again = acquire().unwrap();
+    assert_eq!(again.watermark(), 1);
+    drop(again);
+    // The same file names a group and an owner, and no pair can claim it.
+    let marker = root
+        .path()
+        .join(format!("peers/{}.state", Scope::id(group)));
+    let saved = fs::read(&marker).unwrap();
+    assert_eq!(saved, [&b"OCGS\x01"[..], &owner, &group].concat());
+    fs::write(&marker, [&b"OCAS\x01"[..], &owner, &group].concat()).unwrap();
+    assert!(matches!(acquire(), Err(StateError::InvalidState)));
+    fs::write(&marker, saved).unwrap();
+    // A lost database is not a new group.
+    fs::remove_dir_all(root.path().join("state")).unwrap();
+    assert!(matches!(acquire(), Err(StateError::Missing)));
+}
+#[cfg(feature = "clipboard")]
+#[test]
+fn a_group_session_shares_its_profile_with_no_other_session() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = profile();
+    let lock = |group| super::super::lock_runtime(root.path(), group);
+    let busy = |result| matches!(result, Err(StateError::Busy));
+    let (one, two) = (lock(false).unwrap(), lock(false).unwrap());
+    assert!(busy(lock(true)));
+    drop((one, two));
+    let group = lock(true).unwrap();
+    assert!(busy(lock(true)) && busy(lock(false)));
+    drop(group);
+    assert!(lock(false).is_ok());
+}

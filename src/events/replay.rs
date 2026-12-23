@@ -92,6 +92,17 @@ impl ReplayGuard {
         );
         Ok(())
     }
+    /// Only the membership layer may call this: from now on `sources` are the only active ones.
+    /// One which keeps its session also keeps its sequence, clock and recent events. The
+    /// watermarks of all others stay, so that nothing can be replayed if they come back.
+    pub fn rebind(&mut self, sources: &[SessionBinding]) -> Result<(), EventError> {
+        for state in self.states.values_mut() {
+            state.active = false;
+        }
+        sources
+            .iter()
+            .try_for_each(|binding| self.activate_authenticated_session(*binding))
+    }
     pub fn check(&self, event: &VerifiedTextEvent<'_>) -> Result<ReplayDecision, EventError> {
         let context = event.context();
         let state = self

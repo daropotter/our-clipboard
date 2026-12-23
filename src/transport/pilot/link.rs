@@ -1,4 +1,5 @@
 //! One disposable transport generation; application protocol state stays in the owner loop.
+use super::group::Member;
 use super::status::State as StatusState;
 use super::*;
 use outbound::{RelayError, RelayLifetime, RelayParts};
@@ -13,6 +14,14 @@ fn code(error: Error) -> u8 {
         _ => 3,
     }
 }
+/// The group and the membership head which both ends of a link agreed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Context {
+    pub group: [u8; 32],
+    pub membership: [u8; 32],
+}
+/// Bounds the membership exchange, which can carry a whole history.
+const MEET_LIMIT: Duration = Duration::from_secs(60);
 pub(super) struct Link {
     pub incoming: Receiver<Result<(Kind, Vec<u8>)>>,
     writer: SyncSender<(Kind, Vec<u8>)>,
@@ -23,6 +32,59 @@ pub(super) struct Link {
     /// Peer session and TTL from the same hello.
     pub peer: PublicPeer,
     pub ttl: u32,
+    /// None for an approved pair, whose context follows from the two keys.
+    pub context: Option<Context>,
+}
+fn read_frames(
+    mut input: impl Read,
+    incoming: SyncSender<Result<(Kind, Vec<u8>)>>,
+    failed: Arc<AtomicU8>,
+) {
+    loop {
+        let frame = wire::read_any(&mut input);
+        let stop = frame.is_err();
+        if let Err(error) = frame.as_ref() {
+            failed.fetch_max(code(*error), Ordering::Relaxed);
+        }
+        if incoming.send(frame).is_err() || stop {
+            break;
+        }
+    }
+}
+fn spawn_writer(
+    mut output: impl Write + Send + 'static,
+    failed: Arc<AtomicU8>,
+) -> SyncSender<(Kind, Vec<u8>)> {
+    let (writer, write_rx) = mpsc::sync_channel::<(Kind, Vec<u8>)>(1);
+    thread::spawn(move || {
+        while let Ok((kind, bytes)) = write_rx.recv() {
+            if let Err(error) = wire::send(&mut output, kind, &bytes) {
+                failed.fetch_max(code(error), Ordering::Relaxed);
+                break;
+            }
+        }
+    });
+    writer
+}
+/// Wait for the thread which runs the first messages. None means that it ended without a result,
+/// was cancelled or took too long.
+fn await_setup<T>(
+    result: &Receiver<T>,
+    limit: Duration,
+    control: Option<&outbound::SetupControl>,
+) -> Option<T> {
+    let until = Instant::now() + limit;
+    let until = control.map_or(until, |c| c.until.min(until));
+    loop {
+        if control.is_some_and(|c| c.cancel.load(Ordering::Relaxed)) || Instant::now() >= until {
+            return None;
+        }
+        match result.recv_timeout(Duration::from_millis(25)) {
+            Ok(result) => return Some(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
 }
 impl Link {
     pub fn open(
@@ -45,53 +107,59 @@ impl Link {
             if hello_tx.send(peer).is_err() || !valid {
                 return;
             }
-            loop {
-                let frame = wire::read_any(&mut input);
-                let stop = frame.is_err();
-                if let Err(error) = frame.as_ref() {
-                    failed.fetch_max(code(*error), Ordering::Relaxed);
-                }
-                if incoming_tx.send(frame).is_err() || stop {
-                    break;
-                }
-            }
+            read_frames(input, incoming_tx, failed);
         });
-        let until = control.map_or(Instant::now() + Duration::from_secs(15), |c| {
-            c.until.min(Instant::now() + Duration::from_secs(15))
-        });
-        let hello = loop {
-            if control.is_some_and(|c| c.cancel.load(Ordering::Relaxed)) || Instant::now() >= until
-            {
-                return Err(Error::Io);
-            }
-            match hello_rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(hello) => break hello?,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Io),
-            }
-        };
+        let hello = await_setup(&hello_rx, Duration::from_secs(15), control).ok_or(Error::Io)??;
         if expected.is_some_and(|e| !same_peer(e, hello.peer)) {
             return Err(Error::Authentication);
         }
-        let (writer, write_rx) = mpsc::sync_channel::<(Kind, Vec<u8>)>(1);
-        let failed = fault.clone();
-        thread::spawn(move || {
-            while let Ok((kind, bytes)) = write_rx.recv() {
-                if let Err(error) = wire::send(&mut output, kind, &bytes) {
-                    failed.fetch_max(code(error), Ordering::Relaxed);
-                    break;
-                }
-            }
-        });
         Ok((
             Self {
                 incoming,
-                writer,
+                writer: spawn_writer(output, fault.clone()),
                 fault,
                 _guard: guard,
                 watermark: hello.watermark,
                 peer: hello.peer,
                 ttl: hello.ttl,
+                context: None,
+            },
+            hello,
+        ))
+    }
+    /// The same for a member of the group. No frame is read or written, and so no text can pass,
+    /// before both ends stand at the same stored membership head.
+    pub fn open_member(
+        mut input: impl Read + Send + 'static,
+        mut output: impl Write + Send + 'static,
+        own: Hello,
+        member: Arc<Member>,
+        guard: Option<RelayLifetime>,
+        control: Option<&outbound::SetupControl>,
+    ) -> std::result::Result<(Self, Hello), Failure> {
+        let (met_tx, met) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let result = member.meet(own, &mut input, &mut output);
+            // Without a receiver the wait is over, and this closes the streams.
+            let _ = met_tx.send(result.map(|agreed| (agreed, input, output)));
+        });
+        // Leaving early drops the guard, which ends the transport and with it the thread.
+        let ((hello, context), input, output) =
+            await_setup(&met, MEET_LIMIT, control).ok_or(Failure::Transport)??;
+        let (incoming_tx, incoming) = mpsc::sync_channel(1);
+        let fault = Arc::new(AtomicU8::new(0));
+        let failed = fault.clone();
+        thread::spawn(move || read_frames(input, incoming_tx, failed));
+        Ok((
+            Self {
+                incoming,
+                writer: spawn_writer(output, fault.clone()),
+                fault,
+                _guard: guard,
+                watermark: hello.watermark,
+                peer: hello.peer,
+                ttl: hello.ttl,
+                context: Some(context),
             },
             hello,
         ))
@@ -137,7 +205,9 @@ fn check_resumed(current: (PublicPeer, u32), hello: &Hello) -> Result<()> {
         Err(Error::Frame)
     }
 }
-/// How the inner TLS session authenticates the peer; never changes in a run.
+/// How the inner TLS session authenticates the peer; never changes in a run. For a group the
+/// question which key may connect is asked again for each connection.
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 pub(super) enum PeerTls {
     Offers {
         identity: RelayIdentity,
@@ -146,14 +216,15 @@ pub(super) enum PeerTls {
         side: Side,
     },
     Approved(ApprovedPair),
+    Group(Arc<Member>),
 }
 impl PeerTls {
     /// What a replacement transport must present. Offers bind one peer session.
-    /// An approval binds the device key only, so a restarted peer may return.
+    /// An approval or membership binds the device key only, so a restarted peer may return.
     pub fn resume_expectation(&self, peer: PublicPeer) -> ExpectedPeer {
         match self {
             Self::Offers { .. } => peer.into(),
-            Self::Approved(_) => ExpectedPeer {
+            Self::Approved(_) | Self::Group(_) => ExpectedPeer {
                 key: peer.key,
                 session: None,
             },
@@ -172,6 +243,10 @@ pub(crate) enum Failure {
     PeerRejected,
     /// Invalid data from the peer or relay, for example another revision.
     Protocol,
+    /// The two devices' group memberships have forked.
+    MembershipConflict,
+    /// One of the devices is not a member, or its membership state was not accepted.
+    MembershipRefused,
     /// This process cannot continue.
     Local,
 }
@@ -179,10 +254,17 @@ impl Failure {
     pub(super) fn error(self) -> Error {
         match self {
             Self::Transport | Self::Capacity | Self::Timeout => Error::Io,
-            Self::AccessDenied | Self::PeerRejected => Error::Authentication,
+            Self::AccessDenied
+            | Self::PeerRejected
+            | Self::MembershipConflict
+            | Self::MembershipRefused => Error::Authentication,
             Self::Protocol => Error::Frame,
             Self::Local => Error::Setup,
         }
+    }
+    /// Whether the peer may no longer share this device's membership.
+    pub(super) fn of_membership(self) -> bool {
+        matches!(self, Self::MembershipConflict | Self::MembershipRefused)
     }
     fn of_hello(error: Error) -> Self {
         match error {
@@ -261,42 +343,41 @@ impl Drop for Cancel {
     }
 }
 impl Reconnector {
+    /// `member` is the current end of a group connection; only [`Self::spawn`] makes those.
     fn connect(
         &self,
+        member: Option<&ApprovedPair>,
         control: Option<&outbound::SetupControl>,
         patience: Option<&outbound::Patience>,
     ) -> std::result::Result<RelayParts, RelayError> {
         let outer = self.outer.clone();
-        match &self.tls {
+        let pair = match &self.tls {
             PeerTls::Offers {
                 identity,
                 peer,
                 room,
                 side,
-            } => outbound::connect_controlled(
-                identity,
-                outbound::RelayOptions {
-                    url: &self.url,
-                    room: *room,
-                    side: *side,
-                    token: &self.token,
-                    peer,
-                    outer,
-                },
-                control,
-            ),
-            PeerTls::Approved(pair) => outbound::connect_pair_controlled(
-                pair,
-                &self.url,
-                &self.token,
-                outer,
-                control,
-                patience,
-            ),
-        }
+            } => {
+                return outbound::connect_controlled(
+                    identity,
+                    outbound::RelayOptions {
+                        url: &self.url,
+                        room: *room,
+                        side: *side,
+                        token: &self.token,
+                        peer,
+                        outer,
+                    },
+                    control,
+                );
+            }
+            PeerTls::Approved(pair) => pair,
+            PeerTls::Group(_) => member.ok_or(RelayError::Configuration)?,
+        };
+        outbound::connect_pair_controlled(pair, &self.url, &self.token, outer, control, patience)
     }
     pub fn initial(&self) -> std::result::Result<RelayParts, RelayError> {
-        self.connect(None, None)
+        self.connect(None, None, None)
     }
     pub fn cancel_on_drop(&self) -> Cancel {
         Cancel(self.cancel.clone())
@@ -325,29 +406,34 @@ impl Reconnector {
                     cancel: config.cancel.clone(),
                     finished: Arc::new(AtomicBool::new(false)),
                 };
-                let (input, output, guard) = config.connect(Some(&control), Some(&patience))?;
+                let member = match &config.tls {
+                    PeerTls::Group(member) => Some((member, member.pair()?)),
+                    _ => None,
+                };
+                let (input, output, guard) = config.connect(
+                    member.as_ref().map(|(_, pair)| pair),
+                    Some(&control),
+                    Some(&patience),
+                )?;
                 // Read the clock after pairing: copies can be selected while waiting.
                 let own = Hello {
                     peer: own,
                     ttl,
                     watermark: watermark.load(Ordering::Relaxed),
                 };
-                Link::open(
-                    input,
-                    output,
-                    own,
-                    Some(expected),
-                    Some(guard),
-                    Some(&control),
-                )
-                .and_then(|(link, hello)| {
-                    if let Some(previous) = previous {
-                        check_resumed(previous, &hello)?;
+                let (guard, setup) = (Some(guard), Some(&control));
+                let (link, hello) = match member {
+                    Some((member, _)) => {
+                        Link::open_member(input, output, own, member.clone(), guard, setup)?
                     }
-                    control.finished.store(true, Ordering::Relaxed);
-                    Ok(link)
-                })
-                .map_err(Failure::of_hello)
+                    None => Link::open(input, output, own, Some(expected), guard, setup)
+                        .map_err(Failure::of_hello)?,
+                };
+                if let Some(previous) = previous {
+                    check_resumed(previous, &hello).map_err(Failure::of_hello)?;
+                }
+                control.finished.store(true, Ordering::Relaxed);
+                Ok(link)
             })();
             let _ = tx.send(result);
         });

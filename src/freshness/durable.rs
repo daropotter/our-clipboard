@@ -260,6 +260,20 @@ impl DurableAdmission {
             .map_err(StateError::Admission)?;
         self.commit(next, self.sequence)
     }
+    /// See [`Admission::rebind_membership`]. The receiver and all sources change in one commit.
+    /// A local event signed before this can no longer be recorded; retract an unpublished one
+    /// first.
+    pub fn rebind_membership(
+        &mut self,
+        membership: [u8; 32],
+        sources: &[SessionBinding],
+    ) -> Result<(), StateError> {
+        self.healthy()?;
+        let mut next = self.state.clone();
+        next.rebind_membership(membership, sources)
+            .map_err(StateError::Admission)?;
+        self.commit(next, self.sequence)
+    }
     /// Persist an authenticated peer's handshake watermark before later reservations.
     pub fn observe_watermark(&mut self, watermark: u64) -> Result<(), StateError> {
         self.healthy()?;
@@ -539,14 +553,33 @@ pub(super) fn lock(directory: &Path) -> Result<File, StateError> {
 }
 /// Exclusive advisory lock on `name` in a private directory, held until the file is dropped.
 pub(crate) fn lock_file(directory: &Path, name: &str) -> Result<File, StateError> {
+    lock_with(directory, name, File::try_lock)
+}
+/// Marks a profile as in use by a clipboard session, until the file is dropped. A group session
+/// is alone; sessions with approved peers only exclude a group session, not each other.
+#[cfg(feature = "clipboard")]
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+pub(crate) fn lock_runtime(profile: &Path, group: bool) -> Result<File, StateError> {
+    let mode = if group {
+        File::try_lock
+    } else {
+        File::try_lock_shared
+    };
+    lock_with(profile, "runtime.lock", mode)
+}
+fn lock_with(
+    directory: &Path,
+    name: &str,
+    mode: fn(&File) -> Result<(), fs::TryLockError>,
+) -> Result<File, StateError> {
     private_directory(directory)?;
     let path = directory.join(name);
     if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_file()) {
         return Err(StateError::InvalidDirectory);
     }
     let file = crate::private::open_lock(&path, true).map_err(|_| StateError::Storage)?;
-    file.try_lock().map_err(|e| match e {
-        std::fs::TryLockError::WouldBlock => StateError::Busy,
+    mode(&file).map_err(|e| match e {
+        fs::TryLockError::WouldBlock => StateError::Busy,
         _ => StateError::Storage,
     })?;
     Ok(file)

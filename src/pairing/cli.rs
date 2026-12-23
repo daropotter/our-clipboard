@@ -55,12 +55,13 @@ On the computer with the group:
 On the computer which joins:
   --label LABEL             Its name in the member list, seen by all members
 
-For now a group has at most two devices, because members do not yet tell each other about
-changes. If a join was interrupted after you had approved it, pair the same two computers again: it is
+For now a group has at most two devices, because a member connects to only one other. If a
+join was interrupted after you had approved it, pair the same two computers again: it is
 finished without a new code.
 
 Requires a terminal, an existing system-store identity and OUR_CLIPBOARD_RELAY_TOKEN.
-Type 'cancel' to stop. Clipboard synchronization does not use the group yet.";
+Type 'cancel' to stop. Afterwards the experimental 'our-clipboard client run --group' synchronizes
+the clipboards of the two devices.";
 const POLL: Duration = Duration::from_millis(50);
 /// Before a question, input has to pause this long, so that a line which was typed before it is not
 /// still on its way from the terminal.
@@ -613,6 +614,6 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
     let group = LocalGroup::open(&profile, own).map_err(|e| e.message())?;
     let group = describe(&group, &own).map_err(|e| e.message())?;
     Ok(format!(
-        "{head}\n{group}\nNo clipboard synchronization uses the group yet."
+        "{head}\n{group}\nTo synchronize the clipboards, run the experimental `our-clipboard client run --group` on both computers."
     ))
 }

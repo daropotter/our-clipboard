@@ -88,6 +88,24 @@ impl BufferedDelivery {
         }
         Ok(())
     }
+    /// The group's membership has moved on; allowed while Idle. A buffered event was signed under
+    /// the old one, or by a device which is no longer a member, so it is dropped in every case.
+    pub fn rebind_membership(
+        &mut self,
+        membership: [u8; 32],
+        sources: &[SessionBinding],
+    ) -> Result<(), BufferError> {
+        self.healthy()?;
+        self.pending = None;
+        self.delivery
+            .rebind_membership(membership, sources)
+            .map_err(|e| BufferError::Delivery(DeliveryError::State(e)))
+    }
+    /// Forget a buffered event whose source may no longer be trusted.
+    #[cfg(feature = "clipboard")]
+    pub(crate) fn drop_pending(&mut self) {
+        self.pending = None;
+    }
     /// Ordering metadata only, so this is allowed while Idle.
     pub fn observe_watermark(&mut self, watermark: u64) -> Result<(), BufferError> {
         self.healthy()?;

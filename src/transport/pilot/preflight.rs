@@ -7,6 +7,9 @@ fn check(path: &Path) -> std::result::Result<String, &'static str> {
     // Pure option validation is not consent to run; this function never calls run/session.
     args.push("--replace-clipboard".into());
     let o = options(&args)?;
+    if o.group {
+        return Err(CLIENT_ONLY);
+    }
     platform_options(&o)?;
     if idle_requested(o.pause_file.as_deref())
         .map_err(|_| "Pause marker metadata unavailable; preflight stopped.")?
