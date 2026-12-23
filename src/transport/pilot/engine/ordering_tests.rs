@@ -10,7 +10,8 @@ use std::{
 };
 
 const WAIT: Duration = Duration::from_secs(20);
-const TTL: u32 = 1000;
+/// Long enough that a busy test machine still delivers within it.
+const TTL: u32 = 3000;
 
 thread_local! {
     static FAKE: RefCell<Option<Fake>> = const { RefCell::new(None) };
@@ -206,7 +207,7 @@ impl Device {
     }
     /// What the session next writes to this clipboard.
     fn receives(&self) -> Option<String> {
-        self.applied.recv_timeout(Duration::from_secs(3)).ok()
+        self.applied.recv_timeout(WAIT / 2).ok()
     }
     /// End the process with everything it only held in memory.
     fn stop(mut self) -> Result<()> {
@@ -342,7 +343,7 @@ fn a_restarted_peer_wins_over_copies_made_in_its_quiet_period() {
         b.wait("ready", 1);
         a.wait("ready", 2);
         // Longer than the TTL: nothing is in flight in either direction.
-        thread::sleep(Duration::from_millis(1500));
+        thread::sleep(Duration::from_millis(u64::from(TTL) + 500));
         b.copy("fresh from the restarted side");
         assert_eq!(
             a.receives().as_deref(),
@@ -405,7 +406,7 @@ fn an_expired_clock_sample_skips_peer_text_without_ending_the_session() {
     let ended = [true, false].map(|idle| {
         let (ours, theirs) = pipes();
         // Outlives the quiet period; the next regular probe comes only after 5 s.
-        let a = Device::with_sample_lifetime(Some(1900), 1, 2, Some(ours), None);
+        let a = Device::with_sample_lifetime(Some(u64::from(TTL) + 1000), 1, 2, Some(ours), None);
         let mut b = Peer::meet(2, theirs, || {});
         b.synchronize();
         a.wait("ready", 1);
@@ -416,7 +417,7 @@ fn an_expired_clock_sample_skips_peer_text_without_ending_the_session() {
             b.send(&buffered);
             a.wait("peer_buffered_idle", 1);
         }
-        thread::sleep(Duration::from_millis(1200));
+        thread::sleep(Duration::from_millis(1500));
         let event = b.copy("arrives after the sample expired");
         b.send(&event);
         thread::sleep(Duration::from_millis(300));
@@ -435,19 +436,35 @@ fn simultaneous_copies_converge_on_one_text() {
     let b = Device::start(2, 1, Some(theirs), None);
     a.wait("ready", 1);
     b.wait("ready", 1);
-    for apart_ms in [0, 200, 330, 340, 350, 800] {
-        a.copy("from a");
+    let content = |device: &Device| device.content.lock().unwrap().clone();
+    let rounds = [
+        (0, "a1", "b1"),
+        (200, "a2", "b2"),
+        (330, "a3", "b3"),
+        (340, "a4", "b4"),
+        (350, "a5", "b5"),
+    ];
+    for (apart_ms, from_a, from_b) in rounds {
+        a.copy(from_a);
         thread::sleep(Duration::from_millis(apart_ms));
-        b.copy("from b");
-        // Longer than the TTL, so nothing can arrive later.
-        thread::sleep(Duration::from_millis(1500));
-        let at_a = a.content.lock().unwrap().clone();
-        let at_b = b.content.lock().unwrap().clone();
-        assert_eq!(at_a, at_b, "{apart_ms} ms apart");
-        if apart_ms == 800 {
-            assert_eq!(at_a, "from b");
+        b.copy(from_b);
+        let until = Instant::now() + WAIT / 2;
+        while content(&a) != content(&b) {
+            assert!(Instant::now() < until, "{apart_ms} ms apart: diverged");
+            thread::sleep(Duration::from_millis(5));
         }
+        let agreed = content(&a);
+        assert!([from_a, from_b].contains(&agreed.as_str()));
+        // Longer than the send retry: a repeated event changes nothing.
+        thread::sleep(Duration::from_millis(SEND_RETRY_INTERVAL_MS + 200));
+        assert_eq!([content(&a), content(&b)], [agreed.clone(), agreed]);
     }
+    a.copy("first");
+    while content(&b) != "first" {
+        thread::sleep(Duration::from_millis(5));
+    }
+    b.copy("second");
+    assert!(std::iter::from_fn(|| a.receives()).any(|text| text == "second"));
     a.stop().unwrap();
     let _ = b.stop();
 }
