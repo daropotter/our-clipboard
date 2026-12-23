@@ -188,6 +188,8 @@ impl BufferedDelivery {
             Ok(DeliveryDecision::Applied { .. } | DeliveryDecision::AlreadyApplied { .. }) => {
                 self.pending = None
             }
+            // Only a wider sample than the one it was buffered with can say this. It passes.
+            Ok(DeliveryDecision::Skipped(Freshness::TooYoung)) => {}
             _ => {
                 if self
                     .pending
@@ -200,7 +202,7 @@ impl BufferedDelivery {
         }
         decision.map_err(BufferError::Delivery)
     }
-    /// Drop a non-fresh candidate without touching the native clipboard or emitting an ACK.
+    /// Drop a candidate which is not and will not become fresh, without touching the native clipboard or emitting an ACK.
     /// Freshness outcomes are intentionally silent; clock errors are returned after release.
     /// Call pending_source() to distinguish a retained candidate from an empty buffer.
     pub fn maintain<C: BootClock>(
@@ -217,7 +219,7 @@ impl BufferedDelivery {
             let result = clock
                 .now_ms()
                 .and_then(|now| self.delivery.assess(&verified, estimate, now));
-            if result != Ok(Freshness::Fresh) {
+            if !matches!(result, Ok(Freshness::Fresh | Freshness::TooYoung)) {
                 self.pending = None;
             }
             result.map_err(BufferError::Clock)?;
@@ -239,8 +241,11 @@ impl BufferedDelivery {
             return Ok(None);
         };
         let event = SignedTextEvent::from_wire(&pending.wire).map_err(BufferError::Verification)?;
-        self.receive(&event, &pending.key, estimate, clock, apply)
-            .map(Some)
+        let decision = self.receive(&event, &pending.key, estimate, clock, apply)?;
+        if decision == DeliveryDecision::Skipped(Freshness::TooYoung) {
+            self.pending = Some(pending);
+        }
+        Ok(Some(decision))
     }
 }
 #[cfg(test)]

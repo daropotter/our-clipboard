@@ -69,6 +69,10 @@ impl ClockProbe {
     pub fn request(&self) -> &ClockRequest {
         &self.request
     }
+    /// Whether this is the reply to this very request, and not a late one to an earlier request.
+    pub fn is_answered_by(&self, reply: &ClockReply) -> bool {
+        reply.request == self.request
+    }
     pub fn finish(
         self,
         reply: &ClockReply,
@@ -76,7 +80,7 @@ impl ClockProbe {
         local_received_ms: u64,
         policy: ClockPolicy,
     ) -> Result<ClockEstimate, ClockError> {
-        if reply.request != self.request
+        if !self.is_answered_by(reply)
             || DeviceId::from_public_key(trusted_source) != self.request.binding.source
         {
             return Err(ClockError::WrongContext);
@@ -86,8 +90,11 @@ impl ClockProbe {
         let rtt = local_received_ms
             .checked_sub(self.local_sent_ms)
             .ok_or(ClockError::ClockRegressed)?;
-        if rtt > policy.max_rtt_ms || reply.sent_ms < reply.received_ms {
+        if reply.sent_ms < reply.received_ms {
             return Err(ClockError::InvalidSample);
+        }
+        if rtt > policy.max_rtt_ms {
+            return Err(ClockError::RoundTripTooLong);
         }
         let margin = i128::from(policy.granularity_ms) * 2;
         let lower = i128::from(reply.sent_ms) - i128::from(local_received_ms) - margin;
@@ -95,15 +102,14 @@ impl ClockProbe {
         if lower > upper {
             return Err(ClockError::InvalidSample);
         }
-        Ok(ClockEstimate {
-            binding: self.request.binding,
+        let sample = Sample {
             sampled_at_ms: local_received_ms,
             source_sent_ms: reply.sent_ms,
             rtt_ms: rtt,
             offset_lower: lower,
             offset_upper: upper,
-            policy,
-        })
+        };
+        Ok(ClockEstimate::new(self.request.binding, policy, sample))
     }
 }
 /// Signed clock metadata contains no clipboard text and is not membership authorization.
