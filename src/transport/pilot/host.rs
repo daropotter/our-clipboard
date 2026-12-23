@@ -62,6 +62,11 @@ impl Host {
             return Err("The client needs an approved pair or a group.");
         }
         platform_options(&o)?;
+        // Nobody watches a client which keeps running, so where its gate has
+        // been built for it, it is not left optional.
+        if cfg!(windows) && !o.windows_session_idle {
+            return Err(NEEDS_GATE);
+        }
         if paused(o.pause_file.as_deref())? {
             if o.status_json {
                 Reporter::new(Some(protocol_stdout()?))
@@ -307,6 +312,7 @@ impl TestHost<'_> {
     }
 }
 const OUTPUT: &str = "Client status output failed.";
+const NEEDS_GATE: &str = "On Windows the client needs --windows-session-idle (launch file: \"windows_session_idle\": true), so that it stays Idle while the computer is locked. See docs/WINDOWS-PILOT.md.";
 fn paused(path: Option<&str>) -> std::result::Result<bool, &'static str> {
     idle_requested(path).map_err(|_| "Pause marker unavailable; client stopped.")
 }
