@@ -8,6 +8,7 @@
 //!
 //! Checks read the descriptor from an open handle. Reparse points are opened
 //! themselves, never followed, and refused.
+use super::acl::{Access, Entry, Principal};
 use std::{
     ffi::{OsString, c_void},
     fs::{File, OpenOptions},
@@ -32,14 +33,14 @@ use windows_sys::Win32::{
         GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, IsWellKnownSid,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
         PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
-        WinBuiltinAdministratorsSid,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_CREATION_DISPOSITION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GetFileInformationByHandle, OPEN_ALWAYS, READ_CONTROL,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+        GetFileInformationByHandle, GetFileType, OPEN_ALWAYS, READ_CONTROL,
     },
     System::{
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
@@ -302,14 +303,33 @@ pub(super) fn check_sidecar(path: &Path) -> io::Result<()> {
     verify(&inspect(path)?, false, true)
 }
 
-/// Fails unless the open object is of the expected type, is not a reparse point,
-/// belongs to the current user and allows nobody else.
-///
-/// A `sidecar` was created without a descriptor of ours inside a checked
-/// directory, so its DACL is inherited rather than protected, and an elevated
-/// process leaves Administrators as its owner. Its entries must still all be
-/// the user's.
 fn verify(file: &File, directory: bool, sidecar: bool) -> io::Result<()> {
+    if !access(file, directory)?.is_owner_only(sidecar) {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+/// Open a token file which the user wrote. What is checked is the returned handle,
+/// so another file cannot take its place before it is read.
+pub(super) fn open_token(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    // Not a console, a pipe or another device, which also have names.
+    // SAFETY: the handle is open.
+    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
+        || !access(&file, false)?.keeps_token_private()
+    {
+        return Err(refused());
+    }
+    Ok(file)
+}
+
+/// The owner and the access list of the open object. Fails unless it is of the
+/// expected type and is not a reparse point.
+fn access(file: &File, directory: bool) -> io::Result<Access> {
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is open and `information` is writable.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
@@ -342,14 +362,7 @@ fn verify(file: &File, directory: bool, sidecar: bool) -> io::Result<()> {
     }
     // `owner` and `dacl` point into the descriptor, freed when this is dropped.
     let _free = Local(descriptor);
-    // SAFETY: both SIDs are valid for the duration of the calls.
-    let owned = !owner.is_null()
-        && unsafe {
-            EqualSid(owner, user.sid()) != 0
-                || (sidecar && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0)
-        };
-    // A missing DACL grants everyone everything.
-    if !owned || dacl.is_null() {
+    if owner.is_null() {
         return Err(refused());
     }
     let (mut control, mut revision) = (0, 0);
@@ -357,42 +370,66 @@ fn verify(file: &File, directory: bool, sidecar: bool) -> io::Result<()> {
     if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    if !sidecar && control & SE_DACL_PROTECTED == 0 {
-        return Err(refused());
+    Ok(Access {
+        // SAFETY: the owner SID is valid while the descriptor lives.
+        owner: unsafe { principal(owner, &user) },
+        protected: control & SE_DACL_PROTECTED != 0,
+        entries: if dacl.is_null() {
+            None
+        } else {
+            // SAFETY: `dacl` is a valid ACL while the descriptor lives.
+            Some(unsafe { entries(dacl, &user) }?)
+        },
+    })
+}
+
+/// # Safety
+/// `sid` must point to a valid SID.
+unsafe fn principal(sid: PSID, user: &User) -> Principal {
+    // SAFETY: both SIDs are valid, the first by the caller's promise.
+    let is = |known| unsafe { IsWellKnownSid(sid, known) } != 0;
+    // SAFETY: as above.
+    if unsafe { EqualSid(sid, user.sid()) } != 0 {
+        Principal::User
+    } else if is(WinLocalSystemSid) {
+        Principal::System
+    } else if is(WinBuiltinAdministratorsSid) {
+        Principal::Administrators
+    } else {
+        Principal::Other
     }
-    // SAFETY: `dacl` is a valid ACL inside the descriptor.
+}
+
+/// # Safety
+/// `dacl` must point to a valid ACL.
+unsafe fn entries(dacl: *const ACL, user: &User) -> io::Result<Vec<Entry>> {
+    // SAFETY: valid by the caller's promise.
     let count = unsafe { (*dacl).AceCount };
-    for index in 0..u32::from(count) {
-        let mut ace = null_mut();
-        // SAFETY: the index is below the ACL's own count.
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: every ACE begins with a header.
-        let kind = u32::from(unsafe { (*ace.cast::<ACE_HEADER>()).AceType });
-        match kind {
-            // Only narrows access.
-            ACCESS_DENIED_ACE_TYPE => {}
-            ACCESS_ALLOWED_ACE_TYPE => {
+    (0..u32::from(count))
+        .map(|index| {
+            let mut ace = null_mut();
+            // SAFETY: the index is below the ACL's own count.
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: every ACE begins with a header.
+            let kind = u32::from(unsafe { (*ace.cast::<ACE_HEADER>()).AceType });
+            Ok(match kind {
+                ACCESS_DENIED_ACE_TYPE => Entry::Deny,
                 // SAFETY: an ACE of this type is an ACCESS_ALLOWED_ACE whose SID
                 // starts at `SidStart`.
-                let same = unsafe {
+                ACCESS_ALLOWED_ACE_TYPE => Entry::Allow(unsafe {
                     let sid = &raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart;
-                    EqualSid(sid.cast(), user.sid()) != 0
-                };
-                if !same {
-                    return Err(refused());
-                }
-            }
-            // Object, callback and unknown forms may also grant access.
-            _ => return Err(refused()),
-        }
-    }
-    Ok(())
+                    principal(sid.cast(), user)
+                }),
+                _ => Entry::Unknown,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
-pub(super) use test_support::set_sddl;
+pub(super) use test_support::{set_null_dacl, set_sddl};
 #[cfg(test)]
 mod test_support {
     use super::*;
@@ -401,5 +438,25 @@ mod test_support {
     pub(in super::super) fn set_sddl(path: &Path, sddl: &str) -> io::Result<()> {
         let sid = User::current()?.sid_string()?;
         Descriptor::parse(&sddl.replace("{user}", &sid))?.set_on(path)
+    }
+    /// Everything for everyone.
+    pub(in super::super) fn set_null_dacl(path: &Path) -> io::Result<()> {
+        let path = wide(path)?;
+        // SAFETY: the path is NUL-terminated and a null DACL is a valid argument.
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null(),
+                null(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
     }
 }
