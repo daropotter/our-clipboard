@@ -45,7 +45,7 @@ use crate::{
 /// Where an event came from. The two mean different things, even while they name the same member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Arrival {
-    /// The link it was read from.
+    /// The link it was read from. A connection which replaces that one has the same number.
     pub link: LinkId,
     /// The member whose key, session and clock it is judged with.
     pub source: DeviceId,

@@ -433,11 +433,7 @@ fn a_flaw_of_the_source_costs_only_its_own_link() {
                 assert_eq!(steps.session.protocol.winner_clock(), valid);
                 assert_eq!(steps.session.protocol.watermark(), clock);
                 assert!(steps.applied.try_recv().is_err());
-                assert!(
-                    !records(&steps.status)
-                        .iter()
-                        .any(|r| r["event"] == "peer_clock_beyond_date")
-                );
+                assert!(!says_beyond(steps));
             }
         }
         // What device 3 does itself.
@@ -456,12 +452,57 @@ fn a_flaw_of_the_source_costs_only_its_own_link() {
         }
     });
 }
+/// It is taken over when it is due, and it is not said that device 3 has set it.
+#[test]
+fn a_clock_for_later_is_not_announced_as_that_of_another_link() {
+    let _alone = alone();
+    Steps::run_ends(members_up_to(3), Version::Second, |steps, b, _| {
+        let wall = steps.session.own.wall.clone();
+        let soon = wall.ceiling() + (60_000 << 16);
+        let event = Arc::new(event_at(b, soon, "soon"));
+        let arrival = steps.passed_on();
+        steps.session.event(arrival, &event).unwrap();
+        let clocks = |steps: &Steps| {
+            let protocol = &steps.session.protocol;
+            (protocol.watermark(), protocol.winner_clock())
+        };
+        assert_eq!(clocks(steps), (0, 0));
+        assert!(steps.applied.try_recv().is_err());
+        assert!(steps.link_is_open(2) && steps.link_is_open(3));
+        let at = steps.at(3);
+        assert!(!steps.session.peers.channels[at].announced_beyond);
+        assert!(!says_beyond(steps));
+        wall.set(wall.unix_ms() + 60_000);
+        let now = wire::now().unwrap();
+        steps.session.greet(at, now).unwrap();
+        assert_eq!(clocks(steps), (soon, 0));
+        // The same from the peer itself is said.
+        let event = event_at(b, wall.ceiling() + (60_000 << 16), "soon");
+        let direct = Arrival::direct(&steps.session.peers.channels[steps.at(2)]);
+        steps.session.event(direct, &Arc::new(event)).unwrap();
+        assert!(says_beyond(steps));
+    });
+}
+fn says_beyond(steps: &Steps) -> bool {
+    let records = records(&steps.status);
+    records
+        .iter()
+        .any(|r| r["event"] == "peer_clock_beyond_date")
+}
 /// Whoever passes on an event has checked its signature and its group, or should have.
 #[test]
 fn an_event_which_nobody_may_pass_on_closes_the_link_and_not_that_of_its_source() {
     let _alone = alone();
     type Forged = fn(EventContext) -> SignedTextEvent;
-    let cases: [(&str, Forged); 3] = [
+    let cases: [(&str, Forged); 4] = [
+        ("of an unknown head as well", |context| {
+            let membership = [9; 32];
+            let context = EventContext {
+                membership,
+                ..context
+            };
+            SignedTextEvent::sign(context, "forged", &process(3).identity).unwrap()
+        }),
         ("signed by the other end", |context| {
             let sign = |seed| SignedTextEvent::sign(context, "forged", &process(seed).identity);
             let [of_second, of_third] = [2, 3].map(|seed| sign(seed).unwrap().to_wire());

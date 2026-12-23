@@ -623,13 +623,10 @@ impl Protocol {
         session: Option<SessionId>,
     ) -> Option<Flaw> {
         let context = event.context();
-        if context.group != self.settings.group {
+        if context.group != self.settings.group || event.verify_with_trusted_key(key).is_err() {
             Some(Flaw::Forged)
-        } else if context.membership != self.settings.membership {
-            Some(Flaw::NotCurrent)
-        } else if event.verify_with_trusted_key(key).is_err() {
-            Some(Flaw::Forged)
-        } else if session != Some(context.session) {
+        } else if context.membership != self.settings.membership || session != Some(context.session)
+        {
             Some(Flaw::NotCurrent)
         } else {
             None

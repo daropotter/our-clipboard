@@ -1338,7 +1338,12 @@ impl<'a> Session<'a> {
             }
             // The peer repeats the event, and its clock is taken over when it is due.
             eprintln!("[{name}] Peer event skipped: its logical clock is not allowed yet.");
-            return Ok(self.hear(at, lamport)?);
+            if direct {
+                return Ok(self.hear(at, lamport)?);
+            }
+            // The peer has taken this clock over as well, but it is not the one who has set it.
+            let clock = self.peers.channels[at].hear(lamport, &self.own.wall);
+            return Ok(clock.map_or(Ok(()), |clock| self.protocol.observe_watermark(clock))?);
         }
         if Protocol::is_clock_statement(event) {
             if let Some(flaw) = flaw(&self.protocol) {
