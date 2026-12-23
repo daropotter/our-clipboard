@@ -1,8 +1,9 @@
 # Windows pilot
 
 The relay pilot starts on Windows in a limited, experimental form. It has not
-run on desktop Windows, and no exchange between two real Windows clipboards has
-been tested.
+run on desktop Windows. Two pilots with real Windows clipboards have exchanged
+text only on a hosted Windows Server runner, [in two window
+stations](#two-pilots-with-two-clipboards), not between two computers.
 
 **Without `--windows-session-idle` the pilot does not detect screen lock or
 session changes on Windows.** It keeps reading and replacing the clipboard of its
@@ -145,6 +146,28 @@ with the gate and Idle markers, and checks the refusal without the gate.
 The hosted runner is always unlocked, so **no lock or unlock has been observed**.
 `tests/cli.rs` checks the refusals and the session diagnostics.
 
+### Two pilots with two clipboards
+
+The `windows-two-pilots` job (`tests/windows_two_pilots.rs`) runs two pilot
+processes and a relay process on loopback. Each pilot has a real clipboard of its
+own: side a in the window station of the job, side b in a second one which the
+test creates. Both use `--windows-session-idle` and device identities in
+Credential Manager.
+
+With fresh signed offers it checks that text already on the clipboards is not
+sent, and one copy in each direction with its receipt. With `--approved-pair`
+and `--reconnect` it checks an Idle start; copies in both directions and the same
+text copied again; that nothing is read or written while Idle; a buffered text
+which expires and one applied after resume; delivery and expiry across a relay
+restart; a killed and restarted peer which gets no earlier text; and Pause, with
+a buffered text and while the relay is away. Exact counts of selected, applied
+and confirmed copies rule out echo and replay.
+
+The session gate reports `Active` in the second window station as well: it reads
+the Terminal Services session, which both stations share, and knows nothing about
+the station or desktop of the process. Idle in this job therefore comes from
+`--idle-file` markers. Nothing here involves Explorer or other applications.
+
 The observer's policy tests run on every system. The `native-clipboard
 (windows-2025)` job also checks that the native reader reports the runner session
 as unlocked, on the console and `Active`.
@@ -157,7 +180,6 @@ that rewrites access lists, is untested.
 
 | Step | Content |
 | --- | --- |
-| W3 | Two pilots with two real clipboards, in two window stations. |
 | Physical testing | Lock, sleep, user switching, RDP and real applications on Windows 11 x64. |
 
 ## Hosted runner facts as of 2026-12-22, commit 656824a

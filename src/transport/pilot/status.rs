@@ -61,6 +61,10 @@ pub(super) enum Event {
     PeerSessionReplaced,
     /// Client in group mode only: the session moved to a newer membership state.
     MembershipUpdated,
+    /// Clock replies keep taking longer than accepted, so nothing can be sent or applied.
+    ClockRoundTripTooLong,
+    /// The link is ready, but slower than the TTL of its texts allows.
+    TtlTooShortForLink,
 }
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -82,6 +86,12 @@ enum Record {
     },
     Event {
         version: u8,
+        event: Event,
+    },
+    /// An event of one link of a group, counted from 1.
+    LinkEvent {
+        version: u8,
+        link: usize,
         event: Event,
     },
     /// In a group each member confirms for itself.
@@ -165,6 +175,17 @@ impl<W: Write> Reporter<W> {
     }
     pub(super) fn event(&mut self, event: Event) -> Result<()> {
         self.write(Record::Event { version: 1, event })
+    }
+    /// A group says which link an event is about.
+    pub(super) fn link_event(&mut self, group: bool, link: LinkId, event: Event) -> Result<()> {
+        if !group {
+            return self.event(event);
+        }
+        self.write(Record::LinkEvent {
+            version: 1,
+            link: link + 1,
+            event,
+        })
     }
     /// A peer has applied the current local copy; a group says how many of its members have.
     pub(super) fn confirmed(&mut self, progress: Option<DeliveryProgress>) -> Result<()> {
@@ -250,6 +271,10 @@ mod tests {
             applied: 1,
         };
         reporter.confirmed(Some(progress)).unwrap();
+        for group in [false, true] {
+            let slow = Event::ClockRoundTripTooLong;
+            reporter.link_event(group, 1, slow).unwrap();
+        }
         let output = String::from_utf8(reporter.output.unwrap()).unwrap();
         let lines: Vec<_> = output.lines().collect();
         assert_eq!(
@@ -259,6 +284,8 @@ mod tests {
                 r#"{"version":1,"link":2,"link_state":"membership_conflict","retry_in_ms":30000}"#,
                 r#"{"version":1,"event":"peer_application_confirmed"}"#,
                 r#"{"version":1,"event":"peer_application_confirmed","applied":1,"expected":2}"#,
+                r#"{"version":1,"event":"clock_round_trip_too_long"}"#,
+                r#"{"version":1,"link":2,"event":"clock_round_trip_too_long"}"#,
             ]
         );
     }

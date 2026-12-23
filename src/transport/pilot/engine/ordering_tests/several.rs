@@ -620,6 +620,18 @@ impl Steps<'_, '_> {
         thread::sleep(Duration::from_millis(300));
         event
     }
+    /// As if device 3 had sent the event when it was too young, and it can be judged now.
+    fn hold(&mut self, event: SignedTextEvent) {
+        let at = self.at(3);
+        let peer = self.session.peers.channels[at].known.unwrap().0;
+        let protocol = &mut self.session.protocol;
+        protocol.observe_event_clock(&event, &peer).unwrap();
+        self.session.peers.channels[at].held = Some(Held {
+            event: Arc::new(event),
+            since: wire::now().unwrap(),
+            next_check: 0,
+        });
+    }
     fn local_copy(&mut self, text: &'static str) {
         self.copies.send(text).unwrap();
         self.session.local_copy().unwrap();
@@ -679,6 +691,46 @@ fn no_text_passes_once_a_removal_is_stored_even_before_the_session_follows_it() 
         assert!(steps.applied.try_recv().is_err());
     });
     assert_eq!(sent, [["to members"], ["to members"]]);
+}
+
+/// The connection may be lost at any time after the session last looked at it.
+#[test]
+fn a_held_event_is_not_applied_once_its_connection_has_ended() {
+    let _alone = alone();
+    Steps::run(|steps, c| {
+        for ended in [false, true] {
+            let event = steps.text_of_third(c, "held");
+            steps.hold(event);
+            if ended {
+                steps.link(3).disconnected();
+            }
+            steps.pass_text();
+            assert_eq!(steps.applied.try_recv().is_err(), ended);
+            let at = steps.at(3);
+            assert!(steps.session.peers.channels[at].held.is_none());
+        }
+    });
+}
+
+/// A round reads the network first, then the local clipboard, and only then judges held text.
+#[test]
+fn a_local_copy_wins_over_an_event_which_is_still_held() {
+    let _alone = alone();
+    let sent = Steps::run(|steps, c| {
+        let event = steps.text_of_third(c, "held");
+        steps.hold(event);
+        let at = steps.at(3);
+        steps.session.receive(at).unwrap();
+        assert!(steps.applied.try_recv().is_err(), "judged too early");
+        steps.local_copy("a later local copy");
+        steps.pass_text();
+        assert!(steps.applied.try_recv().is_err());
+        assert!(steps.session.peers.channels[at].held.is_none());
+    });
+    assert!(
+        sent.iter()
+            .all(|texts| texts.contains(&"a later local copy".into()))
+    );
 }
 
 /// The event had been accepted before the removal, and only its application was left.
