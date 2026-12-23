@@ -1,4 +1,4 @@
-//! The opt-in system session gate: logind on Linux/X11, the session registry on
+//! The opt-in system session gate: logind on Linux, the session registry on
 //! macOS, Terminal Services on Windows. The session engine only asks whether it
 //! has to stay Idle, so every system behaves the same way.
 use crate::session_watch::State;

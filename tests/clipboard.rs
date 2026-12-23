@@ -213,8 +213,8 @@ fn received_writes_are_not_reemitted_but_same_text_local_copies_are() {
 fn a_local_copy_right_after_a_received_write_is_reported_once() {
     use std::time::Duration;
     let mut external = our_clipboard::clipboard::TextClipboard::new().unwrap();
-    if external.backend_name() != "X11 CLIPBOARD" {
-        return;
+    if external.backend_name() == "GNOME Shell adapter" {
+        return; // Its change counter cannot tell a queued notification from a new one.
     }
     let mut session = our_clipboard::session::ClipboardSession::new().unwrap();
     // Both notifications are queued before the session looks at the first one.
@@ -251,4 +251,41 @@ fn unavailable_display_never_uses_another_gnome_session() {
         "adapter escaped into a different session"
     );
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires a disposable graphical session; checks GNOME only"]
+fn pilot_refuses_a_compositor_without_data_control() {
+    if our_clipboard::clipboard::TextClipboard::new()
+        .unwrap()
+        .backend_name()
+        != "GNOME Shell adapter"
+    {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let executable = std::env::var_os("OUR_CLIPBOARD_TEST_CLI")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_our-clipboard").into());
+    let output = Command::new(executable)
+        .args(["pilot", "--replace-clipboard", "--side", "a"])
+        .args(["--relay", "wss://relay.invalid/our-clipboard/v1"])
+        .args(["--room", &"1".repeat(64)])
+        .arg("--offer")
+        .arg(directory.path().join("own.offer"))
+        .arg("--peer-offer")
+        .arg(directory.path().join("peer.offer"))
+        .args(["--max-drift-ppm", "1000", "--clock-granularity-ms", "1"])
+        .env_remove("OUR_CLIPBOARD_RELAY_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    // The working adapter of this project must not stand in for the protocol.
+    assert!(
+        error.contains("neither ext-data-control-v1 nor wlr-data-control-unstable-v1"),
+        "{error}"
+    );
+    assert!(!directory.path().join("own.offer").exists());
 }

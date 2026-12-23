@@ -270,14 +270,33 @@ fn apply(native: &mut impl Native, retry: &mut Retry, text: &str) -> Result<(), 
     }
 }
 
+fn observer(data_control_only: bool) -> Result<Watcher, &'static str> {
+    #[cfg(target_os = "linux")]
+    if data_control_only {
+        return Watcher::new_data_control();
+    }
+    let _ = data_control_only;
+    Watcher::new()
+}
+
 impl ClipboardSession {
     pub fn new() -> Result<Self, &'static str> {
         Self::with_clipboard(TextClipboard::new()?, false)
     }
 
-    /// Experimental pilot requires the data-control backend, never GNOME/XWayland.
-    pub(crate) fn new_data_control() -> Result<Self, &'static str> {
-        Self::with_clipboard(TextClipboard::new_data_control()?, true)
+    /// The clipboard of this session for a pilot or client. A Wayland session needs
+    /// data-control; neither the GNOME adapter nor XWayland replaces it.
+    pub(crate) fn for_pilot() -> Result<Self, &'static str> {
+        #[cfg(target_os = "linux")]
+        if crate::clipboard::wayland_selected() {
+            return Self::with_clipboard(TextClipboard::new_data_control()?, true);
+        }
+        Self::new()
+    }
+
+    /// The native interface which reports changes, for diagnostics.
+    pub(crate) fn observer_name(&self) -> &'static str {
+        self.native.watcher.backend_name()
     }
 
     fn with_clipboard(
@@ -285,11 +304,7 @@ impl ClipboardSession {
         data_control_only: bool,
     ) -> Result<Self, &'static str> {
         let tagged = TaggedClipboard::new(clipboard.backend_name())?;
-        let watcher = if data_control_only {
-            Watcher::new_data_control()?
-        } else {
-            Watcher::new()?
-        };
+        let watcher = observer(data_control_only)?;
         let mut marker = [0; 32];
         getrandom::fill(&mut marker).map_err(|_| "Could not create a clipboard session marker.")?;
         Ok(Self {
@@ -307,11 +322,7 @@ impl ClipboardSession {
     /// Rebaseline notifications after Idle without reading text or releasing ownership.
     /// Changes made while paused become the baseline, never new local publications.
     pub fn rebaseline_observer(&mut self) -> Result<(), &'static str> {
-        self.native.watcher = if self.data_control_only {
-            Watcher::new_data_control()?
-        } else {
-            Watcher::new()?
-        };
+        self.native.watcher = observer(self.data_control_only)?;
         self.retry.rebaseline();
         Ok(())
     }

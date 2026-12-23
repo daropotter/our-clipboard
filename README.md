@@ -17,8 +17,8 @@ Both computers connect out to WSS/443; neither needs SSH or a listening socket.
 A [separately hosted relay](docs/RELAY-HOSTING.md), transport access credential and independent peer
 fingerprint confirmations are required. Signed events, original TTL and receiver
 ACKs remain active. Wait for both READY statuses before copying.
-An [experimental native Wayland data-control pilot](docs/WAYLAND-PILOT.md) is
-available by explicit opt-in, with Sway↔X11 and KWin↔X11 WSS fixtures.
+In a [Wayland session](docs/WAYLAND-PILOT.md) it uses the compositor's data-control
+protocol, tested with headless Sway and KWin. GNOME offers none and is refused.
 The optional [SSH pilot](docs/PILOT.md) is available only where policy allows it.
 A limited [Windows relay pilot](docs/WINDOWS-PILOT.md) runs, including identity
 profiles, saved peers and launch files. It reacts to screen lock only with
@@ -26,7 +26,7 @@ profiles, saved peers and launch files. It reacts to screen lock only with
 desktop Windows.
 This is supervised testing. Relay pilots support an explicit local `--idle-file`
 Idle gate and a separate `--pause-file` session-ending action. Experimental
-session observation is opt-in: `--logind-idle` on Linux/X11 and
+session observation is opt-in: `--logind-idle` on Linux and
 `--macos-session-idle` on macOS. See the native-schema/locker/polling limits
 and physical-validation requirements in the guide. Both relay pilots can opt into
 `--reconnect` to recover the same live session without renewing text TTL.
@@ -125,7 +125,8 @@ cargo test --locked --test clipboard -- --ignored --test-threads=1
 ```
 
 CI runs these tests in disposable Windows/macOS runners, Xvfb, headless Sway,
-and KWin 6 with a virtual output. The KWin environment uses Debian 13 and
+and KWin 6 with a virtual output. Sway 1.9 and KWin 6.3 cover wlr-data-control;
+Sway 1.11 and KWin 6.6 cover ext-data-control. The KWin environments use
 software rendering, with no XWayland, physical GPU, or host clipboard access.
 This tests native clipboard data-control, not a full Plasma desktop session.
 A separate headless GNOME Shell 46 job tests the extension adapter without XWayland.
@@ -204,8 +205,9 @@ produce notifications; a notification is not yet a publishable text event.
 
 On Wayland, ext-data-control is preferred, with wlr-data-control as fallback.
 The initial compositor selection is consumed as a baseline, PRIMARY is ignored,
-and offered MIME metadata is discarded without requesting payloads. The observer
-uses the first advertised seat; hotplug/reselection needs further coverage.
+and offered MIME metadata is discarded without requesting payloads. Every seat has
+its own clipboard, so observation needs exactly one: it does not start with several
+and stops when a second one appears.
 Windows uses a message-only window subscribed to WM_CLIPBOARDUPDATE. macOS
 observes the native NSPasteboard changeCount (metadata polling; no text polling).
 Watchers stay on their creating thread and stop at the requested deadline.

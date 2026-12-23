@@ -331,7 +331,7 @@ fn logind_option_has_no_silent_fallback_on_other_platforms() {
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
-            .contains("requires Linux/X11")
+            .contains("requires Linux with systemd-logind")
     );
     assert!(!offer.exists());
 }
@@ -760,7 +760,7 @@ fn windows_pilot_refuses_other_systems_modes_before_creating_anything() {
         (vec!["--stdio"], "on Windows use --relay"),
         (
             [&relay[..], &offers, &["--logind-idle"]].concat(),
-            "requires Linux/X11",
+            "requires Linux with systemd-logind",
         ),
         (
             [&relay[..], &offers, &["--macos-session-idle"]].concat(),
@@ -885,7 +885,7 @@ fn local_pilot_controls_need_no_credentials_and_never_replace_markers() {
 
 #[test]
 #[cfg(feature = "clipboard")]
-fn experimental_wayland_is_explicit_native_only_and_rejects_logind() {
+fn wayland_needs_no_option_and_never_falls_back_to_x11() {
     let root = tempfile::tempdir().unwrap();
     let own = root.path().join("own.offer");
     let peer = root.path().join("peer.offer");
@@ -931,46 +931,30 @@ fn experimental_wayland_is_explicit_native_only_and_rejects_logind() {
         }
         command.output().unwrap()
     };
+    let stderr = |flag, native, logind| {
+        let output = call(flag, native, logind);
+        assert_eq!(output.status.code(), Some(2));
+        String::from_utf8(output.stderr).unwrap()
+    };
     #[cfg(target_os = "linux")]
-    {
-        let denied = call(false, true, false);
-        assert_eq!(denied.status.code(), Some(2));
-        assert!(
-            String::from_utf8(denied.stderr)
-                .unwrap()
-                .contains("explicit --experimental-wayland")
-        );
-        let x11 = call(true, false, false);
-        assert_eq!(x11.status.code(), Some(2));
-        assert!(
-            String::from_utf8(x11.stderr)
-                .unwrap()
-                .contains("X11 fallback is disabled")
-        );
-        let accepted_options = call(true, true, false);
-        assert_eq!(accepted_options.status.code(), Some(2));
-        assert!(
-            String::from_utf8(accepted_options.stderr)
-                .unwrap()
-                .contains("OUR_CLIPBOARD_RELAY_TOKEN")
-        );
-        let incompatible = call(true, true, true);
-        assert_eq!(incompatible.status.code(), Some(2));
-        assert!(
-            String::from_utf8(incompatible.stderr)
-                .unwrap()
-                .contains("X11-only")
-        );
+    for flag in [false, true] {
+        // The compositor is missing while DISPLAY names an X11 server. Refused before
+        // the relay token, which is missing too, is looked at.
+        for logind in [false, true] {
+            let missing = stderr(flag, true, logind);
+            assert!(missing.contains("compositor not reachable"), "{missing}");
+            assert!(missing.contains("XWayland fallback is disabled"));
+            assert_eq!(missing.contains("DEPRECATED: --experimental-wayland"), flag);
+        }
+        // Without a Wayland session the old option changes nothing either.
+        let x11 = stderr(flag, false, false);
+        assert!(x11.contains("OUR_CLIPBOARD_RELAY_TOKEN"), "{x11}");
+        assert_eq!(x11.contains("DEPRECATED: --experimental-wayland"), flag);
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let unsupported = call(true, true, false);
-        assert_eq!(unsupported.status.code(), Some(2));
-        assert!(
-            String::from_utf8(unsupported.stderr)
-                .unwrap()
-                .contains("requires Linux native Wayland")
-        );
+        assert!(stderr(true, true, false).contains("deprecated Linux option"));
+        assert!(stderr(false, true, false).contains("OUR_CLIPBOARD_RELAY_TOKEN"));
     }
     assert!(!own.exists() && !peer.exists());
 }

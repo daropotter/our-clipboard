@@ -342,7 +342,6 @@ impl TestHost<'_> {
             drift: 1000,
             granularity: 1,
             reconnect: true,
-            experimental_wayland: false,
             idle_file: Some(self.idle_file.to_str().unwrap().into()),
             pause_file: Some(pause),
             control: Some(self.control.clone()),

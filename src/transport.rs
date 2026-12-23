@@ -490,9 +490,6 @@ pub mod outbound;
 
 #[cfg(all(feature = "clipboard", target_os = "macos"))]
 const SESSION_UNKNOWN: &str = "macOS session state is Unknown; clipboard access would remain Idle.";
-#[cfg(all(feature = "clipboard", target_os = "linux"))]
-const SESSION_UNKNOWN: &str =
-    "Linux/X11 session state is Unknown; clipboard access would remain Idle.";
 #[cfg(all(feature = "clipboard", windows))]
 const SESSION_UNKNOWN: &str =
     "Windows session state is Unknown; clipboard access would remain Idle.";
@@ -509,25 +506,30 @@ pub fn macos_session_probe() -> std::result::Result<String, &'static str> {
 }
 
 #[cfg(all(feature = "clipboard", target_os = "linux"))]
-fn reject_wayland_session() -> std::result::Result<(), &'static str> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
-        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s == "wayland")
-    {
-        return Err(
-            "Linux/X11 session state is Unknown; Wayland session observation is unsupported.",
-        );
+fn session_unknown() -> &'static str {
+    if crate::clipboard::wayland_selected() {
+        "Linux/Wayland session state is Unknown; clipboard access would remain Idle."
+    } else {
+        "Linux/X11 session state is Unknown; clipboard access would remain Idle."
     }
-    Ok(())
+}
+#[cfg(all(feature = "clipboard", any(target_os = "macos", windows)))]
+fn session_unknown() -> &'static str {
+    SESSION_UNKNOWN
 }
 
-/// Read Linux/X11 login1 metadata using the pilot's fail-closed monitor.
+/// Read login1 metadata of the X11 or Wayland session using the pilot's fail-closed monitor.
 #[cfg(all(feature = "clipboard", target_os = "linux"))]
 pub fn logind_session_probe() -> std::result::Result<String, &'static str> {
-    reject_wayland_session()?;
     match crate::logind::probe() {
-        crate::logind::State::Unknown => Err(SESSION_UNKNOWN),
+        crate::logind::State::Unknown => Err(session_unknown()),
         state => Ok(format!(
-            "Linux/X11 session state: {state:?}. No clipboard data accessed."
+            "Linux/{} session state: {state:?}. No clipboard data accessed.",
+            if crate::clipboard::wayland_selected() {
+                "Wayland"
+            } else {
+                "X11"
+            }
         )),
     }
 }
@@ -553,10 +555,7 @@ pub fn session_watch(args: &[String]) -> std::result::Result<String, &'static st
     use crate::session_watch::{self, Failure};
     let (seconds, json) = watch_options(args)?;
     #[cfg(target_os = "linux")]
-    let monitor = {
-        reject_wayland_session()?;
-        crate::logind::Monitor::new()
-    };
+    let monitor = crate::logind::Monitor::new();
     #[cfg(target_os = "macos")]
     let monitor = crate::macos_session::Monitor::new();
     #[cfg(windows)]
@@ -569,7 +568,7 @@ pub fn session_watch(args: &[String]) -> std::result::Result<String, &'static st
         &mut std::io::stdout().lock(),
     )
     .map_err(|failure| match failure {
-        Failure::Unavailable => SESSION_UNKNOWN,
+        Failure::Unavailable => session_unknown(),
         Failure::Clock => "Session watch stopped: the system clock is unavailable.",
         Failure::Output => "Session watch stopped: could not write output.",
     })?;
