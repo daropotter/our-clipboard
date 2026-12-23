@@ -2,6 +2,7 @@
 use super::several::*;
 use super::*;
 use crate::receipts::{Answer, SignedReceipt, SkipReason};
+use crate::transport::pilot::group::tests::append;
 
 /// Applied, buffered, skipped, failed, unconfirmed, and the number of later copies.
 type Counts = [u64; 6];
@@ -225,12 +226,11 @@ impl Steps<'_, '_> {
     fn deliveries(&self) -> Vec<Counts> {
         deliveries(records(&self.status))
     }
-    /// Device 3 connects again in the same session, and this device takes it over as usual. Returns
+    /// Device 3 connects again in this session, the same one or that of a restart, and this device takes it over as usual. Returns
     /// what device 3 reads. The probes are left out: the link counts as ready.
-    fn meet_third_again(&mut self, c: &Peer) -> Box<dyn Read + Send> {
+    fn meet_third_again(&mut self, theirs: PublicPeer) -> Box<dyn Read + Send> {
         let ((input, output), (their_input, mut their_output)) = pipes();
         let (own, clock) = (self.session.own.peer, self.session.protocol.watermark());
-        let theirs = c.protocol.own();
         let answers = thread::spawn(move || {
             let directory = tempfile::tempdir().unwrap();
             let store = Mutex::new(members_up_to(3).store(3, directory.path()).unwrap());
@@ -288,7 +288,9 @@ impl Steps<'_, '_> {
             let out = steps.session.outgoing.as_ref().unwrap();
             steps.session.peers.channels.iter().all(|c| {
                 let outcome = out.tracker.outcome(c.device);
-                outcome.is_some_and(DeliveryOutcome::settled) || c.last_sent != Some(0)
+                c.link.is_none()
+                    || outcome.is_some_and(DeliveryOutcome::settled)
+                    || c.last_sent != Some(0)
             })
         });
     }
@@ -465,7 +467,7 @@ fn a_receipt_is_sent_again_on_the_next_connection() {
         steps.offer(&event);
         steps.session.receive(at).unwrap();
         steps.pass_receipts();
-        let mut input = steps.meet_third_again(c);
+        let mut input = steps.meet_third_again(c.protocol.own());
         steps.pass_receipts();
         // Closes the link, after what was queued on it.
         steps.session.peers.channels[at].link = None;
@@ -550,9 +552,9 @@ fn a_member_whose_link_is_closed_stays_counted() {
     });
 }
 
-/// The same with a real restart. The old text does not reach the new session.
+/// The same with a real restart.
 #[test]
-fn a_member_which_restarts_stays_counted_and_is_not_sent_the_copy_again() {
+fn a_member_which_restarts_stays_counted_and_answers_for_later_copies() {
     let _alone = alone();
     let relay = Harness::new();
     let mut devices = start_all_with(3, &relay, LASTING);
@@ -570,11 +572,147 @@ fn a_member_which_restarts_stays_counted_and_is_not_sent_the_copy_again() {
     assert_eq!(a.confirmations().last(), Some(&(1, 1)));
     b.wait_ready_links(2);
     assert_eq!((b.content().as_str(), b.count("local_applied")), ("", 0));
+    let before = a.deliveries().len();
     a.copy("after the restart");
     b.holds("after the restart");
-    a.wait_delivery([2, 0, 0, 0, 0, 0]);
+    a.until("the new session", |a| {
+        a.deliveries()[before..].last() == Some(&[2, 0, 0, 0, 0, 0])
+    });
     devices.push(b);
     stop_all(devices);
+}
+
+/// The new session is ready while the copy is still valid. A real one cannot be: its quiet period
+/// is as long as the TTL. All rounds are at the last moment of the copy, when a repetition is due.
+#[test]
+fn a_new_session_is_not_sent_what_was_copied_before_it_was_met() {
+    let _alone = alone();
+    let mut sent = Vec::new();
+    Steps::run_as(Version::Second, |steps, c| {
+        steps.local_copy("before the restart");
+        steps.pass_copy();
+        steps
+            .take_receipt(sign(c, at_third(steps, c), DeliveryOutcome::Applied))
+            .unwrap();
+        let restarted = process(3).public();
+        let mut input = steps.meet_third_again(restarted);
+        let at = steps.at(3);
+        let known = steps.session.peers.channels[at].known.unwrap().0;
+        assert!(known.session == restarted.session && steps.told().is_none());
+        let created = {
+            let out = steps.session.outgoing.as_ref().unwrap();
+            out.event.context().created_boot_ms
+        };
+        let last_moment = created + u64::from(TTL) - 1;
+        let other = steps.at(2);
+        steps.session.peers.channels[other].last_sent = Some(0);
+        for _ in 0..10 {
+            steps.session.publish(last_moment).unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Device 2, which has not answered, was sent it.
+        let repeated = steps.session.peers.channels[other].last_sent;
+        assert_eq!(repeated, Some(last_moment));
+        steps.local_copy("after the restart");
+        steps.pass_copy();
+        // Closes the link, after what was queued on it.
+        steps.session.peers.channels[at].link = None;
+        sent.extend(std::iter::from_fn(|| {
+            wire::read_frame(&mut input, Version::Second).ok()
+        }));
+    });
+    let events = sent.iter().filter(|(kind, _)| *kind == Kind::Event);
+    let mut texts: Vec<String> = events
+        .map(|(_, bytes)| {
+            let event = SignedTextEvent::from_wire(bytes).unwrap();
+            let key = members::key(1);
+            event.verify_with_trusted_key(&key).unwrap().text().into()
+        })
+        .collect();
+    texts.dedup();
+    assert_eq!(texts, ["after the restart"]);
+}
+
+/// Nobody is left who could confirm the copy. It depends on what device 3 had said before.
+#[test]
+fn a_copy_which_was_confirmed_before_a_restart_does_not_expire_unconfirmed() {
+    let _alone = alone();
+    for (outcome, unconfirmed) in [
+        (DeliveryOutcome::Applied, 0),
+        (DeliveryOutcome::Buffered, 1),
+    ] {
+        Steps::run_as(Version::Second, |steps, c| {
+            steps.local_copy("current");
+            steps.pass_copy();
+            let receipt = sign(c, at_third(steps, c), outcome);
+            steps.take_receipt(receipt).unwrap();
+            for seed in [2, 3] {
+                let at = steps.at(seed);
+                steps.session.forget(at, wire::now().unwrap()).unwrap();
+            }
+            let out = steps.session.outgoing.as_ref().unwrap();
+            assert_eq!(out.tracker.progress().expected, 0);
+            let created = out.event.context().created_boot_ms;
+            steps.session.publish(created + u64::from(TTL)).unwrap();
+            assert!(steps.session.outgoing.is_none());
+            let expired = records(&steps.status)
+                .iter()
+                .filter(|record| record["event"] == "local_event_expired")
+                .count();
+            assert_eq!(expired, unconfirmed, "{outcome:?}");
+        });
+    }
+}
+
+/// Device 3 was removed on a branch which this device does not follow, so its own head stays, and
+/// the copies with it. Device 4 is away and has said nothing.
+#[test]
+fn a_member_removed_on_another_branch_does_not_count_any_more() {
+    let _alone = alone();
+    let three = members_up_to(3);
+    let four = next(&three, |head| members::join(head, 1, 4, false));
+    let Mode::Group(history) = three else {
+        unreachable!()
+    };
+    Steps::run_in(four, Version::Second, |steps, c| {
+        let applied = DeliveryOutcome::Applied;
+        let mut contexts = Vec::new();
+        for text in ["replaced", "current"] {
+            steps.local_copy(text);
+            steps.pass_copy();
+            let context = at_third(steps, c);
+            steps.take_receipt(sign(c, context, applied)).unwrap();
+            contexts.push(context);
+        }
+        let head = steps.session.protocol.membership();
+        append(
+            &steps.member,
+            &[members::remove(history.last().unwrap(), 2, 3)],
+        );
+        steps.session.follow(wire::now().unwrap()).unwrap();
+        assert!(steps.session.peers.at(&members::key(3)).is_none());
+        assert_eq!(steps.session.protocol.membership(), head);
+        assert_eq!(steps.session.ledger.len(), 1);
+        let at = steps.at(2);
+        let second = process(2).identity;
+        for context in contexts {
+            let context = ReceiptContext {
+                receiver: second.id(),
+                receiver_session: steps.session.peers.channels[at].known.unwrap().0.session,
+                ..context
+            };
+            let receipt = SignedReceipt::sign(context, Answer::first(applied), &second).unwrap();
+            let receipt = receipt.verify_with_trusted_key(&members::key(2)).unwrap();
+            steps.session.confirmed(at, &receipt).unwrap();
+        }
+        let expected = [
+            [1, 0, 0, 0, 2, 0],
+            [1, 0, 0, 0, 2, 0],
+            [1, 0, 0, 0, 1, 1],
+            [1, 0, 0, 0, 1, 0],
+        ];
+        assert_eq!(steps.deliveries(), expected);
+    });
 }
 
 /// Several copies were made since, and only the first one is answered.

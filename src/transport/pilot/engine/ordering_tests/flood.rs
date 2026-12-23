@@ -176,7 +176,7 @@ impl Steps<'_, '_> {
 fn a_clock_raised_during_each_exchange_does_not_keep_two_other_members_apart() {
     let _alone = alone();
     for version in [Version::First, Version::Second] {
-        Steps::run_ends(version, |steps, b, c| {
+        Steps::run_ends(members_up_to(3), version, |steps, b, c| {
             for _ in 0..3 {
                 steps.meet_again(&members_up_to(3), b, |steps| steps.raise(c));
                 assert!(steps.is_linked(), "the new link was closed at once");
@@ -203,7 +203,7 @@ fn a_member_which_was_behind_once_is_told_every_time_and_its_next_copies_win() {
         (Version::Second, false),
         (Version::Second, true),
     ] {
-        Steps::run_ends(version, |steps, b, c| {
+        Steps::run_ends(members_up_to(3), version, |steps, b, c| {
             steps.raise(c);
             steps.copy_of_second(b, "behind");
             steps.until("not noticed", |steps| steps.second().behind);
@@ -232,7 +232,7 @@ fn a_member_which_was_behind_once_is_told_every_time_and_its_next_copies_win() {
 fn a_member_is_told_the_clock_even_if_it_says_nothing_more() {
     let _alone = alone();
     for version in [Version::First, Version::Second] {
-        Steps::run_ends(version, |steps, b, c| {
+        Steps::run_ends(members_up_to(3), version, |steps, b, c| {
             steps.raise(c);
             steps.local_copy("does not get to device 2");
             // As if its link had no room for so long.
@@ -264,7 +264,7 @@ fn statements(frames: &[(Kind, Vec<u8>)]) -> usize {
 #[test]
 fn the_clock_is_stated_only_to_who_needs_it_and_not_too_often() {
     let _alone = alone();
-    let sent = Steps::run_ends(Version::Second, |steps, b, c| {
+    let sent = Steps::run_ends(members_up_to(3), Version::Second, |steps, b, c| {
         let at = |steps: &mut Steps, now, due| {
             let until = Instant::now() + WAIT;
             loop {
@@ -361,7 +361,7 @@ fn the_only_member_left_is_told_the_clock_of_a_removed_one() {
     let _alone = alone();
     let less = next(&members_up_to(3), |head| members::remove(head, 2, 3));
     for version in [Version::First, Version::Second] {
-        Steps::run_ends(version, |steps, b, c| {
+        Steps::run_ends(members_up_to(3), version, |steps, b, c| {
             steps.meet_again(&less, b, |steps| steps.raise(c));
             assert_eq!(steps.session.peers.channels.len(), 1);
             steps.while_other(|| b.synchronize());
@@ -377,7 +377,7 @@ fn the_only_member_left_is_told_the_clock_of_a_removed_one() {
 #[test]
 fn a_member_whose_buffered_copy_was_replaced_is_told_the_clock() {
     let _alone = alone();
-    Steps::run_ends(Version::Second, |steps, b, c| {
+    Steps::run_ends(members_up_to(3), Version::Second, |steps, b, c| {
         steps.session.set_idle(true).unwrap();
         steps.copy_of_second(b, "buffered");
         steps.judges_second(|steps| steps.session.protocol.pending_source().is_some());
@@ -391,7 +391,7 @@ fn a_member_whose_buffered_copy_was_replaced_is_told_the_clock() {
 #[test]
 fn what_a_member_stated_in_its_hello_does_not_count_against_a_copy_which_is_behind() {
     let _alone = alone();
-    Steps::run_ends(Version::Second, |steps, b, c| {
+    Steps::run_ends(members_up_to(3), Version::Second, |steps, b, c| {
         b.protocol.observe_watermark(1000).unwrap();
         steps.meet_again(&members_up_to(3), b, |steps| steps.raise(c));
         let winner = steps.session.protocol.winner_clock();

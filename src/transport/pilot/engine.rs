@@ -790,6 +790,11 @@ impl<'a> Session<'a> {
         for channel in closed {
             self.protocol.drop_pending_from(&channel.key);
             self.withdraw(channel.device)?;
+            // The head can stay the same: the device may have been removed on another branch.
+            self.ledger.forget(channel.device);
+            if let Some(out) = &mut self.outgoing {
+                out.tracker.forget(channel.device);
+            }
         }
         let Some(roster) = &self.peers.roster else {
             return Ok(());
@@ -1569,7 +1574,7 @@ impl<'a> Session<'a> {
             let confirmed = self
                 .outgoing
                 .as_ref()
-                .is_some_and(|out| out.tracker.progress().complete());
+                .is_some_and(|out| out.tracker.confirmed());
             self.retire()?;
             // Members which were away the whole time do not count.
             if !confirmed {
