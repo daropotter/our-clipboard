@@ -122,16 +122,16 @@ fn transport_failures_back_off_to_a_short_cap_and_reset_on_success() {
     assert!(fake.attempts.len() <= 3600 / 15 + 8);
     let mut backoff = Backoff::new("test");
     for failure in [Failure::Transport, Failure::AccessDenied] {
-        let first = backoff.failed(failure, false, 0);
+        let first = backoff.failed(0, failure, false, 0);
         for _ in 0..40 {
-            backoff.failed(failure, false, 0);
+            backoff.failed(0, failure, false, 0);
         }
-        assert!(backoff.failed(failure, false, 0) > first);
-        backoff.connected();
-        assert_eq!(backoff.failed(failure, false, 0), first);
-        backoff.connected();
+        assert!(backoff.failed(0, failure, false, 0) > first);
+        backoff.connected(0);
+        assert_eq!(backoff.failed(0, failure, false, 0), first);
+        backoff.connected(0);
     }
-    assert_eq!(backoff.status(false), (State::Disconnected, None));
+    assert_eq!(backoff.status(0, false), (State::Disconnected, None));
 }
 
 #[test]
@@ -157,17 +157,17 @@ fn jitter_only_shortens_a_delay_by_at_most_a_quarter() {
 #[test]
 fn waiting_for_an_absent_peer_is_not_a_failure() {
     let mut backoff = Backoff::new("test");
-    backoff.failed(Failure::Transport, false, 0);
+    backoff.failed(0, Failure::Transport, false, 0);
     for _ in 0..100 {
-        backoff.attempting();
-        assert_eq!(backoff.status(false), (State::Connecting, None));
-        assert_eq!(backoff.status(true), (State::WaitingForPeer, None));
-        assert_eq!(backoff.failed(Failure::Timeout, true, 0), Some(250));
-        assert_eq!(backoff.status(true), (State::WaitingForPeer, None));
+        backoff.attempting(0);
+        assert_eq!(backoff.status(0, false), (State::Connecting, None));
+        assert_eq!(backoff.status(0, true), (State::WaitingForPeer, None));
+        assert_eq!(backoff.failed(0, Failure::Timeout, true, 0), Some(250));
+        assert_eq!(backoff.status(0, true), (State::WaitingForPeer, None));
     }
     // A timeout which never reached the room is an unreachable relay.
-    assert_eq!(backoff.failed(Failure::Timeout, false, 0), Some(250));
-    assert_eq!(backoff.status(false), (State::Backoff, Some(250)));
+    assert_eq!(backoff.failed(0, Failure::Timeout, false, 0), Some(250));
+    assert_eq!(backoff.status(0, false), (State::Backoff, Some(250)));
 }
 
 #[test]

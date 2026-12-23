@@ -1,6 +1,6 @@
 //! When the client tries again. Pure state: the caller supplies the jitter and
 //! keeps the time.
-use crate::transport::pilot::host::{Failure, State, Supervision};
+use crate::transport::pilot::host::{Failure, LinkId, State, Supervision};
 
 /// First delay after a transport failure (relay unreachable, connection lost,
 /// relay capacity, or a dead entry which still holds this side of the room).
@@ -28,8 +28,10 @@ enum Phase {
     Waiting(State, Option<u64>),
 }
 
+/// The policy of one link.
 pub(super) struct Backoff {
-    role: &'static str,
+    /// Diagnostic prefix only.
+    role: String,
     /// The relay token was read from the credential store.
     stored_token: bool,
     transient: u32,
@@ -37,9 +39,9 @@ pub(super) struct Backoff {
     phase: Phase,
 }
 impl Backoff {
-    pub fn new(role: &'static str) -> Self {
+    pub fn new(role: impl Into<String>) -> Self {
         Self {
-            role,
+            role: role.into(),
             stored_token: false,
             transient: 0,
             refused: 0,
@@ -52,11 +54,10 @@ impl Backoff {
     }
 }
 impl Supervision for Backoff {
-    fn attempting(&mut self) {
+    fn attempting(&mut self, _: LinkId) {
         self.phase = Phase::Attempting;
     }
-    fn failed(&mut self, failure: Failure, joined: bool, jitter: u32) -> Option<u64> {
-        let role = self.role;
+    fn failed(&mut self, _: LinkId, failure: Failure, joined: bool, jitter: u32) -> Option<u64> {
         let (state, reason) = match failure {
             // The whole wait passed inside the room: nothing is wrong, the peer is away.
             Failure::Timeout if joined => {
@@ -98,6 +99,7 @@ impl Supervision for Backoff {
             self.refused = failures.saturating_add(1);
             delay(REFUSED_FIRST_MS, REFUSED_CAP_MS, failures, jitter)
         };
+        let role = &self.role;
         eprintln!("[{role}] RETRY: {reason}; next attempt in {delay} ms.");
         if state == State::RelayAccessDenied && self.stored_token && self.refused == 1 {
             eprintln!(
@@ -107,11 +109,11 @@ impl Supervision for Backoff {
         self.phase = Phase::Waiting(state, Some(delay));
         Some(delay)
     }
-    fn connected(&mut self) {
+    fn connected(&mut self, _: LinkId) {
         (self.transient, self.refused) = (0, 0);
         self.phase = Phase::Waiting(State::Disconnected, None);
     }
-    fn status(&self, joined: bool) -> (State, Option<u64>) {
+    fn status(&self, _: LinkId, joined: bool) -> (State, Option<u64>) {
         match self.phase {
             Phase::Attempting if joined => (State::WaitingForPeer, None),
             Phase::Attempting => (State::Connecting, None),

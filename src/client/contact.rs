@@ -28,7 +28,7 @@ pub(super) fn first<D: Dialer>(
         if dialer.paused()? {
             return Ok(None);
         }
-        supervision.attempting();
+        supervision.attempting(0);
         let attempt = dialer.dial();
         let (failure, joined) = loop {
             let joined = dialer.joined(&attempt);
@@ -39,7 +39,7 @@ pub(super) fn first<D: Dialer>(
                     Err(failure) => break (failure, dialer.joined(&attempt)),
                 }
             }
-            let (state, retry) = supervision.status(joined);
+            let (state, retry) = supervision.status(0, joined);
             dialer.report(state, retry)?;
             dialer.sleep(POLL);
             if dialer.paused()? {
@@ -47,10 +47,10 @@ pub(super) fn first<D: Dialer>(
             }
         };
         let jitter = dialer.jitter()?;
-        let Some(delay) = supervision.failed(failure, joined, jitter) else {
+        let Some(delay) = supervision.failed(0, failure, joined, jitter) else {
             return Err("Client stopped: local transport setup failed.");
         };
-        let (state, retry) = supervision.status(joined);
+        let (state, retry) = supervision.status(0, joined);
         dialer.report(state, retry)?;
         let until = dialer.now()?.saturating_add(delay);
         while dialer.now()? < until {

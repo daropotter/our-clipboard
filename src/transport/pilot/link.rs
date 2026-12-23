@@ -288,16 +288,19 @@ impl From<RelayError> for Failure {
         }
     }
 }
-/// The runner's retry policy and what it reports while there is no transport.
+/// Identifies one link of a session, counted from 0. A pair has only link 0.
+pub(crate) type LinkId = usize;
+/// The runner's retry policy and what it reports while there is no transport. A policy for a pair
+/// may ignore which link it is asked about.
 pub(crate) trait Supervision {
-    /// A replacement transport attempt starts.
-    fn attempting(&mut self);
+    /// A transport attempt starts.
+    fn attempting(&mut self, link: LinkId);
     /// The delay before the next attempt, or None if the failure ends the session.
     /// `joined` tells whether the attempt had reached the relay room.
-    fn failed(&mut self, failure: Failure, joined: bool, jitter: u32) -> Option<u64>;
-    fn connected(&mut self);
-    /// State while disconnected, with the delay announced for the next attempt.
-    fn status(&self, joined: bool) -> (StatusState, Option<u64>);
+    fn failed(&mut self, link: LinkId, failure: Failure, joined: bool, jitter: u32) -> Option<u64>;
+    fn connected(&mut self, link: LinkId);
+    /// State of a disconnected link, with the delay announced for the next attempt.
+    fn status(&self, link: LinkId, joined: bool) -> (StatusState, Option<u64>);
 }
 /// A pilot repeats transport failures quickly and stops on every other one.
 #[derive(Default)]
@@ -305,8 +308,8 @@ pub(super) struct PilotRetry {
     failures: u32,
 }
 impl Supervision for PilotRetry {
-    fn attempting(&mut self) {}
-    fn failed(&mut self, failure: Failure, _: bool, jitter: u32) -> Option<u64> {
+    fn attempting(&mut self, _: LinkId) {}
+    fn failed(&mut self, _: LinkId, failure: Failure, _: bool, jitter: u32) -> Option<u64> {
         if failure.error() != Error::Io {
             return None;
         }
@@ -314,10 +317,10 @@ impl Supervision for PilotRetry {
         self.failures = self.failures.saturating_add(1);
         Some(delay)
     }
-    fn connected(&mut self) {
+    fn connected(&mut self, _: LinkId) {
         self.failures = 0;
     }
-    fn status(&self, _: bool) -> (StatusState, Option<u64>) {
+    fn status(&self, _: LinkId, _: bool) -> (StatusState, Option<u64>) {
         (StatusState::Disconnected, None)
     }
 }
@@ -326,15 +329,20 @@ pub(super) struct Attempt {
     pub result: Receiver<std::result::Result<Link, Failure>>,
     pub joined: Arc<AtomicBool>,
 }
-pub(super) struct Reconnector {
-    pub tls: PeerTls,
+/// How every link of a session reaches the relay.
+#[derive(Clone)]
+pub(super) struct Relay {
     pub url: String,
     pub token: Arc<AccessToken>,
     pub outer: Arc<ClientConfig>,
-    pub cancel: Arc<AtomicBool>,
     /// How long one attempt may wait for the peer.
     pub window: Duration,
     pub tcp_wait: Duration,
+}
+pub(super) struct Reconnector {
+    pub tls: PeerTls,
+    pub relay: Relay,
+    pub cancel: Arc<AtomicBool>,
 }
 pub(super) struct Cancel(Arc<AtomicBool>);
 impl Drop for Cancel {
@@ -350,7 +358,8 @@ impl Reconnector {
         control: Option<&outbound::SetupControl>,
         patience: Option<&outbound::Patience>,
     ) -> std::result::Result<RelayParts, RelayError> {
-        let outer = self.outer.clone();
+        let Relay { url, token, .. } = &self.relay;
+        let outer = self.relay.outer.clone();
         let pair = match &self.tls {
             PeerTls::Offers {
                 identity,
@@ -361,10 +370,10 @@ impl Reconnector {
                 return outbound::connect_controlled(
                     identity,
                     outbound::RelayOptions {
-                        url: &self.url,
+                        url,
                         room: *room,
                         side: *side,
-                        token: &self.token,
+                        token,
                         peer,
                         outer,
                     },
@@ -374,7 +383,7 @@ impl Reconnector {
             PeerTls::Approved(pair) => pair,
             PeerTls::Group(_) => member.ok_or(RelayError::Configuration)?,
         };
-        outbound::connect_pair_controlled(pair, &self.url, &self.token, outer, control, patience)
+        outbound::connect_pair_controlled(pair, url, token, outer, control, patience)
     }
     pub fn initial(&self) -> std::result::Result<RelayParts, RelayError> {
         self.connect(None, None, None)
@@ -396,18 +405,18 @@ impl Reconnector {
         let joined = Arc::new(AtomicBool::new(false));
         let config = self.clone();
         let patience = outbound::Patience {
-            tcp_wait: self.tcp_wait,
+            tcp_wait: self.relay.tcp_wait,
             joined: joined.clone(),
         };
         thread::spawn(move || {
             let result = (|| {
                 let control = outbound::SetupControl {
-                    until: Instant::now() + budget.min(config.window),
+                    until: Instant::now() + budget.min(config.relay.window),
                     cancel: config.cancel.clone(),
                     finished: Arc::new(AtomicBool::new(false)),
                 };
                 let member = match &config.tls {
-                    PeerTls::Group(member) => Some((member, member.pair()?)),
+                    PeerTls::Group(member) => Some((member.clone(), member.pair()?)),
                     _ => None,
                 };
                 let (input, output, guard) = config.connect(
@@ -424,7 +433,7 @@ impl Reconnector {
                 let (guard, setup) = (Some(guard), Some(&control));
                 let (link, hello) = match member {
                     Some((member, _)) => {
-                        Link::open_member(input, output, own, member.clone(), guard, setup)?
+                        Link::open_member(input, output, own, member, guard, setup)?
                     }
                     None => Link::open(input, output, own, Some(expected), guard, setup)
                         .map_err(Failure::of_hello)?,
@@ -572,7 +581,7 @@ mod tests {
             RelayError::Protocol,
         ] {
             let failure = Failure::from(error);
-            assert_eq!(PilotRetry::default().failed(failure, false, 0), None);
+            assert_eq!(PilotRetry::default().failed(0, failure, false, 0), None);
             assert_ne!(failure.error(), Error::Io);
         }
         for error in [
@@ -581,10 +590,10 @@ mod tests {
             RelayError::Capacity,
         ] {
             let mut pilot = PilotRetry::default();
-            assert_eq!(pilot.failed(error.into(), false, 0), Some(250));
-            assert_eq!(pilot.failed(error.into(), false, 0), Some(500));
-            pilot.connected();
-            assert_eq!(pilot.failed(error.into(), false, 0), Some(250));
+            assert_eq!(pilot.failed(0, error.into(), false, 0), Some(250));
+            assert_eq!(pilot.failed(0, error.into(), false, 0), Some(500));
+            pilot.connected(0);
+            assert_eq!(pilot.failed(0, error.into(), false, 0), Some(250));
         }
         assert_eq!(delay_ms(0, 0), 250);
         assert_eq!(delay_ms(1, 0), 500);

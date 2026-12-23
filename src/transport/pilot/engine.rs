@@ -1,15 +1,16 @@
 //! One application session: hello, admission, buffering, application receipts,
-//! Idle/Pause and reconnect. The runner supplies the streams, settings and status
+//! Idle/Pause and reconnect, with one peer or with every other member of a group. The runner supplies the streams, settings and status
 //! output; nothing here parses arguments or establishes the first connection.
 use super::super::peer_protocol::{Protocol, Settings};
-use super::link::{self, Attempt, Link, Reconnector, Supervision};
-use super::probe::ProbeSchedule;
+use super::channel::{Channel, Outcome, Own};
+use super::link::{self, Link, Reconnector, Supervision};
 use super::status::{Event as StatusEvent, Reporter, State as StatusState};
 use super::*;
 use crate::{
     events::SignedTextEvent,
     freshness::{ClockEstimate, ClockPolicy, DeliveryDecision, pair_group},
-    receipts::DeliveryTracker,
+    identity::DeviceId,
+    receipts::{DeliveryTracker, ReceiptDecision},
     session::{ClipboardSession, NativeSession},
 };
 use std::{
@@ -48,20 +49,16 @@ pub(super) struct Config {
     #[cfg(target_os = "macos")]
     pub macos_session_idle: bool,
 }
-fn queue(link: &Option<Link>, kind: Kind, bytes: Vec<u8>) -> Result<bool> {
-    match link {
-        Some(link) => link.queue(kind, bytes),
-        None => Ok(false),
-    }
-}
 /// Apply the hello of a replacement transport. A new peer session retires the old
 /// one: neither its clock estimate nor a publication made towards it survives, so
-/// nothing copied before this point is sent to the restarted peer.
+/// nothing copied before this point is sent to the restarted peer. With `others`, the
+/// publication goes on to them.
 fn resume_peer(
     protocol: &mut Protocol,
     link: &Link,
     estimate: &mut Option<ClockEstimate>,
     outgoing: &mut Option<Outgoing>,
+    others: bool,
 ) -> Result<bool> {
     let replaced = match link.context {
         Some(_) => protocol.admit_member(link.peer)?,
@@ -69,48 +66,44 @@ fn resume_peer(
     };
     if replaced {
         *estimate = None;
-        discard(protocol, outgoing)?;
+        let device = DeviceId::from_public_key(&link.peer.key);
+        withdraw(protocol, outgoing, device, others)?;
     }
     protocol.observe_watermark(link.watermark)?;
     Ok(replaced)
 }
-/// Move the session to the membership head which a replacement transport agreed on, before
-/// anything is read from it. Text which was signed or buffered under the old head is dropped.
-fn rebind(
+/// The current publication is not for this device any more.
+fn withdraw(
     protocol: &mut Protocol,
-    link: &Link,
-    estimate: &mut Option<ClockEstimate>,
     outgoing: &mut Option<Outgoing>,
-) -> Result<bool> {
-    let Some(context) = link.context else {
-        return Ok(false);
-    };
-    if context.membership == protocol.membership() {
-        return Ok(false);
+    device: DeviceId,
+    others: bool,
+) -> Result<()> {
+    if !others {
+        return discard(protocol, outgoing);
     }
-    *estimate = None;
-    discard(protocol, outgoing)?;
-    protocol.rebind_membership(context.membership)?;
-    Ok(true)
+    if let Some(out) = outgoing {
+        out.tracker.withdraw(device);
+    }
+    Ok(())
 }
 struct Outgoing {
     event: SignedTextEvent,
     tracker: DeliveryTracker,
     send_after: u64,
-    last_sent: Option<u64>,
-    /// Handed to a transport, so the peer can learn its place in the order.
+    /// Handed to a transport, so a peer can learn its place in the order.
     published: bool,
 }
 /// Drop the current publication. One which never left takes no place in the order:
-/// the peer cannot know about it, and its next copy would be ranked as older.
+/// no peer can know about it, and its next copy would be ranked as older.
 fn discard(protocol: &mut Protocol, outgoing: &mut Option<Outgoing>) -> Result<()> {
     if outgoing.take().is_some_and(|out| !out.published) {
         protocol.retract_unpublished()?;
     }
     Ok(())
 }
-/// Signed mode: the identity, the peer its offer, approval or group bound and, for a named peer
-/// or a group, the durable admission state.
+/// Signed mode: the identity, the peer its offer or approval bound and, for a named peer, the
+/// durable admission state.
 pub(super) struct Enrollment {
     pub signing: SigningPeer,
     pub peer: ExpectedPeer,
@@ -199,22 +192,6 @@ fn open_clipboard(o: &Config) -> Result<Box<dyn NativeSession>> {
         ClipboardSession::new().map_err(|_| Error::Worker)?
     }))
 }
-fn report(
-    status: &mut Reporter,
-    supervision: &dyn Supervision,
-    joined: bool,
-    connected: bool,
-    synchronized: bool,
-    idle: bool,
-    clipboard: bool,
-) -> Result<()> {
-    if connected {
-        status.state(StatusState::session(true, synchronized, idle, clipboard))
-    } else {
-        let (state, retry_in_ms) = supervision.status(joined);
-        status.retrying(state, retry_in_ms)
-    }
-}
 pub(super) fn session(
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
@@ -246,7 +223,8 @@ pub(super) fn session(
         status,
     )
 }
-/// The session from its first authenticated link on. The new-session quiet period starts here.
+/// The session of a pair from its first authenticated link on. The new-session quiet period
+/// starts here.
 pub(super) fn run_linked(
     initial: Link,
     signing: SigningPeer,
@@ -256,474 +234,669 @@ pub(super) fn run_linked(
     supervision: &mut dyn Supervision,
     status: &mut Reporter,
 ) -> Result<()> {
-    let role = o.role;
-    let own = signing.public();
-    let (mut peer, mut peer_ttl) = (initial.peer, initial.ttl);
-    let settings = settings(own, peer, initial.context, o)?;
-    let mut protocol = Protocol::with_settings(signing, peer, settings, durable)?;
-    protocol.observe_watermark(initial.watermark)?;
-    let mut link = Some(initial);
-    // Shared with reconnect attempts, which send their hello from another thread.
-    let watermark = Arc::new(AtomicU64::new(protocol.watermark()));
-    let mut attempt: Option<Attempt> = None;
-    // Whether the latest attempt reached the relay room.
-    let mut joined = false;
-    supervision.connected();
-    let mut next_attempt = 0u64;
-    let mut calibrated = false;
-    let mut resumed = false;
-    let mut announced_resume = false;
-    let mut announced_sync = false;
-    let started = wire::now()?;
-    let end = o
-        .seconds
-        .map_or(u64::MAX, |seconds| started + seconds * 1000);
-    let mut probes = ProbeSchedule::new(started);
-    let mut last_verified_clock = started;
-    let mut estimate: Option<ClockEstimate> = None;
-    let mut peer_ready = false;
-    let mut sent_ready = false;
-    let mut clipboard: Option<Box<dyn NativeSession>> = None;
-    let mut outgoing: Option<Outgoing> = None;
-    let mut next_retry = started;
-    let mut idle = false;
-    #[cfg(target_os = "linux")]
-    let lock_monitor = o.logind_idle.then(crate::logind::Monitor::new);
-    #[cfg(target_os = "macos")]
-    let lock_monitor = o
-        .macos_session_idle
-        .then(crate::macos_session::Monitor::new);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut last_system_state = None;
-    eprintln!(
-        "[{role}] Authenticated pilot connected. Waiting through the new-session quiet period; startup contents are ignored."
-    );
-    status.state(StatusState::Synchronizing)?;
-    while wire::now()? < end {
+    let now = wire::now()?;
+    let own = Own::new(&signing, durable.as_ref(), o, now);
+    let channel = Channel::new(0, o.role.into(), initial.peer.key, reconnect, now);
+    let peers = Peers {
+        channels: vec![channel],
+    };
+    let durable = (signing, durable);
+    Session::start(peers, 0, initial, own, durable, o, supervision, status)?.run()
+}
+impl Own {
+    fn new(signing: &SigningPeer, durable: Option<&PeerState>, o: &Config, now: u64) -> Self {
+        Self {
+            peer: signing.public(),
+            ttl: o.ttl,
+            // Nothing was published under this session yet; only durable state has a clock.
+            watermark: Arc::new(AtomicU64::new(durable.map_or(0, PeerState::watermark))),
+            end: o.seconds.map_or(u64::MAX, |seconds| now + seconds * 1000),
+        }
+    }
+}
+/// The peers of the session. There is only one so far.
+struct Peers {
+    channels: Vec<Channel>,
+}
+impl Peers {
+    fn connected(&self) -> bool {
+        self.channels.iter().any(|channel| channel.link.is_some())
+    }
+}
+/// One local session: one identity, sequence, Lamport clock, admission and clipboard, whatever
+/// the number of peers. Everything runs on one thread, so peers cannot race each other here.
+struct Session<'a> {
+    o: &'a Config,
+    role: &'static str,
+    own: Own,
+    protocol: Protocol,
+    peers: Peers,
+    supervision: &'a mut dyn Supervision,
+    status: &'a mut Reporter,
+    outgoing: Option<Outgoing>,
+    clipboard: Option<Box<dyn NativeSession>>,
+    idle: bool,
+    next_retry: u64,
+    announced_sync: bool,
+}
+impl<'a> Session<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        mut peers: Peers,
+        at: usize,
+        first: Link,
+        own: Own,
+        (signing, durable): (SigningPeer, Option<PeerState>),
+        o: &'a Config,
+        supervision: &'a mut dyn Supervision,
+        status: &'a mut Reporter,
+    ) -> Result<Self> {
         let now = wire::now()?;
-        if idle_requested(o.pause_file.as_deref())? {
-            protocol.close();
-            status.state(StatusState::Paused)?;
-            eprintln!(
-                "[{role}] PAUSED: session ended and pending text discarded; a restart begins a new session."
-            );
-            return Ok(());
-        }
-        if o.reconnect
-            && link::clock_stalled(now, last_verified_clock)
-            && let Some(link) = &link
-        {
-            link.disconnected();
-        }
-        if let Some(error) = link.as_ref().and_then(Link::failure) {
-            if error != Error::Io {
-                return Err(error);
+        let settings = settings(own.peer, first.peer, first.context, o)?;
+        let mut protocol = Protocol::with_settings(signing, first.peer, settings, durable)?;
+        protocol.observe_watermark(first.watermark)?;
+        own.watermark.store(protocol.watermark(), Ordering::Relaxed);
+        let channel = &mut peers.channels[at];
+        channel.attach(first, now);
+        channel.since = now;
+        supervision.connected(channel.id);
+        eprintln!(
+            "[{}] Authenticated pilot connected. Waiting through the new-session quiet period; startup contents are ignored.",
+            channel.name
+        );
+        status.state(StatusState::Synchronizing)?;
+        Ok(Self {
+            o,
+            role: o.role,
+            own,
+            protocol,
+            peers,
+            supervision,
+            status,
+            outgoing: None,
+            clipboard: None,
+            idle: false,
+            next_retry: now,
+            announced_sync: false,
+        })
+    }
+    fn run(mut self) -> Result<()> {
+        let (o, role) = (self.o, self.role);
+        #[cfg(target_os = "linux")]
+        let lock_monitor = o.logind_idle.then(crate::logind::Monitor::new);
+        #[cfg(target_os = "macos")]
+        let lock_monitor = o
+            .macos_session_idle
+            .then(crate::macos_session::Monitor::new);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut last_system_state = None;
+        while wire::now()? < self.own.end {
+            let now = wire::now()?;
+            if idle_requested(o.pause_file.as_deref())? {
+                self.protocol.close();
+                self.status.state(StatusState::Paused)?;
+                eprintln!(
+                    "[{role}] PAUSED: session ended and pending text discarded; a restart begins a new session."
+                );
+                return Ok(());
             }
-            link = None;
-            joined = false;
-            status.state(StatusState::Disconnected)?;
-            if reconnect.is_none() {
+            if !self.connections(now)? {
                 eprintln!("[{role}] Pilot peer disconnected; session ended, no replay on restart.");
                 return Ok(());
             }
-            probes.reset(now);
-            sent_ready = false;
-            peer_ready = false;
-            calibrated = false;
-            next_attempt = now + link::delay_ms(0, 0);
-            supervision.connected();
-            eprintln!(
-                "[{role}] DISCONNECTED: retaining the existing session; original TTL keeps running."
-            );
-        }
-        if link.is_none()
-            && let Some(config) = &reconnect
-        {
-            if let Some(pending) = &attempt {
-                joined = pending.joined.load(Ordering::Relaxed);
-                let outcome = match pending.result.try_recv() {
-                    Ok(outcome) => Some(outcome),
-                    Err(mpsc::TryRecvError::Disconnected) => Some(Err(link::Failure::Transport)),
-                    Err(mpsc::TryRecvError::Empty) => None,
-                };
-                match outcome {
-                    Some(Ok(next)) => {
-                        status.state(StatusState::Synchronizing)?;
-                        if rebind(&mut protocol, &next, &mut estimate, &mut outgoing)? {
-                            status.event(StatusEvent::MembershipUpdated)?;
-                            eprintln!(
-                                "[{role}] GROUP MEMBERSHIP UPDATED: the session continues; unconfirmed text is not resent."
-                            );
-                        }
-                        let replaced =
-                            resume_peer(&mut protocol, &next, &mut estimate, &mut outgoing)?;
-                        (peer, peer_ttl) = (next.peer, next.ttl);
-                        link = Some(next);
-                        attempt = None;
-                        probes.reset(now);
-                        sent_ready = false;
-                        peer_ready = false;
-                        calibrated = false;
-                        last_verified_clock = now;
-                        resumed = true;
-                        announced_resume = false;
-                        supervision.connected();
-                        if replaced {
-                            status.event(StatusEvent::PeerSessionReplaced)?;
-                            eprintln!(
-                                "[{role}] PEER SESSION REPLACED: the approved peer restarted; its old session is retired and unconfirmed text is not resent."
-                            );
-                        } else {
-                            eprintln!(
-                                "[{role}] Transport restored; recalibrating the existing authenticated session."
-                            );
-                        }
-                    }
-                    Some(Err(failure)) => {
-                        attempt = None;
-                        if failure.of_membership() {
-                            // The peer may be removed or on another branch.
-                            discard(&mut protocol, &mut outgoing)?;
-                            protocol.drop_pending_from(&peer.key);
-                        }
-                        let jitter = getrandom::u32().map_err(|_| Error::Setup)?;
-                        let delay = supervision
-                            .failed(failure, joined, jitter)
-                            .ok_or(failure.error())?;
-                        next_attempt = now + delay;
-                    }
-                    None => {}
+            let marker_idle = idle_requested(o.idle_file.as_deref()).inspect_err(|_| {
+                eprintln!(
+                    "[{role}] Idle marker unavailable; stopping before further clipboard access."
+                );
+            })?;
+            #[cfg(target_os = "linux")]
+            let system_idle = if let Some(monitor) = &lock_monitor {
+                let state = monitor.state();
+                if last_system_state != Some(state) {
+                    eprintln!("[{role}] System session: {state:?}; unknown state keeps Idle.");
+                    last_system_state = Some(state);
                 }
-            }
-            if link.is_none() && attempt.is_none() && now >= next_attempt {
-                eprintln!("[{role}] RECONNECTING: checking the pinned peer on a new transport.");
-                supervision.attempting();
-                joined = false;
-                attempt = Some(config.spawn(
-                    own,
-                    o.ttl,
-                    watermark.clone(),
-                    config.tls.resume_expectation(peer),
-                    Some((peer, peer_ttl)),
-                    Duration::from_millis(end.saturating_sub(now)),
-                ));
-            }
-        }
-        let marker_idle = idle_requested(o.idle_file.as_deref()).inspect_err(|_| {
-            eprintln!(
-                "[{role}] Idle marker unavailable; stopping before further clipboard access."
-            );
-        })?;
-        #[cfg(target_os = "linux")]
-        let system_idle = if let Some(monitor) = &lock_monitor {
-            let state = monitor.state();
-            if last_system_state != Some(state) {
-                eprintln!("[{role}] System session: {state:?}; unknown state keeps Idle.");
-                last_system_state = Some(state);
-            }
-            state != crate::logind::State::Active
-        } else {
-            false
-        };
-        #[cfg(target_os = "macos")]
-        let system_idle = if let Some(monitor) = &lock_monitor {
-            let state = monitor.state();
-            if last_system_state != Some(state) {
-                eprintln!("[{role}] System session: {state:?}; unknown state keeps Idle.");
-                last_system_state = Some(state);
-            }
-            state != crate::macos_session::State::Active
-        } else {
-            false
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let system_idle = false;
-        let requested = marker_idle || system_idle;
-        if requested != idle {
-            if !requested && let Some(session) = &mut clipboard {
-                session.rebaseline_observer().map_err(|_| Error::Worker)?;
-            }
-            protocol.set_idle(requested)?;
-            idle = requested;
-            // Never publish a retained local copy after a pause; already queued frames
-            // cannot be recalled. Fresh native changes are required after resuming.
-            discard(&mut protocol, &mut outgoing)?;
-            if idle {
-                eprintln!(
-                    "[{role}] IDLE: local observation, new sends and clipboard writes paused."
-                );
+                state != crate::logind::State::Active
             } else {
+                false
+            };
+            #[cfg(target_os = "macos")]
+            let system_idle = if let Some(monitor) = &lock_monitor {
+                let state = monitor.state();
+                if last_system_state != Some(state) {
+                    eprintln!("[{role}] System session: {state:?}; unknown state keeps Idle.");
+                    last_system_state = Some(state);
+                }
+                state != crate::macos_session::State::Active
+            } else {
+                false
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let system_idle = false;
+            self.set_idle(marker_idle || system_idle)?;
+            // Admissions, local copies and peer watermarks all move the clock.
+            self.own
+                .watermark
+                .store(self.protocol.watermark(), Ordering::Relaxed);
+            // Publish control changes before processing any resulting clipboard application.
+            self.report()?;
+            for at in 0..self.peers.channels.len() {
+                self.receive(at)?;
+                self.greet(at, now)?;
+            }
+            let ready = self.peers.channels.iter().any(Channel::ready);
+            if !self.idle && self.clipboard.is_none() && ready {
+                self.clipboard = Some(open_clipboard(o)?);
+                if o.experimental_wayland {
+                    eprintln!(
+                        "[{role}] Experimental native Wayland data-control session initialized."
+                    );
+                }
                 eprintln!(
-                    "[{role}] ACTIVE: observer rebaselined; only new local copies are published."
+                    "[{role}] READY: copy new text now. Pilot changes the peer clipboard; contents are never logged."
                 );
             }
+            self.report()?;
+            if !self.idle && self.clipboard.is_some() {
+                // Poll native local changes before retrying remote state, preserving local-copy order.
+                self.local_copy()?;
+                self.maintain(now)?;
+            } else {
+                if self.idle {
+                    self.maintain(now)?;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let now = wire::now()?;
+            if now >= self.own.end {
+                break;
+            }
+            self.send(now)?;
         }
-        // Admissions, local copies and peer watermarks all move the clock.
-        watermark.store(protocol.watermark(), Ordering::Relaxed);
-        // Publish control changes before processing any resulting clipboard application.
-        report(
-            status,
-            supervision,
-            joined,
-            link.is_some(),
-            calibrated && sent_ready && peer_ready,
-            idle,
-            clipboard.is_some(),
+        eprintln!("[{role}] Pilot duration ended; temporary session buffers discarded.");
+        Ok(())
+    }
+    fn report(&mut self) -> Result<()> {
+        if self.peers.connected() {
+            let ready = self.peers.channels.iter().any(Channel::ready);
+            self.status.state(StatusState::session(
+                true,
+                ready,
+                self.idle,
+                self.clipboard.is_some(),
+            ))
+        } else {
+            let (state, retry_in_ms) = match self.peers.channels.first() {
+                Some(channel) => self.supervision.status(channel.id, channel.joined),
+                None => (StatusState::Disconnected, None),
+            };
+            self.status.retrying(state, retry_in_ms)
+        }
+    }
+    /// Notice lost transports and get new ones. False if no peer
+    /// can ever be met again.
+    fn connections(&mut self, now: u64) -> Result<bool> {
+        for at in 0..self.peers.channels.len() {
+            let channel = &self.peers.channels[at];
+            channel.check_clock(self.o, now);
+            match channel.link.as_ref().and_then(Link::failure) {
+                None => {}
+                Some(Error::Io) => self.disconnected(at, now)?,
+                Some(error) => return Err(error),
+            }
+        }
+        let gone = |channel: &Channel| channel.link.is_none() && channel.relay.is_none();
+        if self.peers.channels.iter().all(gone) {
+            return Ok(false);
+        }
+        for at in 0..self.peers.channels.len() {
+            match self.peers.channels[at].dial(&self.own, now, &mut *self.supervision)? {
+                Outcome::Pending => {}
+                Outcome::Met(link) => self.adopt(at, link, now)?,
+                Outcome::Failed(failure) if failure.of_membership() => {
+                    // The peer may be removed or on another branch.
+                    self.forget(at, now)?;
+                }
+                Outcome::Failed(_) => {}
+            }
+        }
+        Ok(true)
+    }
+    fn disconnected(&mut self, at: usize, now: u64) -> Result<()> {
+        let channel = &mut self.peers.channels[at];
+        channel.reset(now);
+        self.supervision.connected(channel.id);
+        let name = channel.name.clone();
+        if !self.peers.connected() {
+            self.status.state(StatusState::Disconnected)?;
+        }
+        if self.peers.channels[at].relay.is_some() {
+            eprintln!(
+                "[{name}] DISCONNECTED: retaining the existing session; original TTL keeps running."
+            );
+        }
+        Ok(())
+    }
+    /// Neither text of this peer which was not applied yet nor text which it has not confirmed
+    /// passes any more, even if it is met again.
+    fn forget(&mut self, at: usize, now: u64) -> Result<()> {
+        let channel = &mut self.peers.channels[at];
+        channel.since = now;
+        let (key, device) = (channel.key, channel.device);
+        self.protocol.drop_pending_from(&key);
+        self.withdraw(device)
+    }
+    fn withdraw(&mut self, device: DeviceId) -> Result<()> {
+        let others = self.peers.channels.iter().any(|c| c.device != device);
+        withdraw(&mut self.protocol, &mut self.outgoing, device, others)
+    }
+    /// Move the session to the membership head which a replacement transport agreed on. Text which
+    /// was signed or buffered under the old head is dropped.
+    fn rebind(&mut self, link: &Link) -> Result<()> {
+        let Some(context) = link.context else {
+            return Ok(());
+        };
+        if context.membership == self.protocol.membership() {
+            return Ok(());
+        }
+        for channel in &mut self.peers.channels {
+            channel.estimate = None;
+        }
+        discard(&mut self.protocol, &mut self.outgoing)?;
+        self.protocol.rebind_membership(context.membership)?;
+        self.status.event(StatusEvent::MembershipUpdated)?;
+        eprintln!(
+            "[{}] GROUP MEMBERSHIP UPDATED: the session continues; unconfirmed text is not resent.",
+            self.role
+        );
+        Ok(())
+    }
+    /// Take over a new transport before anything is read from it.
+    fn adopt(&mut self, at: usize, link: Link, now: u64) -> Result<()> {
+        let alone = !self.peers.connected();
+        if alone {
+            self.status.state(StatusState::Synchronizing)?;
+        }
+        self.rebind(&link)?;
+        let others = self.peers.channels.len() > 1;
+        let channel = &mut self.peers.channels[at];
+        let known = channel.known.is_some();
+        let replaced = resume_peer(
+            &mut self.protocol,
+            &link,
+            &mut channel.estimate,
+            &mut self.outgoing,
+            others,
         )?;
-        // Reader/writer queues each hold one bounded frame; backpressure never blocks the event loop.
-        for _ in 0..MAX_FRAMES_PER_TICK {
-            let Some(current) = &link else {
+        let (device, name) = (channel.device, channel.name.clone());
+        channel.attach(link, now);
+        channel.resumed = known;
+        channel.announced_resume = false;
+        self.supervision.connected(channel.id);
+        if replaced || !known {
+            // A session which this one has not met before gets only what is copied from now on.
+            channel.since = now;
+            self.withdraw(device)?;
+        }
+        if replaced {
+            self.status.event(StatusEvent::PeerSessionReplaced)?;
+            eprintln!(
+                "[{name}] PEER SESSION REPLACED: the approved peer restarted; its old session is retired and unconfirmed text is not resent."
+            );
+        } else {
+            eprintln!(
+                "[{name}] Transport restored; recalibrating the existing authenticated session."
+            );
+        }
+        Ok(())
+    }
+    fn set_idle(&mut self, requested: bool) -> Result<()> {
+        if requested == self.idle {
+            return Ok(());
+        }
+        if !requested && let Some(session) = &mut self.clipboard {
+            session.rebaseline_observer().map_err(|_| Error::Worker)?;
+        }
+        self.protocol.set_idle(requested)?;
+        self.idle = requested;
+        // Never publish a retained local copy after a pause; already queued frames
+        // cannot be recalled. Fresh native changes are required after resuming.
+        discard(&mut self.protocol, &mut self.outgoing)?;
+        eprintln!(
+            "[{}] {}",
+            self.role,
+            if requested {
+                "IDLE: local observation, new sends and clipboard writes paused."
+            } else {
+                "ACTIVE: observer rebaselined; only new local copies are published."
+            }
+        );
+        Ok(())
+    }
+    /// Reader/writer queues each hold one bounded frame; backpressure never blocks the event loop.
+    fn receive(&mut self, at: usize) -> Result<()> {
+        let budget = (MAX_FRAMES_PER_TICK / self.peers.channels.len()).max(1);
+        for _ in 0..budget {
+            let Some(link) = &self.peers.channels[at].link else {
                 break;
             };
-            match current.incoming.try_recv() {
-                Ok(Ok((kind, bytes))) => match kind {
-                    Kind::Request => {
-                        let reply = protocol.clock_reply(&bytes, &peer)?;
-                        queue(&link, Kind::Reply, reply)?;
-                    }
-                    Kind::Reply => {
-                        if let Some(probe) = probes.take() {
-                            match protocol.finish_probe(probe, &bytes, &peer) {
-                                Ok(e) => {
-                                    estimate = Some(e);
-                                    calibrated = true;
-                                    last_verified_clock = wire::now()?;
-                                    probes.accepted(last_verified_clock);
-                                }
-                                Err(_) => {
-                                    eprintln!(
-                                        "[{role}] Pilot clock sample rejected; no unsafe age fallback."
-                                    );
-                                    probes.rejected(wire::now()?);
-                                }
-                            }
-                        }
-                    }
-                    Kind::Ready => {
-                        if bytes != [1] {
-                            return Err(Error::Frame);
-                        }
-                        peer_ready = true;
-                    }
-                    Kind::Event => {
-                        let event = SignedTextEvent::from_wire(&bytes).map_err(|_| Error::Frame)?;
-                        if protocol.is_former(&event) {
-                            eprintln!(
-                                "[{role}] Peer event skipped: signed under an earlier membership."
-                            );
-                            continue;
-                        }
-                        if let Some(estimate) = &estimate
-                            && sent_ready
-                            && peer_ready
-                        {
-                            // The event is about to be ordered against a local copy which
-                            // the peer may not have seen. Show it now, so that it cannot be
-                            // retracted after outranking the event. Its regular send follows.
-                            if let Some(out) = &mut outgoing
-                                && !out.published
-                            {
-                                out.published = queue(&link, Kind::Event, out.event.to_wire())?;
-                            }
-                            let result = if idle {
-                                protocol.receive_idle(&event, &peer, estimate)
-                            } else if let Some(session) = &mut clipboard {
-                                protocol.receive_live(&event, &peer, estimate, session.as_mut())
-                            } else {
-                                // Startup needs a ready transport; the peer repeats it.
-                                protocol.observe_event_clock(&event, &peer)?;
-                                continue;
-                            };
-                            match result.inspect_err(|_e| {
-                                eprintln!("[{role}] Receive admission failed.");
-                            })? {
-                                Some(
-                                    d @ (DeliveryDecision::Applied { .. }
-                                    | DeliveryDecision::AlreadyApplied { .. }),
-                                ) => {
-                                    queue(
-                                        &link,
-                                        Kind::Applied,
-                                        protocol.receipt_bytes(&event, &peer, d)?,
-                                    )?;
-                                    if matches!(d, DeliveryDecision::Applied { .. }) {
-                                        status.event(StatusEvent::LocalApplied)?;
-                                        eprintln!("[{role}] Applied peer event.");
-                                    }
-                                }
-                                None => eprintln!(
-                                    "[{role}] Peer write failed; latest event retained for bounded retry."
-                                ),
-                                Some(DeliveryDecision::BufferedIdle { .. }) => {
-                                    status.event(StatusEvent::PeerBufferedIdle)?;
-                                    eprintln!(
-                                        "[{role}] Peer event buffered while Idle; no application receipt sent."
-                                    );
-                                }
-                                // Neither remaining decision carries a hash.
-                                Some(d) => eprintln!(
-                                    "[{role}] Peer event skipped by age/order/session checks: {d:?}; its Lamport {}, own clock {}.",
-                                    event.context().lamport,
-                                    protocol.watermark()
-                                ),
-                            }
-                        }
-                        protocol.observe_event_clock(&event, &peer)?;
-                    }
-                    Kind::Applied => {
-                        if let Some(out) = &mut outgoing
-                            && protocol
-                                .observe_receipt(&bytes, &peer, &mut out.tracker)
-                                .is_ok()
-                            && out.tracker.progress().complete()
-                        {
-                            status.event(StatusEvent::PeerApplicationConfirmed)?;
-                            eprintln!("[{role}] Peer confirmed application.");
-                            outgoing = None;
-                        }
-                    }
-                    Kind::Retry | Kind::Rejected => return Err(Error::Frame),
-                },
-                Ok(Err(Error::Frame)) => return Err(Error::Frame),
-                Ok(Err(Error::Authentication)) => return Err(Error::Authentication),
+            match link.incoming.try_recv() {
+                Ok(Ok((kind, bytes))) => self.frame(at, kind, &bytes)?,
+                Ok(Err(error @ (Error::Frame | Error::Authentication))) => return Err(error),
                 Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
-                    current.disconnected();
+                    link.disconnected();
                     break;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
-        if link.is_some() && probes.due(now) {
-            let probe = protocol.start_probe(&peer)?;
-            if queue(&link, Kind::Request, probe.request().to_wire())? {
-                probes.sent(probe, now);
+        Ok(())
+    }
+    /// One message of a peer. It is only ever checked against that peer's key and session.
+    fn frame(&mut self, at: usize, kind: Kind, bytes: &[u8]) -> Result<()> {
+        let channel = &mut self.peers.channels[at];
+        let Some((peer, _)) = channel.known else {
+            return Err(Error::Setup);
+        };
+        match kind {
+            Kind::Request => {
+                let reply = self.protocol.clock_reply(bytes, &peer)?;
+                channel.queue(Kind::Reply, reply)?;
             }
-        }
-        if !sent_ready && calibrated && protocol.ready()? {
-            sent_ready = queue(&link, Kind::Ready, vec![1])?;
-        }
-        let transport_ready = link.is_some() && calibrated && sent_ready && peer_ready;
-        if transport_ready && !announced_sync {
-            eprintln!(
-                "[{role}] SYNCHRONIZED: clock calibrated and both endpoints past the quiet period."
-            );
-            announced_sync = true;
-        }
-        if resumed && transport_ready && !announced_resume {
-            eprintln!("[{role}] RECONNECTED: existing session ready; original TTL unchanged.");
-            announced_resume = true;
-        }
-        if !idle && clipboard.is_none() && transport_ready {
-            clipboard = Some(open_clipboard(o)?);
-            if o.experimental_wayland {
-                eprintln!("[{role}] Experimental native Wayland data-control session initialized.");
-            }
-            eprintln!(
-                "[{role}] READY: copy new text now. Pilot changes the peer clipboard; contents are never logged."
-            );
-        }
-        report(
-            status,
-            supervision,
-            joined,
-            link.is_some(),
-            transport_ready,
-            idle,
-            clipboard.is_some(),
-        )?;
-        if !idle && let Some(session) = &mut clipboard {
-            // Poll native local changes before retrying remote state, preserving local-copy order.
-            if let Some(text) = session
-                .next_local_text(Duration::from_millis(NATIVE_POLL_MS))
-                .map_err(|_| {
-                    eprintln!("[{role}] Native clipboard observation failed.");
-                    Error::Worker
-                })?
-            {
-                status.event(StatusEvent::LocalCopySelected)?;
-                eprintln!("[{role}] New local copy selected.");
-                discard(&mut protocol, &mut outgoing)?;
-                let event = protocol.sign(&text)?;
-                protocol.record_local(&event).inspect_err(|_e| {
-                    eprintln!("[{role}] Local order commit failed.");
-                })?;
-                watermark.store(protocol.watermark(), Ordering::Relaxed);
-                let tracker = protocol.tracker(&event)?;
-                let send_after = event.context().created_boot_ms
-                    + BASE_SEND_HOLDBACK_MS
-                    + (DRIFT_HORIZON_MS * u64::from(o.drift))
-                        .div_ceil(1_000_000 - u64::from(o.drift))
-                    + GRANULARITY_MARGIN_MULTIPLIER * o.granularity;
-                outgoing = Some(Outgoing {
-                    event,
-                    tracker,
-                    send_after,
-                    last_sent: None,
-                    published: false,
-                });
-            }
-            if now >= next_retry {
-                if transport_ready
-                    && let Some(estimate) = &estimate
-                    && let Some((event, decision)) = protocol
-                        .retry(&peer, estimate, session.as_mut())
-                        .inspect_err(|_e| {
-                            eprintln!("[{role}] Pending-event maintenance failed.");
-                        })?
-                    && matches!(
-                        decision,
-                        DeliveryDecision::Applied { .. } | DeliveryDecision::AlreadyApplied { .. }
-                    )
-                {
-                    queue(
-                        &link,
-                        Kind::Applied,
-                        protocol.receipt_bytes(&event, &peer, decision)?,
-                    )?;
-                    if matches!(decision, DeliveryDecision::Applied { .. }) {
-                        status.event(StatusEvent::LocalApplied)?;
+            Kind::Reply => {
+                if let Some(probe) = channel.probes.take() {
+                    match self.protocol.finish_probe(probe, bytes, &peer) {
+                        Ok(estimate) => {
+                            channel.estimate = Some(estimate);
+                            channel.calibrated = true;
+                            channel.last_verified_clock = wire::now()?;
+                            channel.probes.accepted(channel.last_verified_clock);
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "[{}] Pilot clock sample rejected; no unsafe age fallback.",
+                                channel.name
+                            );
+                            channel.probes.rejected(wire::now()?);
+                        }
                     }
-                    eprintln!("[{role}] Applied pending peer event.");
                 }
-                if !transport_ready && let Some(estimate) = &estimate {
-                    protocol.maintain(estimate)?;
-                }
-                next_retry = now + APPLY_RETRY_INTERVAL_MS;
             }
+            Kind::Ready => {
+                if bytes != [1] {
+                    return Err(Error::Frame);
+                }
+                channel.peer_ready = true;
+            }
+            Kind::Event => {
+                let event = SignedTextEvent::from_wire(bytes).map_err(|_| Error::Frame)?;
+                return self.event(at, &peer, &event);
+            }
+            Kind::Applied => {
+                let Some(out) = &mut self.outgoing else {
+                    return Ok(());
+                };
+                let decision = self
+                    .protocol
+                    .observe_receipt(bytes, &peer, &mut out.tracker);
+                if decision == Ok(ReceiptDecision::New) {
+                    self.status.event(StatusEvent::PeerApplicationConfirmed)?;
+                    eprintln!("[{}] Peer confirmed application.", channel.name);
+                    let everyone = self
+                        .peers
+                        .channels
+                        .iter()
+                        .all(|c| out.tracker.is_applied(c.device) == Some(true));
+                    if everyone {
+                        self.outgoing = None;
+                    }
+                }
+            }
+            Kind::Retry | Kind::Rejected => return Err(Error::Frame),
+        }
+        Ok(())
+    }
+    fn event(&mut self, at: usize, peer: &PublicPeer, event: &SignedTextEvent) -> Result<()> {
+        let name = self.peers.channels[at].name.clone();
+        if self.protocol.is_former(event) {
+            eprintln!("[{name}] Peer event skipped: signed under an earlier membership.");
+            return Ok(());
+        }
+        let lamport = event.context().lamport;
+        if !self.peers.channels[at].ready() {
+            return self.protocol.observe_event_clock(event, peer);
+        }
+        // The event is about to be ordered against a local copy which no peer may have seen.
+        // Show it now, so that it cannot be retracted after outranking the event. Its regular
+        // send follows.
+        self.show_local_copy()?;
+        let unseen = |out: &Outgoing| !out.published && out.event.context().lamport >= lamport;
+        if self.outgoing.as_ref().is_some_and(unseen) {
+            // Not possible just now. The peer repeats the event.
+            return self.protocol.observe_event_clock(event, peer);
+        }
+        let Some(estimate) = &self.peers.channels[at].estimate else {
+            return self.protocol.observe_event_clock(event, peer);
+        };
+        let result = if self.idle {
+            self.protocol.receive_idle(event, peer, estimate)
+        } else if let Some(session) = &mut self.clipboard {
+            self.protocol
+                .receive_live(event, peer, estimate, session.as_mut())
         } else {
-            if idle && now >= next_retry {
-                if let Some(estimate) = &estimate {
-                    protocol.maintain(estimate)?;
+            // Startup needs a ready transport; the peer repeats it.
+            return self.protocol.observe_event_clock(event, peer);
+        };
+        match result.inspect_err(|_e| {
+            eprintln!("[{name}] Receive admission failed.");
+        })? {
+            Some(
+                d @ (DeliveryDecision::Applied { .. } | DeliveryDecision::AlreadyApplied { .. }),
+            ) => {
+                let receipt = self.protocol.receipt_bytes(event, peer, d)?;
+                self.peers.channels[at].queue(Kind::Applied, receipt)?;
+                if matches!(d, DeliveryDecision::Applied { .. }) {
+                    self.status.event(StatusEvent::LocalApplied)?;
+                    eprintln!("[{name}] Applied peer event.");
                 }
-                next_retry = now + APPLY_RETRY_INTERVAL_MS;
             }
-            thread::sleep(Duration::from_millis(5));
+            None => {
+                eprintln!("[{name}] Peer write failed; latest event retained for bounded retry.")
+            }
+            Some(DeliveryDecision::BufferedIdle { .. }) => {
+                self.status.event(StatusEvent::PeerBufferedIdle)?;
+                eprintln!("[{name}] Peer event buffered while Idle; no application receipt sent.");
+            }
+            // Neither remaining decision carries a hash.
+            Some(d) => {
+                eprintln!(
+                    "[{name}] Peer event skipped by age/order/session checks: {d:?}; its Lamport {lamport}, own clock {}.",
+                    self.protocol.watermark()
+                );
+            }
         }
-        let now = wire::now()?;
-        if now >= end {
-            break;
+        self.protocol.observe_event_clock(event, peer)
+    }
+    /// Send a local copy which has not left yet to every ready peer, before its regular time.
+    fn show_local_copy(&mut self) -> Result<()> {
+        let Some(out) = self.outgoing.as_mut().filter(|out| !out.published) else {
+            return Ok(());
+        };
+        for channel in &mut self.peers.channels {
+            // A broken link is noticed where it is read.
+            out.published |= channel.publish(&out.event).unwrap_or(false);
         }
-        if outgoing.as_ref().is_some_and(|out| {
-            now.saturating_sub(out.event.context().created_boot_ms) >= u64::from(o.ttl)
-        }) {
-            discard(&mut protocol, &mut outgoing)?;
-            status.event(StatusEvent::LocalEventExpired)?;
-            eprintln!("[{role}] Latest local event expired without a confirmed peer application.");
+        Ok(())
+    }
+    /// Clock probes, and the word that this end is ready.
+    fn greet(&mut self, at: usize, now: u64) -> Result<()> {
+        let channel = &mut self.peers.channels[at];
+        let Some((peer, _)) = channel.known.filter(|_| channel.link.is_some()) else {
+            return Ok(());
+        };
+        if channel.probes.due(now) {
+            let probe = self.protocol.start_probe(&peer)?;
+            if channel.queue(Kind::Request, probe.request().to_wire())? {
+                channel.probes.sent(probe, now);
+            }
         }
-        if transport_ready
-            && let Some(out) = &mut outgoing
-            && now >= out.send_after
-            && out
-                .last_sent
-                .is_none_or(|last| now.saturating_sub(last) >= SEND_RETRY_INTERVAL_MS)
-            && queue(&link, Kind::Event, out.event.to_wire())?
-        {
-            out.last_sent = Some(now);
-            out.published = true;
+        if !channel.sent_ready && channel.calibrated && self.protocol.ready()? {
+            channel.sent_ready = channel.queue(Kind::Ready, vec![1])?;
+        }
+        if channel.ready() && !self.announced_sync {
+            eprintln!(
+                "[{}] SYNCHRONIZED: clock calibrated and both endpoints past the quiet period.",
+                channel.name
+            );
+            self.announced_sync = true;
+        }
+        if channel.resumed && channel.ready() && !channel.announced_resume {
+            eprintln!(
+                "[{}] RECONNECTED: existing session ready; original TTL unchanged.",
+                channel.name
+            );
+            channel.announced_resume = true;
+        }
+        Ok(())
+    }
+    fn local_copy(&mut self) -> Result<()> {
+        let (o, role) = (self.o, self.role);
+        let Some(session) = &mut self.clipboard else {
+            return Ok(());
+        };
+        let copy = session
+            .next_local_text(Duration::from_millis(NATIVE_POLL_MS))
+            .map_err(|_| {
+                eprintln!("[{role}] Native clipboard observation failed.");
+                Error::Worker
+            })?;
+        let Some(text) = copy else {
+            return Ok(());
+        };
+        self.status.event(StatusEvent::LocalCopySelected)?;
+        eprintln!("[{role}] New local copy selected.");
+        discard(&mut self.protocol, &mut self.outgoing)?;
+        let event = self.protocol.sign(&text)?;
+        self.protocol.record_local(&event).inspect_err(|_e| {
+            eprintln!("[{role}] Local order commit failed.");
+        })?;
+        self.own
+            .watermark
+            .store(self.protocol.watermark(), Ordering::Relaxed);
+        let mut tracker = self.protocol.receipts(&event)?;
+        for channel in &mut self.peers.channels {
+            channel.last_sent = None;
+            // Members which are away now are counted if they return in time to get the copy.
+            if channel.ready() {
+                expect(&mut tracker, channel)?;
+            }
+        }
+        let send_after = event.context().created_boot_ms
+            + BASE_SEND_HOLDBACK_MS
+            + (DRIFT_HORIZON_MS * u64::from(o.drift)).div_ceil(1_000_000 - u64::from(o.drift))
+            + GRANULARITY_MARGIN_MULTIPLIER * o.granularity;
+        self.outgoing = Some(Outgoing {
+            event,
+            tracker,
+            send_after,
+            published: false,
+        });
+        Ok(())
+    }
+    /// Apply a buffered event once that is possible, or drop it once it is too old. Its age can
+    /// only be judged with the clock of the device it came from.
+    fn maintain(&mut self, now: u64) -> Result<()> {
+        if now < self.next_retry {
+            return Ok(());
+        }
+        self.next_retry = now + APPLY_RETRY_INTERVAL_MS;
+        let source = self.protocol.pending_source();
+        let channels = &self.peers.channels;
+        let Some(at) = channels.iter().position(|c| Some(c.device) == source) else {
+            return Ok(());
+        };
+        let channel = &channels[at];
+        let (Some(estimate), Some((peer, _))) = (&channel.estimate, channel.known) else {
+            return Ok(());
+        };
+        let session = match &mut self.clipboard {
+            Some(session) if !self.idle && channel.ready() => session,
+            _ => {
+                return self.protocol.maintain(estimate);
+            }
+        };
+        let result = self
+            .protocol
+            .retry(&peer, estimate, session.as_mut())
+            .inspect_err(|_e| {
+                eprintln!("[{}] Pending-event maintenance failed.", channel.name);
+            });
+        match result? {
+            Some((
+                event,
+                decision @ (DeliveryDecision::Applied { .. }
+                | DeliveryDecision::AlreadyApplied { .. }),
+            )) => {
+                let receipt = self.protocol.receipt_bytes(&event, &peer, decision)?;
+                channel.queue(Kind::Applied, receipt)?;
+                if matches!(decision, DeliveryDecision::Applied { .. }) {
+                    self.status.event(StatusEvent::LocalApplied)?;
+                }
+                eprintln!("[{}] Applied pending peer event.", channel.name);
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
-    eprintln!("[{role}] Pilot duration ended; temporary session buffers discarded.");
-    Ok(())
+    /// Send the current publication to every member which is ready and has not confirmed it.
+    fn send(&mut self, now: u64) -> Result<()> {
+        let ttl = u64::from(self.o.ttl);
+        if self
+            .outgoing
+            .as_ref()
+            .is_some_and(|out| now.saturating_sub(out.event.context().created_boot_ms) >= ttl)
+        {
+            let confirmed = self
+                .outgoing
+                .as_ref()
+                .is_some_and(|out| out.tracker.progress().complete());
+            discard(&mut self.protocol, &mut self.outgoing)?;
+            // Members which were away the whole time do not count.
+            if !confirmed {
+                self.status.event(StatusEvent::LocalEventExpired)?;
+                eprintln!(
+                    "[{}] Latest local event expired without a confirmed peer application.",
+                    self.role
+                );
+            }
+        }
+        for at in 0..self.peers.channels.len() {
+            let Some(out) = self.outgoing.as_mut().filter(|out| now >= out.send_after) else {
+                break;
+            };
+            let channel = &mut self.peers.channels[at];
+            if out.tracker.is_applied(channel.device) == Some(true)
+                || channel
+                    .last_sent
+                    .is_some_and(|last| now.saturating_sub(last) < SEND_RETRY_INTERVAL_MS)
+            {
+                continue;
+            }
+            if channel.publish(&out.event)? {
+                out.published = true;
+                channel.last_sent = Some(now);
+                expect(&mut out.tracker, channel)?;
+            }
+        }
+        Ok(())
+    }
+}
+/// Count on a receipt of the peer's current session.
+fn expect(tracker: &mut DeliveryTracker, channel: &Channel) -> Result<()> {
+    match channel.known {
+        Some((peer, _)) => tracker.expect(peer.into()).map_err(|_| Error::Worker),
+        None => Ok(()),
+    }
 }
 #[cfg(test)]
 mod ordering_tests;
@@ -758,7 +931,6 @@ mod tests {
             event,
             tracker,
             send_after: 0,
-            last_sent: None,
             published: true,
         })
     }
@@ -908,7 +1080,7 @@ mod tests {
         // The same session on a new transport changes nothing.
         let same = link(a_public, b_public, b.watermark());
         assert_eq!(
-            resume_peer(&mut a, &same, &mut kept, &mut unconfirmed),
+            resume_peer(&mut a, &same, &mut kept, &mut unconfirmed, false),
             Ok(false)
         );
         assert!(kept.is_some() && unconfirmed.is_some());
@@ -920,7 +1092,7 @@ mod tests {
         let mut b = Protocol::new(restarted, a_public).unwrap();
         let next = link(a_public, restarted_public, 0);
         assert_eq!(
-            resume_peer(&mut a, &next, &mut kept, &mut unconfirmed),
+            resume_peer(&mut a, &next, &mut kept, &mut unconfirmed, false),
             Ok(true)
         );
         assert!(kept.is_none() && unconfirmed.is_none());
