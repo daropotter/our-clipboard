@@ -93,6 +93,10 @@ pub(super) struct Status {
     /// The kind of the latest failure of this run, which may be over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<State>,
+    /// Why something does not work, named like the events of the status records. Those of the
+    /// client as a whole, which includes the connection of a pair.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct LinkStatus {
@@ -100,6 +104,9 @@ pub(super) struct LinkStatus {
     pub link_state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_in_ms: Option<u64>,
+    /// Those of this link of a group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

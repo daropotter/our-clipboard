@@ -146,3 +146,98 @@ fn a_marker_ends_a_paused_client() {
         Err("unavailable")
     );
 }
+
+/// More than can happen: no link collects every reason. A caller reads this much and no more.
+#[test]
+fn every_reason_at_once_still_fits() {
+    let control = Control::default();
+    for link in 1..=10 {
+        control.publish_link(link, State::RelayAccessDenied, Some(u64::MAX));
+        for notice in Notice::ALL {
+            control.notice(Some(link), notice);
+        }
+    }
+    control.publish(State::RelayAccessDenied, Some(u64::MAX));
+    for notice in Notice::ALL {
+        control.notice(None, notice);
+    }
+    let answer = Answer::Ok {
+        status: control.command(Request::Status).unwrap(),
+    };
+    let line = answer.clone().encode();
+    assert!(line.len() <= MAX_ANSWER, "{}", line.len());
+    assert_eq!(Answer::decode(&line), Some(answer));
+}
+#[test]
+fn a_reason_stays_until_its_condition_ends() {
+    use Notice::*;
+    let control = Control::default();
+    let named = |value: &serde_json::Value| -> Vec<String> {
+        let names = value["reasons"].as_array().into_iter().flatten();
+        names.map(|n| n.as_str().unwrap().into()).collect()
+    };
+    let device = || named(&control.answer());
+    let link = || named(&control.answer()["links"][0]);
+    let all = |link| {
+        for notice in Notice::ALL {
+            control.notice(link, notice);
+        }
+    };
+    let lasting = [
+        "peer_clock_beyond_date",
+        "own_clock_far_ahead",
+        "own_clock_lowered",
+    ];
+
+    // A link of a group. A reason can come before the link is listed.
+    all(Some(1));
+    all(Some(1));
+    control.publish_link(1, State::Synchronizing, None);
+    assert_eq!(link().len(), 5, "each is kept once");
+    control.publish_link(1, State::Backoff, Some(250));
+    assert_eq!(
+        link(),
+        lasting,
+        "what was measured ends with the connection"
+    );
+    control.publish_link(1, State::Synchronizing, None);
+    all(Some(1));
+    all(None);
+    control.publish_link(1, State::Ready, None);
+    assert_eq!(link(), ["ttl_too_short_for_link"]);
+    assert_eq!(device(), ["ttl_too_short_for_link"]);
+    // Said by a link which is already ready, for example about one event.
+    control.notice(Some(1), PeerClockBeyondDate);
+    control.publish_link(1, State::Ready, None);
+    assert_eq!(link().len(), 2);
+    control.publish_link(1, State::Ended, None);
+    control.publish_link(1, State::Connecting, None);
+    assert!(
+        link().is_empty(),
+        "the number of an ended link is not reused"
+    );
+
+    // A pair, also while Idle.
+    control.publish(State::Idle, None);
+    all(None);
+    control.pair_ready(false);
+    assert_eq!(device().len(), 5);
+    control.pair_ready(true);
+    assert_eq!(device(), ["ttl_too_short_for_link"]);
+    control.notice(None, PeerClockBeyondDate);
+    control.pair_ready(true);
+    assert_eq!(device().len(), 2);
+    control.publish(State::Disconnected, None);
+    assert_eq!(device(), ["peer_clock_beyond_date"]);
+    control.pair_ready(true);
+    assert!(device().is_empty(), "a new connection is ready");
+
+    // Nothing is left of a session which Pause has ended.
+    all(None);
+    all(Some(2));
+    control.command(Request::Pause).unwrap();
+    control.command(Request::Resume).unwrap();
+    assert_eq!(control.next_session(|| Ok(false)), Ok(true));
+    control.publish_link(2, State::Connecting, None);
+    assert!(device().is_empty() && named(&control.answer()["links"][0]).is_empty());
+}

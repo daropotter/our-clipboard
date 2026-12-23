@@ -1,7 +1,10 @@
 //! Content-free, opt-in JSON Lines on the pilot's preserved stdout descriptor.
 use super::link::LinkId;
 use super::*;
-use crate::{client::control::Control, receipts::DeliveryProgress};
+use crate::{
+    client::control::{Control, Notice},
+    receipts::DeliveryProgress,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -71,6 +74,19 @@ pub(super) enum Event {
     OwnClockFarAhead,
     /// This device's logical clock was above what its date and time allow, and was lowered.
     OwnClockLowered,
+}
+impl Event {
+    /// What `client status` keeps of the events which say why something does not work.
+    fn notice(self) -> Option<Notice> {
+        match self {
+            Self::ClockRoundTripTooLong => Some(Notice::ClockRoundTripTooLong),
+            Self::TtlTooShortForLink => Some(Notice::TtlTooShortForLink),
+            Self::PeerClockBeyondDate => Some(Notice::PeerClockBeyondDate),
+            Self::OwnClockFarAhead => Some(Notice::OwnClockFarAhead),
+            Self::OwnClockLowered => Some(Notice::OwnClockLowered),
+            _ => None,
+        }
+    }
 }
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -179,7 +195,20 @@ impl<W: Write> Reporter<W> {
         self.links.insert(link, (state, retry_in_ms));
         Ok(())
     }
+    /// For the control socket only: whether the connection of a pair is ready, which its states
+    /// do not say while it is Idle. A group says it for each link.
+    pub(super) fn pair_ready(&mut self, ready: bool) {
+        if let Some(control) = &self.control {
+            control.pair_ready(ready);
+        }
+    }
+    fn keep(&self, link: Option<usize>, event: Event) {
+        if let (Some(control), Some(notice)) = (&self.control, event.notice()) {
+            control.notice(link, notice);
+        }
+    }
     pub(super) fn event(&mut self, event: Event) -> Result<()> {
+        self.keep(None, event);
         self.write(Record::Event { version: 1, event })
     }
     /// A group says which link an event is about.
@@ -187,6 +216,7 @@ impl<W: Write> Reporter<W> {
         if !group {
             return self.event(event);
         }
+        self.keep(Some(link + 1), event);
         self.write(Record::LinkEvent {
             version: 1,
             link: link + 1,
@@ -236,6 +266,40 @@ mod tests {
         );
         assert_eq!(State::session(true, true, true, true), State::Idle);
         assert_eq!(State::session(true, true, false, true), State::Ready);
+    }
+    #[test]
+    fn events_which_name_a_reason_are_kept_for_client_status() {
+        let control = Control::default();
+        let mut reporter = Reporter::new(None::<Vec<u8>>).with_control(&control);
+        reporter.event(Event::LocalApplied).unwrap();
+        reporter.event(Event::OwnClockLowered).unwrap();
+        for event in [Event::TtlTooShortForLink, Event::PeerClockBeyondDate] {
+            reporter.link_event(true, 1, event).unwrap();
+        }
+        reporter
+            .link_event(false, 0, Event::OwnClockFarAhead)
+            .unwrap();
+        reporter.link(1, State::Synchronizing, None).unwrap();
+        let status = control.answer();
+        assert_eq!(
+            status["reasons"],
+            serde_json::json!(["own_clock_far_ahead", "own_clock_lowered"])
+        );
+        assert_eq!(
+            status["links"][0]["reasons"],
+            serde_json::json!(["ttl_too_short_for_link", "peer_clock_beyond_date"])
+        );
+        // The names are those of the event records.
+        for event in [
+            Event::ClockRoundTripTooLong,
+            Event::TtlTooShortForLink,
+            Event::PeerClockBeyondDate,
+            Event::OwnClockFarAhead,
+            Event::OwnClockLowered,
+        ] {
+            let name = serde_json::json!(event);
+            assert_eq!(name, event.notice().unwrap().name());
+        }
     }
     #[test]
     fn state_changes_are_deduplicated_and_events_remain_distinct() {

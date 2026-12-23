@@ -1,5 +1,8 @@
 //! `client status`, `pause`, `resume` and `stop`: ask or control the running client of a profile.
-use super::wire::{Request, Status, VERSION, Wanted};
+use super::{
+    Notice,
+    wire::{Request, Status, VERSION, Wanted},
+};
 use crate::transport::pilot::host::State;
 use std::{path::PathBuf, time::Duration};
 
@@ -186,6 +189,9 @@ fn human(status: &Status) -> String {
         Wanted::Pause => text += "\nPause was requested.",
         Wanted::Stop => text += "\nStop was requested.",
     }
+    for reason in &status.reasons {
+        text += &format!("\n{}", Notice::describe(reason));
+    }
     for link in &status.links {
         text += &format!(
             "\nLink {}: {}{}",
@@ -193,6 +199,9 @@ fn human(status: &Status) -> String {
             name(link.link_state),
             retry(link.retry_in_ms)
         );
+        for reason in &link.reasons {
+            text += &format!("\n  {}", Notice::describe(reason));
+        }
     }
     if let Some(error) = status.last_error {
         text += &format!("\nLast error: {}", name(error));
@@ -231,8 +240,10 @@ mod tests {
                 link: 2,
                 link_state: State::Backoff,
                 retry_in_ms: Some(500),
+                reasons: Vec::new(),
             }],
             last_error: Some(State::Backoff),
+            reasons: Vec::new(),
         });
         assert_eq!(
             show(&status, "work", false),
@@ -249,6 +260,39 @@ mod tests {
             r#"{"running":false,"version":1}"#
         );
     }
+    #[test]
+    fn reasons_are_named_and_explained() {
+        let status = Outcome::Status(Status {
+            state: State::Ready,
+            requested: Wanted::Run,
+            pending: false,
+            retry_in_ms: None,
+            links: vec![LinkStatus {
+                link: 1,
+                link_state: State::Ready,
+                retry_in_ms: None,
+                reasons: vec!["ttl_too_short_for_link".into()],
+            }],
+            last_error: None,
+            // A later version may know more reasons than this one.
+            reasons: vec!["own_clock_lowered".into(), "from_the_future".into()],
+        });
+        assert_eq!(
+            show(&status, "work", false),
+            "State: ready\n\
+             Clock: this device's logical clock was beyond what this computer's date and time allow, so the date is wrong now or was wrong before; it was lowered. Check this computer's date and time. Unconfirmed text is not resent. (own_clock_lowered)\n\
+             Reason: from_the_future\n\
+             Link 1: ready\n  \
+             TTL: this connection is so slow that a received text can no longer be told from an expired one, so none is applied. Use a longer TTL on both computers. (ttl_too_short_for_link)"
+        );
+        let json: serde_json::Value = serde_json::from_str(&show(&status, "work", true)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"version":1,"running":true,"state":"ready","requested":"run",
+                "reasons":["own_clock_lowered","from_the_future"],
+                "links":[{"link":1,"link_state":"ready","reasons":["ttl_too_short_for_link"]}]})
+        );
+    }
     /// The answer to a command only says that it was accepted.
     #[test]
     fn a_command_is_done_when_the_state_says_so() {
@@ -259,6 +303,7 @@ mod tests {
             retry_in_ms: None,
             links: Vec::new(),
             last_error: None,
+            reasons: Vec::new(),
         };
         for (request, state, requested, expected) in [
             (Request::Pause, State::Ready, Wanted::Pause, Some(false)),
