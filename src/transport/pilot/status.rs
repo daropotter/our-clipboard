@@ -1,7 +1,10 @@
 //! Content-free, opt-in JSON Lines on the pilot's preserved stdout descriptor.
 use super::link::LinkId;
 use super::*;
-use crate::{client::control::Control, receipts::DeliveryProgress};
+use crate::{
+    client::control::Control,
+    receipts::{DeliveryProgress, OutcomeCounts},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -57,6 +60,8 @@ pub(super) enum Event {
     LocalApplied,
     PeerBufferedIdle,
     PeerApplicationConfirmed,
+    /// Client in group mode only: a member said something new about a local copy.
+    DeliveryProgress,
     LocalEventExpired,
     PeerSessionReplaced,
     /// Client in group mode only: the session moved to a newer membership state.
@@ -106,6 +111,18 @@ enum Record {
         event: Event,
         applied: usize,
         expected: usize,
+    },
+    /// What all other members have said about one local copy.
+    Delivery {
+        version: u8,
+        event: Event,
+        applied: usize,
+        buffered: usize,
+        skipped: usize,
+        failed: usize,
+        unconfirmed: usize,
+        /// How many copies were made here after it.
+        later_copies: u64,
     },
 }
 pub(super) struct Reporter<W: Write = File> {
@@ -206,6 +223,19 @@ impl<W: Write> Reporter<W> {
             }),
         }
     }
+    /// Counts over all other members of the group, for the local copy before `later_copies` others.
+    pub(super) fn delivery(&mut self, counts: OutcomeCounts, later_copies: u64) -> Result<()> {
+        self.write(Record::Delivery {
+            version: 1,
+            event: Event::DeliveryProgress,
+            applied: counts.applied,
+            buffered: counts.buffered,
+            skipped: counts.skipped,
+            failed: counts.failed,
+            unconfirmed: counts.unconfirmed,
+            later_copies,
+        })
+    }
     pub(super) fn finish(&mut self, success: bool) -> Result<()> {
         if !success {
             self.state(State::Failed)
@@ -277,6 +307,13 @@ mod tests {
             applied: 1,
         };
         reporter.confirmed(Some(progress)).unwrap();
+        let counts = OutcomeCounts {
+            applied: 1,
+            buffered: 1,
+            unconfirmed: 2,
+            ..OutcomeCounts::default()
+        };
+        reporter.delivery(counts, 3).unwrap();
         for group in [false, true] {
             let slow = Event::ClockRoundTripTooLong;
             reporter.link_event(group, 1, slow).unwrap();
@@ -290,6 +327,7 @@ mod tests {
                 r#"{"version":1,"link":2,"link_state":"membership_conflict","retry_in_ms":30000}"#,
                 r#"{"version":1,"event":"peer_application_confirmed"}"#,
                 r#"{"version":1,"event":"peer_application_confirmed","applied":1,"expected":2}"#,
+                r#"{"version":1,"event":"delivery_progress","applied":1,"buffered":1,"skipped":0,"failed":0,"unconfirmed":2,"later_copies":3}"#,
                 r#"{"version":1,"event":"clock_round_trip_too_long"}"#,
                 r#"{"version":1,"link":2,"event":"clock_round_trip_too_long"}"#,
             ]

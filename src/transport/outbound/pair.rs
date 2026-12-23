@@ -23,11 +23,11 @@ use rustls::{
 const ALPN: &[&[u8]] = &[b"our-clipboard-pair/1"];
 const ROOM_DOMAIN: &[u8] = b"our-clipboard/approved-pair-room/v1\0";
 /// The same for two members of a group. The separate names keep the two modes apart. The second
-/// version has other frames after the same membership exchange. It is not offered yet. TLS covers the offer and the choice with the handshake
+/// version has other frames after the same membership exchange; it is preferred, and a device which
+/// only knows the first one gets that. TLS covers the offer and the choice with the handshake
 /// signatures of both device keys, so a relay can prevent a connection but not lower its version.
-const GROUP_ALPN: &[&[u8]] = &[GROUP_FIRST];
+const GROUP_ALPN: &[&[u8]] = &[GROUP_SECOND, GROUP_FIRST];
 const GROUP_FIRST: &[u8] = b"our-clipboard-group/1";
-#[cfg(any(test, feature = "clipboard"))]
 const GROUP_SECOND: &[u8] = b"our-clipboard-group/2";
 const GROUP_ROOM_DOMAIN: &[u8] = b"our-clipboard/group-member-room/v1\0";
 /// The same for turning an approved pair into a group. It carries membership and never text.
@@ -332,6 +332,17 @@ impl ApprovedPair {
     pub fn in_group(identity: Arc<DeviceIdentity>, group: GroupId, peer: [u8; 32]) -> R<Self> {
         let (room, side) = rendezvous(&identity.public_key(), &peer, Some(&group))?;
         Self::with_role(DeviceKey::certified(identity), peer, room, side, GROUP_ALPN)
+    }
+    /// The same as a version before `our-clipboard-group/2` does it.
+    #[cfg(all(test, feature = "clipboard"))]
+    pub(crate) fn in_group_first_version(
+        identity: Arc<DeviceIdentity>,
+        group: GroupId,
+        peer: [u8; 32],
+    ) -> R<Self> {
+        let (room, side) = rendezvous(&identity.public_key(), &peer, Some(&group))?;
+        let own = DeviceKey::certified(identity);
+        Self::with_role(own, peer, room, side, &[GROUP_FIRST])
     }
     /// The approved pair, meeting to become a group. A session of the pair, which may be waiting
     /// in its own room meanwhile, is never met.

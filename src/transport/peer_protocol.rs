@@ -2,8 +2,9 @@
 use super::*;
 use crate::freshness::{BufferError, BufferedDelivery};
 use crate::receipts::{
-    DeliveryTracker, ExpectedReceiver, RECEIPT_BYTES, RECEIPT_V2_BYTES, ReceiptDecision,
-    SignedApplicationReceipt,
+    DeliveryOutcome, DeliveryTracker, ExpectedReceiver, RECEIPT_BYTES, RECEIPT_V2_BYTES,
+    ReceiptContext, ReceiptDecision, SignedApplicationReceipt, SignedReceipt, SkipReason,
+    VerifiedReceipt,
 };
 use crate::session::NativeSession;
 use crate::{
@@ -11,8 +12,8 @@ use crate::{
     freshness::{
         ADMISSION_CAPACITY, AdmissionError, BootClock, ClockBinding, ClockError, ClockEstimate,
         ClockPolicy, ClockProbe, ClockReply, ClockRequest, DeliveryDecision, DeliveryError,
-        DeliveryReceiver, DurableAdmission, Freshness, PeerState, ReceiverBinding, ReceiverSession,
-        StateError, SystemBootClock,
+        DeliveryReceiver, DurableAdmission, Freshness, PeerState, PendingEvent, ReceiverBinding,
+        ReceiverSession, StateError, SystemBootClock,
     },
     identity::{DeviceId, DeviceIdentity},
 };
@@ -263,6 +264,14 @@ pub(super) struct Settings {
     pub membership: [u8; 32],
     pub ttl: u32,
     pub policy: ClockPolicy,
+}
+/// What became of a buffered event which was tried again.
+pub(super) enum Retried {
+    Nothing,
+    /// It cannot be applied any more.
+    Dropped(DeliveryOutcome),
+    /// None if the write failed; the event is then kept.
+    Tried(Box<SignedTextEvent>, Option<DeliveryDecision>),
 }
 pub(super) struct Protocol {
     signing: SigningPeer,
@@ -602,9 +611,16 @@ impl Protocol {
     /// Drop a buffered event which can no longer be applied. An expired clock sample
     /// also releases it. That is expected during an outage, or on a slow connection
     /// whose samples are all rejected, and must not terminate the live session.
-    pub fn maintain(&mut self, estimate: &ClockEstimate) -> Result<()> {
+    /// Returns what became of the event if it was dropped.
+    pub fn maintain(&mut self, estimate: &ClockEstimate) -> Result<Option<DeliveryOutcome>> {
+        let buffered = self.delivery.pending_source().is_some();
         match self.delivery.maintain(estimate, &SystemBootClock) {
-            Ok(()) | Err(BufferError::Clock(ClockError::StaleCalibration)) => Ok(()),
+            Ok(dropped) => Ok(dropped
+                .and_then(|reason| DeliveryOutcome::of(Some(DeliveryDecision::Skipped(reason))))),
+            // Its source can send it again, for a new sample to admit.
+            Err(BufferError::Clock(ClockError::StaleCalibration)) => {
+                Ok(buffered.then_some(DeliveryOutcome::Skipped(SkipReason::AgeUnknown)))
+            }
             Err(error) => Err(receive_error(error)),
         }
     }
@@ -701,17 +717,10 @@ impl Protocol {
         .map_err(|_| Error::Frame)?
         .to_wire())
     }
-    pub fn observe_receipt(
-        &self,
-        bytes: &[u8],
-        peer: &PublicPeer,
-        tracker: &mut DeliveryTracker,
-    ) -> Result<ReceiptDecision> {
-        let r = SignedApplicationReceipt::from_wire(bytes).map_err(|_| Error::Frame)?;
-        let v = r
-            .verify_with_trusted_key(&peer.key)
-            .map_err(|_| Error::Authentication)?;
-        tracker.observe(&v).map_err(|_| Error::Frame)
+    /// A receipt of version 1. An invalid one is ignored, as always in that version.
+    pub fn read_applied(&self, bytes: &[u8], peer: &PublicPeer) -> Option<VerifiedReceipt> {
+        let receipt = SignedApplicationReceipt::from_wire(bytes).ok()?;
+        receipt.verify_with_trusted_key(&peer.key).ok()
     }
     /// Try a buffered event of `peer` again.
     pub fn retry(
@@ -719,13 +728,65 @@ impl Protocol {
         peer: &PublicPeer,
         estimate: &ClockEstimate,
         session: &mut dyn NativeSession,
-    ) -> Result<Option<(SignedTextEvent, DeliveryDecision)>> {
-        self.maintain(estimate)?;
+    ) -> Result<Retried> {
+        if let Some(outcome) = self.maintain(estimate)? {
+            return Ok(Retried::Dropped(outcome));
+        }
         let Some(event) = self.delivery.pending_event().map_err(|_| Error::Frame)? else {
-            return Ok(None);
+            return Ok(Retried::Nothing);
         };
-        self.receive_live(&event, peer, estimate, session)
-            .map(|d| d.map(|d| (event, d)))
+        let decision = self.receive_live(&event, peer, estimate, session)?;
+        Ok(Retried::Tried(Box::new(event), decision))
+    }
+    /// What a receipt for this event is bound to. Its signature must have been verified.
+    pub fn receipt_context(&self, event: &SignedTextEvent) -> ReceiptContext {
+        self.own_receipt(PendingEvent {
+            key: event.key(),
+            membership: event.context().membership,
+            hash: event.envelope_hash(),
+        })
+    }
+    /// The same for the buffered event.
+    pub fn pending_receipt_context(&self) -> Option<ReceiptContext> {
+        self.delivery.pending_id().map(|id| self.own_receipt(id))
+    }
+    fn own_receipt(&self, event: PendingEvent) -> ReceiptContext {
+        ReceiptContext {
+            event: event.key,
+            membership: event.membership,
+            envelope_hash: event.hash,
+            receiver: self.signing.identity.id(),
+            receiver_session: self.signing.public.session,
+        }
+    }
+    /// What to say about an event which was buffered and is not any more, without having been
+    /// judged again. If it still holds its place, nothing newer has replaced it.
+    pub fn outcome_of_lost(&self, hash: &[u8; 32]) -> DeliveryOutcome {
+        match self.delivery.winner_hash() {
+            Some(winner) if winner != *hash => DeliveryOutcome::Skipped(SkipReason::Older),
+            _ => DeliveryOutcome::Failed,
+        }
+    }
+    pub fn sign_receipt(
+        &self,
+        context: ReceiptContext,
+        outcome: DeliveryOutcome,
+    ) -> Result<SignedReceipt> {
+        SignedReceipt::sign(context, outcome, &self.signing.identity).map_err(|_| Error::Worker)
+    }
+    /// A receipt of version 2 from the device at the other end. None if it is not from that device
+    /// or not about an event of this one. Nobody sends such a receipt yet, and it counts for
+    /// nothing, but a later version may pass on the receipts of others.
+    pub fn read_receipt(&self, bytes: &[u8], peer: &PublicPeer) -> Result<Option<VerifiedReceipt>> {
+        let receipt = SignedReceipt::from_wire(bytes).map_err(|_| Error::Frame)?;
+        let context = receipt.context();
+        if context.receiver != DeviceId::from_public_key(&peer.key)
+            || context.event.source != self.signing.identity.id()
+        {
+            return Ok(None);
+        }
+        let verified = receipt.verify_with_trusted_key(&peer.key);
+        verified.map(Some).map_err(|_| Error::Authentication)
     }
     /// The receipts of an own event; nobody is expected yet.
     pub fn receipts(&self, event: &SignedTextEvent) -> Result<DeliveryTracker> {

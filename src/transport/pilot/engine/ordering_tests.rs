@@ -1,7 +1,6 @@
 //! Which copy wins after a restart, an outage or Idle: the real session loop over
 //! a loopback relay or memory pipes, with a clipboard that only exists in the test.
 use super::super::{group::Member, outbound::tests::Harness};
-use super::wire::Version;
 use super::*;
 use crate::{
     events::SessionId,
@@ -22,6 +21,7 @@ use std::{
 
 mod ceiling;
 mod gated;
+mod receipts;
 mod several;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -130,12 +130,13 @@ impl Mode {
         let key = members::key(seed);
         Some(MembershipStore::initialize(directory, key, members::group(), history).unwrap())
     }
-    /// The connection of `own` to `peer`, for tests which make it themselves.
+    /// The connection of `own` to `peer`, for tests which make it themselves. In a group these are
+    /// ends of the first version, which know nothing of the second one.
     fn end(&self, own: &SigningPeer, peer: u8) -> ApprovedPair {
         let (identity, key) = (own.identity.clone(), members::key(peer));
         match self {
             Self::Pair => ApprovedPair::new(identity, key),
-            Self::Group(_) => ApprovedPair::in_group(identity, members::group(), key),
+            Self::Group(_) => ApprovedPair::in_group_first_version(identity, members::group(), key),
         }
         .unwrap()
     }
@@ -194,6 +195,10 @@ struct How {
     /// A group member which this device cannot reach.
     cut_off: Option<u8>,
     gate: Gate,
+    /// Whether this is a device from before the second version of the group protocol.
+    first_version_only: bool,
+    /// Instead of [`TTL`], also for the quiet period.
+    ttl: Option<u32>,
 }
 /// The system session gate of the device.
 #[derive(Clone, Copy, Default)]
@@ -270,7 +275,7 @@ impl Device {
         let config = Config {
             role: "test",
             seconds: Some(60),
-            ttl: TTL,
+            ttl: how.ttl.unwrap_or(TTL),
             drift: 1000,
             granularity: 1,
             reconnect: relay.is_some(),
@@ -283,9 +288,11 @@ impl Device {
         let wall = config.wall.clone();
         let status = File::create(path("status")).unwrap();
         let signing = process(seed);
-        let member = mode
-            .store(seed, directory.path())
-            .map(|store| Arc::new(Member::new(signing.identity.clone(), store).unwrap()));
+        let member = mode.store(seed, directory.path()).map(|store| {
+            let mut member = Member::new(signing.identity.clone(), store).unwrap();
+            member.first_version_only = how.first_version_only;
+            Arc::new(member)
+        });
         let relay = relay.map(|relay| Relay {
             url: relay.url.clone(),
             token: relay.token.clone(),
@@ -497,6 +504,7 @@ struct Peer {
     output: Box<dyn Write + Send>,
     /// How long each clock reply is on its way.
     reply_delay: Duration,
+    version: Version,
 }
 impl Peer {
     /// `before_hello` runs once the session's hello has arrived and before this
@@ -559,6 +567,7 @@ impl Peer {
             input,
             output,
             reply_delay: Duration::ZERO,
+            version: Version::First,
         }
     }
     /// Answer the session until it says it is ready, then say so as well.
@@ -566,13 +575,17 @@ impl Peer {
         self.await_ready();
         self.synchronize_after_ready();
     }
+    /// An unknown frame is an error, as for the real device.
+    fn read(&mut self) -> Result<(Kind, Vec<u8>)> {
+        wire::read_frame(&mut self.input, self.version)
+    }
     fn synchronize_after_ready(&mut self) {
         self.protocol.wait_ready().unwrap();
         wire::send(&mut self.output, Kind::Ready, &[1]).unwrap();
     }
     fn await_ready(&mut self) {
         loop {
-            match wire::read_any(&mut self.input).unwrap() {
+            match self.read().unwrap() {
                 (Kind::Request, bytes) => {
                     let reply = self.protocol.clock_reply(&bytes, &self.session).unwrap();
                     thread::sleep(self.reply_delay);
@@ -594,7 +607,7 @@ impl Peer {
     /// The next event which the session sends, answering its clock probes until then.
     fn event(&mut self) -> SignedTextEvent {
         loop {
-            match wire::read_any(&mut self.input).unwrap() {
+            match self.read().unwrap() {
                 (Kind::Event, bytes) => break SignedTextEvent::from_wire(&bytes).unwrap(),
                 (Kind::Request, bytes) => {
                     let reply = self.protocol.clock_reply(&bytes, &self.session).unwrap();

@@ -111,6 +111,8 @@ Events are independent of readiness transitions:
   `{"version":1,"event":"peer_application_confirmed","applied":1,"expected":2}`: `applied` members of
   the `expected` ones to which the text was sent. A member which was away is not expected; it
   is once it returns in time to get the text.
+- `delivery_progress` (client with `--group` only): a member said something new about one of the
+  latest copies made here, see [below](#what-became-of-a-copy).
 - `local_event_expired`: the outstanding local event reached its original TTL
   without a confirmed peer application. In a group, at least one expected member did not
   confirm, or no member was there. This does not prove it was never applied.
@@ -147,10 +149,36 @@ Events are independent of readiness transitions:
   the date is wrong now or was wrong before. The clock was lowered and all connections are made
   again. An unconfirmed local copy and a buffered peer event are discarded without a record.
 
+### What became of a copy
+
+In a group a member also says when it did not apply a copy. Each time one says something new, the
+client writes how many of all other members said what so far:
+
+```json
+{"version":1,"event":"delivery_progress","applied":1,"buffered":1,"skipped":0,"failed":0,"unconfirmed":1,"later_copies":0}
+```
+
+- `applied`: written to the clipboard there.
+- `buffered`: held in memory of an Idle device. It is **not applied**; it will be if Idle ends
+  in time and nothing newer is copied.
+- `skipped`: it will not be applied, for example because it expired or something newer was copied.
+  stderr says why. If the age could not be judged, it is sent again and can still be applied.
+- `failed`: applying it went wrong at that device. It is sent again until its TTL ends.
+- `unconfirmed`: nothing was heard, also from a member which is away or has
+  [an older version](CLIENT.md#versions-in-a-group).
+- `later_copies`: how many copies were made here after this one; 0 is the latest one. Members have
+  one more TTL after the first to say what became of a copy, also of one which was replaced.
+
+The five counts add up to the number of other members. Each member counts once. `applied` replaces
+any other answer, and `skipped` or `failed` replaces `buffered`; otherwise the first one stays. So a
+copy which failed first and then expired stays `failed`. These are the words of the members about themselves: a signature proves who said it, not
+that it is true. Nothing is stored; a restart or a change of the membership ends all of it. An
+approved pair does not write this record.
+
 The schema carries no text, text length/hash, event/device/session IDs, names,
 paths, URLs, fingerprints, credentials or backend error strings. It is operational
 metadata: observation/application timing remains visible. It is not a history,
-per-event audit log, persistent snapshot or heartbeat, and it never says which member
+audit log, persistent snapshot or heartbeat, and it never says which member
 confirmed a text.
 Multiple local copies can replace an outstanding event, and ordinary admission
 rejections/maintenance drops need not emit a record. Consumers must tolerate future

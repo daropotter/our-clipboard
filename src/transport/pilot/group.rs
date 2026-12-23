@@ -27,6 +27,9 @@ pub(super) struct Member {
     store: Mutex<MembershipStore>,
     /// Dropped after the store, so whoever watches it knows when another session can open that.
     closed: Arc<()>,
+    /// Connects as a version before `our-clipboard-group/2` does.
+    #[cfg(test)]
+    pub first_version_only: bool,
 }
 /// What the store said when it was last asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +69,8 @@ impl Member {
             group: store.group(),
             store: Mutex::new(store),
             closed: Arc::new(()),
+            #[cfg(test)]
+            first_version_only: false,
         })
     }
     /// Has no strong reference left once the store is closed.
@@ -129,6 +134,11 @@ impl Member {
         let store = self.store.lock().map_err(|_| Failure::Local)?;
         if !self.peers(&store)?.contains(peer) {
             return Err(refused(ExchangeError::PeerNotAMember));
+        }
+        #[cfg(test)]
+        if self.first_version_only {
+            return ApprovedPair::in_group_first_version(self.identity.clone(), self.group, *peer)
+                .map_err(|_| Failure::Local);
         }
         ApprovedPair::in_group(self.identity.clone(), self.group, *peer).map_err(|_| Failure::Local)
     }

@@ -15,6 +15,8 @@ const MAGIC_V2: &[u8; 5] = b"OCAR\x02";
 const DOMAIN_V2: &[u8] = b"our-clipboard/application-receipt/v2\0";
 pub const RECEIPT_V2_BYTES: usize = 271;
 const MAX_TARGETS: usize = 1024;
+mod ledger;
+pub use ledger::{DeliveryLedger, MAX_ENDED_EVENTS, MAX_REPORTED_EVENTS, ReceiptOutbox};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptError {
     Encoding,

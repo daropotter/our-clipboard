@@ -517,12 +517,13 @@ destination. Late original application receipts can be recorded after text TTL
 expires; the ledger does not reinterpret them as new clipboard writes.
 
 `SignedReceipt`, version 2, has the same bindings under its own signature domain and one
-of four outcomes: applied, buffered, skipped with a reason, or failed. A tracker keeps the
-highest outcome of each receiver, so late and repeated receipts change nothing. No device
-sends version 2 yet.
-The ledger retains metadata only and is not durable. Its owner must bound the
-number and lifetime of concurrent trackers. Group membership, routing and UI
-integration remain future increments. The two-clipboard TLS fixture exercises
+of four outcomes: applied, buffered, skipped with a reason, or failed. Members of a
+group use it if both ends of a connection know it. A tracker keeps the
+highest outcome of each receiver, so late and repeated receipts change nothing.
+`DeliveryLedger` keeps the trackers of at most 16 earlier local copies, for one more
+TTL, and `ReceiptOutbox` a receiver's own receipts for at most 16 events of each
+source. Both retain metadata only, in memory. Forwarding receipts of other
+members remains a future increment. The two-clipboard TLS fixture exercises
 signed receipts in both directions, including tampered ACK rejection and
 idempotent per-target progress. Retry/rejection control hashes remain separate
 frame types and never count as application receipts.

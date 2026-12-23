@@ -1,6 +1,6 @@
 //! One latest signed envelope in memory; original bytes/TTL survive retry, never restart.
 use super::*;
-use crate::events::{SignedTextEvent, TEXT_EVENT_WIRE_OVERHEAD};
+use crate::events::{EventKey, SignedTextEvent, TEXT_EVENT_WIRE_OVERHEAD};
 use zeroize::Zeroizing;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferError {
@@ -11,8 +11,16 @@ pub enum BufferError {
     Delivery(DeliveryError),
     Clock(ClockError),
 }
+/// Identifies a buffered event without its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingEvent {
+    pub key: EventKey,
+    pub membership: [u8; 32],
+    pub hash: [u8; 32],
+}
 struct Pending {
     hash: [u8; 32],
+    sequence: u64,
     wire: Zeroizing<Vec<u8>>,
     key: [u8; 32],
     binding: SessionBinding,
@@ -70,6 +78,22 @@ impl BufferedDelivery {
     }
     pub fn pending_source(&self) -> Option<SessionBinding> {
         self.pending.as_ref().map(|p| p.binding)
+    }
+    pub fn pending_id(&self) -> Option<PendingEvent> {
+        self.pending.as_ref().map(|p| PendingEvent {
+            key: EventKey {
+                group: p.binding.group,
+                source: p.binding.source,
+                session: p.binding.session,
+                sequence: p.sequence,
+            },
+            membership: p.binding.membership,
+            hash: p.hash,
+        })
+    }
+    /// Envelope hash of the event which currently wins here.
+    pub fn winner_hash(&self) -> Option<[u8; 32]> {
+        self.delivery.winner_hash()
     }
     pub fn activate_authenticated_source(
         &mut self,
@@ -184,6 +208,7 @@ impl BufferedDelivery {
                 let c = verified.context();
                 self.pending = Some(Pending {
                     hash: verified.envelope_hash(),
+                    sequence: c.sequence,
                     wire: Zeroizing::new(event.to_wire()),
                     key: *key,
                     binding: SessionBinding {
@@ -212,13 +237,12 @@ impl BufferedDelivery {
         decision.map_err(BufferError::Delivery)
     }
     /// Drop a candidate which is not and will not become fresh, without touching the native clipboard or emitting an ACK.
-    /// Freshness outcomes are intentionally silent; clock errors are returned after release.
-    /// Call pending_source() to distinguish a retained candidate from an empty buffer.
+    /// Returns why a candidate was dropped; clock errors are returned after release.
     pub fn maintain<C: BootClock>(
         &mut self,
         estimate: &ClockEstimate,
         clock: &C,
-    ) -> Result<(), BufferError> {
+    ) -> Result<Option<Freshness>, BufferError> {
         self.healthy()?;
         if let Some(p) = &self.pending {
             let event = SignedTextEvent::from_wire(&p.wire).map_err(BufferError::Verification)?;
@@ -231,9 +255,10 @@ impl BufferedDelivery {
             if !matches!(result, Ok(Freshness::Fresh | Freshness::TooYoung)) {
                 self.pending = None;
             }
-            result.map_err(BufferError::Clock)?;
+            let freshness = result.map_err(BufferError::Clock)?;
+            return Ok(self.pending.is_none().then_some(freshness));
         }
-        Ok(())
+        Ok(None)
     }
     /// Use a current authenticated estimate for pending_source(); this does not start a new session.
     pub fn retry_pending<C: BootClock>(

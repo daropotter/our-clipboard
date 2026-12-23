@@ -9,6 +9,7 @@ use crate::{
     events::SignedTextEvent,
     freshness::{ClockEstimate, Reach, WallClock},
     identity::DeviceId,
+    receipts::ReceiptOutbox,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -84,6 +85,11 @@ pub(super) struct Channel {
     pub held: Option<Held>,
     /// Whether it was said that the TTL is too short for this link.
     pub announced_short_ttl: bool,
+    /// Of the latest connection. It belongs to the peer's software, so it is constant for its session.
+    pub version: wire::Version,
+    /// What this device has said and has yet to say about events of the peer, on a connection of
+    /// the second version.
+    pub reports: ReceiptOutbox,
     pub resumed: bool,
     pub announced_resume: bool,
 }
@@ -124,6 +130,8 @@ impl Channel {
             announced_own_lead: false,
             held: None,
             announced_short_ttl: false,
+            version: wire::Version::First,
+            reports: ReceiptOutbox::default(),
             resumed: false,
             announced_resume: false,
         }
@@ -149,6 +157,17 @@ impl Channel {
         }
         self.told = self.told.max(context.lamport);
         Ok(true)
+    }
+    /// Send the receipts which the peer has not been sent on this connection.
+    pub fn send_receipts(&mut self) -> Result<()> {
+        if !self.ready() || self.version != wire::Version::Second {
+            return Ok(());
+        }
+        let link = &self.link;
+        self.reports.flush(|receipt| match link {
+            Some(link) => link.queue(Kind::Receipt, receipt),
+            None => Ok(false),
+        })
     }
     /// The peer states its clock. Returns it if it may be taken over now.
     pub fn hear(&mut self, clock: u64, wall: &WallClock) -> Option<u64> {
@@ -189,6 +208,8 @@ impl Channel {
         self.heard = link.watermark;
         self.announced_beyond = false;
         self.last_verified_clock = now;
+        self.version = link.version;
+        self.reports.send_again();
         self.link = Some(link);
     }
     /// Without a transport: look at the running attempt, or start one when it is due.
