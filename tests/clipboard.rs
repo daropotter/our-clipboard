@@ -209,6 +209,33 @@ fn received_writes_are_not_reemitted_but_same_text_local_copies_are() {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "writes synthetic text; requires a disposable graphical session"]
+fn a_local_copy_right_after_a_received_write_is_reported_once() {
+    use std::time::Duration;
+    let mut external = our_clipboard::clipboard::TextClipboard::new().unwrap();
+    if external.backend_name() != "X11 CLIPBOARD" {
+        return;
+    }
+    let mut session = our_clipboard::session::ClipboardSession::new().unwrap();
+    // Both notifications are queued before the session looks at the first one.
+    session.apply_received_text("Synthetic response").unwrap();
+    external.set_text(SAMPLE).unwrap();
+    let local = session.next_local_text(Duration::from_secs(2)).unwrap();
+    assert!(
+        local.as_deref() == Some(SAMPLE),
+        "local copy was not reported"
+    );
+    assert!(
+        session
+            .next_local_text(Duration::from_millis(300))
+            .unwrap()
+            .is_none(),
+        "one local copy was reported twice"
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 #[ignore = "requires a disposable graphical session, including GNOME for adapter isolation"]
 fn unavailable_display_never_uses_another_gnome_session() {
     let executable = std::env::var_os("OUR_CLIPBOARD_TEST_CLI")

@@ -3,13 +3,16 @@ use x11rb::{
     protocol::{
         Event,
         xfixes::{ConnectionExt as _, SelectionEventMask},
-        xproto::ConnectionExt as _,
+        xproto::{Atom, ConnectionExt as _, Window},
     },
     rust_connection::RustConnection,
 };
 
 pub struct Watcher {
     connection: RustConnection,
+    clipboard: Atom,
+    /// Selection owner named by the last notification.
+    owner: Window,
 }
 
 impl Watcher {
@@ -34,21 +37,42 @@ impl Watcher {
             )?
             .check()?;
         // A checked request synchronizes subscription before the CLI announces readiness.
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            clipboard,
+            owner: x11rb::NONE,
+        })
     }
 
-    pub fn changed(&self) -> Result<bool, &'static str> {
+    pub fn changed(&mut self) -> Result<bool, &'static str> {
         while let Some(event) = self
             .connection
             .poll_for_event()
             .map_err(|_| "X11 clipboard notification connection failed.")?
         {
             match event {
-                Event::XfixesSelectionNotify(_) => return Ok(true),
+                Event::XfixesSelectionNotify(event) => {
+                    self.owner = event.owner;
+                    return Ok(true);
+                }
                 Event::Error(_) => return Err("X11 clipboard notification request failed."),
                 _ => {}
             }
         }
         Ok(false)
+    }
+
+    /// Whether the selection has another owner than the last notification named.
+    /// The server sends one notification for each change, so another one follows.
+    pub fn superseded(&self) -> Result<bool, &'static str> {
+        const FAILED: &str = "X11 clipboard owner query failed.";
+        let current = self
+            .connection
+            .get_selection_owner(self.clipboard)
+            .map_err(|_| FAILED)?
+            .reply()
+            .map_err(|_| FAILED)?
+            .owner;
+        Ok(current != self.owner)
     }
 }
