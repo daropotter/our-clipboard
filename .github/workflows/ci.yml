@@ -207,6 +207,25 @@ jobs:
             -v "$PWD/tests/identity/peer_pin_scenario.py:/peer_pin_scenario.py:ro" \
             -v "$PWD/tests/identity/run-relay.sh:/run-signed-relay.sh:ro" \
             our-clipboard-signed-relay-tests bash /run-signed-relay.sh /pilot /helper
+  client-signed-pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --bin our-clipboard --example synthetic-clipboard-sync
+      - run: docker build -t our-clipboard-tests -f tests/linux/Dockerfile .
+      - run: docker build -t our-clipboard-relay-tests -f tests/linux/Dockerfile.relay .
+      - run: docker build -t our-clipboard-signed-relay-tests -f tests/identity/Dockerfile.relay .
+      - name: Foreground client with late and restarted peers, relay faults and refusals
+        run: |
+          docker run --rm --network none -e OUR_CLIPBOARD_TEST_SCENARIO=client \
+            -v "$PWD/target/debug/our-clipboard:/pilot:ro" \
+            -v "$PWD/target/debug/examples/synthetic-clipboard-sync:/helper:ro" \
+            -v "$PWD/tests/identity/client_scenario.py:/client_scenario.py:ro" \
+            -v "$PWD/tests/identity/peer_pin_scenario.py:/peer_pin_scenario.py:ro" \
+            -v "$PWD/tests/identity/run-relay.sh:/run-signed-relay.sh:ro" \
+            our-clipboard-signed-relay-tests bash /run-signed-relay.sh /pilot /helper
   wayland-relay-pilot:
     name: wayland-relay-pilot (${{ matrix.compositor }})
     strategy:
