@@ -7,6 +7,7 @@ use crate::{
 const MAGIC: &[u8; 5] = b"OCAR\x01";
 const DOMAIN: &[u8] = b"our-clipboard/application-receipt/v1\0";
 pub const RECEIPT_BYTES: usize = 270;
+const MAX_TARGETS: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptError {
     Encoding,
@@ -171,12 +172,14 @@ pub struct DeliveryProgress {
     pub applied: usize,
 }
 impl DeliveryProgress {
+    /// Nobody expected is not everybody confirmed.
     pub fn complete(self) -> bool {
-        self.expected == self.applied
+        self.expected > 0 && self.expected == self.applied
     }
 }
 /// One bounded event's recipient ledger, populated only from authenticated membership/readiness.
 /// No timeout marks a target applied, offline or Idle. Missing ACKs stay unconfirmed.
+/// Receipts are partial: each target confirms for itself alone.
 /// Late receipts can be recorded after text TTL expires; forwarding never changes signed bytes.
 pub struct DeliveryTracker {
     event: EventKey,
@@ -189,21 +192,43 @@ impl DeliveryTracker {
         event: &VerifiedTextEvent<'_>,
         targets: &[ExpectedReceiver],
     ) -> Result<Self, ReceiptError> {
-        if targets.is_empty() || targets.len() > 1024 {
+        if targets.is_empty() || targets.len() > MAX_TARGETS {
             return Err(ReceiptError::Capacity);
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut tracker = Self::without_targets(event);
         for target in targets {
-            if !seen.insert(target.device) {
+            if tracker.is_applied(target.device).is_some() {
                 return Err(ReceiptError::DuplicateTarget);
             }
+            tracker.expect(*target)?;
         }
-        Ok(Self {
+        Ok(tracker)
+    }
+    /// For a group, whose members are expected one by one as each becomes ready.
+    pub fn without_targets(event: &VerifiedTextEvent<'_>) -> Self {
+        Self {
             event: event.key(),
             membership: event.context().membership,
             hash: event.envelope_hash(),
-            targets: targets.iter().copied().map(|t| (t, false)).collect(),
-        })
+            targets: Vec::new(),
+        }
+    }
+    /// Count on one more receiver. Repeating it changes nothing, but a device never has two
+    /// sessions here: withdraw the old one first.
+    pub fn expect(&mut self, target: ExpectedReceiver) -> Result<(), ReceiptError> {
+        match self.targets.iter().find(|(t, _)| t.device == target.device) {
+            Some((known, _)) if *known == target => Ok(()),
+            Some(_) => Err(ReceiptError::DuplicateTarget),
+            None if self.targets.len() >= MAX_TARGETS => Err(ReceiptError::Capacity),
+            None => {
+                self.targets.push((target, false));
+                Ok(())
+            }
+        }
+    }
+    /// Stop counting on a receiver whose session has ended or which is no longer a member.
+    pub fn withdraw(&mut self, device: DeviceId) {
+        self.targets.retain(|(t, _)| t.device != device);
     }
     pub fn observe(
         &mut self,

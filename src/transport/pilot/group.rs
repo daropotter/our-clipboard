@@ -69,7 +69,6 @@ impl Member {
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> std::result::Result<(Hello, Context), Failure> {
-        let mut store = self.store.lock().map_err(|_| Failure::Local)?;
         let own = Introduction {
             key: own.peer.key,
             session: own.peer.session,
@@ -77,7 +76,7 @@ impl Member {
             watermark: own.watermark,
         };
         let (GroupHello { from, .. }, head) =
-            exchange::meet(&mut store, &self.peer, own, input, output).map_err(refused)?;
+            exchange::meet(&self.store, &self.peer, own, input, output).map_err(refused)?;
         let hello = Hello {
             peer: PublicPeer {
                 key: from.key,
@@ -97,7 +96,8 @@ impl Member {
 fn refused(error: ExchangeError) -> Failure {
     use crate::membership::store::StoreError;
     let failure = match error {
-        ExchangeError::Transport => return Failure::Transport,
+        // A device whose head has just moved connects again at once.
+        ExchangeError::Transport | ExchangeError::Superseded => return Failure::Transport,
         ExchangeError::InvalidMessage => Failure::Protocol,
         ExchangeError::OtherDevice => Failure::PeerRejected,
         ExchangeError::Conflict => Failure::MembershipConflict,

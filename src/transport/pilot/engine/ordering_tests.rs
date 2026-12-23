@@ -348,6 +348,8 @@ fn introduction(own: &SigningPeer) -> Introduction {
 /// The other end driven by hand, to fix the order of messages.
 struct Peer {
     protocol: Protocol,
+    /// The session at the other end.
+    session: PublicPeer,
     input: Box<dyn Read + Send>,
     output: Box<dyn Write + Send>,
 }
@@ -375,13 +377,13 @@ impl Peer {
                 .unwrap();
                 (hello, None)
             }
-            Some(mut store) => {
+            Some(store) => {
                 let mut first = [0; exchange::HELLO_BYTES];
                 input.read_exact(&mut first).unwrap();
                 before_hello();
                 let peer = if seed == 1 { 2 } else { 1 };
                 let (hello, head) = exchange::meet(
-                    &mut store,
+                    &Mutex::new(store),
                     &members::key(peer),
                     introduction(&own),
                     &mut first.chain(&mut input),
@@ -423,6 +425,7 @@ impl Peer {
         protocol.observe_watermark(hello.watermark).unwrap();
         Self {
             protocol,
+            session: hello.peer,
             input,
             output,
         }
@@ -440,7 +443,7 @@ impl Peer {
         loop {
             match wire::read_any(&mut self.input).unwrap() {
                 (Kind::Request, bytes) => {
-                    let reply = self.protocol.clock_reply(&bytes).unwrap();
+                    let reply = self.protocol.clock_reply(&bytes, &self.session).unwrap();
                     wire::send(&mut self.output, Kind::Reply, &reply).unwrap();
                 }
                 (Kind::Ready, _) => break,
@@ -462,7 +465,7 @@ impl Peer {
             match wire::read_any(&mut self.input).unwrap() {
                 (Kind::Event, bytes) => break SignedTextEvent::from_wire(&bytes).unwrap(),
                 (Kind::Request, bytes) => {
-                    let reply = self.protocol.clock_reply(&bytes).unwrap();
+                    let reply = self.protocol.clock_reply(&bytes, &self.session).unwrap();
                     wire::send(&mut self.output, Kind::Reply, &reply).unwrap();
                 }
                 _ => {}

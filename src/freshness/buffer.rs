@@ -101,10 +101,12 @@ impl BufferedDelivery {
             .rebind_membership(membership, sources)
             .map_err(|e| BufferError::Delivery(DeliveryError::State(e)))
     }
-    /// Forget a buffered event whose source may no longer be trusted.
+    /// Forget a buffered event of a source which may no longer be trusted.
     #[cfg(feature = "clipboard")]
-    pub(crate) fn drop_pending(&mut self) {
-        self.pending = None;
+    pub(crate) fn drop_pending_from(&mut self, source: DeviceId) {
+        if self.pending_source().is_some_and(|p| p.source == source) {
+            self.pending = None;
+        }
     }
     /// Ordering metadata only, so this is allowed while Idle.
     pub fn observe_watermark(&mut self, watermark: u64) -> Result<(), BufferError> {

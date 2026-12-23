@@ -24,6 +24,12 @@
 //! caller must close the connection. A fork is such an error: both devices keep both branches, so
 //! that it can be shown, and neither moves.
 //!
+//! **One store serves all connections of this device.** It is locked only to read or to change it,
+//! never while this device waits for a peer, so a slow peer holds up nobody else. Another
+//! connection can therefore move the head in between. What was already said on this one is then
+//! outdated, and the exchange ends with [`ExchangeError::Superseded`]; the next one starts from
+//! the new head.
+//!
 //! The caller sets the time limit, by making the streams fail when it has passed.
 use super::{
     chain::{Chain, HeadRelation, MAX_CHAIN_BYTES, MAX_CHAIN_REVISIONS},
@@ -34,6 +40,7 @@ use crate::events::SessionId;
 use std::{
     collections::BTreeSet,
     io::{Read, Write},
+    sync::{Mutex, MutexGuard},
 };
 
 #[cfg(test)]
@@ -74,6 +81,8 @@ pub enum ExchangeError {
     PeerNotAMember,
     /// The peer ended the exchange for a reason of its own.
     RefusedByPeer,
+    /// Another connection moved this device's head meanwhile. Nothing is wrong; connect again.
+    Superseded,
     /// This device could not keep or read its own membership data.
     Store(StoreError),
 }
@@ -90,6 +99,7 @@ impl ExchangeError {
             Self::NotAMember => "This device is not a member of the group.",
             Self::PeerNotAMember => "The peer is not a member of the group.",
             Self::RefusedByPeer => "The peer refused the membership exchange.",
+            Self::Superseded => "The group membership changed during the exchange.",
             Self::Store(error) => error.message(),
         }
     }
@@ -222,11 +232,7 @@ fn expect(input: &mut impl Read, kind: u8) -> Result<()> {
 }
 
 /// The history of this device's head, less that of `known` if this device has it.
-fn send_revisions(
-    store: &MembershipStore,
-    known: RevisionId,
-    output: &mut impl Write,
-) -> Result<()> {
+fn revisions_message(store: &MembershipStore, known: RevisionId) -> Result<Vec<u8>> {
     let chain = store.chain()?;
     let shared: BTreeSet<RevisionId> = chain.lineage(known).collect();
     let mut count: u32 = 0;
@@ -244,7 +250,7 @@ fn send_revisions(
     let mut bytes = message(REVISIONS);
     bytes.extend(count.to_be_bytes());
     bytes.extend(wires);
-    send(output, &bytes)
+    Ok(bytes)
 }
 
 /// Every limit is checked before the memory it stands for is taken.
@@ -269,23 +275,44 @@ fn receive_revisions(input: &mut impl Read) -> Result<Vec<Revision>> {
     Ok(revisions)
 }
 
+fn lock(store: &Mutex<MembershipStore>) -> Result<MutexGuard<'_, MembershipStore>> {
+    store
+        .lock()
+        .map_err(|_| ExchangeError::Store(StoreError::Poisoned))
+}
+/// The store, if this device still stands where this exchange has it.
+fn lock_at(
+    store: &Mutex<MembershipStore>,
+    head: RevisionId,
+) -> Result<MutexGuard<'_, MembershipStore>> {
+    let store = lock(store)?;
+    if store.head()? != head {
+        return Err(ExchangeError::Superseded);
+    }
+    Ok(store)
+}
+
 /// Agrees on one membership head with the device at the other end, whose key TLS has already
 /// proved to be `pinned`. See the module description for what a returned head means. On an error
 /// the connection must be closed; revisions which were accepted before it stay stored.
 pub fn meet(
-    store: &mut MembershipStore,
+    store: &Mutex<MembershipStore>,
     pinned: &[u8; 32],
     from: Introduction,
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> Result<(GroupHello, RevisionId)> {
-    let own = GroupHello::new(store, from)?;
+    let own = GroupHello::new(&*lock(store)?, from)?;
     send(output, &own.to_wire())?;
     let result = agree(store, pinned, &own, input, output);
     match result {
         Ok(_)
-        | Err(ExchangeError::Transport | ExchangeError::RefusedByPeer | ExchangeError::Conflict) => {
-        }
+        | Err(
+            ExchangeError::Transport
+            | ExchangeError::RefusedByPeer
+            | ExchangeError::Conflict
+            | ExchangeError::Superseded,
+        ) => {}
         // Best effort: the peer then shows a refusal instead of a broken connection.
         Err(_) => _ = send(output, &message(REFUSED)),
     }
@@ -293,7 +320,7 @@ pub fn meet(
 }
 
 fn agree(
-    store: &mut MembershipStore,
+    store: &Mutex<MembershipStore>,
     pinned: &[u8; 32],
     own: &GroupHello,
     input: &mut impl Read,
@@ -306,31 +333,53 @@ fn agree(
     if peer.from.key != *pinned || peer.from.key == own.from.key {
         return Err(ExchangeError::OtherDevice);
     }
+    // Where this device stands as far as this peer knows.
+    let mut head = own.head;
     if peer.head != own.head {
         let order = |hello: &GroupHello| (std::cmp::Reverse(hello.height), hello.from.key);
         let first = order(own) < order(&peer);
         if first {
-            send_revisions(store, peer.head, output)?;
+            let history = revisions_message(&*lock_at(store, head)?, peer.head)?;
+            send(output, &history)?;
         }
-        store.append(&receive_revisions(input)?)?;
-        if !first {
-            send_revisions(store, peer.head, output)?;
+        let received = receive_revisions(input)?;
+        let history = {
+            let mut store = lock_at(store, head)?;
+            store.append(&received)?;
+            head = store.head()?;
+            if first {
+                None
+            } else {
+                Some(revisions_message(&store, peer.head)?)
+            }
+        };
+        if let Some(history) = history {
+            send(output, &history)?;
         }
     }
-    let head = store.head()?;
-    let chain = store.chain()?;
-    let claimed = chain
-        .revision(peer.head)
-        .ok_or(ExchangeError::UnknownHead)?;
-    if claimed.height != peer.height {
-        return Err(ExchangeError::InvalidMessage);
+    {
+        let store = lock_at(store, head)?;
+        let chain = store.chain()?;
+        let claimed = chain
+            .revision(peer.head)
+            .ok_or(ExchangeError::UnknownHead)?;
+        if claimed.height != peer.height {
+            return Err(ExchangeError::InvalidMessage);
+        }
     }
     let mut bytes = message(HEAD);
     bytes.extend(head.0);
     send(output, &bytes)?;
     expect(input, HEAD)?;
     let peer_head = RevisionId(take(input)?);
-    judge(&chain, head, &own.from.key, peer_head, &peer.from.key)?;
+    let store = lock_at(store, head)?;
+    judge(
+        &store.chain()?,
+        head,
+        &own.from.key,
+        peer_head,
+        &peer.from.key,
+    )?;
     Ok((peer, head))
 }
 
