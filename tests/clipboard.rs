@@ -213,8 +213,8 @@ fn received_writes_are_not_reemitted_but_same_text_local_copies_are() {
 fn a_local_copy_right_after_a_received_write_is_reported_once() {
     use std::time::Duration;
     let mut external = our_clipboard::clipboard::TextClipboard::new().unwrap();
-    if external.backend_name() != "X11 CLIPBOARD" {
-        return;
+    if external.backend_name() == "GNOME Shell adapter" {
+        return; // Its change counter cannot tell a queued notification from a new one.
     }
     let mut session = our_clipboard::session::ClipboardSession::new().unwrap();
     // Both notifications are queued before the session looks at the first one.

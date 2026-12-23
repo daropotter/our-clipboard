@@ -17,6 +17,12 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+/// The data-control protocol of the current Wayland compositor. Reads no clipboard data.
+#[cfg(target_os = "linux")]
+pub(crate) fn data_control_protocol() -> Result<&'static str, &'static str> {
+    wayland::protocol()
+}
+
 pub struct Watcher {
     backend: Backend,
     // Native message windows/pasteboards must stay on the creating thread.
@@ -102,11 +108,13 @@ impl Watcher {
     }
 
     /// Whether a later change, which `wait` will still report, has already replaced
-    /// the last one. Only X11 names the owner in a notification; others return false.
-    pub(crate) fn superseded(&self) -> Result<bool, &'static str> {
-        match &self.backend {
+    /// the last one. Checked on X11 and Wayland data-control; others return false.
+    pub(crate) fn superseded(&mut self) -> Result<bool, &'static str> {
+        match &mut self.backend {
             #[cfg(target_os = "linux")]
             Backend::X11(w) => w.superseded(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.superseded(),
             _ => Ok(false),
         }
     }

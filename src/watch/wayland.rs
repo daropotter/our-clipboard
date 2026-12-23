@@ -15,7 +15,13 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_offer_v1::ZwlrDataControlOfferV1 as WlrOffer,
 };
 
-const UNAVAILABLE: &str = "Native Wayland notifications unavailable. A data-control protocol and a seat are required; XWayland fallback is disabled.";
+const UNREACHABLE: &str =
+    "Native Wayland compositor not reachable, or it has no seat; XWayland fallback is disabled.";
+const NO_PROTOCOL: &str = "This Wayland compositor offers neither ext-data-control-v1 nor wlr-data-control-unstable-v1 (GNOME offers none); XWayland fallback is disabled.";
+const SEVERAL_SEATS: &str =
+    "Several Wayland seats have separate clipboards; only one seat is supported.";
+const INHERITED: &str =
+    "WAYLAND_SOCKET passes a single connection; clipboard access needs WAYLAND_DISPLAY.";
 const FAILED: &str = "Native Wayland notification connection failed.";
 
 pub struct Watcher {
@@ -30,34 +36,64 @@ struct State {
     ext: Option<ExtManager>,
     wlr: Option<WlrManager>,
     seat: Option<WlSeat>,
+    several_seats: bool,
     ext_offers: Vec<ExtOffer>,
     wlr_offers: Vec<WlrOffer>,
     pending: u64,
     failed: bool,
 }
 
-impl Watcher {
-    pub fn new() -> Result<Self, &'static str> {
-        let connection = Connection::connect_to_env().map_err(|_| UNAVAILABLE)?;
-        let mut queue = connection.new_event_queue();
-        let qh = queue.handle();
-        let mut state = State::default();
-        connection.display().get_registry(&qh, ());
-        queue.roundtrip(&mut state).map_err(|_| UNAVAILABLE)?;
-        let seat = state.seat.as_ref().ok_or(UNAVAILABLE)?;
-        // Prefer the standardized protocol when both are advertised.
-        let name = if let Some(manager) = &state.ext {
-            manager.get_data_device(seat, &qh, ());
+/// List what the compositor offers, without subscribing to any clipboard.
+fn connect() -> Result<(Connection, EventQueue<State>, State), &'static str> {
+    // Each read opens a connection of its own, so all of them must find the same compositor.
+    if std::env::var_os("WAYLAND_SOCKET").is_some() {
+        return Err(INHERITED);
+    }
+    let connection = Connection::connect_to_env().map_err(|_| UNREACHABLE)?;
+    let mut queue = connection.new_event_queue();
+    let mut state = State::default();
+    connection.display().get_registry(&queue.handle(), ());
+    queue.roundtrip(&mut state).map_err(|_| UNREACHABLE)?;
+    Ok((connection, queue, state))
+}
+
+/// Whether a background client can use this compositor's clipboard, and how.
+pub fn protocol() -> Result<&'static str, &'static str> {
+    connect()?.2.protocol()
+}
+
+impl State {
+    /// Prefer the standardized protocol when both are advertised.
+    fn protocol(&self) -> Result<&'static str, &'static str> {
+        let name = if self.ext.is_some() {
             "Wayland ext-data-control"
-        } else if let Some(manager) = &state.wlr {
-            manager.get_data_device(seat, &qh, ());
+        } else if self.wlr.is_some() {
             "Wayland wlr-data-control"
         } else {
-            return Err(UNAVAILABLE);
+            return Err(NO_PROTOCOL);
         };
-        queue.roundtrip(&mut state).map_err(|_| UNAVAILABLE)?;
+        if self.several_seats {
+            // Reads do not choose a seat and could return the text of another one.
+            return Err(SEVERAL_SEATS);
+        }
+        self.seat.as_ref().map(|_| name).ok_or(UNREACHABLE)
+    }
+}
+
+impl Watcher {
+    pub fn new() -> Result<Self, &'static str> {
+        let (connection, mut queue, mut state) = connect()?;
+        let name = state.protocol()?;
+        let qh = queue.handle();
+        let seat = state.seat.as_ref().ok_or(UNREACHABLE)?;
+        if let Some(manager) = &state.ext {
+            manager.get_data_device(seat, &qh, ());
+        } else if let Some(manager) = &state.wlr {
+            manager.get_data_device(seat, &qh, ());
+        }
+        queue.roundtrip(&mut state).map_err(|_| UNREACHABLE)?;
         if state.failed {
-            return Err(UNAVAILABLE);
+            return Err(FAILED);
         }
         // The compositor sends the existing selection on subscription. It is a baseline.
         state.pending = 0;
@@ -98,15 +134,31 @@ impl Watcher {
         self.queue
             .dispatch_pending(&mut self.state)
             .map_err(|_| FAILED)?;
-        if self.state.failed {
-            return Err(FAILED);
-        }
+        self.usable()?;
         if self.state.pending > 0 {
             self.state.pending -= 1;
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    fn usable(&self) -> Result<(), &'static str> {
+        if self.state.several_seats {
+            return Err(SEVERAL_SEATS);
+        }
+        if self.state.failed {
+            return Err(FAILED);
+        }
+        Ok(())
+    }
+
+    /// Whether another change waits behind the last one. The compositor reports a new
+    /// selection here before it answers a later request, so nothing already read is missed.
+    pub fn superseded(&mut self) -> Result<bool, &'static str> {
+        self.queue.roundtrip(&mut self.state).map_err(|_| FAILED)?;
+        self.usable()?;
+        Ok(self.state.pending > 0)
     }
 }
 
@@ -129,8 +181,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 state.ext = Some(registry.bind(name, 1, qh, ()));
             } else if interface == WlrManager::interface().name && state.wlr.is_none() {
                 state.wlr = Some(registry.bind(name, version.min(2), qh, ()));
-            } else if interface == WlSeat::interface().name && state.seat.is_none() {
-                state.seat = Some(registry.bind(name, version.min(2), qh, ()));
+            } else if interface == WlSeat::interface().name {
+                if state.seat.is_none() {
+                    state.seat = Some(registry.bind(name, version.min(2), qh, ()));
+                } else {
+                    state.several_seats = true;
+                }
             }
         }
     }

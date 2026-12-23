@@ -69,13 +69,20 @@ jobs:
       - name: Two pilots with their own clipboards, in two window stations
         run: cargo test --locked --test windows_two_pilots -- --ignored --nocapture --test-threads=1
   linux-clipboard:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: linux-clipboard, base: "ubuntu:24.04", protocol: wlr-data-control}
+          - {name: linux-clipboard (ext-data-control), base: "ubuntu:26.04", protocol: ext-data-control}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --locked --tests
-      - run: docker build -t our-clipboard-tests -f tests/linux/Dockerfile .
+      - run: docker build -t our-clipboard-tests --build-arg BASE=${{ matrix.base }} -f tests/linux/Dockerfile .
       - name: Isolated X11 and native Wayland round trips
         shell: bash
         run: |
@@ -83,18 +90,26 @@ jobs:
           test -n "$binary"
           docker run --rm --network none \
             -e OUR_CLIPBOARD_TEST_CLI=/our-clipboard \
+            -e OUR_CLIPBOARD_TEST_PROTOCOL="${{ matrix.protocol }}" \
             -v "$PWD/target/debug/our-clipboard:/our-clipboard:ro" \
             -v "$binary:/test-binary:ro" \
             -v "$PWD/tests/linux/run.sh:/run-tests.sh:ro" \
             our-clipboard-tests bash /run-tests.sh /test-binary
   kwin-clipboard:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: kwin-clipboard, base: "debian:trixie-slim", protocol: wlr-data-control}
+          - {name: kwin-clipboard (ext-data-control), base: "ubuntu:26.04", protocol: ext-data-control}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --locked --tests
-      - run: docker build -t our-clipboard-kwin-tests -f tests/linux/Dockerfile.kwin .
+      - run: docker build -t our-clipboard-kwin-tests --build-arg BASE=${{ matrix.base }} -f tests/linux/Dockerfile.kwin .
       - name: Native KWin Wayland round trips
         shell: bash
         run: |
@@ -102,6 +117,7 @@ jobs:
           test -n "$binary"
           docker run --rm --network none \
             -e OUR_CLIPBOARD_TEST_CLI=/our-clipboard \
+            -e OUR_CLIPBOARD_TEST_PROTOCOL="${{ matrix.protocol }}" \
             -v "$PWD/target/debug/our-clipboard:/our-clipboard:ro" \
             -v "$binary:/test-binary:ro" \
             -v "$PWD/tests/linux/run-kwin.sh:/run-tests.sh:ro" \
@@ -248,15 +264,15 @@ jobs:
             -v "$PWD/tests/identity/run-relay.sh:/run-signed-relay.sh:ro" \
             our-clipboard-signed-relay-tests bash /run-signed-relay.sh /pilot /helper
   wayland-relay-pilot:
-    name: wayland-relay-pilot (${{ matrix.compositor }})
+    name: wayland-relay-pilot (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - compositor: sway
-            image: our-clipboard-signed-relay-tests
-          - compositor: kwin
-            image: our-clipboard-kwin-relay-tests
+          - {name: sway, compositor: sway, base: "ubuntu:24.04", protocol: wlr-data-control, image: our-clipboard-signed-relay-tests}
+          - {name: sway ext-data-control, compositor: sway, base: "ubuntu:26.04", protocol: ext-data-control, image: our-clipboard-signed-relay-tests}
+          - {name: kwin, compositor: kwin, base: "debian:trixie-slim", protocol: wlr-data-control, image: our-clipboard-kwin-relay-tests}
+          - {name: kwin ext-data-control, compositor: kwin, base: "ubuntu:26.04", protocol: ext-data-control, image: our-clipboard-kwin-relay-tests}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -266,19 +282,20 @@ jobs:
       - name: Sway fixture image
         if: matrix.compositor == 'sway'
         run: |
-          docker build -t our-clipboard-tests -f tests/linux/Dockerfile .
+          docker build -t our-clipboard-tests --build-arg BASE=${{ matrix.base }} -f tests/linux/Dockerfile .
           docker build -t our-clipboard-relay-tests -f tests/linux/Dockerfile.relay .
           docker build -t our-clipboard-signed-relay-tests -f tests/identity/Dockerfile.relay .
       - name: KWin fixture image
         if: matrix.compositor == 'kwin'
         run: |
-          docker build -t our-clipboard-kwin-tests -f tests/linux/Dockerfile.kwin .
+          docker build -t our-clipboard-kwin-tests --build-arg BASE=${{ matrix.base }} -f tests/linux/Dockerfile.kwin .
           docker build -t our-clipboard-kwin-relay-tests -f tests/identity/Dockerfile.kwin-relay .
       - name: Experimental native Wayland and X11 over WSS, signed identity and reconnect
         env:
           OUR_CLIPBOARD_TEST_COMPOSITOR: ${{ matrix.compositor }}
+          OUR_CLIPBOARD_TEST_PROTOCOL: ${{ matrix.protocol }}
         run: |
-          docker run --rm --user tester --network none -e OUR_CLIPBOARD_TEST_WAYLAND=1 -e OUR_CLIPBOARD_TEST_COMPOSITOR \
+          docker run --rm --user tester --network none -e OUR_CLIPBOARD_TEST_WAYLAND=1 -e OUR_CLIPBOARD_TEST_COMPOSITOR -e OUR_CLIPBOARD_TEST_PROTOCOL \
             -v "$PWD/target/debug/our-clipboard:/pilot:ro" \
             -v "$PWD/target/debug/examples/synthetic-clipboard-sync:/helper:ro" \
             -v "$PWD/tests/linux/run-relay-pilot.py:/run-relay-pilot.py:ro" \

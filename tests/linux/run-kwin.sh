@@ -24,4 +24,11 @@ if [ ! -S "$XDG_RUNTIME_DIR/clipboard-test" ]; then
     exit 1
 fi
 export WAYLAND_DISPLAY=clipboard-test
+cli=$OUR_CLIPBOARD_TEST_CLI
+probe=$("$cli" watch-probe --observe-clipboard 1)
+if ! grep -q "^Watching: Wayland $OUR_CLIPBOARD_TEST_PROTOCOL\." <<<"$probe"; then
+    echo "Expected $OUR_CLIPBOARD_TEST_PROTOCOL: $probe"
+    exit 1
+fi
+echo "Protocol: $OUR_CLIPBOARD_TEST_PROTOCOL"
 "$binary" --ignored --test-threads=1

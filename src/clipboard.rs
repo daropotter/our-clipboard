@@ -51,8 +51,7 @@ impl TextClipboard {
     pub(crate) fn new_data_control() -> Result<Self, &'static str> {
         #[cfg(target_os = "linux")]
         {
-            wl_clipboard_rs::utils::is_primary_selection_supported()
-                .map_err(|_| "Native Wayland data-control unavailable; no fallback.")?;
+            crate::watch::data_control_protocol()?;
             Ok(Self {
                 backend: Backend::Wayland,
             })
