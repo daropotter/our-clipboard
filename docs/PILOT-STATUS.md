@@ -27,7 +27,7 @@ Each line is exactly one of these records:
 ```
 
 The [foreground client](CLIENT.md) writes the same stream, can also be
-[asked for its status](CLIENT.md#status-of-a-running-client), and may add
+[asked for its status](CLIENT.md#status-and-control), and may add
 `retry_in_ms` to a state record: the delay before its next attempt. With `--group`
 it also writes [records of single links](#links-of-a-group).
 
@@ -66,6 +66,8 @@ State changes are deduplicated. The states are:
   It is a local snapshot, not a delivery receipt or guarantee of continued reachability.
 - `paused`: a Pause marker ended/prevented the session. This is terminal; pending
   text is discarded and a new run needs fresh offers unless it uses an approved pair.
+  After `client pause` it is not terminal: the client keeps running, and `starting`
+  follows once it is resumed. If it is stopped instead, no further record follows.
 - `ended`: the run ended normally (duration or disconnect without reconnect).
 - `failed`: runtime setup/session failed. Read the content-free diagnostic on stderr.
 

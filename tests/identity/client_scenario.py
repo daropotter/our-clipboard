@@ -13,9 +13,11 @@ import pty
 import re
 import select
 import secrets
+import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -52,7 +54,12 @@ def wait_for(check, what, seconds=15):
     raise AssertionError(f"{current_step}: timed out waiting for {what}")
 
 
-def spawn(args, *, env=None, log=None, out=None, stdin=subprocess.DEVNULL):
+def run_as(user):
+    """Arguments for `subprocess` to run something as another user, or as this one."""
+    return dict(user=user, group=user, extra_groups=[]) if user else {}
+
+
+def spawn(args, *, env=None, log=None, out=None, stdin=subprocess.DEVNULL, user=None):
     streams = []
     for path in (out, log):
         if path:
@@ -60,7 +67,8 @@ def spawn(args, *, env=None, log=None, out=None, stdin=subprocess.DEVNULL):
             handles.append(streams[-1])
         else:
             streams.append(subprocess.DEVNULL)
-    child = subprocess.Popen(args, env=env, stdin=stdin, stdout=streams[0], stderr=streams[1])
+    child = subprocess.Popen(args, env=env, stdin=stdin, stdout=streams[0], stderr=streams[1],
+                             **run_as(user))
     children.append(child)
     return child
 
@@ -93,11 +101,11 @@ def relay_url():
     return f"wss://127.0.0.1:{PORT}/our-clipboard/v1"
 
 
-def launch_file(name, side, *, peer="remote", saved=False, group=None):
-    """`group`: the prefix of the profiles of the group members."""
+def launch_file(name, side, *, peer="remote", saved=False, group=None, prefix="pilot", owner=None):
+    """`group`: the prefix of the profiles of the group members, as `prefix` for a pair."""
     settings = root / f"{name}.json"
     data = {
-        "version": 1, "approved_pair": True, "identity_profile": "pilot-" + side, "peer_name": peer,
+        "version": 1, "approved_pair": True, "identity_profile": f"{prefix}-{side}", "peer_name": peer,
         "max_drift_ppm": 1000, "clock_granularity_ms": 1, "ttl_ms": TTL_MS,
         "pause_file": f"{name}.pause", "status_json": True,
     }
@@ -110,23 +118,28 @@ def launch_file(name, side, *, peer="remote", saved=False, group=None):
         data.update(relay=relay_url(), relay_ca="relay.pem")
     settings.write_text(json.dumps(data))
     settings.chmod(0o600)
+    if owner:
+        shutil.chown(settings, owner)
     return settings
 
 
 class Client:
     """One `client run` under strace; `name` keeps its files apart."""
-    def __init__(self, name, side, env, *, peer="remote", saved=False, group=None):
-        """`saved`: no relay in the launch file and no consent flag."""
+    def __init__(self, name, side, env, *, peer="remote", saved=False, group=None, prefix="pilot", user=None):
+        """`saved`: no relay in the launch file and no consent flag. `user`: who runs it, if not this one."""
         self.name, self.side = name, side
-        settings = launch_file(name, side, peer=peer, saved=saved, group=group)
+        settings = launch_file(name, side, peer=peer, saved=saved, group=group, prefix=prefix, owner=user)
         self.profile = Path(env["OUR_CLIPBOARD_CONFIG_DIR"]) / json.loads(settings.read_text())["identity_profile"]
         self.trace = root / f"{name}.trace"
+        self.trace.touch()
+        if user:
+            shutil.chown(self.trace, user)
         self.log_path = root / f"{name}.log"
         self.status_path = root / f"{name}.jsonl"
         consent = [] if saved else ["--replace-clipboard"]
         self.process = spawn(["strace", "-f", "-qq", "-e", "trace=listen,connect,bind", "-o", str(self.trace),
                               binary, "client", "run", "--config", str(settings), *consent],
-                             env=display_env(DISPLAYS[side], env), log=self.log_path, out=self.status_path)
+                             env=display_env(DISPLAYS[side], env), log=self.log_path, out=self.status_path, user=user)
 
     def log(self, label):
         return self.log_path.read_text().count(label) if self.log_path.exists() else 0
@@ -191,8 +204,8 @@ class Client:
     def kill(self):
         """SIGKILL the client itself: killing strace would only detach from it."""
         tracer = self.process.pid
-        found = [int(stat.parent.name) for stat in Path("/proc").glob("[0-9]*/stat")
-                 if stat.read_text().rsplit(")", 1)[1].split()[1] == str(tracer)]
+        found = [int(entry.parent.name) for entry in Path("/proc").glob("[0-9]*/stat")
+                 if entry.read_text().rsplit(")", 1)[1].split()[1] == str(tracer)]
         assert len(found) == 1, f"{current_step}: traced client not found"
         os.kill(found[0], signal.SIGKILL)
         self.process.wait(timeout=5)
@@ -231,31 +244,41 @@ class Relay:
         self.process.wait(timeout=5)
 
 
+def initialize(profile, env, **user):
+    """A disposable identity; returns its fingerprint."""
+    result = subprocess.run([binary, "identity", "init", "--profile", profile], env=env, capture_output=True,
+                            timeout=10, **user)
+    assert result.returncode == 0, "identity initialization failed"
+    return result.stdout.decode().splitlines()[0].split(": ", 1)[1]
+
+
+def issue(profile, offer, room, side, env, user=None):
+    """A real signed offer, from a pilot which is stopped as soon as it has saved it."""
+    maker = spawn([binary, "pilot", "--replace-clipboard", "--relay", relay_url(), "--room", room, "--side", side,
+                   "--identity-profile", profile, "--offer", str(offer), "--peer-offer", str(root / "never.offer"),
+                   "--max-drift-ppm", "1000", "--clock-granularity-ms", "1"], env=display_env(":91", env), user=user)
+    wait_for(lambda: offer.exists() and len(offer.read_bytes()) > 154
+             and len(offer.read_bytes()) == 154 + int.from_bytes(offer.read_bytes()[86:90], "big"), "signed offer")
+    maker.kill()
+    maker.wait()
+
+
+def trust(profile, name, offer, fingerprint, room, side, env, **user):
+    result = subprocess.run([binary, "peer", "trust", "--profile", profile, "--name", name, "--offer", str(offer),
+                             "--room", room, "--side", side], env=env, input=(fingerprint + "\n").encode(),
+                            capture_output=True, timeout=10, **user)
+    assert result.returncode == 0, "peer approval failed"
+
+
 def approve(env):
     """Initialize disposable identities and approve them from real signed offers."""
     room = secrets.token_hex(32)
-    fingerprints = {}
-    for who in ("a", "b", "other"):
-        result = subprocess.run([binary, "identity", "init", "--profile", "pilot-" + who],
-                                env=env, capture_output=True, timeout=10)
-        assert result.returncode == 0, "identity initialization failed"
-        fingerprints[who] = result.stdout.decode().splitlines()[0].split(": ", 1)[1]
+    fingerprints = {who: initialize("pilot-" + who, env) for who in ("a", "b", "other")}
     # `other` issues its offer as side b, so that side a can approve it.
     for who, side in (("a", "a"), ("b", "b"), ("other", "b")):
-        offer = root / f"{who}.offer"
-        maker = spawn([binary, "pilot", "--replace-clipboard", "--relay", f"wss://127.0.0.1:{PORT}/our-clipboard/v1",
-                       "--room", room, "--side", side, "--identity-profile", "pilot-" + who, "--offer", str(offer),
-                       "--peer-offer", str(root / "never.offer"), "--max-drift-ppm", "1000",
-                       "--clock-granularity-ms", "1"], env=display_env(":91", env))
-        wait_for(lambda: offer.exists() and len(offer.read_bytes()) > 154
-                 and len(offer.read_bytes()) == 154 + int.from_bytes(offer.read_bytes()[86:90], "big"), "signed offer")
-        maker.kill()
-        maker.wait()
+        issue("pilot-" + who, root / f"{who}.offer", room, side, env)
     for own, name, peer, side in (("a", "remote", "b", "b"), ("b", "remote", "a", "a"), ("a", "wrong", "other", "b")):
-        result = subprocess.run([binary, "peer", "trust", "--profile", "pilot-" + own, "--name", name, "--offer",
-                                 str(root / f"{peer}.offer"), "--room", room, "--side", side], env=env,
-                                input=(fingerprints[peer] + "\n").encode(), capture_output=True, timeout=10)
-        assert result.returncode == 0, "peer approval failed"
+        trust("pilot-" + own, name, root / f"{peer}.offer", fingerprints[peer], room, side, env)
 
 
 def copies_both_ways(a, b):
@@ -830,6 +853,151 @@ def assert_token_nowhere(tokens, saved, clients, env):
         assert not any(token in text for text in texts), f"{current_step}: relay token exposed"
 
 
+def second_user(name):
+    """The session of another Unix user: its own files, message bus and credential store."""
+    home = root / name
+    home.mkdir(mode=0o700)
+    shutil.chown(home, name, name)
+    user = run_as(name)
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_RUNTIME_DIR": str(home),
+           "DBUS_SESSION_BUS_ADDRESS": f"unix:path={home}/bus", "OUR_CLIPBOARD_CONFIG_DIR": str(home / "config"),
+           "OUR_CLIPBOARD_KEYRING_OWNER_FILE": str(home / "keyring-owner"), "LANG": "C.UTF-8",
+           "OUR_CLIPBOARD_PRIVATE_KEYRING_BUS": "1"}
+    spawn(["dbus-daemon", "--session", "--nofork", "--address=" + env["DBUS_SESSION_BUS_ADDRESS"]], env=env, user=name)
+    wait_for((home / "bus").is_socket, "message bus of the second user")
+    subprocess.run(["gnome-keyring-daemon", "--unlock", "--components=secrets"], env=env, check=True, timeout=10,
+                   input=secrets.token_urlsafe(32).encode() + b"\n", capture_output=True, **user)
+    subprocess.run([sys.executable, "/credential_probe.py", "--record-owner"], env=env, check=True, timeout=30, **user)
+    return env, user
+
+
+def control_scenario(env):
+    """`client status`, pause, resume and stop. Side a belongs to root, side b to another user."""
+    step("control-two-users")
+    root.chmod(0o711)  # The second user may enter, and each file has its own mode.
+    env_b, tester = second_user("tester")
+    env_b["OUR_CLIPBOARD_RELAY_TOKEN"] = env["OUR_CLIPBOARD_RELAY_TOKEN"]
+    room = secrets.token_hex(32)
+    sides = {"a": (env, {}, root), "b": (env_b, tester, root / "tester")}
+    fingerprints, offers = {}, {}
+    for side, (own_env, user, directory) in sides.items():
+        fingerprints[side] = initialize("control-" + side, own_env, **user)
+        offers[side] = directory / f"control-{side}.offer"
+        issue("control-" + side, offers[side], room, side, own_env, user.get("user"))
+    for side, peer in (("a", "b"), ("b", "a")):
+        own_env, user, directory = sides[side]
+        offer = directory / "peer.offer"
+        offer.write_bytes(offers[peer].read_bytes())
+        offer.chmod(0o644)
+        trust("control-" + side, "remote", offer, fingerprints[peer], room, peer, own_env, **user)
+
+    def control(side, action, code=0, *, config=None, by=None):
+        """By default the owner of the client asks it."""
+        own_env, _, _ = sides[side]
+        asker_env, user, _ = sides[by or side]
+        asker_env = dict(asker_env, OUR_CLIPBOARD_CONFIG_DIR=own_env["OUR_CLIPBOARD_CONFIG_DIR"])
+        result = subprocess.run([binary, "client", action, "--profile", "control-" + side, "--json"], env=asker_env,
+                                capture_output=True, text=True, timeout=30, cwd="/", **user)
+        assert result.returncode == code, f"{current_step}: {action} exit {result.returncode}: {result.stderr}"
+        return json.loads(result.stdout) if result.stdout else result.stderr
+
+    def address(side):
+        return str(Path(sides[side][0]["OUR_CLIPBOARD_CONFIG_DIR"]) / f"control-{side}" / "control.sock")
+
+    def raw(side, by, request):
+        """The bytes which any answer would have, sent and received without the command's own checks."""
+        code = ("import socket, sys; s = socket.socket(socket.AF_UNIX); s.settimeout(10); s.connect(sys.argv[1])\n"
+                "try: s.sendall(sys.argv[2].encode() + b'\\n'); print(s.recv(4096))\n"
+                "except (BrokenPipeError, ConnectionResetError): print(b'')")
+        line = json.dumps({"version": 1, "request": request})
+        result = subprocess.run([sys.executable, "-c", code, address(side), line], capture_output=True, text=True,
+                                timeout=20, cwd="/", **sides[by][1])
+        return result.returncode, result.stdout.strip(), result.stderr
+
+    assert control("a", "status", 3) == {"version": 1, "running": False}
+    a = Client("control-a", "a", env, prefix="control")
+    b = Client("control-b", "b", env_b, prefix="control", user="tester")
+    for client in (a, b):
+        client.wait_state("ready", 60)
+        status = control(client.side, "status")
+        assert status["state"] == "ready" and status["running"] and status["requested"] == "run", status
+    owners = {side: os.stat(address(side)) for side in sides}
+    assert owners["a"].st_uid == 0 != owners["b"].st_uid, "not two users"
+    assert all(stat.S_IMODE(found.st_mode) == 0o600 for found in owners.values()), "open socket"
+    copies_both_ways(a, b)
+
+    step("control-other-user-is-refused")
+    assert "does not belong to you" in control("a", "stop", 2, by="b")
+    code, _, error = raw("a", "b", "stop")
+    assert code != 0 and "PermissionError" in error, f"{current_step}: the directory did not keep the user out"
+    # With every door open only the credentials of the connection are left to refuse it.
+    socket_path = Path(address("a"))
+    doors = [socket_path, socket_path.parent, socket_path.parent.parent]
+    modes = [stat.S_IMODE(door.stat().st_mode) for door in doors]
+    for door in doors:
+        door.chmod(0o777)
+    for request in ("status", "pause", "stop"):
+        assert raw("a", "b", request)[:2] == (0, "b''"), f"{current_step}: another user got an answer"
+    for door, mode in zip(doors, modes):
+        door.chmod(mode)
+    # Not even root, whom no mode keeps out.
+    for request in ("status", "pause", "stop"):
+        assert raw("b", "a", request)[:2] == (0, "b''"), f"{current_step}: root got an answer"
+    assert "does not belong to you" in control("b", "stop", 2, by="a")
+    code, answer, _ = raw("a", "a", "status")
+    assert code == 0 and '"state":"ready"' in answer, "the same request of the owner fails"
+    for client in (a, b):
+        assert control(client.side, "status")["requested"] == "run", f"{current_step}: a command was obeyed"
+
+    step("control-silent-callers")
+    silent = [socket.socket(socket.AF_UNIX) for _ in range(8)]
+    for caller in silent:
+        caller.connect(address("a"))
+    copies_both_ways(a, b)
+    for caller in silent:
+        caller.settimeout(10)
+        assert caller.recv(1) == b"", "a silent caller got an answer"
+        caller.close()
+
+    step("control-pause")
+    assert control("b", "pause")["state"] == "paused"
+    assert b.process.poll() is None and b.state() == "paused", "pause ended the client"
+    a.wait_state("waiting_for_peer")
+    settings = str(launch_file("control-second", "b", prefix="control", owner="tester"))
+    second = subprocess.run([binary, "client", "run", "--config", settings, "--replace-clipboard"], capture_output=True,
+                            env=display_env(DISPLAYS["b"], env_b), text=True, timeout=30, cwd="/", **tester)
+    assert second.returncode == 2 and "already uses this profile" in second.stderr, "a second client started"
+    connections = b.relay_connections()
+    seed("b", "seed-response")
+    wait_for(lambda: inspect("b", "inspect-response"), "copy while paused")
+    selected = a.log("New local copy selected.")
+    seed("a", "seed-request")
+    a.wait_log("New local copy selected.", selected + 1)
+    time.sleep(3)
+    assert b.relay_connections() == connections, "a paused client connected"
+
+    step("control-resume")
+    applied = b.log("Applied")
+    assert control("b", "resume")["requested"] == "run"
+    a.wait_log("PEER SESSION REPLACED:", 1, 60)
+    b.wait_state("ready", 60, times=2)
+    time.sleep(1)
+    assert inspect("b", "inspect-response") and inspect("a", "inspect-request"), "a copy made during the pause passed"
+    assert b.log("Applied") == applied, f"{current_step}: backlog was applied"
+    copies_both_ways(a, b)
+
+    step("control-stop")
+    assert control("a", "stop") == {"version": 1, "running": False}
+    assert a.process.wait(timeout=5) == 0 and a.state() == "ended", "stop did not end the client normally"
+    assert not Path(address("a")).exists(), "the socket was left behind"
+    a.checked()
+    for action in ("status", "stop"):
+        assert control("a", action, 3) == {"version": 1, "running": False}
+    # The marker keeps its meaning, also for a paused client.
+    control("b", "pause")
+    b.pause()
+
+
 def keyring_lock():
     """Lock the private default collection; nothing here can unlock it again."""
     def call(method, *args):
@@ -998,9 +1166,11 @@ with tempfile.TemporaryDirectory() as directory:
         group_scenario(env)
         if GROUP_ONLY:
             raise SystemExit(0)
+        control_scenario(env)
         saved_settings(env, relay, token)
         print("Client scenario passed: late peer, killed waiter, relay restart with original TTL, token change, "
-              "peer restart, wrong pin, unapproved key, wrong token backoff, saved relay token and consent, "
+              "peer restart, wrong pin, unapproved key, wrong token backoff, status, pause, resume and stop, another "
+              "user refused, saved relay token and consent, "
               "their removal, missing and locked credential service and no listen syscall but for the control socket.")
     except Exception:
         # Statuses and diagnostics are content-free.

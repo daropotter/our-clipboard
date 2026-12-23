@@ -51,6 +51,8 @@ On request, `client relay set` saves the relay address and puts its token in the
 system credential store, and `client consent grant` remembers clipboard consent;
 `client relay forget` and `client consent revoke` remove them. See
 [what is stored where](docs/CLIENT.md#saved-relay-and-consent).
+`client status`, `pause`, `resume` and `stop` [control a running
+client](docs/CLIENT.md#status-and-control) of the same user on Linux and macOS.
 
 ## Direction
 

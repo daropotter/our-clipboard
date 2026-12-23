@@ -232,6 +232,7 @@ impl Device {
             experimental_wayland: false,
             idle_file: Some(path("idle").to_str().unwrap().into()),
             pause_file: Some(path("pause").to_str().unwrap().into()),
+            control: None,
             session_idle: !matches!(how.gate, Gate::Off),
         };
         let status = File::create(path("status")).unwrap();
@@ -425,6 +426,7 @@ fn by_hand() -> Config {
         experimental_wayland: false,
         idle_file: None,
         pause_file: None,
+        control: None,
         session_idle: false,
     }
 }

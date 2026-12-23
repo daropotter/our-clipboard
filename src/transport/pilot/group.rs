@@ -33,6 +33,8 @@ pub(super) struct Member {
     /// Shared with connection attempts, each on its own thread. Holding it also keeps every other
     /// process from changing this profile's membership while the session runs.
     store: Mutex<MembershipStore>,
+    /// Dropped after the store, so whoever watches it knows when another session can open that.
+    closed: Arc<()>,
 }
 /// What the store said when it was last asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +73,12 @@ impl Member {
             identity,
             group: store.group(),
             store: Mutex::new(store),
+            closed: Arc::new(()),
         })
+    }
+    /// Has no strong reference left once the store is closed.
+    pub fn closed(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.closed)
     }
     pub fn group(&self) -> GroupId {
         self.group

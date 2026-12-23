@@ -19,8 +19,8 @@ Commands:
               Outbound-only interactive pilot; see docs/OUTBOUND-PILOT.md
   client run --replace-clipboard --config FILE
               Keep one approved pair connected in the foreground; see docs/CLIENT.md
-  client status [--profile PROFILE] [--json]
-              Ask the running client of a profile for its content-free status
+  client status|pause|resume|stop [--profile PROFILE] [--json]
+              Ask or control the running client of a profile
   client relay set|show|forget
               Saved relay address; token in the system credential store
   client consent grant|show|revoke
