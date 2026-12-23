@@ -11,11 +11,15 @@ const SERVICE: &str = "org.daropotter.our-clipboard";
 #[cfg(all(feature = "os-keyring", target_os = "linux"))]
 mod linux;
 
-trait SecretStore {
+/// One named item of the credential store. There is no file implementation.
+pub(crate) trait SecretStore {
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, IdentityError>;
     fn save(&self, secret: &[u8]) -> Result<(), IdentityError>;
+    /// Removing an absent item succeeds.
+    #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
+    fn delete(&self) -> Result<(), IdentityError>;
 }
-fn validate_profile(profile: &str) -> Result<(), IdentityError> {
+pub(crate) fn validate_profile(profile: &str) -> Result<(), IdentityError> {
     if profile.is_empty()
         || profile.len() > 64
         || !profile
@@ -200,6 +204,26 @@ impl SecretStore for PlatformStore {
             .set_secret(secret)
             .map_err(|_| IdentityError::StorageFailed)
     }
+    fn delete(&self) -> Result<(), IdentityError> {
+        match self.0.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(IdentityError::Unavailable),
+        }
+    }
+}
+/// Another item of the same service. The account must not start with
+/// `client-v1:`, which holds identities.
+#[cfg(all(feature = "os-keyring", feature = "clipboard"))]
+pub(crate) fn secret_store(account: String) -> Result<impl SecretStore, IdentityError> {
+    platform_store(account)
+}
+/// Hold the lock of an existing profile; returns its directory.
+#[cfg(any(all(feature = "os-keyring", feature = "clipboard"), test))]
+#[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
+pub(crate) fn lock_directory(root: &Path, profile: &str) -> Result<(File, PathBuf), IdentityError> {
+    let (guard, pin) = lock_existing(root, profile)?;
+    let directory = pin.parent().ok_or(IdentityError::Configuration)?;
+    Ok((guard, directory.to_path_buf()))
 }
 #[cfg(feature = "os-keyring")]
 pub fn manage(action: &str, profile: &str) -> Result<String, IdentityError> {
@@ -259,15 +283,16 @@ pub(super) fn configuration_root() -> Result<PathBuf, IdentityError> {
     Ok(root)
 }
 
+/// The in-memory store of the unit tests.
 #[cfg(test)]
-mod tests {
+pub(crate) mod memory {
     use super::*;
     use std::cell::{Cell, RefCell};
     #[derive(Default)]
-    struct Memory {
-        secret: RefCell<Option<Zeroizing<Vec<u8>>>>,
-        writes: Cell<usize>,
-        unavailable: Cell<bool>,
+    pub(crate) struct Memory {
+        pub(crate) secret: RefCell<Option<Zeroizing<Vec<u8>>>>,
+        pub(crate) writes: Cell<usize>,
+        pub(crate) unavailable: Cell<bool>,
     }
     impl SecretStore for Memory {
         fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, IdentityError> {
@@ -286,7 +311,21 @@ mod tests {
             self.secret.replace(Some(Zeroizing::new(secret.to_vec())));
             Ok(())
         }
+        fn delete(&self) -> Result<(), IdentityError> {
+            if self.unavailable.get() {
+                return Err(IdentityError::Unavailable);
+            }
+            self.writes.set(self.writes.get() + 1);
+            self.secret.replace(None);
+            Ok(())
+        }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use memory::Memory;
     #[test]
     fn opening_a_profile_never_creates_a_key_or_recovers_a_missing_pin() {
         let root = tempfile::tempdir().unwrap();

@@ -64,7 +64,8 @@ impl AccessToken {
         );
         Self::from_bytes(value.as_bytes())
     }
-    fn from_bytes(bytes: &[u8]) -> R<Arc<Self>> {
+    /// The one format check of every token input.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> R<Arc<Self>> {
         if !(32..=256).contains(&bytes.len())
             || !bytes
                 .iter()

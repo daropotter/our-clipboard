@@ -45,6 +45,10 @@ JSON Lines for monitoring via `--status-json` or a launch file’s `status_json`
 
 A [foreground client](docs/CLIENT.md) keeps one approved pair connected until
 it is interrupted, retrying the first connection and lost transport.
+On request, `client relay set` saves the relay address and puts its token in the
+system credential store, and `client consent grant` remembers clipboard consent;
+`client relay forget` and `client consent revoke` remove them. See
+[what is stored where](docs/CLIENT.md#saved-relay-and-consent).
 
 ## Direction
 

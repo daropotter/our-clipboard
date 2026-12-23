@@ -17,9 +17,9 @@ On both computers, once:
 
 ## Run
 
-Set `OUR_CLIPBOARD_RELAY_TOKEN` through your secret channel. The token is read
-from the environment only; it is not accepted as an argument and not stored.
-Then use a [launch file](PILOT-CONFIG.md) with `"approved_pair": true`:
+Set `OUR_CLIPBOARD_RELAY_TOKEN` through your secret channel, or
+[save the relay once](#saved-relay-and-consent). The token is never accepted as
+an argument. Then use a [launch file](PILOT-CONFIG.md) with `"approved_pair": true`:
 
 ```json
 {
@@ -38,7 +38,8 @@ Then use a [launch file](PILOT-CONFIG.md) with `"approved_pair": true`:
 our-clipboard client run --config client.json --replace-clipboard
 ```
 
-`--replace-clipboard` is required on every start. A launch file with `seconds`
+`--replace-clipboard` is required on every start unless
+[remembered](#saved-relay-and-consent). A launch file with `seconds`
 is refused; `reconnect` is implied. The same settings can be typed instead:
 `client run --replace-clipboard --relay URL --identity-profile PROFILE
 --peer-name NAME --max-drift-ppm N --clock-granularity-ms N`, with the pilot's
@@ -46,6 +47,57 @@ optional `--ttl-ms`, `--relay-ca`, `--idle-file`, `--pause-file`,
 `--logind-idle`, `--macos-session-idle`, `--experimental-wayland` and
 `--status-json`. `pilot preflight`, `pilot pause` and `pilot controls` work with
 the same launch file.
+
+## Saved relay and consent
+
+Two separate, explicit commands, per identity profile. Neither is ever done by
+`client run`, and either can be used without the other.
+
+```sh
+our-clipboard client relay set --profile workstation \
+  --relay wss://relay.example/our-clipboard/v1 [--relay-ca CA.pem]
+our-clipboard client relay show --profile workstation
+our-clipboard client relay forget --profile workstation
+
+our-clipboard client consent grant --profile workstation
+our-clipboard client consent show --profile workstation
+our-clipboard client consent revoke --profile workstation
+```
+
+`relay set` asks for the token without echo. It also reads it from standard
+input when that is not a terminal (a pipe or any redirected descriptor), or from
+`--token-file FILE`, which must be yours and closed to group and others.
+`consent grant` works only in a terminal and needs `yes` typed.
+
+| What | Where | Removed by |
+| --- | --- | --- |
+| Relay token | System credential store (Secret Service or Keychain), service `org.daropotter.our-clipboard`, account `relay-token-v1:PROFILE` | `relay forget` |
+| Relay address and CA path | `relay.json` in the profile directory, mode 0600 | `relay forget` |
+| Clipboard consent | `clipboard-consent` in the profile directory, mode 0600, signed by the device key | `consent revoke` |
+
+The profile directory is beside `device.pub`: under `OUR_CLIPBOARD_CONFIG_DIR`,
+or the platform's configuration directory. With these saved, `client run` needs
+no token variable and no `--replace-clipboard`; a launch file may leave out
+`relay`, and typed settings may leave out `--relay`.
+
+What you give wins: `--relay` or the file's `relay`, `--relay-ca`,
+`--replace-clipboard` and `OUR_CLIPBOARD_RELAY_TOKEN` override what is saved.
+The stored token is bound to the saved address and the device key and is not
+sent to any other address. The saved CA applies to the saved address only.
+
+Failures stop the command with exit code 2; nothing falls back to a file:
+
+- The credential store is missing or locked, or the build lacks `os-keyring`.
+  A desktop may first ask you to unlock it. `relay forget` then removes nothing.
+- The stored token is for another address or identity, or is invalid: run
+  `relay set` again.
+- The consent record is altered or belongs to another profile or device key.
+  Copying it elsewhere grants nothing.
+
+A token which the relay refuses shows as `relay_access_denied` with the usual
+slow retry and a hint to run `relay set` again. A running client keeps the token
+and consent it started with: restart it after `relay set`, and stop it to apply
+`revoke` or `forget`.
 
 ## While it runs
 
@@ -91,10 +143,16 @@ still ends the client with `failed` and exit code 2; nothing restarts it.
   to notice that its connection is dead.
 - A Pause marker is not noticed during a TCP connect (at most 5 seconds per
   relay address).
-- The token is not stored and clipboard consent is not remembered. There is no
-  control socket and nothing starts at login.
+- There is no control socket and nothing starts at login.
+- Saved consent and the stored token are protected only against other users:
+  any program running as you can use an unlocked credential store.
+- Saving the token in the macOS Keychain has been tested only with an in-memory
+  store, not with a real Keychain.
 
 CI runs `tests/identity/client_scenario.py` in a private container: a peer
 arriving 30 s later, a client killed while waiting, relay restarts, a changed
 access token, a restarted peer, a wrong approval, an unapproved key and a wrong
-token, with no `listen` system call.
+token, with no `listen` system call. It then saves relay settings and consent,
+runs from them alone, and checks refusals after removal and with a missing or
+locked credential service, and that no argument, environment, log or file holds
+the token.

@@ -19,6 +19,10 @@ Commands:
               Outbound-only interactive pilot; see docs/OUTBOUND-PILOT.md
   client run --replace-clipboard --config FILE
               Keep one approved pair connected in the foreground; see docs/CLIENT.md
+  client relay set|show|forget
+              Saved relay address; token in the system credential store
+  client consent grant|show|revoke
+              Remembered clipboard consent for `client run`
   pilot --replace-clipboard --ssh <user@host> --remote-program <absolute-path>
               Optional SSH pilot; requires explicit clock bounds (see README)
   state-probe      Check temporary durable counters across restart

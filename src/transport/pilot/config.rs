@@ -7,7 +7,8 @@ const MAX_BYTES: u64 = 64 * 1024;
 #[serde(deny_unknown_fields)]
 struct Launch {
     version: u8,
-    relay: String,
+    /// May be left out when a relay is saved for the identity profile.
+    relay: Option<String>,
     /// Room, side and both offers are required unless `approved_pair` is true,
     /// which forbids them.
     room: Option<String>,
@@ -68,6 +69,16 @@ fn path_value(base: &Path, value: &str) -> std::result::Result<String, &'static 
         .map(str::to_owned)
         .ok_or("Resolved launch paths must be UTF-8.")
 }
+const NO_RELAY: &str = "The launch file has no \"relay\" and no relay is saved for its identity profile; add it or run `client relay set`.";
+/// URL and CA saved by `client relay set`; never the token.
+fn saved_relay(profile: &str) -> std::result::Result<(String, Option<String>), &'static str> {
+    #[cfg(feature = "os-keyring")]
+    if let Some(saved) = crate::client::saved_relay(profile)? {
+        return Ok((saved.url, saved.ca));
+    }
+    let _ = profile;
+    Err(NO_RELAY)
+}
 pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str> {
     let initial = std::fs::symlink_metadata(path).map_err(|_| "Launch file unavailable.")?;
     if !initial.file_type().is_file() {
@@ -112,10 +123,17 @@ pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str
             "Launch identity profile and peer name must use 1-64 ASCII letters/digits/hyphens/underscores.",
         );
     }
-    outbound::validate_relay_address(&data.relay).map_err(|_| "Launch relay must use wss://HOST/our-clipboard/v1 without user credentials, query or fragment.")?;
+    let (relay, relay_ca) = match data.relay {
+        Some(relay) => (relay, data.relay_ca),
+        None => {
+            let (relay, saved_ca) = saved_relay(&data.identity_profile)?;
+            (relay, data.relay_ca.or(saved_ca))
+        }
+    };
+    outbound::validate_relay_address(&relay).map_err(|_| "Launch relay must use wss://HOST/our-clipboard/v1 without user credentials, query or fragment.")?;
     let mut args = Vec::new();
     for (key, value) in [
-        ("--relay", data.relay),
+        ("--relay", relay),
         ("--identity-profile", data.identity_profile),
         ("--peer-name", data.peer_name),
         ("--max-drift-ppm", data.max_drift_ppm.to_string()),
@@ -134,7 +152,7 @@ pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str
     for (key, value) in [
         ("--offer", data.offer),
         ("--peer-offer", data.peer_offer),
-        ("--relay-ca", data.relay_ca),
+        ("--relay-ca", relay_ca),
         ("--idle-file", data.idle_file),
         ("--pause-file", data.pause_file),
     ] {

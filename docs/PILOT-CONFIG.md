@@ -84,7 +84,7 @@ path check and reports the selected session setup.
 
 ## Schema version 1
 
-The JSON object requires `version: 1`, `relay`, `identity_profile`, `peer_name`,
+The JSON object requires `version: 1`, `relay` (which a [foreground client with a saved relay](CLIENT.md#saved-relay-and-consent) may omit), `identity_profile`, `peer_name`,
 `max_drift_ppm` and `clock_granularity_ms`. It also requires `room`, `side`,
 `offer` and `peer_offer`, unless `approved_pair` is true, which forbids them.
 Only signed mode with an explicitly selected peer approval is supported by launch
