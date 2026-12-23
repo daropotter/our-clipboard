@@ -123,6 +123,10 @@ impl Admission {
     pub fn winner_source(&self) -> Option<DeviceId> {
         self.winner.as_ref().map(|w| w.order.1)
     }
+    /// The Lamport clock of the current winner, or zero. Whoever has seen it copies after it.
+    pub fn winner_clock(&self) -> u64 {
+        self.winner.as_ref().map_or(0, |w| w.order.0)
+    }
     pub fn admit(
         &mut self,
         event: &VerifiedTextEvent<'_>,

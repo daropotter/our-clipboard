@@ -316,7 +316,9 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
     Ok(o)
 }
 fn session_config(o: &Options) -> engine::Config {
-    let role = if o.relay.is_some() {
+    let role = if o.group {
+        "group"
+    } else if o.relay.is_some() {
         if o.side == Some(Side::A) { "a" } else { "b" }
     } else if o.stdio {
         "remote"
@@ -511,11 +513,10 @@ fn runtime_lock(profile: &str, group: bool) -> std::result::Result<File, &'stati
         Err("--identity-profile requires the os-keyring feature; no ephemeral fallback.")
     }
 }
-/// The other member of the profile's group, from the membership this device holds. Nothing is
-/// asked, and there is no fallback to an approval.
-fn group_member(
-    o: &mut Options,
-) -> std::result::Result<(PeerTls, Option<Enrollment>), &'static str> {
+type GroupProfile = (Arc<group::Member>, SigningPeer, PeerState, File);
+/// The other members of the profile's group, from the membership this device holds. Nothing is
+/// asked, and there is no fallback to an approval. The file is the profile's runtime lock.
+fn group_member(o: &Options) -> std::result::Result<GroupProfile, &'static str> {
     #[cfg(feature = "os-keyring")]
     {
         let profile = o.identity_profile.as_deref().unwrap();
@@ -527,28 +528,20 @@ fn group_member(
             .map_err(|e| e.message())?;
         let member = group::Member::new(signing.identity.clone(), store)?;
         let group = member.group();
-        crate::membership::upgrade::continue_clock(&directory, own, group, [member.peer()])
+        let members = member
+            .standing()
+            .map_err(|_| "The group membership could not be read.")?
+            .peers;
+        crate::membership::upgrade::continue_clock(&directory, own, group, members)
             .map_err(wire::state_message)?;
         let durable =
             PeerState::acquire_group(&directory, own, group.0).map_err(wire::state_message)?;
-        let pair = member
-            .pair()
-            .map_err(|_| "Could not set up the connection to the other group member.")?;
-        o.side = Some(pair.side());
-        let key = member.peer();
         eprintln!(
-            "EXPERIMENTAL group session; own device: {}\nGroup: {}\nGroup member to meet: {}",
+            "EXPERIMENTAL group session; own device: {}\nGroup: {}",
             signing.identity.id().fingerprint(),
             group.fingerprint(),
-            crate::identity::DeviceId::from_public_key(&key).fingerprint()
         );
-        let enrollment = Enrollment {
-            signing,
-            peer: ExpectedPeer { key, session: None },
-            durable: Some(durable),
-            runtime: Some(runtime),
-        };
-        Ok((PeerTls::Group(Arc::new(member)), Some(enrollment)))
+        Ok((Arc::new(member), signing, durable, runtime))
     }
     #[cfg(not(feature = "os-keyring"))]
     {

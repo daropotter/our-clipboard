@@ -1,6 +1,6 @@
 //! One peer as the running session sees it: its transport, if there is one, the attempts to get a
-//! new one, and everything which is known about this peer alone. What does not depend on the peer
-//! stays with the session.
+//! new one, and everything which is known about this peer alone. A pair has one channel; a group
+//! has one for each other member. What they share stays with the session.
 use super::engine::Config;
 use super::link::{self, Attempt, Failure, Link, LinkId, Reconnector, Supervision};
 use super::probe::ProbeSchedule;
@@ -32,6 +32,8 @@ pub(super) struct Channel {
     pub device: DeviceId,
     /// None if this peer cannot be met again after a disconnection.
     pub relay: Option<Arc<Reconnector>>,
+    /// Ends the attempts of a peer which is no longer to be met.
+    pub cancel: Option<link::Cancel>,
     pub link: Option<Link>,
     pub attempt: Option<Attempt>,
     /// Whether the latest attempt reached the relay room.
@@ -49,6 +51,8 @@ pub(super) struct Channel {
     pub peer_ready: bool,
     /// When the current publication was last sent to the peer.
     pub last_sent: Option<u64>,
+    /// The peer has seen this Lamport clock of ours, so its next copy is ordered after it.
+    pub told: u64,
     pub resumed: bool,
     pub announced_resume: bool,
 }
@@ -66,6 +70,7 @@ impl Channel {
             key,
             device: DeviceId::from_public_key(&key),
             relay,
+            cancel: None,
             link: None,
             attempt: None,
             joined: false,
@@ -79,6 +84,7 @@ impl Channel {
             sent_ready: false,
             peer_ready: false,
             last_sent: None,
+            told: 0,
             resumed: false,
             announced_resume: false,
         }
@@ -99,7 +105,11 @@ impl Channel {
         if !self.ready() || context.created_boot_ms < self.since {
             return Ok(false);
         }
-        self.queue(Kind::Event, event.to_wire())
+        if !self.queue(Kind::Event, event.to_wire())? {
+            return Ok(false);
+        }
+        self.told = self.told.max(context.lamport);
+        Ok(true)
     }
     /// The transport is gone or new: everything measured or said on the last one is void. The
     /// clock estimate of the peer's session stays valid for its own lifetime.
@@ -115,6 +125,7 @@ impl Channel {
     pub fn attach(&mut self, link: Link, now: u64) {
         self.reset(now);
         self.known = Some((link.peer, link.ttl));
+        self.told = link.told;
         self.last_verified_clock = now;
         self.link = Some(link);
     }

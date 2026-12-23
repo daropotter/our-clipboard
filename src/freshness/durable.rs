@@ -172,6 +172,9 @@ impl DurableAdmission {
     pub fn winner_source(&self) -> Option<DeviceId> {
         self.state.winner_source()
     }
+    pub fn winner_clock(&self) -> u64 {
+        self.state.winner_clock()
+    }
     fn healthy(&self) -> Result<(), StateError> {
         if self.poisoned {
             Err(StateError::Poisoned)

@@ -1,74 +1,127 @@
-//! Meeting the other member of a group. Unlike a named approval, who that may be is read from the
+//! The other members of a group. Unlike a named approval, who that may be is read from the
 //! membership store again for every connection, and both ends agree on one membership head before
 //! the session engine sees the link.
-use super::link::{Context, Failure};
+use super::channel::Channel;
+use super::link::{Context, Failure, Relay};
 use super::*;
 use crate::{
-    identity::DeviceIdentity,
+    identity::{DeviceId, DeviceIdentity},
     membership::{
-        GroupId,
+        GroupId, MAX_GROUP_DEVICES,
         exchange::{self, ExchangeError, GroupHello, Introduction},
         store::MembershipStore,
     },
 };
+use std::{collections::BTreeSet, sync::TryLockError};
+
+const TOO_MANY: &str = "This group has more than five devices, which sessions do not support.";
+
+/// How far the Lamport clock of a member may be ahead of this device's, in a hello or an event.
+/// Copies made by people never get near it. Without a limit one absurd value would be taken over
+/// by every device and leave no room for any further copy.
+const MAX_CLOCK_LEAD: u64 = 1 << 32;
+pub(super) fn plausible_clock(clock: u64, own: u64) -> bool {
+    clock.saturating_sub(own) <= MAX_CLOCK_LEAD
+}
 
 pub(super) struct Member {
     identity: Arc<DeviceIdentity>,
     group: GroupId,
-    peer: [u8; 32],
     /// Shared with connection attempts, each on its own thread. Holding it also keeps every other
     /// process from changing this profile's membership while the session runs.
     store: Mutex<MembershipStore>,
 }
+/// What the store said when it was last asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Standing {
+    pub head: [u8; 32],
+    /// A revision on another branch can take trust away without moving the head.
+    revisions: usize,
+    /// Whom this device may connect to. Empty if it may connect to nobody, for example because it
+    /// is no longer a member itself.
+    pub peers: BTreeSet<[u8; 32]>,
+}
 // Only a profile in the system credential store has a group.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 impl Member {
-    /// Sessions connect two devices, so the group must have exactly one other member.
     pub fn new(
         identity: Arc<DeviceIdentity>,
         store: MembershipStore,
     ) -> std::result::Result<Self, &'static str> {
         let peers =
             exchange::peers(&store, &identity.public_key()).map_err(ExchangeError::message)?;
-        let mut peers = peers.into_iter();
-        let peer = match (peers.next(), peers.next()) {
-            (Some(peer), None) => peer,
-            (None, _) => {
-                return Err("This group has no other device yet; add one with `pair` first.");
-            }
-            _ => return Err("Group sessions support two devices for now; this group has more."),
-        };
+        if peers.is_empty() {
+            return Err("This group has no other device yet; add one with `pair` first.");
+        }
+        if peers.len() >= MAX_GROUP_DEVICES {
+            return Err(TOO_MANY);
+        }
         Ok(Self {
             identity,
             group: store.group(),
-            peer,
             store: Mutex::new(store),
         })
-    }
-    pub fn peer(&self) -> [u8; 32] {
-        self.peer
     }
     pub fn group(&self) -> GroupId {
         self.group
     }
-    /// One end of a new connection, if the peer is still a trusted member at the current head.
-    pub fn pair(&self) -> std::result::Result<ApprovedPair, Failure> {
+    /// The only source of peer keys. A group which is too large is refused as a whole: leaving
+    /// out some of its members would be an arbitrary choice.
+    fn peers(&self, store: &MembershipStore) -> std::result::Result<BTreeSet<[u8; 32]>, Failure> {
+        let peers = exchange::peers(store, &self.identity.public_key()).map_err(refused)?;
+        if peers.len() >= MAX_GROUP_DEVICES {
+            eprintln!("GROUP MEMBERSHIP: {TOO_MANY}");
+            return Err(Failure::MembershipRefused);
+        }
+        Ok(peers)
+    }
+    fn read(&self, store: &MembershipStore) -> Result<Standing> {
+        let peers = match self.peers(store) {
+            Ok(peers) => peers,
+            Err(Failure::MembershipRefused) => BTreeSet::new(),
+            Err(failure) => return Err(failure.error()),
+        };
+        Ok(Standing {
+            head: store.head().map_err(|_| Error::Worker)?.0,
+            revisions: store.revisions().map_err(|_| Error::Worker)?.len(),
+            peers,
+        })
+    }
+    pub fn standing(&self) -> Result<Standing> {
+        self.read(&*self.store.lock().map_err(|_| Error::Worker)?)
+    }
+    /// The new standing, if a connection has changed it since `known`. Cheap enough to be asked
+    /// all the time, and never waits: a change which is just being stored is seen the next time.
+    pub fn moved(&self, known: &Standing) -> Result<Option<Standing>> {
+        let store = match self.store.try_lock() {
+            Ok(store) => store,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => return Err(Error::Worker),
+        };
+        let head = store.head().map_err(|_| Error::Worker)?.0;
+        let revisions = store.revisions().map_err(|_| Error::Worker)?.len();
+        if (head, revisions) == (known.head, known.revisions) {
+            return Ok(None);
+        }
+        self.read(&store).map(Some)
+    }
+    /// One end of a new connection to `peer`, if it is still a trusted member at the current head.
+    pub fn pair(&self, peer: &[u8; 32]) -> std::result::Result<ApprovedPair, Failure> {
         let store = self.store.lock().map_err(|_| Failure::Local)?;
-        let own = self.identity.public_key();
-        let peers = exchange::peers(&store, &own).map_err(refused)?;
-        if !peers.contains(&self.peer) {
+        if !self.peers(&store)?.contains(peer) {
             return Err(refused(ExchangeError::PeerNotAMember));
         }
-        ApprovedPair::in_group(self.identity.clone(), self.group, self.peer)
-            .map_err(|_| Failure::Local)
+        ApprovedPair::in_group(self.identity.clone(), self.group, *peer).map_err(|_| Failure::Local)
     }
     /// Runs on the transport thread. Missing revisions are on disk when this returns.
     pub fn meet(
         &self,
+        peer: &[u8; 32],
         own: Hello,
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> std::result::Result<(Hello, Context), Failure> {
+        let clock = own.watermark;
         let own = Introduction {
             key: own.peer.key,
             session: own.peer.session,
@@ -76,7 +129,10 @@ impl Member {
             watermark: own.watermark,
         };
         let (GroupHello { from, .. }, head) =
-            exchange::meet(&self.store, &self.peer, own, input, output).map_err(refused)?;
+            exchange::meet(&self.store, peer, own, input, output).map_err(refused)?;
+        if !plausible_clock(from.watermark, clock) {
+            return Err(Failure::PeerRejected);
+        }
         let hello = Hello {
             peer: PublicPeer {
                 key: from.key,
@@ -90,6 +146,66 @@ impl Member {
             membership: head.0,
         };
         Ok((hello, context))
+    }
+}
+/// The channels which a group session should have, following the membership store.
+pub(super) struct Roster {
+    pub member: Arc<Member>,
+    pub standing: Standing,
+    /// None only where a test supplies every connection.
+    relay: Option<Relay>,
+    next: link::LinkId,
+}
+impl Roster {
+    pub fn new(member: Arc<Member>, relay: Option<Relay>) -> Result<Self> {
+        Ok(Self {
+            standing: member.standing()?,
+            member,
+            relay,
+            next: 0,
+        })
+    }
+    fn reconnector(&self, key: [u8; 32]) -> Option<Arc<Reconnector>> {
+        self.relay.as_ref().map(|relay| {
+            Arc::new(Reconnector {
+                tls: PeerTls::Group(self.member.clone(), key),
+                relay: relay.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+            })
+        })
+    }
+    /// A channel for every peer which has none yet.
+    pub fn fill(&mut self, channels: &mut Vec<Channel>, now: u64) {
+        for key in self.standing.peers.clone() {
+            if channels.iter().any(|channel| channel.key == key) {
+                continue;
+            }
+            // Counted from 1 for the user, like the `link` of a status record.
+            let name = format!("link {}", self.next + 1);
+            let device = DeviceId::from_public_key(&key);
+            eprintln!("[{name}] Group member to meet: {}", device.fingerprint());
+            let mut channel = Channel::new(self.next, name, key, None, now);
+            self.renew(&mut channel);
+            channels.push(channel);
+            self.next += 1;
+        }
+    }
+    /// End the attempts of this channel; later ones start afresh.
+    pub fn renew(&self, channel: &mut Channel) {
+        channel.attempt = None;
+        channel.relay = self.reconnector(channel.key);
+        // Dropping the old guard cancels what still runs.
+        channel.cancel = channel.relay.as_ref().map(|relay| relay.cancel_on_drop());
+    }
+    /// Channels of devices which this one may not connect to any more. If it may connect to
+    /// nobody, they are kept: their attempts are refused before anything is dialed, which is what
+    /// the status then shows.
+    pub fn outdated(&self, channels: &[Channel]) -> Vec<[u8; 32]> {
+        channels
+            .iter()
+            .map(|channel| channel.key)
+            .filter(|key| !self.standing.peers.contains(key))
+            .collect()
     }
 }
 /// The reason is printed here, because the status and the retry policy need only its kind.
@@ -115,4 +231,90 @@ fn refused(error: ExchangeError) -> Failure {
     };
     eprintln!("GROUP MEMBERSHIP: {}", error.message());
     failure
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::membership::{
+        Revision,
+        store::tests::{self as members, OWNER, key, serial},
+    };
+
+    fn history(devices: u8) -> Vec<Revision> {
+        let mut history = vec![members::genesis()];
+        for seed in 2..=devices {
+            history.push(members::join(history.last().unwrap(), OWNER, seed, true));
+        }
+        history
+    }
+    /// Device 1 in a group of its first `devices` devices.
+    fn member(devices: u8) -> (tempfile::TempDir, std::result::Result<Member, &'static str>) {
+        let directory = members::profile();
+        let history = history(devices);
+        let store =
+            MembershipStore::initialize(directory.path(), key(OWNER), members::group(), &history)
+                .unwrap();
+        let identity = Arc::new(DeviceIdentity::from_test_seed(OWNER));
+        let member = Member::new(identity, store);
+        (directory, member)
+    }
+    fn append(member: &Member, revisions: &[Revision]) {
+        member.store.lock().unwrap().append(revisions).unwrap();
+    }
+
+    #[test]
+    fn a_session_takes_two_to_five_devices() {
+        let _serial = serial();
+        for (devices, accepted) in [(1, false), (2, true), (5, true), (6, false)] {
+            assert_eq!(member(devices).1.is_ok(), accepted, "{devices} devices");
+        }
+    }
+    #[test]
+    fn a_changed_store_is_noticed_once_and_decides_who_may_connect() {
+        let _serial = serial();
+        let (_directory, member) = member(3);
+        let member = Arc::new(member.unwrap());
+        let mut roster = Roster::new(member.clone(), None).unwrap();
+        assert_eq!(roster.standing.peers, BTreeSet::from([key(2), key(3)]));
+        assert_eq!(member.moved(&roster.standing), Ok(None));
+        let mut channels = Vec::new();
+        roster.fill(&mut channels, 0);
+        assert!(roster.outdated(&channels).is_empty());
+
+        let head = history(3).pop().unwrap();
+        let removed = members::remove(&head, 2, 3);
+        append(&member, std::slice::from_ref(&removed));
+        roster.standing = member.moved(&roster.standing).unwrap().unwrap();
+        assert_eq!(member.moved(&roster.standing), Ok(None));
+        assert_eq!(roster.standing.head, removed.body().id().unwrap().0);
+        assert_eq!(roster.outdated(&channels), [key(3)]);
+        assert!(member.pair(&key(2)).is_ok());
+        assert_eq!(member.pair(&key(3)).err(), Some(Failure::MembershipRefused));
+    }
+    /// A removal on another branch takes trust away, although this device's head stays.
+    #[test]
+    fn a_removal_on_another_branch_is_noticed_too() {
+        let _serial = serial();
+        let (_directory, member) = member(3);
+        let member = member.unwrap();
+        let head = history(3).pop().unwrap();
+        append(&member, &[members::join(&head, OWNER, 4, false)]);
+        let before = member.standing().unwrap();
+        assert!(before.peers.contains(&key(3)));
+        append(&member, &[members::remove(&head, 2, 3)]);
+        let after = member.moved(&before).unwrap().unwrap();
+        assert_eq!(after.head, before.head);
+        assert_eq!(after.peers, BTreeSet::from([key(2), key(4)]));
+    }
+    #[test]
+    fn a_group_which_grows_too_large_is_refused_as_a_whole() {
+        let _serial = serial();
+        let (_directory, member) = member(5);
+        let member = member.unwrap();
+        let sixth = members::join(&history(5).pop().unwrap(), 2, 6, false);
+        append(&member, &[sixth]);
+        assert!(member.standing().unwrap().peers.is_empty());
+        assert_eq!(member.pair(&key(2)).err(), Some(Failure::MembershipRefused));
+    }
 }

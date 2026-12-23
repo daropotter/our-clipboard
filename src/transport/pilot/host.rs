@@ -27,13 +27,21 @@ impl Dialing {
     }
 }
 
-/// An approved-pair run which has not met its peer yet. Dropping it cancels
-/// outstanding network setup.
+/// Whom a run connects to.
+enum Peers {
+    /// One approved peer. Dropping this cancels outstanding network setup.
+    Pair(Arc<Reconnector>, ExpectedPeer, link::Cancel),
+    /// Every other member of a group.
+    Group(group::Roster),
+}
+/// A run which has not met its peer or peers yet.
 pub(crate) struct Host {
     session: engine::Config,
-    enrollment: Enrollment,
-    relay: Arc<Reconnector>,
-    _cancel: link::Cancel,
+    signing: SigningPeer,
+    durable: Option<PeerState>,
+    peers: Peers,
+    /// See [`Enrollment::runtime`].
+    _runtime: Option<File>,
     status: Reporter,
     pause_file: Option<String>,
     stored_token: bool,
@@ -81,13 +89,20 @@ impl Host {
             };
             let outer = outbound::relay_roots(o.relay_ca.as_deref().map(Path::new))
                 .map_err(|e| e.message())?;
-            let (tls, enrollment) = if o.group {
-                group_member(&mut o)?
+            let (selected, signing, durable, runtime) = if o.group {
+                let (member, signing, durable, runtime) = group_member(&o)?;
+                (Err(member), signing, Some(durable), Some(runtime))
             } else {
-                approved_pair(&mut o)?
+                let (tls, enrollment) = approved_pair(&mut o)?;
+                let Enrollment {
+                    signing,
+                    peer,
+                    durable,
+                    runtime,
+                } = enrollment.ok_or("The client needs an approved pair or a group.")?;
+                (Ok((tls, peer)), signing, durable, runtime)
             };
-            let enrollment = enrollment.ok_or("The client needs an approved pair or a group.")?;
-            let owner = enrollment.signing.public().key;
+            let owner = signing.public().key;
             if remembered_consent {
                 crate::client::verify_consent(&profile, &owner)?;
                 eprintln!(
@@ -104,33 +119,37 @@ impl Host {
                     None => (from_environment()?, false),
                 },
             };
-            Ok::<_, &'static str>((token, stored, outer, tls, enrollment))
+            let relay = Relay {
+                url,
+                token,
+                outer,
+                window,
+                tcp_wait,
+            };
+            let peers = match selected {
+                Ok((tls, peer)) => Peers::pair(tls, relay, peer),
+                Err(member) => Peers::Group(
+                    group::Roster::new(member, Some(relay))
+                        .map_err(|_| "The group membership could not be read.")?,
+                ),
+            };
+            Ok::<_, &'static str>((stored, peers, signing, durable, runtime))
         })();
-        let (token, stored_token, outer, tls, enrollment) = match loaded {
+        let (stored_token, peers, signing, durable, _runtime) = match loaded {
             Ok(loaded) => loaded,
             Err(message) => {
                 status.finish(false).map_err(|_| OUTPUT)?;
                 return Err(message);
             }
         };
-        let relay = Arc::new(Reconnector {
-            tls,
-            relay: Relay {
-                url: o.relay.clone().unwrap_or_default(),
-                token,
-                outer,
-                window,
-                tcp_wait,
-            },
-            cancel: Arc::new(AtomicBool::new(false)),
-        });
         let mut session = session_config(&o);
         session.seconds = None;
         Ok(Some(Self {
             session,
-            _cancel: relay.cancel_on_drop(),
-            relay,
-            enrollment,
+            signing,
+            durable,
+            peers,
+            _runtime,
             status,
             pause_file: o.pause_file,
             stored_token,
@@ -138,6 +157,9 @@ impl Host {
     }
     pub fn stored_token(&self) -> bool {
         self.stored_token
+    }
+    pub fn is_group(&self) -> bool {
+        matches!(self.peers, Peers::Group(_))
     }
     pub fn role(&self) -> &'static str {
         self.session.role
@@ -156,49 +178,62 @@ impl Host {
     pub fn finish(&mut self, success: bool) -> std::result::Result<(), &'static str> {
         self.status.finish(success).map_err(|_| OUTPUT)
     }
-    pub fn dial(&self) -> Dialing {
-        let window = self.relay.relay.window;
-        Dialing(
-            self.relay.spawn(
-                self.enrollment.signing.public(),
-                self.session.ttl,
-                Arc::new(std::sync::atomic::AtomicU64::new(
-                    self.enrollment
-                        .durable
-                        .as_ref()
-                        .map_or(0, PeerState::watermark),
-                )),
-                self.enrollment.peer,
-                None,
-                window,
-            ),
-        )
+    /// None for a group, whose session makes all connections itself.
+    pub fn dial(&self) -> Option<Dialing> {
+        let Peers::Pair(relay, peer, _) = &self.peers else {
+            return None;
+        };
+        let watermark = self.durable.as_ref().map_or(0, PeerState::watermark);
+        Some(Dialing(relay.spawn(
+            self.signing.public(),
+            self.session.ttl,
+            Arc::new(std::sync::atomic::AtomicU64::new(watermark)),
+            *peer,
+            None,
+            relay.relay.window,
+        )))
     }
-    /// Run the session until Pause or a failure which the policy does not retry.
+    /// Run the session until Pause or a failure which the policy does not retry. A pair needs its
+    /// first contact; a group makes its own.
     pub fn run(
         mut self,
-        contact: Contact,
+        contact: Option<Contact>,
         supervision: &mut dyn Supervision,
     ) -> std::result::Result<(), &'static str> {
-        eprintln!(
-            "{}",
-            if matches!(self.relay.tls, PeerTls::Group(_)) {
-                "GROUP MEMBER VERIFIED: inner TLS was authenticated by a current member's device key, and both devices have the same group membership."
-            } else {
-                "SAVED PEER VERIFIED: inner TLS was authenticated by the approved device key."
+        let (signing, durable, status) = (self.signing, self.durable, &mut self.status);
+        let result = match (self.peers, contact) {
+            (Peers::Group(roster), None) => {
+                engine::run_group(roster, signing, durable, &self.session, supervision, status)
             }
-        );
-        let result = engine::run_linked(
-            contact.0,
-            self.enrollment.signing,
-            self.enrollment.durable,
-            &self.session,
-            Some(self.relay),
-            supervision,
-            &mut self.status,
-        );
+            (Peers::Pair(relay, _, _cancel), Some(Contact(link))) => {
+                eprintln!(
+                    "SAVED PEER VERIFIED: inner TLS was authenticated by the approved device key."
+                );
+                engine::run_linked(
+                    link,
+                    signing,
+                    durable,
+                    &self.session,
+                    Some(relay),
+                    supervision,
+                    status,
+                )
+            }
+            _ => Err(Error::Setup),
+        };
         self.status.finish(result.is_ok()).map_err(|_| OUTPUT)?;
         result.map_err(client_error)
+    }
+}
+impl Peers {
+    fn pair(tls: PeerTls, relay: Relay, peer: ExpectedPeer) -> Self {
+        let relay = Arc::new(Reconnector {
+            tls,
+            relay,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let cancel = relay.cancel_on_drop();
+        Self::Pair(relay, peer, cancel)
     }
 }
 /// A host with a test identity and no credential store. The Idle marker must
@@ -224,23 +259,31 @@ impl TestHost<'_> {
         assert!(self.idle_file.exists(), "the test would open a clipboard");
         let signing =
             SigningPeer::with_identity(DeviceIdentity::from_test_seed(self.seed)).unwrap();
-        let key = DeviceIdentity::from_test_seed(self.peer_seed).public_key();
         let identity = signing.identity.clone();
-        let (side, tls) = match self.store {
+        let relay = Relay {
+            url: self.url.into(),
+            token: AccessToken::from_bytes_for_test(self.token.as_bytes()),
+            outer: outbound::relay_roots(Some(self.relay_ca)).unwrap(),
+            window: self.window,
+            tcp_wait: Duration::from_secs(5),
+        };
+        let (role, peers) = match self.store {
             Some(store) => {
-                let member = group::Member::new(identity, store).unwrap();
-                assert_eq!(member.peer(), key);
-                let side = member.pair().unwrap().side();
-                (side, PeerTls::Group(Arc::new(member)))
+                let member = Arc::new(group::Member::new(identity, store).unwrap());
+                let roster = group::Roster::new(member, Some(relay)).unwrap();
+                ("group", Peers::Group(roster))
             }
             None => {
+                let key = DeviceIdentity::from_test_seed(self.peer_seed).public_key();
                 let pair = ApprovedPair::new(identity, key).unwrap();
-                (pair.side(), PeerTls::Approved(pair))
+                let role = if pair.side() == Side::A { "a" } else { "b" };
+                let peer = ExpectedPeer { key, session: None };
+                (role, Peers::pair(PeerTls::Approved(pair), relay, peer))
             }
         };
         let pause = self.pause_file.to_str().unwrap().to_owned();
         let session = engine::Config {
-            role: if side == Side::A { "a" } else { "b" },
+            role,
             seconds: None,
             ttl: 1000,
             drift: 1000,
@@ -254,27 +297,12 @@ impl TestHost<'_> {
             #[cfg(target_os = "macos")]
             macos_session_idle: false,
         };
-        let relay = Arc::new(Reconnector {
-            tls,
-            relay: Relay {
-                url: self.url.into(),
-                token: AccessToken::from_bytes_for_test(self.token.as_bytes()),
-                outer: outbound::relay_roots(Some(self.relay_ca)).unwrap(),
-                window: self.window,
-                tcp_wait: Duration::from_secs(5),
-            },
-            cancel: Arc::new(AtomicBool::new(false)),
-        });
         Host {
             session,
-            _cancel: relay.cancel_on_drop(),
-            relay,
-            enrollment: Enrollment {
-                signing,
-                peer: ExpectedPeer { key, session: None },
-                durable: None,
-                runtime: None,
-            },
+            signing,
+            durable: None,
+            peers,
+            _runtime: None,
             status: Reporter::new(Some(File::create(self.status).unwrap())),
             pause_file: Some(pause),
             stored_token: false,

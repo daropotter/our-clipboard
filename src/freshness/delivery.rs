@@ -50,6 +50,9 @@ impl DeliveryReceiver {
     pub fn clock(&self) -> u64 {
         self.state.clock()
     }
+    pub fn winner_clock(&self) -> u64 {
+        self.state.winner_clock()
+    }
     pub fn reserve_publication(&mut self) -> Result<(u64, u64), StateError> {
         self.state.reserve_publication()
     }

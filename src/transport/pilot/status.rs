@@ -1,6 +1,9 @@
 //! Content-free, opt-in JSON Lines on the pilot's preserved stdout descriptor.
+use super::link::LinkId;
 use super::*;
+use crate::receipts::DeliveryProgress;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,15 +71,32 @@ enum Record {
         #[serde(skip_serializing_if = "Option::is_none")]
         retry_in_ms: Option<u64>,
     },
+    /// One link of a group session, counted from 1. Its own field name keeps it apart from the
+    /// state of the client.
+    Link {
+        version: u8,
+        link: usize,
+        link_state: State,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry_in_ms: Option<u64>,
+    },
     Event {
         version: u8,
         event: Event,
+    },
+    /// In a group each member confirms for itself.
+    Confirmed {
+        version: u8,
+        event: Event,
+        applied: usize,
+        expected: usize,
     },
 }
 pub(super) struct Reporter<W: Write = File> {
     output: Option<W>,
     last_state: Option<State>,
     last_retry: Option<u64>,
+    links: BTreeMap<LinkId, (State, Option<u64>)>,
 }
 impl<W: Write> Reporter<W> {
     pub(super) fn new(output: Option<W>) -> Self {
@@ -84,6 +104,7 @@ impl<W: Write> Reporter<W> {
             output,
             last_state: None,
             last_retry: None,
+            links: BTreeMap::new(),
         }
     }
     fn write(&mut self, record: Record) -> Result<()> {
@@ -110,8 +131,39 @@ impl<W: Write> Reporter<W> {
         }
         Ok(())
     }
+    pub(super) fn link(
+        &mut self,
+        link: LinkId,
+        state: State,
+        retry_in_ms: Option<u64>,
+    ) -> Result<()> {
+        if self.links.get(&link) == Some(&(state, retry_in_ms)) {
+            return Ok(());
+        }
+        self.write(Record::Link {
+            version: 1,
+            link: link + 1,
+            link_state: state,
+            retry_in_ms,
+        })?;
+        self.links.insert(link, (state, retry_in_ms));
+        Ok(())
+    }
     pub(super) fn event(&mut self, event: Event) -> Result<()> {
         self.write(Record::Event { version: 1, event })
+    }
+    /// A peer has applied the current local copy; a group says how many of its members have.
+    pub(super) fn confirmed(&mut self, progress: Option<DeliveryProgress>) -> Result<()> {
+        let event = Event::PeerApplicationConfirmed;
+        match progress {
+            None => self.event(event),
+            Some(DeliveryProgress { applied, expected }) => self.write(Record::Confirmed {
+                version: 1,
+                event,
+                applied,
+                expected,
+            }),
+        }
     }
     pub(super) fn finish(&mut self, success: bool) -> Result<()> {
         if !success {
@@ -166,6 +218,33 @@ mod tests {
                 serde_json::json!({"version":1,"event":"local_applied"}),
                 serde_json::json!({"version":1,"event":"peer_application_confirmed"}),
                 serde_json::json!({"version":1,"state":"ended"}),
+            ]
+        );
+    }
+    #[test]
+    fn a_group_reports_each_link_and_each_confirmation() {
+        let mut reporter = Reporter::new(Some(Vec::new()));
+        for _ in 0..2 {
+            reporter.link(0, State::Ready, None).unwrap();
+            reporter
+                .link(1, State::MembershipConflict, Some(30_000))
+                .unwrap();
+        }
+        reporter.confirmed(None).unwrap();
+        let progress = DeliveryProgress {
+            expected: 2,
+            applied: 1,
+        };
+        reporter.confirmed(Some(progress)).unwrap();
+        let output = String::from_utf8(reporter.output.unwrap()).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                r#"{"version":1,"link":1,"link_state":"ready"}"#,
+                r#"{"version":1,"link":2,"link_state":"membership_conflict","retry_in_ms":30000}"#,
+                r#"{"version":1,"event":"peer_application_confirmed"}"#,
+                r#"{"version":1,"event":"peer_application_confirmed","applied":1,"expected":2}"#,
             ]
         );
     }

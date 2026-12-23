@@ -3,7 +3,8 @@
 //! output; nothing here parses arguments or establishes the first connection.
 use super::super::peer_protocol::{Protocol, Settings};
 use super::channel::{Channel, Outcome, Own};
-use super::link::{self, Link, Reconnector, Supervision};
+use super::group::{self, Roster};
+use super::link::{self, Failure, Link, Reconnector, Supervision};
 use super::status::{Event as StatusEvent, Reporter, State as StatusState};
 use super::*;
 use crate::{
@@ -31,6 +32,7 @@ const DRIFT_HORIZON_MS: u64 = 2 * wire::CLOCK_SAMPLE_LIFETIME_MS;
 const GRANULARITY_MARGIN_MULTIPLIER: u64 = 8;
 const APPLY_RETRY_INTERVAL_MS: u64 = 250;
 const SEND_RETRY_INTERVAL_MS: u64 = 500;
+const FIRST_CONTACT_POLL: Duration = Duration::from_millis(50);
 /// What one session needs from the launch options.
 pub(super) struct Config {
     /// Diagnostic prefix only.
@@ -239,9 +241,45 @@ pub(super) fn run_linked(
     let channel = Channel::new(0, o.role.into(), initial.peer.key, reconnect, now);
     let peers = Peers {
         channels: vec![channel],
+        roster: None,
     };
     let durable = (signing, durable);
     Session::start(peers, 0, initial, own, durable, o, supervision, status)?.run()
+}
+/// The session of a group. It waits until any other member is met; the quiet period starts then,
+/// and once for all members.
+pub(super) fn run_group(
+    mut roster: Roster,
+    signing: SigningPeer,
+    durable: Option<PeerState>,
+    o: &Config,
+    supervision: &mut dyn Supervision,
+    status: &mut Reporter,
+) -> Result<()> {
+    let now = wire::now()?;
+    let own = Own::new(&signing, durable.as_ref(), o, now);
+    let mut channels = Vec::new();
+    roster.fill(&mut channels, now);
+    let peers = Peers {
+        channels,
+        roster: Some(roster),
+    };
+    run_peers(peers, own, (signing, durable), o, supervision, status)
+}
+fn run_peers(
+    peers: Peers,
+    own: Own,
+    durable: (SigningPeer, Option<PeerState>),
+    o: &Config,
+    supervision: &mut dyn Supervision,
+    status: &mut Reporter,
+) -> Result<()> {
+    match peers.first_contact(&own, o, supervision, status)? {
+        Some((peers, at, first)) => {
+            Session::start(peers, at, first, own, durable, o, supervision, status)?.run()
+        }
+        None => Ok(()),
+    }
 }
 impl Own {
     fn new(signing: &SigningPeer, durable: Option<&PeerState>, o: &Config, now: u64) -> Self {
@@ -254,13 +292,122 @@ impl Own {
         }
     }
 }
-/// The peers of the session. There is only one so far.
+/// The channels, and for a group the membership which decides about them.
 struct Peers {
     channels: Vec<Channel>,
+    roster: Option<Roster>,
 }
 impl Peers {
     fn connected(&self) -> bool {
         self.channels.iter().any(|channel| channel.link.is_some())
+    }
+    fn first_contact(
+        mut self,
+        own: &Own,
+        o: &Config,
+        supervision: &mut dyn Supervision,
+        status: &mut Reporter,
+    ) -> Result<Option<(Self, usize, Link)>> {
+        loop {
+            let now = wire::now()?;
+            if idle_requested(o.pause_file.as_deref())? {
+                status.state(StatusState::Paused)?;
+                eprintln!("PAUSED: client stopped before meeting another member.");
+                return Ok(None);
+            }
+            if now >= own.end {
+                return Ok(None);
+            }
+            self.follow(now, status)?;
+            for at in 0..self.channels.len() {
+                let Outcome::Met(link) = self.channels[at].dial(own, now, supervision)? else {
+                    continue;
+                };
+                // As for each later link: the exchange may have changed who the peers are, and
+                // another connection may have moved the head since.
+                self.follow(now, status)?;
+                match self.at(&link.peer.key) {
+                    Some(at) if self.current(&link) => return Ok(Some((self, at, link))),
+                    Some(at) => self.channels[at].next_attempt = now + link::delay_ms(0, 0),
+                    None => {}
+                }
+                break;
+            }
+            self.report_links(supervision, status)?;
+            let (state, retry_in_ms) = self.overall(supervision);
+            status.retrying(state, retry_in_ms)?;
+            thread::sleep(FIRST_CONTACT_POLL);
+        }
+    }
+    fn at(&self, key: &[u8; 32]) -> Option<usize> {
+        self.channels.iter().position(|channel| channel.key == *key)
+    }
+    /// Whether this link was agreed on at the head which is followed now, with a device which is
+    /// trusted there. A pair has no membership.
+    fn current(&self, link: &Link) -> bool {
+        self.roster.as_ref().is_none_or(|roster| {
+            link.context
+                .is_some_and(|context| context.membership == roster.standing.head)
+                && roster.standing.peers.contains(&link.peer.key)
+        })
+    }
+    /// Follow the membership store, which connections change from their own threads. The channels
+    /// of devices which are no longer trusted are closed and returned, new members get one.
+    /// Whether the head has moved is for the session to compare.
+    fn follow(&mut self, now: u64, status: &mut Reporter) -> Result<Vec<Channel>> {
+        let Some(roster) = &mut self.roster else {
+            return Ok(Vec::new());
+        };
+        let Some(standing) = roster.member.moved(&roster.standing)? else {
+            return Ok(Vec::new());
+        };
+        roster.standing = standing;
+        let outdated = roster.outdated(&self.channels);
+        let nobody = roster.standing.peers.is_empty();
+        let mut closed = Vec::new();
+        for key in outdated {
+            let Some(at) = self.channels.iter().position(|c| c.key == key) else {
+                continue;
+            };
+            if !nobody {
+                let mut channel = self.channels.remove(at);
+                channel.reset(now);
+                status.link(channel.id, StatusState::Ended, None)?;
+                eprintln!(
+                    "[{}] CLOSED: the device is no longer a trusted member.",
+                    channel.name
+                );
+                closed.push(channel);
+                continue;
+            }
+            // Kept, so that each attempt shows why nobody may be met.
+            let (id, name) = (self.channels[at].id, self.channels[at].name.clone());
+            let mut kept = Channel::new(id, name, key, None, now);
+            kept.known = self.channels[at].known;
+            roster.renew(&mut kept);
+            closed.push(std::mem::replace(&mut self.channels[at], kept));
+        }
+        roster.fill(&mut self.channels, now);
+        Ok(closed)
+    }
+    fn overall(&self, supervision: &dyn Supervision) -> (StatusState, Option<u64>) {
+        let links: Vec<_> = self.channels.iter().map(|c| (c.id, c.joined)).collect();
+        supervision.overall(&links)
+    }
+    /// Which links work, for a group: one state could not say it.
+    fn report_links(&self, supervision: &dyn Supervision, status: &mut Reporter) -> Result<()> {
+        if self.roster.is_none() {
+            return Ok(());
+        }
+        for channel in &self.channels {
+            let (state, retry_in_ms) = match &channel.link {
+                Some(_) if channel.ready() => (StatusState::Ready, None),
+                Some(_) => (StatusState::Synchronizing, None),
+                None => supervision.status(channel.id, channel.joined),
+            };
+            status.link(channel.id, state, retry_in_ms)?;
+        }
+        Ok(())
     }
 }
 /// One local session: one identity, sequence, Lamport clock, admission and clipboard, whatever
@@ -293,19 +440,24 @@ impl<'a> Session<'a> {
     ) -> Result<Self> {
         let now = wire::now()?;
         let settings = settings(own.peer, first.peer, first.context, o)?;
-        let mut protocol = Protocol::with_settings(signing, first.peer, settings, durable)?;
-        protocol.observe_watermark(first.watermark)?;
+        let mut protocol = Protocol::without_peers(signing, settings, durable)?;
+        let admitted = protocol
+            .admit_member(first.peer)
+            .and_then(|_| protocol.observe_watermark(first.watermark));
         own.watermark.store(protocol.watermark(), Ordering::Relaxed);
         let channel = &mut peers.channels[at];
         channel.attach(first, now);
         channel.since = now;
+        if peers.roster.is_some() {
+            verified(&channel.name);
+        }
         supervision.connected(channel.id);
         eprintln!(
             "[{}] Authenticated pilot connected. Waiting through the new-session quiet period; startup contents are ignored.",
             channel.name
         );
         status.state(StatusState::Synchronizing)?;
-        Ok(Self {
+        let mut session = Self {
             o,
             role: o.role,
             own,
@@ -318,7 +470,10 @@ impl<'a> Session<'a> {
             idle: false,
             next_retry: now,
             announced_sync: false,
-        })
+        };
+        // Other members can still be met.
+        session.contain(at, now, admitted)?;
+        Ok(session)
     }
     fn run(mut self) -> Result<()> {
         let (o, role) = (self.o, self.role);
@@ -381,8 +536,10 @@ impl<'a> Session<'a> {
             // Publish control changes before processing any resulting clipboard application.
             self.report()?;
             for at in 0..self.peers.channels.len() {
-                self.receive(at)?;
-                self.greet(at, now)?;
+                let result = self.receive(at);
+                self.contain(at, now, result)?;
+                let result = self.greet(at, now);
+                self.contain(at, now, result)?;
             }
             let ready = self.peers.channels.iter().any(Channel::ready);
             if !self.idle && self.clipboard.is_none() && ready {
@@ -417,6 +574,7 @@ impl<'a> Session<'a> {
         Ok(())
     }
     fn report(&mut self) -> Result<()> {
+        self.peers.report_links(self.supervision, self.status)?;
         if self.peers.connected() {
             let ready = self.peers.channels.iter().any(Channel::ready);
             self.status.state(StatusState::session(
@@ -426,33 +584,36 @@ impl<'a> Session<'a> {
                 self.clipboard.is_some(),
             ))
         } else {
-            let (state, retry_in_ms) = match self.peers.channels.first() {
-                Some(channel) => self.supervision.status(channel.id, channel.joined),
-                None => (StatusState::Disconnected, None),
-            };
+            let (state, retry_in_ms) = self.peers.overall(self.supervision);
             self.status.retrying(state, retry_in_ms)
         }
     }
-    /// Notice lost transports and get new ones. False if no peer
+    /// Notice lost transports and changed membership, and get new transports. False if no peer
     /// can ever be met again.
     fn connections(&mut self, now: u64) -> Result<bool> {
+        self.follow(now)?;
         for at in 0..self.peers.channels.len() {
             let channel = &self.peers.channels[at];
             channel.check_clock(self.o, now);
             match channel.link.as_ref().and_then(Link::failure) {
                 None => {}
                 Some(Error::Io) => self.disconnected(at, now)?,
-                Some(error) => return Err(error),
+                Some(error) => self.contain(at, now, Err(error))?,
             }
         }
         let gone = |channel: &Channel| channel.link.is_none() && channel.relay.is_none();
         if self.peers.channels.iter().all(gone) {
             return Ok(false);
         }
-        for at in 0..self.peers.channels.len() {
+        // By key: a new link can bring a membership which changes the channels.
+        let keys: Vec<_> = self.peers.channels.iter().map(|c| c.key).collect();
+        for key in keys {
+            let Some(at) = self.peers.at(&key) else {
+                continue;
+            };
             match self.peers.channels[at].dial(&self.own, now, &mut *self.supervision)? {
                 Outcome::Pending => {}
-                Outcome::Met(link) => self.adopt(at, link, now)?,
+                Outcome::Met(link) => self.adopt(key, link, now)?,
                 Outcome::Failed(failure) if failure.of_membership() => {
                     // The peer may be removed or on another branch.
                     self.forget(at, now)?;
@@ -477,6 +638,25 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
+    /// What an invalid message does. A pair has only this peer, so its session ends. In a group
+    /// only the connection to this peer ends, and it is retried as slowly as a refused one. A
+    /// failure of this device always ends the session.
+    fn contain(&mut self, at: usize, now: u64, result: Result<()>) -> Result<()> {
+        let failure = match result {
+            Ok(()) => return Ok(()),
+            Err(Error::Frame) if self.peers.roster.is_some() => Failure::Protocol,
+            Err(Error::Authentication) if self.peers.roster.is_some() => Failure::PeerRejected,
+            Err(error) => return Err(error),
+        };
+        let channel = &mut self.peers.channels[at];
+        eprintln!(
+            "[{}] CLOSED: invalid data from this member; other links go on.",
+            channel.name
+        );
+        channel.reset(now);
+        channel.retry(failure, now, self.supervision)?;
+        self.forget(at, now)
+    }
     /// Neither text of this peer which was not applied yet nor text which it has not confirmed
     /// passes any more, even if it is met again.
     fn forget(&mut self, at: usize, now: u64) -> Result<()> {
@@ -490,20 +670,33 @@ impl<'a> Session<'a> {
         let others = self.peers.channels.iter().any(|c| c.device != device);
         withdraw(&mut self.protocol, &mut self.outgoing, device, others)
     }
-    /// Move the session to the membership head which a replacement transport agreed on. Text which
-    /// was signed or buffered under the old head is dropped.
-    fn rebind(&mut self, link: &Link) -> Result<()> {
-        let Some(context) = link.context else {
+    /// Move the session to the membership which the store has now. Text which was signed or
+    /// buffered under the old head is dropped. Every connection was made at the old head, so all
+    /// are made again; this is also how the other members learn of the new one.
+    fn follow(&mut self, now: u64) -> Result<()> {
+        let closed = self.peers.follow(now, self.status)?;
+        for channel in closed {
+            self.protocol.drop_pending_from(&channel.key);
+            self.withdraw(channel.device)?;
+        }
+        let Some(roster) = &self.peers.roster else {
             return Ok(());
         };
-        if context.membership == self.protocol.membership() {
+        let head = roster.standing.head;
+        if head == self.protocol.membership() {
             return Ok(());
         }
+        discard(&mut self.protocol, &mut self.outgoing)?;
+        self.protocol.rebind_membership(head)?;
         for channel in &mut self.peers.channels {
             channel.estimate = None;
+            if channel.link.is_some() {
+                channel.reset(now);
+                self.supervision.connected(channel.id);
+            }
+            // Also those which were refused under the old head and wait for a long time.
+            channel.next_attempt = channel.next_attempt.min(now + link::delay_ms(0, 0));
         }
-        discard(&mut self.protocol, &mut self.outgoing)?;
-        self.protocol.rebind_membership(context.membership)?;
         self.status.event(StatusEvent::MembershipUpdated)?;
         eprintln!(
             "[{}] GROUP MEMBERSHIP UPDATED: the session continues; unconfirmed text is not resent.",
@@ -512,12 +705,21 @@ impl<'a> Session<'a> {
         Ok(())
     }
     /// Take over a new transport before anything is read from it.
-    fn adopt(&mut self, at: usize, link: Link, now: u64) -> Result<()> {
+    fn adopt(&mut self, key: [u8; 32], link: Link, now: u64) -> Result<()> {
         let alone = !self.peers.connected();
+        // The exchange on this very connection may have changed the membership.
+        self.follow(now)?;
+        let Some(at) = self.peers.at(&key) else {
+            return Ok(());
+        };
+        if !self.peers.current(&link) {
+            // Another connection has moved the head since, or is moving it just now.
+            self.peers.channels[at].next_attempt = now + link::delay_ms(0, 0);
+            return Ok(());
+        }
         if alone {
             self.status.state(StatusState::Synchronizing)?;
         }
-        self.rebind(&link)?;
         let others = self.peers.channels.len() > 1;
         let channel = &mut self.peers.channels[at];
         let known = channel.known.is_some();
@@ -527,8 +729,12 @@ impl<'a> Session<'a> {
             &mut channel.estimate,
             &mut self.outgoing,
             others,
-        )?;
-        let (device, name) = (channel.device, channel.name.clone());
+        );
+        let replaced = match replaced {
+            Ok(replaced) => replaced,
+            Err(error) => return self.contain(at, now, Err(error)),
+        };
+        let (device, name, told) = (channel.device, channel.name.clone(), link.told);
         channel.attach(link, now);
         channel.resumed = known;
         channel.announced_resume = false;
@@ -543,12 +749,39 @@ impl<'a> Session<'a> {
             eprintln!(
                 "[{name}] PEER SESSION REPLACED: the approved peer restarted; its old session is retired and unconfirmed text is not resent."
             );
-        } else {
+        } else if known {
             eprintln!(
                 "[{name}] Transport restored; recalibrating the existing authenticated session."
             );
+        } else {
+            verified(&name);
         }
+        self.catch_up(at, told);
         Ok(())
+    }
+    /// Copies travel only over the link of their source. A member whose link to that source is
+    /// down does not see how far the clock has moved, and its next copies would lose against an
+    /// older one here. Only a hello tells the clock without text, so the link is made again.
+    /// Not needed when an own copy is on its way to the peer, which tells it as well.
+    fn catch_up(&mut self, at: usize, seen: u64) {
+        let winner = self.protocol.winner_clock();
+        let channel = &self.peers.channels[at];
+        let sent_soon = self.outgoing.as_ref().is_some_and(|out| {
+            let context = out.event.context();
+            context.lamport >= winner && context.created_boot_ms >= channel.since
+        });
+        if self.peers.channels.len() > 1
+            && channel.told < winner
+            && seen < winner
+            && !sent_soon
+            && let Some(link) = &channel.link
+        {
+            eprintln!(
+                "[{}] REFRESH: this member does not know the latest order; connecting again.",
+                channel.name
+            );
+            link.disconnected();
+        }
     }
     fn set_idle(&mut self, requested: bool) -> Result<()> {
         if requested == self.idle {
@@ -594,6 +827,7 @@ impl<'a> Session<'a> {
     }
     /// One message of a peer. It is only ever checked against that peer's key and session.
     fn frame(&mut self, at: usize, kind: Kind, bytes: &[u8]) -> Result<()> {
+        let group = self.peers.roster.is_some();
         let channel = &mut self.peers.channels[at];
         let Some((peer, _)) = channel.known else {
             return Err(Error::Setup);
@@ -640,7 +874,8 @@ impl<'a> Session<'a> {
                     .protocol
                     .observe_receipt(bytes, &peer, &mut out.tracker);
                 if decision == Ok(ReceiptDecision::New) {
-                    self.status.event(StatusEvent::PeerApplicationConfirmed)?;
+                    let progress = out.tracker.progress();
+                    self.status.confirmed(group.then_some(progress))?;
                     eprintln!("[{}] Peer confirmed application.", channel.name);
                     let everyone = self
                         .peers
@@ -663,6 +898,11 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         let lamport = event.context().lamport;
+        if self.peers.roster.is_some()
+            && !group::plausible_clock(lamport, self.protocol.watermark())
+        {
+            return Err(Error::Frame);
+        }
         if !self.peers.channels[at].ready() {
             return self.protocol.observe_event_clock(event, peer);
         }
@@ -713,6 +953,11 @@ impl<'a> Session<'a> {
                     "[{name}] Peer event skipped by age/order/session checks: {d:?}; its Lamport {lamport}, own clock {}.",
                     self.protocol.watermark()
                 );
+                // One behind is what copies made at the same time look like. Those meet by
+                // themselves, and so does a peer which is only one copy behind.
+                if d == DeliveryDecision::OlderCandidate {
+                    self.catch_up(at, lamport.saturating_add(1));
+                }
             }
         }
         self.protocol.observe_event_clock(event, peer)
@@ -822,7 +1067,8 @@ impl<'a> Session<'a> {
         let session = match &mut self.clipboard {
             Some(session) if !self.idle && channel.ready() => session,
             _ => {
-                return self.protocol.maintain(estimate);
+                let result = self.protocol.maintain(estimate);
+                return self.contain(at, now, result);
             }
         };
         let result = self
@@ -831,7 +1077,7 @@ impl<'a> Session<'a> {
             .inspect_err(|_e| {
                 eprintln!("[{}] Pending-event maintenance failed.", channel.name);
             });
-        match result? {
+        let result = result.and_then(|retried| match retried {
             Some((
                 event,
                 decision @ (DeliveryDecision::Applied { .. }
@@ -846,7 +1092,8 @@ impl<'a> Session<'a> {
                 Ok(())
             }
             _ => Ok(()),
-        }
+        });
+        self.contain(at, now, result)
     }
     /// Send the current publication to every member which is ready and has not confirmed it.
     fn send(&mut self, now: u64) -> Result<()> {
@@ -882,14 +1129,23 @@ impl<'a> Session<'a> {
             {
                 continue;
             }
-            if channel.publish(&out.event)? {
-                out.published = true;
-                channel.last_sent = Some(now);
-                expect(&mut out.tracker, channel)?;
+            match channel.publish(&out.event) {
+                Ok(true) => {
+                    out.published = true;
+                    channel.last_sent = Some(now);
+                    expect(&mut out.tracker, channel)?;
+                }
+                Ok(false) => {}
+                Err(error) => self.contain(at, now, Err(error))?,
             }
         }
         Ok(())
     }
+}
+fn verified(name: &str) {
+    eprintln!(
+        "[{name}] GROUP MEMBER VERIFIED: inner TLS was authenticated by a current member's device key, and both devices have the same group membership."
+    );
 }
 /// Count on a receipt of the peer's current session.
 fn expect(tracker: &mut DeliveryTracker, channel: &Channel) -> Result<()> {
