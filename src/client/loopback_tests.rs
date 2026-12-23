@@ -3,7 +3,7 @@
 //! clipboard is touched.
 use super::control::Control;
 #[cfg(unix)]
-use super::control::endpoint::Endpoint;
+use super::control::{Notice, endpoint::Endpoint};
 use crate::{
     membership::{
         Revision,
@@ -73,6 +73,8 @@ struct Client {
     #[cfg(unix)]
     profile: PathBuf,
     thread: Option<thread::JoinHandle<Result<(), &'static str>>>,
+    #[cfg(unix)]
+    control: Control,
 }
 impl Client {
     fn start(relay: &Relay, name: &str, seed: u8, peer_seed: u8, token: &str) -> Self {
@@ -107,6 +109,8 @@ impl Client {
             (profile, endpoint)
         };
         std::fs::File::create(&status).unwrap();
+        #[cfg(unix)]
+        let shared = control.clone();
         let (url, token) = (relay.url.clone(), token.to_owned());
         let relay_ca = relay.path("relay.pem");
         let (pause_file, status_file) = (pause.clone(), status.clone());
@@ -144,6 +148,8 @@ impl Client {
             #[cfg(unix)]
             profile,
             thread: Some(thread),
+            #[cfg(unix)]
+            control: shared,
         }
     }
     fn records(&self) -> Vec<serde_json::Value> {
@@ -532,8 +538,35 @@ fn a_client_without_a_peer_can_be_paused_and_a_marker_ends_it() {
     a.request("pause");
     a.wait_status("paused again", |s| s["state"] == "paused");
     a.request("stop");
+    let records = a.status.clone();
     a.ended("stop while paused");
+    let ending = concat!(
+        "{\"version\":1,\"state\":\"paused\"}\n",
+        "{\"version\":1,\"state\":\"ended\"}\n"
+    );
+    assert!(read(&records).ends_with(ending), "{}", read(&records));
+    // A marker leaves `paused` as the last record.
+    let records = b.status.clone();
     b.pause("marker while paused");
+    assert!(read(&records).ends_with("{\"version\":1,\"state\":\"paused\"}\n"));
+}
+
+/// An Idle pair never says `ready`, but its reasons end when the connection is.
+#[cfg(unix)]
+#[test]
+fn a_ready_connection_ends_the_reasons_of_an_idle_pair() {
+    let relay = Relay::start();
+    let start = |name: &str, seed| Client::start(&relay, name, seed, 3 - seed, &relay.token);
+    let a = start("a", 1);
+    a.wait_status("alone", |s| s["state"] == "waiting_for_peer");
+    a.control.notice(None, Notice::OwnClockFarAhead);
+    assert_eq!(a.asked()["reasons"][0], "own_clock_far_ahead");
+    let b = start("b", 2);
+    a.wait_status("ready while idle", |s| {
+        s["state"] == "idle" && s["reasons"].is_null()
+    });
+    b.pause("stop b");
+    a.pause("stop a");
 }
 
 /// A connection attempt runs on its own thread and holds the membership store. The next session

@@ -18,7 +18,7 @@ mod stored;
 pub(crate) use stored::saved_relay;
 pub(crate) use stored::{has_saved_relay, stored_token, verify_consent};
 
-use crate::transport::pilot::host::{Host, Output, State, pause_marker};
+use crate::transport::pilot::host::{Finished, Host, Output, State, pause_marker};
 use control::Control;
 pub use control::command as control_command;
 use std::{path::Path, time::Duration};
@@ -73,7 +73,7 @@ fn supervise(
     let Some(host) = open()? else {
         return Ok(false);
     };
-    session(host)?;
+    let mut last = session(host)?;
     while let Some(state) = control.interruption() {
         if state == State::Paused {
             eprintln!("PAUSED: the client keeps running without a session until `client resume`.");
@@ -83,12 +83,16 @@ fn supervise(
         }
         eprintln!("RESUMED: starting a new session.");
         let Some(host) = open()? else { break };
-        session(host)?;
+        last = session(host)?;
+    }
+    // Stopped while paused, the client has said nothing after `paused`.
+    if control.interruption() == Some(State::Ended) {
+        last.stopped()?;
     }
     Ok(true)
 }
 /// From the first attempt to meet a peer to the end of the session.
-fn session(mut host: Host) -> Result<(), &'static str> {
+fn session(mut host: Host) -> Result<Finished, &'static str> {
     if host.is_group() {
         let mut supervision = links::Links::new(host.stored_token());
         return host.run(None, &mut supervision);
@@ -100,7 +104,7 @@ fn session(mut host: Host) -> Result<(), &'static str> {
             let state = host.interruption()?.unwrap_or(State::Paused);
             host.report(state, None)?;
             eprintln!("PAUSED: client stopped before meeting the peer.");
-            Ok(())
+            Ok(host.finished())
         }
         Err(message) => {
             host.finish(false)?;
