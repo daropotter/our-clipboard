@@ -128,9 +128,6 @@ impl Monitor {
         });
         Self { snapshot, stop }
     }
-    pub fn state(&self) -> State {
-        self.observe().state
-    }
     pub(crate) fn observe(&self) -> Observed {
         use crate::freshness::{BootClock, SystemBootClock};
         let unknown = Observed::unknown(Reason::QueryFailed);

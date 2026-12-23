@@ -23,10 +23,7 @@ mod private;
 pub mod receipts;
 #[cfg(feature = "clipboard")]
 pub mod session;
-#[cfg(all(
-    feature = "clipboard",
-    any(target_os = "linux", target_os = "macos", windows, test)
-))]
+#[cfg(feature = "clipboard")]
 mod session_watch;
 pub mod text;
 pub mod transport;

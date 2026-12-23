@@ -690,6 +690,46 @@ fn relay_structured_status_is_content_free_on_pause_and_setup_failure() {
     assert!(!own.exists() && !peer.exists());
 }
 
+#[cfg(all(feature = "clipboard", not(windows)))]
+#[test]
+fn windows_session_option_never_falls_back_on_another_os() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = dir.path().join("own.offer");
+    let output = Command::new(env!("CARGO_BIN_EXE_our-clipboard"))
+        .args([
+            "pilot",
+            "--replace-clipboard",
+            "--relay",
+            "wss://localhost/our-clipboard/v1",
+            "--room",
+            &"1".repeat(64),
+            "--side",
+            "a",
+            "--offer",
+            offer.to_str().unwrap(),
+            "--peer-offer",
+            dir.path().join("peer.offer").to_str().unwrap(),
+            "--max-drift-ppm",
+            "1000",
+            "--clock-granularity-ms",
+            "1",
+            "--windows-session-idle",
+        ])
+        .env_remove("OUR_CLIPBOARD_RELAY_TOKEN")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_SESSION_TYPE")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("requires Windows")
+    );
+    assert!(!offer.exists());
+}
+
 #[test]
 #[cfg(all(feature = "clipboard", windows))]
 fn windows_pilot_refuses_other_systems_modes_before_creating_anything() {

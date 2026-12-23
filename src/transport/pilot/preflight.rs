@@ -61,8 +61,8 @@ fn check(path: &Path) -> std::result::Result<String, &'static str> {
                 "present; an interrupted write will be recovered at launch, content not verified"
             }
         };
-        let platform = if cfg!(windows) {
-            "\nWindows: the pilot does not detect screen lock or session changes."
+        let platform = if cfg!(windows) && !o.windows_session_idle {
+            "\nWindows: without --windows-session-idle the pilot does not detect screen lock or session changes."
         } else {
             ""
         };

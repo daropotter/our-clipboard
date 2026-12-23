@@ -292,10 +292,7 @@ impl TestHost<'_> {
             experimental_wayland: false,
             idle_file: Some(self.idle_file.to_str().unwrap().into()),
             pause_file: Some(pause.clone()),
-            #[cfg(target_os = "linux")]
-            logind_idle: false,
-            #[cfg(target_os = "macos")]
-            macos_session_idle: false,
+            session_idle: false,
         };
         Host {
             session,

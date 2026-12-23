@@ -94,7 +94,8 @@ files. The existing ephemeral/interactive/SSH command-line modes remain availabl
 separately; configuration files cannot select them.
 
 Optional fields are `seconds` (default 300), `ttl_ms` (default 30000), `relay_ca`,
-`idle_file`, `pause_file`, `reconnect`, `logind_idle` and `macos_session_idle`.
+`idle_file`, `pause_file`, `reconnect`, `logind_idle`, `macos_session_idle` and
+`windows_session_idle`.
 Optional `experimental_wayland` explicitly selects the Linux native data-control
 [experimental relay pilot](WAYLAND-PILOT.md); its default is false.
 Optional `status_json` enables [structured runtime status](PILOT-STATUS.md).
