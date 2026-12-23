@@ -228,6 +228,31 @@ impl ClockEstimate {
         }
         self
     }
+    /// The greatest possible age, by the best usable sample, of something which is created about
+    /// now, sent after `holdback_ms` and as long on its way as the sample was. However the round
+    /// trip divides between the directions, it counts in full: one part as real age and the
+    /// other as uncertainty.
+    #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
+    pub(crate) fn age_on_arrival_ms(
+        &self,
+        holdback_ms: u64,
+        now_ms: u64,
+    ) -> Result<u64, ClockError> {
+        let age = |sample: &Sample| -> Result<i128, ClockError> {
+            let horizon = 2 * u128::from(sample.elapsed(now_ms)?)
+                + u128::from(sample.rtt_ms)
+                + u128::from(holdback_ms);
+            // Of the granularity in the width, half belongs to the other bound.
+            let bounds = sample.offset_upper - sample.offset_lower;
+            let other = 2 * i128::from(self.policy.granularity_ms);
+            Ok(i128::from(holdback_ms) + bounds - other + self.policy.margin(horizon)?)
+        };
+        let mut least = age(&self.latest)?;
+        if self.best.usable(&self.policy, now_ms) {
+            least = least.min(age(&self.best)?);
+        }
+        u64::try_from(least).map_err(|_| ClockError::InvalidPolicy)
+    }
     /// How far apart the bounds are for the age of something created about now.
     #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
     pub(crate) fn uncertainty_ms(&self, now_ms: u64) -> Result<u64, ClockError> {

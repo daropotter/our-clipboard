@@ -64,6 +64,8 @@ pub(super) struct Channel {
     pub told: u64,
     /// Its latest event, if that is too young to be judged. At most one.
     pub held: Option<Held>,
+    /// Whether it was said that the TTL is too short for this link.
+    pub announced_short_ttl: bool,
     pub resumed: bool,
     pub announced_resume: bool,
 }
@@ -98,6 +100,7 @@ impl Channel {
             last_sent: None,
             told: 0,
             held: None,
+            announced_short_ttl: false,
             resumed: false,
             announced_resume: false,
         }
@@ -129,6 +132,7 @@ impl Channel {
     pub fn reset(&mut self, now: u64) {
         self.link = None;
         self.held = None;
+        self.announced_short_ttl = false;
         self.joined = false;
         self.probes.reset(now);
         self.calibrated = false;

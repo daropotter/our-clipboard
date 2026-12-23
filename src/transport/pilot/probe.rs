@@ -2,6 +2,7 @@
 //! nothing here changes which replies are trusted. The caller supplies the time.
 use super::super::peer_protocol as wire;
 use crate::freshness::{ClockProbe, ClockReply};
+use std::collections::VecDeque;
 
 /// An unanswered probe is abandoned and repeated after this long. A later reply would be rejected.
 pub(super) const PROBE_TIMEOUT_MS: u64 = wire::CLOCK_MAX_RTT_MS;
@@ -13,9 +14,13 @@ const PROBE_INTERVAL_MS: u64 = 5000;
 const RECALIBRATE_DELAY_MS: u64 = 250;
 /// So many late replies in a row are the connection and not a single delay.
 const LATE_REPLIES_TO_REPORT: u32 = 3;
+/// How many abandoned probes are remembered, about one for each second of delay.
+const ABANDONED_PROBES: usize = 32;
 
 pub(super) struct ProbeSchedule {
     pending: Option<(ClockProbe, u64)>,
+    /// Unanswered in time, the oldest first.
+    abandoned: VecDeque<ClockProbe>,
     next_at: u64,
     /// End of the accepted sample's lifetime; zero without calibration.
     valid_until: u64,
@@ -27,6 +32,7 @@ impl ProbeSchedule {
     pub fn new(now: u64) -> Self {
         Self {
             pending: None,
+            abandoned: VecDeque::new(),
             next_at: now,
             valid_until: 0,
             late: 0,
@@ -39,12 +45,13 @@ impl ProbeSchedule {
     }
     /// Whether to send a probe now. Abandons one that timed out.
     pub fn due(&mut self, now: u64) -> bool {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(_, at)| now.saturating_sub(*at) > PROBE_TIMEOUT_MS)
-        {
-            self.pending = None;
+        let timed_out =
+            |(_, at): &mut (ClockProbe, u64)| now.saturating_sub(*at) > PROBE_TIMEOUT_MS;
+        if let Some((probe, _)) = self.pending.take_if(timed_out) {
+            if self.abandoned.len() == ABANDONED_PROBES {
+                self.abandoned.pop_front();
+            }
+            self.abandoned.push_back(probe);
             self.next_at = now;
         }
         self.pending.is_none() && now >= self.next_at
@@ -53,13 +60,16 @@ impl ProbeSchedule {
         self.pending = Some((probe, now));
         self.next_at = now + PROBE_INTERVAL_MS;
     }
-    /// The outstanding probe, if this reply answers it. A late reply to an abandoned probe leaves
-    /// it outstanding: else each reply would use up the next probe, and a link which was slow once
-    /// would never calibrate again.
+    /// The probe which this reply answers, if there is one. That of a late reply was abandoned and
+    /// can only be rejected; the outstanding one stays. Else each reply would use up the next
+    /// probe, and a link which was slow once would never calibrate again.
     pub fn take(&mut self, reply: &ClockReply) -> Option<ClockProbe> {
-        self.pending
-            .take_if(|(probe, _)| probe.is_answered_by(reply))
-            .map(|(probe, _)| probe)
+        let answered = |probe: &ClockProbe| probe.is_answered_by(reply);
+        if let Some((probe, _)) = self.pending.take_if(|(probe, _)| answered(probe)) {
+            return Some(probe);
+        }
+        let at = self.abandoned.iter().position(answered)?;
+        self.abandoned.remove(at)
     }
     /// A reply took longer than is accepted. True once if that keeps the session uncalibrated.
     pub fn late(&mut self, now: u64) -> bool {
@@ -74,8 +84,12 @@ impl ProbeSchedule {
         self.reported = false;
         self.valid_until = now + wire::CLOCK_SAMPLE_LIFETIME_MS;
     }
-    /// Keep the regular time unless there is, or by then will be, no calibration.
+    /// Keep the regular time unless there is, or by then will be, no calibration. A probe which
+    /// is still outstanding decides that itself.
     pub fn rejected(&mut self, now: u64) {
+        if self.pending.is_some() {
+            return;
+        }
         let soonest = (now + RECALIBRATE_DELAY_MS).max(self.valid_until);
         self.next_at = self.next_at.min(soonest);
     }

@@ -128,6 +128,11 @@ Events are independent of readiness transitions:
   enough. Written at most once until a sample is accepted or the connection is
   replaced. A group adds the number of the link:
   `{"version":1,"link":2,"event":"clock_round_trip_too_long"}`.
+- `ttl_too_short_for_link`: the link is ready, but at its measured round trip a text from the peer
+  is too old on arrival to be told from an expired one, so this device
+  [applies none](PILOT.md#what-a-slow-link-costs). Use a longer TTL on both computers. Written
+  at most once per connection, with the number of the link in a group. It does not
+  change the state, and text passes again if the link becomes faster.
 
 The schema carries no text, text length/hash, event/device/session IDs, names,
 paths, URLs, fingerprints, credentials or backend error strings. It is operational

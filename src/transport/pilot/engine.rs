@@ -39,6 +39,13 @@ const GRANULARITY_MARGIN_MULTIPLIER: u64 = 8;
 const APPLY_RETRY_INTERVAL_MS: u64 = 250;
 const SEND_RETRY_INTERVAL_MS: u64 = 500;
 const FIRST_CONTACT_POLL: Duration = Duration::from_millis(50);
+/// How long after a copy was made it is sent.
+fn send_holdback_ms(o: &Config) -> u64 {
+    let drift = u64::from(o.drift);
+    BASE_SEND_HOLDBACK_MS
+        + (DRIFT_HORIZON_MS * drift).div_ceil(1_000_000 - drift)
+        + GRANULARITY_MARGIN_MULTIPLIER * o.granularity
+}
 /// What one session needs from the launch options.
 pub(super) struct Config {
     /// Diagnostic prefix only.
@@ -815,10 +822,7 @@ impl<'a> Session<'a> {
         pass(self)
     }
     fn receive(&mut self, at: usize) -> Result<()> {
-        self.at_head(|session| {
-            session.frames(at)?;
-            session.judge_held(at)
-        })
+        self.at_head(|session| session.frames(at))
     }
     /// Reader/writer queues each hold one bounded frame; backpressure never blocks the event loop.
     fn frames(&mut self, at: usize) -> Result<()> {
@@ -852,12 +856,14 @@ impl<'a> Session<'a> {
                 channel.queue(Kind::Reply, reply)?;
             }
             Kind::Reply => {
-                let result = ClockReply::from_wire(bytes).and_then(|reply| {
-                    // Without its probe, that was abandoned when the accepted time had passed.
-                    let probe = channel.probes.take(&reply);
-                    let probe = probe.ok_or(ClockError::RoundTripTooLong)?;
-                    self.protocol.finish_probe(probe, &reply, &peer)
-                });
+                let result = match ClockReply::from_wire(bytes) {
+                    Ok(reply) => match channel.probes.take(&reply) {
+                        Some(probe) => self.protocol.finish_probe(probe, &reply, &peer),
+                        // It answers nothing which was asked, so it says nothing about the link.
+                        None => return Ok(()),
+                    },
+                    Err(error) => Err(error),
+                };
                 let now = wire::now()?;
                 match result {
                     Ok(estimate) => {
@@ -944,10 +950,14 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
-    /// Treat a held event like one which arrives now: every check is made again.
+    /// Treat a held event like one which arrives now: every check is made again. The connection
+    /// may have ended since the start of this round, and the event ends with it.
     fn judge_held(&mut self, at: usize) -> Result<()> {
         let now = wire::now()?;
         let channel = &mut self.peers.channels[at];
+        if channel.link.as_ref().is_none_or(|l| l.failure().is_some()) {
+            channel.held = None;
+        }
         let (Some(held), Some((peer, _))) = (&mut channel.held, channel.known) else {
             return Ok(());
         };
@@ -1083,6 +1093,22 @@ impl<'a> Session<'a> {
             );
             self.announced_sync = true;
         }
+        // Said and not enforced: a link this near to its limit may still pass some texts.
+        if channel.ready()
+            && !channel.announced_short_ttl
+            && let (Some(estimate), Some((_, ttl))) = (&channel.estimate, channel.known)
+            && estimate
+                .age_on_arrival_ms(send_holdback_ms(self.o), now)
+                .is_ok_and(|age| age >= u64::from(ttl.min(self.o.ttl)))
+        {
+            eprintln!(
+                "[{}] TTL: this connection is so slow that a received text can no longer be told from an expired one, so none is applied. Use a longer TTL on both computers.",
+                channel.name
+            );
+            channel.announced_short_ttl = true;
+            let (group, slow) = (self.peers.roster.is_some(), StatusEvent::TtlTooShortForLink);
+            self.status.link_event(group, channel.id, slow)?;
+        }
         if channel.resumed && channel.ready() && !channel.announced_resume {
             eprintln!(
                 "[{}] RECONNECTED: existing session ready; original TTL unchanged.",
@@ -1124,10 +1150,7 @@ impl<'a> Session<'a> {
                 expect(&mut tracker, channel)?;
             }
         }
-        let send_after = event.context().created_boot_ms
-            + BASE_SEND_HOLDBACK_MS
-            + (DRIFT_HORIZON_MS * u64::from(o.drift)).div_ceil(1_000_000 - u64::from(o.drift))
-            + GRANULARITY_MARGIN_MULTIPLIER * o.granularity;
+        let send_after = event.context().created_boot_ms + send_holdback_ms(o);
         self.outgoing = Some(Outgoing {
             event,
             tracker,
@@ -1137,7 +1160,14 @@ impl<'a> Session<'a> {
         Ok(())
     }
     fn maintain(&mut self, now: u64) -> Result<()> {
-        self.at_head(|session| session.pending(now))
+        self.at_head(|session| {
+            session.pending(now)?;
+            for at in 0..session.peers.channels.len() {
+                let result = session.judge_held(at);
+                session.contain(at, now, result)?;
+            }
+            Ok(())
+        })
     }
     /// Apply a buffered event once that is possible, or drop it once it is too old. Its age can
     /// only be judged with the clock of the device it came from.

@@ -63,6 +63,8 @@ pub(super) enum Event {
     MembershipUpdated,
     /// Clock replies keep taking longer than accepted, so nothing can be sent or applied.
     ClockRoundTripTooLong,
+    /// The link is ready, but slower than the TTL of its texts allows.
+    TtlTooShortForLink,
 }
 #[derive(Serialize)]
 #[serde(untagged)]

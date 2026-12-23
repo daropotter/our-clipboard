@@ -79,8 +79,14 @@ up to `W` from the usable TTL, both ends together:
 | 100 ms | 0.19 s | 29.8 s |
 | 1 s, the limit | 1.09 s | 28.9 s |
 
-- **At the old end** text is dropped up to `W` before its TTL. A TTL not longer than `W`
-  can therefore apply nothing on such a link; use several seconds.
+- **At the old end** text is dropped up to `W` before its TTL.
+- **The shortest useful TTL** is longer than `W`, because a text is sent only after the holdback
+  below (0.3 s with these values) and also needs time on its way. On arrival its greatest possible
+  age is about `RTT + holdback + 4·g + drift`, however the delay divides between the
+  directions. So the TTL has to exceed **RTT + 0.35 s**: 1.35 s at the limit, and more
+  for repeats and large texts. With `--ttl-ms 1000` nothing passes on a steady link above about
+  0.65 to 0.7 s, although it is `READY`. The device then prints `TTL:` and writes
+  [`ttl_too_short_for_link`](PILOT-STATUS.md#events). Use several seconds.
 - **At the young end** text which arrives much faster than the sample did is held in memory and
   judged again every 250 ms, for less than `W`. Only the latest one is held,
   and it is discarded with the connection or at its TTL.

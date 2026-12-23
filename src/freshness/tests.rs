@@ -566,6 +566,47 @@ fn the_documented_worst_case_uncertainty_holds() {
     }
 }
 
+/// The claim that nothing can pass is made exactly from the TTL on at which it is true.
+#[test]
+fn a_ttl_is_too_short_for_a_link_exactly_when_no_text_is_fresh_on_arrival() {
+    const HOLDBACK: i64 = 299;
+    let f = Fixture::new();
+    let truth = Truth { ppm: 0 };
+    let probed = 100_000_000;
+    let mut sequence = 0;
+    for rtt in [0, 100, 700, 1000] {
+        for reply in [0, rtt / 2, rtt] {
+            let legs = ((rtt - reply) * 1000, reply * 1000);
+            let sample = truth.sample(&f, probed, legs, 1000).unwrap();
+            for later in [0, 5000, 18_000] {
+                let created = probed + (rtt + later) * 1000;
+                sequence += 1;
+                let event = f.event(sequence, sequence, truth.source(created), 1);
+                let event = event
+                    .verify_with_trusted_key(&f.source.public_key())
+                    .unwrap();
+                let arrival = Truth::local(created + (HOLDBACK + reply) * 1000);
+                let age = sample.age_on_arrival_ms(HOLDBACK as u64, Truth::local(created));
+                let age = u32::try_from(age.unwrap()).unwrap();
+                let context = (rtt, reply, later, age);
+                // About round trip and holdback, not the width of the interval.
+                let nominal = u32::try_from(rtt + HOLDBACK).unwrap();
+                assert!((nominal + 4..=nominal + 50).contains(&age), "{context:?}");
+                let fresh = |ttl| {
+                    let binding = f.receiver(0).binding;
+                    let receiver =
+                        ReceiverSession::after_authenticated_handshake(binding, 0, ttl).unwrap();
+                    sample.assess(&event, &receiver, arrival) == Ok(Freshness::Fresh)
+                };
+                assert!(!fresh(age), "said nothing: {context:?}");
+                assert!(!fresh(age - 1), "said nothing: {context:?}");
+                // A few milliseconds of drift and rounding depend on how the round trip divides.
+                assert!(fresh(age + 1 + 3), "false alarm: {context:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn text_is_too_young_only_until_its_age_is_certain_and_never_when_it_may_have_expired() {
     let f = Fixture::new();

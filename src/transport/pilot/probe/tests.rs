@@ -4,8 +4,8 @@ use super::*;
 use crate::{
     events::{EventContext, SessionId, SignedTextEvent},
     freshness::{
-        ClockBinding, ClockEstimate, ClockPolicy, ClockReply, Freshness, ReceiverBinding,
-        ReceiverSession,
+        ClockBinding, ClockError, ClockEstimate, ClockPolicy, ClockReply, Freshness,
+        ReceiverBinding, ReceiverSession,
     },
     identity::DeviceIdentity,
 };
@@ -25,6 +25,7 @@ struct Simulation {
     /// Signed replies on the wire with their arrival times. They keep their order.
     in_flight: VecDeque<(u64, ClockReply)>,
     sent: Vec<u64>,
+    reports: u32,
     estimate: Option<(u64, ClockEstimate)>,
 }
 impl Simulation {
@@ -44,6 +45,7 @@ impl Simulation {
             schedule: ProbeSchedule::new(now),
             in_flight: VecDeque::new(),
             sent: Vec::new(),
+            reports: 0,
             estimate: None,
         }
     }
@@ -71,7 +73,12 @@ impl Simulation {
                         self.schedule.accepted(now);
                         self.estimate = Some((now, estimate));
                     }
-                    Err(_) => self.schedule.rejected(now),
+                    Err(error) => {
+                        // In this order, as the session does it.
+                        assert_eq!(error, ClockError::RoundTripTooLong);
+                        self.schedule.rejected(now);
+                        self.reports += u32::from(self.schedule.late(now));
+                    }
                 }
             }
             if self.schedule.due(now) {
@@ -143,8 +150,28 @@ fn a_rejected_first_sample_is_repeated_while_the_pending_copy_is_still_fresh() {
 fn one_late_reply_does_not_keep_an_acceptable_link_uncalibrated() {
     let mut link = Simulation::new(0);
     link.run(0, 60_000, |n| Some(if n == 0 { 1150 } else { 700 }));
-    assert_eq!(link.sent[..3], [0, 1001, 6001]);
+    // Neither a lasting confusion nor an extra probe after the recovery.
+    assert_eq!(link.sent[..4], [0, 1001, 6001, 11_001]);
     assert!(link.estimate.is_some());
+    assert_eq!(link.reports, 0);
+}
+
+#[test]
+fn a_reply_to_nothing_which_was_asked_changes_nothing() {
+    let peer = Simulation::new(0);
+    let mut schedule = ProbeSchedule::new(0);
+    let (probe, reply) = peer.answered(0);
+    schedule.sent(probe, 0);
+    for _ in 0..5 {
+        assert!(schedule.take(&peer.answered(0).1).is_none());
+    }
+    // An abandoned probe is still known, once, and the current one stays outstanding.
+    assert!(schedule.due(1001));
+    let (current, answer) = peer.answered(1001);
+    schedule.sent(current, 1001);
+    assert!(schedule.take(&reply).is_some());
+    assert!(schedule.take(&reply).is_none());
+    assert!(schedule.take(&answer).is_some());
 }
 
 #[test]
@@ -200,6 +227,8 @@ fn a_link_that_never_passes_stays_uncalibrated_at_a_bounded_rate() {
         let mut link = Simulation::new(0);
         link.run(0, 60_000, |_| rtt);
         assert!(link.estimate.is_none());
+        // Also if several probes are under way at once; silence is no evidence of slowness.
+        assert_eq!(link.reports, u32::from(rtt.is_some()));
         assert!(link.sent.len() as u64 <= most, "{}", link.sent.len());
         assert!(
             link.sent.len() as u64 >= most - 2,

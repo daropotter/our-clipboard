@@ -1,5 +1,5 @@
 #!/bin/bash
-# Each argument is "DELAY_MS ready|refused"; see slow_link_scenario.py. NET_ADMIN applies only to
+# Each argument is "DELAY_MS ready|refused|short-ttl"; see slow_link_scenario.py. NET_ADMIN applies only to
 # the container's own network namespace, which has no other interface than its loopback.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

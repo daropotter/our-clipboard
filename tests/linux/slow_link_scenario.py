@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Two pilots over a real WSS relay on a slow link, in a disposable container with NET_ADMIN.
 
-`slow_link_scenario.py PILOT HELPER DELAY_MS ready|refused`: netem delays every loopback packet by
+`slow_link_scenario.py PILOT HELPER DELAY_MS ready|refused|short-ttl`: netem delays every loopback packet by
 DELAY_MS. A clock probe crosses the loopback four times (device, relay, device and back), so its
 round trip is a little more than four delays. X11 uses Unix sockets and is not delayed.
 """
@@ -18,9 +18,9 @@ import time
 
 binary, helper = sys.argv[1:3]
 delay_ms, expected = int(sys.argv[3]), sys.argv[4]
-assert expected in ("ready", "refused")
+assert expected in ("ready", "refused", "short-ttl")
 PORT = 443
-TTL_MS = 3000
+TTL_MS = 1000 if expected == "short-ttl" else 3000
 DISPLAYS = {"a": ":91", "b": ":92"}
 children, handles = [], []
 current_step = "setup"
@@ -74,6 +74,14 @@ def listening():
     with socket.socket() as probe:
         probe.settimeout(5)
         return probe.connect_ex(("127.0.0.1", PORT)) == 0
+
+
+def finish(pilots):
+    step("pause")
+    for side, pilot in pilots.items():
+        (root / f"{side}.pause").touch()
+        assert pilot.wait(timeout=5) == 0, "Pause failed"
+    print(f"Slow link passed: {delay_ms} ms per direction, {expected}.")
 
 
 def main(root):
@@ -162,6 +170,14 @@ def main(root):
                  TTL_MS / 1000 + 12)
         ready_after = time.monotonic() - connected
         assert inspect("a", "inspect-request") and inspect("b", "inspect-response"), "Startup contents propagated"
+        if expected == "short-ttl":
+            wait_for(lambda: all(events(side, "ttl_too_short_for_link") for side in pilots), "short-ttl-reported")
+            seed("a", "seed-request")
+            wait_for(lambda: events("a", "local_event_expired") == 1, "expired-at-source", 6)
+            time.sleep(1)
+            assert inspect("b", "inspect-response"), "Text of uncertain age was applied"
+            assert all(events(side, "ttl_too_short_for_link") == 1 for side in pilots), "Reported again"
+            return finish(pilots)
         seed("a", "seed-request")
         wait_for(lambda: inspect("b", "inspect-request"), "copy-a-to-b", 5)
         wait_for(lambda: events("a", "peer_application_confirmed") == 1, "receipt-a", 5)
@@ -183,12 +199,9 @@ def main(root):
         seed("a", "seed-request")
         wait_for(lambda: inspect("b", "inspect-request"), "copy-after-expiry", 5)
         assert events("b", "local_applied") == 2, "Unexpected number of applications"
+        assert not any(events(side, "ttl_too_short_for_link") for side in pilots), "False alarm"
         print(f"Ready {ready_after:.1f} s after connecting (quiet period {TTL_MS / 1000:.0f} s).")
-    step("pause")
-    for side, pilot in pilots.items():
-        (root / f"{side}.pause").touch()
-        assert pilot.wait(timeout=5) == 0, "Pause failed"
-    print(f"Slow link passed: {delay_ms} ms per direction, {expected}.")
+    finish(pilots)
 
 
 with tempfile.TemporaryDirectory() as directory:

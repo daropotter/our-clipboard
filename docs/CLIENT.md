@@ -319,7 +319,8 @@ still ends the client with `failed` and exit code 2; nothing restarts it.
   the latencies of both computers to the relay may add up to half a second. On a slower
   link both stay `synchronizing` and report
   [`clock_round_trip_too_long`](PILOT-STATUS.md#events). Slow links below that
-  [shorten the usable TTL](PILOT.md#what-a-slow-link-costs) by up to 1.1 seconds.
+  [shorten the usable TTL](PILOT.md#what-a-slow-link-costs) by up to 1.1 seconds, and need a TTL of more
+  than the round trip plus 0.35 seconds.
 - A process stopped while waiting leaves its relay entry for up to two minutes.
   The next process is turned away until then, or until the peer has met and
   dropped that entry; both keep retrying.
