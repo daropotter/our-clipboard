@@ -231,6 +231,10 @@ fn a_client_which_cannot_be_reached_is_not_reported_as_absent() {
         call(directory.path(), Request::Status),
         Err(CallError::NotRunning)
     );
+    // Nor does a lock which cannot be asked mean that nobody holds it.
+    fs::remove_file(directory.path().join(LOCK)).unwrap();
+    fs::create_dir(directory.path().join(LOCK)).unwrap();
+    unreachable("unusable lock");
 }
 /// Like a suspended client: the queue fills up, and no call may wait for longer than its limit.
 #[test]
