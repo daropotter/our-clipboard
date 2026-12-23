@@ -48,6 +48,9 @@ behaviour of desktop Windows are untested.
 
 ## What works
 
+[`client run` and `client consent`](CLIENT.md#windows) work too, `client run`
+only with the session gate.
+
 `our-clipboard pilot --replace-clipboard --relay ...` as in [the outbound
 pilot](OUTBOUND-PILOT.md): fresh unsigned or device-signed offers, saved peers,
 `--approved-pair` and `pilot --config` launch files. Also `--relay-ca`,
@@ -100,7 +103,8 @@ Manager, so the fingerprint does not change) and approve the peers again.
 | Request | Reason |
 | --- | --- |
 | `--ssh`, `--stdio` | SSH mode supports Linux and macOS only. |
-| `client run`, `client relay`, `client consent` | The persistent client requires a lock gate, which Windows does not have yet. |
+| `client run` without `--windows-session-idle` | A client which keeps running needs the [session gate](#session-gate). |
+| `client relay` | Hidden token entry and the owner check of a token file are not implemented on Windows. Use `OUR_CLIPBOARD_RELAY_TOKEN`. |
 | `--logind-idle`, `--macos-session-idle` | Other systems' session gates; use `--windows-session-idle`. |
 
 ## What CI checks
@@ -118,6 +122,8 @@ clipboard**. The `native-clipboard (windows-2025)` job runs a real pilot with
 with the real gate and clipboard which exchanges text with a test clipboard in
 both directions. Tests with injected observations check on every system that
 `Idle` and `Unknown` never open the clipboard, and buffering, expiry and resume.
+The `native-identity (windows-2025)` job also runs two `client run` processes
+with the gate and Idle markers, and checks the refusal without the gate.
 The hosted runner is always unlocked, so **no lock or unlock has been observed**.
 `tests/cli.rs` checks the refusals and the session diagnostics.
 

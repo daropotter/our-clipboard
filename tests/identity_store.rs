@@ -349,6 +349,54 @@ fn windows_pilots_run_with_identity_profiles_and_launch_files() {
         });
         finish(a, b);
     }
+
+    // The client refuses to run without the session gate.
+    for path in &files {
+        let refused = call(&["client", "run", "--replace-clipboard", "--config"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(2));
+        let errors = String::from_utf8(refused.stderr).unwrap();
+        assert!(errors.contains("needs --windows-session-idle"), "{errors}");
+    }
+    // With it, two clients run from the same launch files.
+    let [a, b] = files.clone().map(|path| {
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        data["windows_session_idle"] = true.into();
+        // Overwriting keeps the access list of the file.
+        std::fs::write(&path, data.to_string()).unwrap();
+        let mut command = call(&["client", "run", "--replace-clipboard", "--config"]);
+        command.arg(path);
+        relay::Process::spawn(command)
+    });
+    let (mut a, mut b) = (a, b);
+    a.line("SYNCHRONIZED:");
+    b.line("SYNCHRONIZED:");
+    // A client ends on its own Pause marker; the other one keeps waiting.
+    for (side, client) in [("a", &mut a), ("b", &mut b)] {
+        std::fs::write(root.join(format!("pause-{side}")), []).unwrap();
+        let (status, _, errors) = client.finish();
+        assert!(status.success(), "{errors}");
+        assert!(!errors.contains("READY:"), "a clipboard was opened");
+    }
+
+    // No consent is remembered, and asking needs no lock gate. The relay store
+    // stays unavailable.
+    let shown = call(&["client", "consent", "show", "--profile", &profiles[0]])
+        .output()
+        .unwrap();
+    assert!(shown.status.success());
+    assert!(
+        String::from_utf8(shown.stdout)
+            .unwrap()
+            .contains("not remembered")
+    );
+    let relay = call(&["client", "relay", "show", "--profile", &profiles[0]])
+        .output()
+        .unwrap();
+    assert_eq!(relay.status.code(), Some(2));
 }
 
 #[cfg(feature = "clipboard")]

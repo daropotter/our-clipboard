@@ -57,7 +57,7 @@ pub(super) fn relay(args: &[&str]) -> Result<String, &'static str> {
         return Err("client relay set requires --relay wss://HOST/our-clipboard/v1.");
     }
     if cfg!(windows) {
-        return Err(super::WINDOWS);
+        return Err(super::WINDOWS_RELAY);
     }
     relay_action(action, &options)
 }
@@ -68,9 +68,6 @@ pub(super) fn consent(args: &[&str]) -> Result<String, &'static str> {
         _ => return Err("Use client consent grant, show or revoke; see client consent --help."),
     };
     let options = options(rest, false)?;
-    if cfg!(windows) {
-        return Err(super::WINDOWS);
-    }
     consent_action(action, &options)
 }
 
@@ -261,7 +258,7 @@ fn token_input(file: Option<&str>) -> Result<zeroize::Zeroizing<Vec<u8>>, &'stat
 }
 #[cfg(all(feature = "os-keyring", not(unix)))]
 fn token_input(_: Option<&str>) -> Result<zeroize::Zeroizing<Vec<u8>>, &'static str> {
-    Err(super::WINDOWS)
+    Err(super::WINDOWS_RELAY)
 }
 /// Longer than any valid token with its line end, so excess is noticed.
 #[cfg(all(unix, any(feature = "os-keyring", test)))]
