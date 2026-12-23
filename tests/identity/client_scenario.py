@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`client run` end to end: private keyring, real WSS relay and two X11 clipboards.
+"""`client run` end to end: private keyring, real WSS relay and one X11 clipboard per device.
 
 Every process, key, approval and clipboard belongs to this disposable container.
 With OUR_CLIPBOARD_TEST_SCENARIO=group only the group part runs. OUR_CLIPBOARD_TEST_WAYLAND=1
@@ -27,7 +27,7 @@ from peer_pin_scenario import rendezvous
 binary, helper = sys.argv[1:3]
 PORT = 443
 TTL_MS = 15000
-DISPLAYS = {"a": ":91", "b": ":92"}
+DISPLAYS = {"a": ":91", "b": ":92", "c": ":93", "d": ":94"}
 GROUP_ONLY = os.environ.get("OUR_CLIPBOARD_TEST_SCENARIO") == "group"
 WAYLAND = os.environ.get("OUR_CLIPBOARD_TEST_WAYLAND") == "1"
 wayland_env = {}
@@ -94,7 +94,7 @@ def relay_url():
 
 
 def launch_file(name, side, *, peer="remote", saved=False, group=None):
-    """`group`: the prefix of the profiles of two group members."""
+    """`group`: the prefix of the profiles of the group members."""
     settings = root / f"{name}.json"
     data = {
         "version": 1, "approved_pair": True, "identity_profile": "pilot-" + side, "peer_name": peer,
@@ -149,6 +149,21 @@ class Client:
 
     def wait_log(self, label, times=1, seconds=15):
         wait_for(lambda: self.log(label) >= times, f"{self.name} log '{label}' x{times}", seconds)
+
+    def links(self):
+        """The last state of each link to another member of the group."""
+        return {r["link"]: r["link_state"] for r in self.records() if "link" in r}
+
+    def wait_links(self, seconds=60, **expected):
+        """Exactly so many links are in these states; an ended one never counts."""
+        def check():
+            assert self.process.poll() is None, f"{current_step}: {self.name} exited"
+            states = [state for state in self.links().values() if state != "ended"]
+            return all(states.count(state) == count for state, count in expected.items())
+        wait_for(check, f"{self.name} links {expected}", seconds)
+
+    def confirmations(self):
+        return [(r["applied"], r["expected"]) for r in self.records() if "applied" in r]
 
     def relay_connections(self):
         lines = self.trace.read_text().splitlines()
@@ -437,7 +452,7 @@ class Terminal:
 
 
 def group_scenario(env):
-    """Two members of one group, with no peer approval on either side."""
+    """Two members of one group and then more, with no peer approval on any side."""
     config = Path(env["OUR_CLIPBOARD_CONFIG_DIR"])
 
     def cli(*args, code=0):
@@ -455,27 +470,33 @@ def group_scenario(env):
     def head(side):
         return re.search(r"Head: ([0-9a-f]{64})", cli("group", "show", "--profile", "group-" + side))[1]
 
+    def pair(member, joiner, label):
+        """Neither profile may be in use. No other member is asked anything."""
+        at_relay = ["--relay", relay_url(), "--relay-ca", str(root / "relay.pem")]
+        start = Terminal("pair-start-" + joiner, ["pair", "start", *at_relay, "--profile", "group-" + member], env)
+        number = start.screen(r"Connection number: (\w{4}-\w{4})\r?\n", "connection number")
+        join = Terminal("pair-join-" + joiner, ["pair", "join", number, *at_relay, "--profile", "group-" + joiner,
+                                                "--label", label], env)
+        for user in (start, join):
+            user.answer("yes or no", "yes")
+        join.answer("Type the six-digit code", start.screen(r"Pairing code: (\d{6})\r?\n", "pairing code"))
+        for user in (start, join):
+            user.answer("yes or no", "yes", times=2)
+        for user in (start, join):
+            user.finish()
+        agreed = head(member)
+        assert head(joiner) == agreed, "members disagree after pairing"
+        return agreed
+
     step("group-needs-a-second-member")
-    for side in "ab":
+    for side in "abcdef":
         cli("identity", "init", "--profile", "group-" + side)
     assert "no group" in refused("b-no-group", "b").lower()
     cli("group", "create", "--name", "Home", "--label", "desk", "--profile", "group-a")
     assert "no other device yet" in refused("a-alone", "a")
 
     step("group-pairing")
-    at_relay = ["--relay", relay_url(), "--relay-ca", str(root / "relay.pem")]
-    start = Terminal("pair-start", ["pair", "start", *at_relay, "--profile", "group-a"], env)
-    number = start.screen(r"Connection number: (\w{4}-\w{4})\r?\n", "connection number")
-    join = Terminal("pair-join", ["pair", "join", number, *at_relay, "--profile", "group-b", "--label", "laptop"], env)
-    for user in (start, join):
-        user.answer("yes or no", "yes")
-    join.answer("Type the six-digit code", start.screen(r"Pairing code: (\d{6})\r?\n", "pairing code"))
-    for user in (start, join):
-        user.answer("yes or no", "yes", times=2)
-    for user in (start, join):
-        user.finish()
-    agreed = head("a")
-    assert head("b") == agreed, "members disagree after pairing"
+    agreed = pair("a", "b", "laptop")
 
     step("group-start")
     seed("a", "seed-request")
@@ -543,14 +564,100 @@ def group_scenario(env):
     assert a.log("Authenticated pilot connected.") == 1, f"{current_step}: survivor recreated its session"
 
     step("group-pause")
-    a.pause()
     b.pause()
     for client in (a, b):
         assert client.log("GROUP MEMBERSHIP") == 0, f"{current_step}: equal heads were not accepted as such"
-    assert head("a") == head("b") == agreed, "synchronizing changed the membership"
+    assert head("b") == agreed, "synchronizing changed the membership"
+
+    def reaches(source, others, mode):
+        """One new copy, and the receipts which its device then counts."""
+        before = len(source.confirmations())
+        seed(source.side, "seed-" + mode)
+        for other in others:
+            wait_for(lambda: inspect(other.side, "inspect-" + mode), f"copy of {source.side} at {other.side}", 8)
+        count = len(others)
+        wait_for(lambda: (count, count) in source.confirmations()[before:], f"{count} receipts", 8)
+        assert source.confirmations()[before:] == [(n, count) for n in range(1, count + 1)], \
+            f"{current_step}: {source.confirmations()[before:]}"
+
+    step("group-third-member")
+    # a runs all the time. It learns of c from b, which added it.
+    agreed = pair("b", "c", "tablet")
+    b = Client("group-b-of-three", "b", env, group="group")
+    c = Client("group-c-of-three", "c", env, group="group")
+    for client in (a, b, c):
+        client.wait_links(ready=2)
+    reaches(a, (b, c), "response")
+    reaches(b, (a, c), "request")
+    reaches(c, (a, b), "response")
+
+    step("group-member-added-by-another")
+    # Two running members learn of d from c. Nobody can answer for them: they have no input.
+    c.pause()
+    agreed = pair("c", "d", "mini")
+    c = Client("group-c-of-four", "c", env, group="group")
+    d = Client("group-d", "d", env, group="group")
+    everyone = (a, b, c, d)
+    for client in everyone:
+        client.wait_links(ready=3)
+    for number, client in enumerate(everyone):
+        reaches(client, [other for other in everyone if other is not client], ("request", "response")[number % 2])
+    for client, learned in ((a, 2), (b, 1)):
+        assert client.log("Authenticated pilot connected.") == 1, f"{current_step}: session was recreated"
+        updates = sum(r.get("event") == "membership_updated" for r in client.records())
+        assert updates == learned, f"{current_step}: {updates} membership changes at {client.name}"
+
+    step("group-partial-receipts")
+    marker = root / "group-d.idle"
+    marker.touch()
+    d.wait_log("IDLE:")
+    before = len(a.confirmations())
+    seed("a", "seed-request")
+    d.wait_log("Peer event buffered while Idle")
+    wait_for(lambda: (2, 3) in a.confirmations()[before:], "receipts of two members", 8)
+    time.sleep(1)
+    assert a.confirmations()[before:] == [(1, 3), (2, 3)], f"{current_step}: a paused member confirmed"
+    assert inspect("d", "inspect-response"), "Idle event wrote the clipboard"
+    marker.unlink()
+    wait_for(lambda: a.confirmations()[before:] == [(1, 3), (2, 3), (3, 3)], "the last receipt", TTL_MS / 1000)
+    assert inspect("d", "inspect-request"), "buffered copy was confirmed but not applied"
+
+    step("group-one-refused-link")
+    # c and d each add a device without knowing of the other's, which splits the history. a and b
+    # meet c first and stay with it; from then on d has no link, and all others go on.
+    c.pause()
+    d.pause()
+    split = pair("d", "e", "fifth")
+    agreed = pair("c", "f", "other fifth")
+    assert split != agreed
+    c = Client("group-c-of-five", "c", env, group="group")
+    for client in (a, b, c):
+        client.wait_links(ready=2)
+    # The text which the ended client had applied went away with it.
+    seed("d", "seed-request")
+    wait_for(lambda: inspect("d", "inspect-request"), "own text of the refused member")
+    d = Client("group-d-apart", "d", env, group="group")
+    for client in (a, b, c):
+        client.wait_links(ready=2, membership_conflict=1)
+    d.wait_state("membership_conflict", 60)
+    seed("a", "seed-response")
+    wait_for(lambda: inspect("b", "inspect-response"), "first copy beside a refused link", 8)
+    wait_for(lambda: inspect("c", "inspect-response"), "first copy beside a refused link", 8)
+    reaches(b, (a, c), "request")
+    reaches(c, (a, b), "response")
+    assert d.log("Applied") == 0 and inspect("d", "inspect-request"), "text passed a refused link"
+    assert not {"synchronizing", "ready"} & set(d.states()), f"{current_step}: d got a session"
+    for client in (a, b, c):
+        assert client.state() == "ready", f"{current_step}: {client.name} is {client.state()}"
+
+    step("group-end")
+    for client in (a, b, c, d):
+        client.pause()
+    assert head("a") == head("b") == head("c") == agreed and head("d") == split, "unexpected membership"
     if WAYLAND:
         assert "X11-unix" not in a.trace.read_text(), "the Wayland member connected to X11"
-    print("Group scenario passed: pairing, copies both ways, Idle, relay restart, member restart and Pause"
+    print("Group scenario passed: pairing, copies both ways, Idle, relay restart, member restart, Pause, "
+          "a third and a fourth member without a question to the running ones, receipts of each and a refused link"
           + (" between Sway and X11." if WAYLAND else "."))
 
 

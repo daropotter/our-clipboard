@@ -30,8 +30,8 @@ cancel-join  Forget a join which was approved here but never completed.
 
 NAME is the group's name and LABEL this device's name in the member list. Other members see
 both. Add devices with 'our-clipboard pair --help'. Requires an existing system-store identity.
-The experimental 'our-clipboard client run --group' synchronizes the clipboards of a group with two
-devices; approved peers keep working without one. While it runs, these commands find the
+The experimental 'our-clipboard client run --group' synchronizes the clipboards of a group; approved
+peers keep working without one. While it runs, these commands find the
 membership in use.";
 
 struct Options {

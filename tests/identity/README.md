@@ -61,10 +61,10 @@ Linux. `OUR_CLIPBOARD_TEST_CLI`, `OUR_CLIPBOARD_TEST_RELAY_IMAGE` and
 
 `client_scenario.py` runs inside the signed-pilot container through `run-relay.sh`, with
 `OUR_CLIPBOARD_TEST_SCENARIO=client` for everything or `group` for the group session alone.
-The upgrade of an approved pair to a group runs only with `client`.
-With `group`, `OUR_CLIPBOARD_TEST_WAYLAND=1` and the non-root `tester` user, one of the two
-members uses a private headless Sway. A failure names its step; the script never prints a
-pairing code.
+It runs up to four clients, each with its own display. The upgrade of an approved pair to a
+group runs only with `client`. With `group`, `OUR_CLIPBOARD_TEST_WAYLAND=1` and the non-root
+`tester` user, one of the members uses a private headless Sway. A failure names its step; the
+script never prints a pairing code.
 
 ## The `gnome-keyring-daemon` registration race
 
