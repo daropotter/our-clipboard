@@ -93,3 +93,8 @@ still ends the client with `failed` and exit code 2; nothing restarts it.
   relay address).
 - The token is not stored and clipboard consent is not remembered. There is no
   control socket and nothing starts at login.
+
+CI runs `tests/identity/client_scenario.py` in a private container: a peer
+arriving 30 s later, a client killed while waiting, relay restarts, a changed
+access token, a restarted peer, a wrong approval, an unapproved key and a wrong
+token, with no `listen` system call.
