@@ -469,6 +469,11 @@ impl Device {
         self.thread.take().unwrap().join().unwrap()
     }
 }
+#[test]
+fn a_session_without_a_test_clipboard_gets_none() {
+    assert!(fake_clipboard().is_none());
+    assert_eq!(open_clipboard(&by_hand()).err(), Some(Error::Worker));
+}
 
 /// The settings of an end which a test drives itself.
 fn by_hand() -> Config {
