@@ -1,11 +1,11 @@
 //! Content-free, opt-in JSON Lines on the pilot's preserved stdout descriptor.
 use super::link::LinkId;
 use super::*;
-use crate::receipts::DeliveryProgress;
-use serde::Serialize;
+use crate::{client::control::Control, receipts::DeliveryProgress};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum State {
     Starting,
@@ -97,6 +97,8 @@ pub(super) struct Reporter<W: Write = File> {
     last_state: Option<State>,
     last_retry: Option<u64>,
     links: BTreeMap<LinkId, (State, Option<u64>)>,
+    /// Client only: told the same states, also where no output was asked for.
+    control: Option<Control>,
 }
 impl<W: Write> Reporter<W> {
     pub(super) fn new(output: Option<W>) -> Self {
@@ -105,7 +107,12 @@ impl<W: Write> Reporter<W> {
             last_state: None,
             last_retry: None,
             links: BTreeMap::new(),
+            control: None,
         }
+    }
+    pub(super) fn with_control(mut self, control: &Control) -> Self {
+        self.control = Some(control.clone());
+        self
     }
     fn write(&mut self, record: Record) -> Result<()> {
         if let Some(output) = &mut self.output {
@@ -121,6 +128,10 @@ impl<W: Write> Reporter<W> {
     /// A state which announces the delay before the next attempt.
     pub(super) fn retrying(&mut self, state: State, retry_in_ms: Option<u64>) -> Result<()> {
         if self.last_state != Some(state) || self.last_retry != retry_in_ms {
+            // First, because a stalled consumer of the output can hold up the write.
+            if let Some(control) = &self.control {
+                control.publish(state, retry_in_ms);
+            }
             self.write(Record::State {
                 version: 1,
                 state,
@@ -139,6 +150,9 @@ impl<W: Write> Reporter<W> {
     ) -> Result<()> {
         if self.links.get(&link) == Some(&(state, retry_in_ms)) {
             return Ok(());
+        }
+        if let Some(control) = &self.control {
+            control.publish_link(link + 1, state, retry_in_ms);
         }
         self.write(Record::Link {
             version: 1,

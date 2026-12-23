@@ -119,11 +119,12 @@ class Client:
         """`saved`: no relay in the launch file and no consent flag."""
         self.name, self.side = name, side
         settings = launch_file(name, side, peer=peer, saved=saved, group=group)
+        self.profile = Path(env["OUR_CLIPBOARD_CONFIG_DIR"]) / json.loads(settings.read_text())["identity_profile"]
         self.trace = root / f"{name}.trace"
         self.log_path = root / f"{name}.log"
         self.status_path = root / f"{name}.jsonl"
         consent = [] if saved else ["--replace-clipboard"]
-        self.process = spawn(["strace", "-f", "-qq", "-e", "trace=listen,connect", "-o", str(self.trace),
+        self.process = spawn(["strace", "-f", "-qq", "-e", "trace=listen,connect,bind", "-o", str(self.trace),
                               binary, "client", "run", "--config", str(settings), *consent],
                              env=display_env(DISPLAYS[side], env), log=self.log_path, out=self.status_path)
 
@@ -170,8 +171,14 @@ class Client:
         return sum("connect(" in line and f"htons({PORT})" in line for line in lines)
 
     def checked(self):
-        """Never a listener, and only content-free records."""
-        assert "listen(" not in self.trace.read_text(), f"{current_step}: {self.name} tried to listen"
+        """No listener but the control socket of the profile, and only content-free records."""
+        calls = self.trace.read_text().splitlines()
+        listening = [line for line in calls if "listen(" in line]
+        # The resolver of libc binds netlink sockets, which cannot listen.
+        bound = [line for line in calls if "bind(" in line and "AF_NETLINK" not in line]
+        address = f'sa_family=AF_UNIX, sun_path="{self.profile}/control.sock"'
+        assert all(address in line for line in bound), f"{current_step}: {self.name} bound another address"
+        assert len(listening) == len(bound) == 1, f"{current_step}: {self.name} tried to listen"
         for record in self.records():
             assert record["version"] == 1, f"{current_step}: unexpected version"
             assert set(record) in ({"version", "state"}, {"version", "state", "retry_in_ms"},
@@ -994,7 +1001,7 @@ with tempfile.TemporaryDirectory() as directory:
         saved_settings(env, relay, token)
         print("Client scenario passed: late peer, killed waiter, relay restart with original TTL, token change, "
               "peer restart, wrong pin, unapproved key, wrong token backoff, saved relay token and consent, "
-              "their removal, missing and locked credential service and no listen syscall.")
+              "their removal, missing and locked credential service and no listen syscall but for the control socket.")
     except Exception:
         # Statuses and diagnostics are content-free.
         print("client scenario failed at step: " + current_step, file=sys.stderr)

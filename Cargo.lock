@@ -1364,6 +1364,7 @@ dependencies = [
  "directories",
  "getrandom 0.3.4",
  "keyring",
+ "libc",
  "mach2",
  "objc2",
  "objc2-app-kit",

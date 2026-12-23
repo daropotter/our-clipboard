@@ -5,7 +5,8 @@
 the same session, age, quiet-period, Idle/Pause and receipt rules as the relay
 pilot, with [approved-pair](OUTBOUND-PILOT.md#approved-pair-sessions-without-offers)
 authentication: no offers, room, side or duration. It only connects out and
-never listens. It is experimental and runs on Linux (X11, or native Wayland by
+never listens on the network; on Linux and macOS it has a [local control
+socket](#status-of-a-running-client) for its own user. It is experimental and runs on Linux (X11, or native Wayland by
 opt-in), macOS and, with the limits of [Windows](#windows), Windows.
 
 ## Prepare
@@ -193,8 +194,66 @@ The protocol has not been reviewed by anyone outside the project.
   also ends it, without a final status record.
 - Every start is a new session with a new quiet period. Nothing buffered is
   restored.
+- On Linux and macOS one client at a time can use an identity profile. A second one is
+  refused with exit code 2, also for another approved peer of the same profile.
 - One client or named-peer pilot at a time can use a pair's
   [admission state](PEER-TRUST.md#admission-state-of-a-named-peer).
+
+## Status of a running client
+
+```sh
+our-clipboard client status --profile workstation [--json]
+```
+
+`--profile` is the identity profile which the client runs with, `default` if left out.
+This works on Linux and macOS. On Windows the command says that it is not available.
+
+The answer has the values of the [status records](PILOT-STATUS.md): the state of the client,
+in a group the state of each link, and the delay which was announced for the next attempt.
+`last_error` is the latest failure state of this run and stays after the client has recovered.
+It never holds clipboard text or anything about it, names, keys, addresses or credentials.
+
+```json
+{"last_error":"backoff","running":true,"state":"ready","version":1}
+{"running":false,"version":1}
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The client answered |
+| 3 | No client runs with this profile |
+| 2 | Anything else, with a message on stderr and nothing on stdout |
+
+### Control socket
+
+The client owns the Unix domain socket `control.sock` in the profile directory, beside
+`control.lock`, which it holds while it runs. Each connection takes one request and gives one
+answer, both one line of JSON:
+
+```json
+{"version":1,"request":"status"}
+{"version":1,"result":"ok","status":{"state":"ready"}}
+{"version":1,"result":"refused","reason":"unknown_request"}
+```
+
+The other reasons are `invalid_request` and `unsupported_version`. A request has at most 256
+bytes with its newline, an answer 4096. Connections are served one after another, and each has
+500 ms in all, so a silent or slow caller is cut off. The session runs on another thread and
+never waits for a caller.
+
+What it protects against:
+
+- **Other local users:** the directory (0700) and the socket (0600) belong to you, and the
+  client asks the kernel who connected. Another user, root included, gets no answer.
+- **Your own programs are trusted.** Malware running as you can already read the clipboard.
+- **Stale socket:** one left by a killed client is replaced only under the lock, if it is yours
+  and nobody serves it. A served one stops the start.
+- **Symlinks:** a link, or anything else which is not your socket, is refused at that path and
+  neither followed nor removed. So is a linked profile directory, or one open to others.
+- **Imitation:** the command checks that you own the other end before it sends anything.
+
+A socket path can have only about 100 bytes. With a longer one the client prints `CONTROL:`
+and runs without a socket.
 
 ## Retries
 
@@ -228,7 +287,7 @@ still ends the client with `failed` and exit code 2; nothing restarts it.
   to notice that its connection is dead.
 - A Pause marker is not noticed during a TCP connect (at most 5 seconds per
   relay address).
-- There is no control socket and nothing starts at login.
+- Nothing starts at login, and on Windows there is no control socket.
 - Saved consent and the stored token are protected only against other users:
   any program running as you can use an unlocked credential store.
 - Saving the token in the macOS Keychain has been tested only with an in-memory
@@ -237,7 +296,7 @@ still ends the client with `failed` and exit code 2; nothing restarts it.
 CI runs `tests/identity/client_scenario.py` in a private container: a peer
 arriving 30 s later, a client killed while waiting, relay restarts, a changed
 access token, a restarted peer, a wrong approval, an unapproved key and a wrong
-token, with no `listen` system call. It then saves relay settings and consent,
+token, with no `listen` system call except for the control socket. It then saves relay settings and consent,
 runs from them alone, and checks refusals after removal and with a missing or
 locked credential service, and that no argument, environment, log or file holds
 the token. The same script pairs two devices with a code and runs a group session

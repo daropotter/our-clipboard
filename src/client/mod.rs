@@ -4,6 +4,9 @@
 mod backoff;
 mod commands;
 mod contact;
+// Elsewhere there is no endpoint yet, only its types.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) mod control;
 mod links;
 #[cfg(test)]
 mod loopback_tests;
@@ -16,6 +19,8 @@ pub(crate) use stored::saved_relay;
 pub(crate) use stored::{has_saved_relay, stored_token, verify_consent};
 
 use crate::transport::pilot::host::Host;
+use control::Control;
+pub use control::command as control_command;
 use std::{path::Path, time::Duration};
 
 /// How long one attempt stays in the relay room. Below the relay's 120 seconds,
@@ -24,7 +29,7 @@ const PEER_WAIT: Duration = Duration::from_secs(110);
 /// Bound of one TCP connect; a Pause marker is not noticed during it.
 const TCP_WAIT: Duration = Duration::from_secs(5);
 
-const HELP: &str = "Usage: our-clipboard client run --config FILE [--replace-clipboard]\n       our-clipboard client run [--replace-clipboard] [--relay wss://HOST/our-clipboard/v1] --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N [--ttl-ms 30000] [--relay-ca FILE] [--idle-file FILE] [--pause-file FILE] [--logind-idle] [--macos-session-idle] [--windows-session-idle] [--experimental-wayland] [--status-json]\n       our-clipboard client run --group ... (EXPERIMENTAL; the same options without --peer-name)\n       our-clipboard client relay set|show|forget [--profile PROFILE] ...\n       our-clipboard client consent grant|show|revoke [--profile PROFILE]\n\nRuns one approved pair in the foreground until interrupted. Requires an initialized identity profile and a saved peer approval on both computers; there are no offers and no duration. The relay token is OUR_CLIPBOARD_RELAY_TOKEN, or the one saved by client relay set. --replace-clipboard is required unless remembered by client consent grant. On Windows --windows-session-idle is required and client relay is not available. The first connection and lost transport are retried; a refused relay credential or peer is retried slowly. --config takes a pilot launch file with \"approved_pair\": true and without \"seconds\"; its \"relay\" may be left out when one is saved. A Pause marker ends the client. --group, or \"group\": true instead of \"approved_pair\" and \"peer_name\" in a launch file, connects to the other member of the profile's group (see our-clipboard pair --help) instead of an approved peer; both computers must use it, and the devices first agree on the group's membership. It is experimental until an external security review. See docs/CLIENT.md.";
+const HELP: &str = "Usage: our-clipboard client run --config FILE [--replace-clipboard]\n       our-clipboard client run [--replace-clipboard] [--relay wss://HOST/our-clipboard/v1] --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N [--ttl-ms 30000] [--relay-ca FILE] [--idle-file FILE] [--pause-file FILE] [--logind-idle] [--macos-session-idle] [--windows-session-idle] [--experimental-wayland] [--status-json]\n       our-clipboard client run --group ... (EXPERIMENTAL; the same options without --peer-name)\n       our-clipboard client status [--profile PROFILE] [--json]\n       our-clipboard client relay set|show|forget [--profile PROFILE] ...\n       our-clipboard client consent grant|show|revoke [--profile PROFILE]\n\nRuns one approved pair in the foreground until interrupted. Requires an initialized identity profile and a saved peer approval on both computers; there are no offers and no duration. The relay token is OUR_CLIPBOARD_RELAY_TOKEN, or the one saved by client relay set. --replace-clipboard is required unless remembered by client consent grant. On Windows --windows-session-idle is required and client relay is not available. The first connection and lost transport are retried; a refused relay credential or peer is retried slowly. --config takes a pilot launch file with \"approved_pair\": true and without \"seconds\"; its \"relay\" may be left out when one is saved. A Pause marker ends the client. --group, or \"group\": true instead of \"approved_pair\" and \"peer_name\" in a launch file, connects to the other member of the profile's group (see our-clipboard pair --help) instead of an approved peer; both computers must use it, and the devices first agree on the group's membership. It is experimental until an external security review. See docs/CLIENT.md.";
 
 pub fn run(args: &[String]) -> Result<String, &'static str> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -36,7 +41,9 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
         _ => return Err("Usage: our-clipboard client run ...; see our-clipboard client --help."),
     };
     let (options, remembered) = session_options(options, &stored::Profile)?;
-    let Some(mut host) = Host::open(&options, PEER_WAIT, TCP_WAIT, remembered)? else {
+    let control = Control::default();
+    let _endpoint = open_control(&options, &control)?;
+    let Some(mut host) = Host::open(&options, PEER_WAIT, TCP_WAIT, remembered, &control)? else {
         return Ok(paused_message(&options));
     };
     if host.is_group() {
@@ -59,6 +66,24 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
     Ok(String::new())
 }
 const WINDOWS_RELAY: &str = "`client relay` is not supported on Windows yet: hidden token entry and the token file check are not implemented there. Set OUR_CLIPBOARD_RELAY_TOKEN and give --relay or a launch file instead. See docs/WINDOWS-PILOT.md.";
+/// The control socket of the profile, which other programs of this user can ask while the client
+/// runs. None where there is none, or where the run is about to fail for want of a profile.
+#[cfg(all(feature = "os-keyring", any(target_os = "linux", target_os = "macos")))]
+fn open_control(
+    options: &[String],
+    control: &Control,
+) -> Result<Option<control::endpoint::Endpoint>, &'static str> {
+    let directory = value(options, "--identity-profile")
+        .and_then(|profile| crate::identity::profile_directory(profile).ok())
+        .filter(|directory| directory.symlink_metadata().is_ok());
+    directory
+        .map(|directory| control::endpoint::Endpoint::open(&directory, control.clone()))
+        .transpose()
+}
+#[cfg(not(all(feature = "os-keyring", any(target_os = "linux", target_os = "macos"))))]
+fn open_control(_: &[String], _: &Control) -> Result<Option<()>, &'static str> {
+    Ok(None)
+}
 /// Stdout carries only status records when they were requested.
 fn paused_message(options: &[String]) -> String {
     if options.iter().any(|o| o == "--status-json") {

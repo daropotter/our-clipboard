@@ -5,6 +5,7 @@ use super::link::{Attempt, Link, Relay};
 pub(crate) use super::link::{Failure, LinkId, Supervision};
 pub(crate) use super::status::State;
 use super::*;
+use crate::client::control::Control;
 
 /// Options from a launch file, without clipboard consent.
 pub(crate) fn launch_options(path: &Path) -> std::result::Result<Vec<String>, &'static str> {
@@ -56,6 +57,7 @@ impl Host {
         window: Duration,
         tcp_wait: Duration,
         remembered_consent: bool,
+        control: &Control,
     ) -> std::result::Result<Option<Self>, &'static str> {
         let mut o = options(args)?;
         if !o.approved_pair && !o.group {
@@ -77,7 +79,7 @@ impl Host {
         }
         backend_options(&o)?;
         let output = protocol_stdout()?;
-        let mut status = Reporter::new(o.status_json.then_some(output));
+        let mut status = Reporter::new(o.status_json.then_some(output)).with_control(control);
         status.state(StatusState::Starting).map_err(|_| OUTPUT)?;
         let loaded = (|| {
             let profile = o.identity_profile.clone().unwrap_or_default();
@@ -254,6 +256,7 @@ pub(crate) struct TestHost<'a> {
     pub idle_file: &'a Path,
     pub pause_file: &'a Path,
     pub status: &'a Path,
+    pub control: &'a Control,
     /// The device's group, instead of an approval of `peer_seed`.
     pub store: Option<crate::membership::store::MembershipStore>,
 }
@@ -305,7 +308,8 @@ impl TestHost<'_> {
             durable: None,
             peers,
             _runtime: None,
-            status: Reporter::new(Some(File::create(self.status).unwrap())),
+            status: Reporter::new(Some(File::create(self.status).unwrap()))
+                .with_control(self.control),
             pause_file: Some(pause),
             stored_token: false,
         }

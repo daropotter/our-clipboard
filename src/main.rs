@@ -19,6 +19,8 @@ Commands:
               Outbound-only interactive pilot; see docs/OUTBOUND-PILOT.md
   client run --replace-clipboard --config FILE
               Keep one approved pair connected in the foreground; see docs/CLIENT.md
+  client status [--profile PROFILE] [--json]
+              Ask the running client of a profile for its content-free status
   client relay set|show|forget
               Saved relay address; token in the system credential store
   client consent grant|show|revoke
@@ -233,7 +235,15 @@ fn clipboard_probe() -> Result<String, &'static str> {
 }
 
 fn main() -> ExitCode {
-    match run(&std::env::args().skip(1).collect::<Vec<_>>()) {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(feature = "clipboard")]
+    if let [client, rest @ ..] = args.as_slice()
+        && client == "client"
+        && let Some(code) = our_clipboard::client::control_command(rest)
+    {
+        return ExitCode::from(code);
+    }
+    match run(&args) {
         Ok(output) => {
             if !output.is_empty() {
                 println!("{output}");
