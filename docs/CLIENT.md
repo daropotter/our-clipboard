@@ -205,7 +205,7 @@ does. "The others" have the right date:
 
 | Date of this computer | Late | Early |
 | --- | --- | --- |
-| 1 minute | It takes over a raised clock up to one minute later. Until then text of the others waits, and is lost if its TTL ends first; text copied here can lose against an older one and is then not applied there. A new connection becomes ready only after that time. | The same happens on the other computers in their connection with this one. |
+| 1 minute | It takes over a raised clock up to one minute later. Until then text of the others waits, and is lost if its TTL ends first; text copied here can lose against an older one and is then not applied there. A new connection becomes ready only after that time, and text copied here before is not sent on it. | The same happens on the other computers in their connection with this one. |
 | 1 day or 10 years | It refuses the others and says so. Once the date is right it accepts them. | It can be raised beyond what the others accept. They then refuse it and say so, and it shows `own_clock_far_ahead`. Once the date is right it lowers its clock and is accepted. |
 
 In each case only the connections of the computer with the wrong date are affected; the others go
