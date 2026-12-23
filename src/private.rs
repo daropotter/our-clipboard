@@ -11,6 +11,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+#[cfg(any(windows, test))]
+mod acl;
 #[cfg(windows)]
 mod windows;
 
@@ -58,6 +60,18 @@ pub(crate) fn open(path: &Path) -> io::Result<File> {
     return windows::open(path);
     #[cfg(not(windows))]
     File::open(path)
+}
+
+/// Open a token file which the user wrote with another program, for a single read
+/// from the returned handle. Unlike [`open`] this accepts what an ordinary file in a
+/// home directory inherits; see docs/WINDOWS-PILOT.md for the rule.
+#[cfg(windows)]
+#[cfg_attr(
+    not(all(feature = "clipboard", feature = "os-keyring")),
+    allow(dead_code)
+)]
+pub(crate) fn open_token(path: &Path) -> io::Result<File> {
+    windows::open_token(path)
 }
 
 /// Open a lock file for reading and writing, optionally creating it private.

@@ -33,12 +33,14 @@ fn executable() -> std::ffi::OsString {
 struct Cleanup(String);
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        let user = format!("client-v1:{}", self.0);
-        #[cfg(target_os = "linux")]
-        linux_store::delete(&user);
-        #[cfg(not(target_os = "linux"))]
-        if let Ok(entry) = keyring::Entry::new("org.daropotter.our-clipboard", &user) {
-            let _ = entry.delete_credential();
+        for item in ["client-v1", "relay-token-v1"] {
+            let user = format!("{item}:{}", self.0);
+            #[cfg(target_os = "linux")]
+            linux_store::delete(&user);
+            #[cfg(not(target_os = "linux"))]
+            if let Ok(entry) = keyring::Entry::new("org.daropotter.our-clipboard", &user) {
+                let _ = entry.delete_credential();
+            }
         }
     }
 }
@@ -360,14 +362,35 @@ fn windows_pilots_run_with_identity_profiles_and_launch_files() {
         let errors = String::from_utf8(refused.stderr).unwrap();
         assert!(errors.contains("needs --windows-session-idle"), "{errors}");
     }
-    // With it, two clients run from the same launch files.
-    let [a, b] = files.clone().map(|path| {
+    // With it, two clients run from the same launch files. The first one takes the
+    // relay and its token from what `client relay set` saved.
+    let token_file = root.join("token");
+    std::fs::write(&token_file, format!("{token}\r\n")).unwrap();
+    private::protect(&token_file);
+    let saved = call(&["client", "relay", "set", "--profile", &profiles[0]])
+        .args(["--relay", &address, "--relay-ca", "relay.pem"])
+        .args(["--token-file", "token"])
+        .output()
+        .unwrap();
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let [a, b] = [0, 1].map(|i| {
+        let path = &files[i];
         let mut data: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         data["windows_session_idle"] = true.into();
-        // Overwriting keeps the access list of the file.
-        std::fs::write(&path, data.to_string()).unwrap();
         let mut command = call(&["client", "run", "--replace-clipboard", "--config"]);
+        if i == 0 {
+            let data = data.as_object_mut().unwrap();
+            data.remove("relay").unwrap();
+            data.remove("relay_ca").unwrap();
+            command.env_remove("OUR_CLIPBOARD_RELAY_TOKEN");
+        }
+        // Overwriting keeps the access list of the file.
+        std::fs::write(path, data.to_string()).unwrap();
         command.arg(path);
         relay::Process::spawn(command)
     });
@@ -382,8 +405,7 @@ fn windows_pilots_run_with_identity_profiles_and_launch_files() {
         assert!(!errors.contains("READY:"), "a clipboard was opened");
     }
 
-    // No consent is remembered, and asking needs no lock gate. The relay store
-    // stays unavailable.
+    // No consent is remembered, and asking needs no lock gate.
     let shown = call(&["client", "consent", "show", "--profile", &profiles[0]])
         .output()
         .unwrap();
@@ -393,10 +415,109 @@ fn windows_pilots_run_with_identity_profiles_and_launch_files() {
             .unwrap()
             .contains("not remembered")
     );
-    let relay = call(&["client", "relay", "show", "--profile", &profiles[0]])
+}
+
+/// `client relay` with a token file and with a pipe. The token never appears in
+/// what the commands print or in the profile directory.
+#[cfg(all(windows, feature = "clipboard"))]
+#[test]
+#[ignore = "writes ephemeral credentials; use disposable OS stores"]
+fn windows_client_relay_is_saved_shown_and_forgotten() {
+    use std::{io::Write, process::Stdio};
+    const ADDRESS: &str = "wss://relay.invalid/our-clipboard/v1";
+    let profile = unique_profile();
+    let _cleanup = Cleanup(profile.clone());
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("identities");
+    let tokens = ["synthetic-file-token", "synthetic-pipe-token"].map(|name| name.repeat(2));
+    let run = |arguments: &[&str], input: Option<&str>| {
+        let mut child = Command::new(executable())
+            .args(arguments)
+            .args(["--profile", &profile])
+            .current_dir(root.path())
+            .env("OUR_CLIPBOARD_CONFIG_DIR", &config)
+            .env_remove("OUR_CLIPBOARD_RELAY_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        if let Some(text) = input {
+            stdin.write_all(text.as_bytes()).unwrap();
+        }
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        for token in &tokens {
+            assert!(!text.contains(token.as_str()), "a token was printed");
+        }
+        (output.status.code(), text)
+    };
+    let succeeds = |arguments: &[&str], input: Option<&str>| {
+        let (code, text) = run(arguments, input);
+        assert_eq!(code, Some(0), "{text}");
+        text
+    };
+    let show = ["client", "relay", "show"];
+    let forget = ["client", "relay", "forget"];
+    let piped = ["client", "relay", "set", "--relay", ADDRESS];
+    let from_file = [piped.as_slice(), &["--token-file", "token"]].concat();
+    let nothing_saved = || {
+        let text = succeeds(&show, None);
+        assert!(text.contains("Relay address: not saved"), "{text}");
+        assert!(text.contains("Relay token: not stored"), "{text}");
+        assert!(!config.join(&profile).join("relay.json").exists());
+    };
+    succeeds(&["identity", "init"], None);
+    nothing_saved();
+
+    // Everyone may read this one.
+    let file = root.path().join("token");
+    std::fs::write(&file, format!("{}\r\n", tokens[0])).unwrap();
+    private::protect(&file);
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let granted = Command::new(system.join("icacls.exe"))
+        .arg(&file)
+        .args(["/grant", "*S-1-1-0:R"])
         .output()
         .unwrap();
-    assert_eq!(relay.status.code(), Some(2));
+    assert!(granted.status.success());
+    let (code, text) = run(&from_file, None);
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("token file must be a regular file"), "{text}");
+    nothing_saved();
+
+    private::protect(&file);
+    for (arguments, input) in [
+        (from_file.as_slice(), None),
+        (piped.as_slice(), Some(format!("{}\r\n", tokens[1]))),
+    ] {
+        succeeds(arguments, input.as_deref());
+        let text = succeeds(&show, None);
+        assert!(
+            text.contains(&format!("Relay address: {ADDRESS}")),
+            "{text}"
+        );
+        assert!(
+            text.contains("Relay token: stored in the system credential store"),
+            "{text}"
+        );
+        for entry in std::fs::read_dir(config.join(&profile)).unwrap() {
+            let path = entry.unwrap().path();
+            let bytes = std::fs::read(&path).unwrap();
+            for token in &tokens {
+                let token = token.as_bytes();
+                assert!(!bytes.windows(token.len()).any(|part| part == token));
+            }
+        }
+        succeeds(&forget, None);
+        nothing_saved();
+    }
+    // Nothing usable arrives through an empty pipe.
+    let (code, text) = run(&piped, None);
+    assert_eq!(code, Some(2), "{text}");
+    nothing_saved();
 }
 
 #[cfg(feature = "clipboard")]

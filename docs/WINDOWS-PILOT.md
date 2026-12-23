@@ -49,8 +49,8 @@ behaviour of desktop Windows are untested.
 
 ## What works
 
-[`client run` and `client consent`](CLIENT.md#windows) work too, `client run`
-only with the session gate.
+[`client run`, `client relay` and `client consent`](CLIENT.md#windows) work too,
+`client run` only with the session gate.
 
 `our-clipboard pilot --replace-clipboard --relay ...` as in [the outbound
 pilot](OUTBOUND-PILOT.md): fresh unsigned or device-signed offers, saved peers,
@@ -115,21 +115,52 @@ A profile directory created by an earlier build only inherited its access and is
 now refused. Remove it, run `identity init` again (the key stays in Credential
 Manager, so the fingerprint does not change) and approve the peers again.
 
+## Token file
+
+`client relay set --token-file FILE` reads a file which you wrote with another
+program, so its rule is wider than the one for [private files](#private-files).
+The file is opened once and checked on that handle:
+
+- It is a regular file: not a directory, a device, a pipe, or a symlink or other
+  reparse point. Links in the directories above it are followed, as on Unix.
+- Its owner is the current user or Administrators. Windows makes the group the
+  owner of what an elevated program creates, and an owner can do nothing that
+  administrators cannot do anyway.
+- Only the current user, SYSTEM and Administrators have entries which allow
+  anything, even if it is less than reading. Inherited entries count, entries which
+  deny do not. An entry of an unknown or conditional kind is refused, and so is a
+  file without an access list.
+
+An ordinary file in your home directory normally passes; one in a shared
+directory normally does not. The `icacls` commands above make any file of yours
+pass. The token must be plain ASCII text, with at most one line end. Windows
+PowerShell 5.1 writes UTF-16 with `>`, which is refused as an invalid token; use
+`Set-Content -Encoding ascii`. Delete the file afterwards.
+
+Without a file the token is typed without echo, which needs a real console:
+Windows Terminal, PowerShell or `cmd`. Terminals which only imitate one, such as
+the Git Bash window (mintty), are refused; there use a pipe, a token file or
+`winpty`. The console gets its mode back when the entry ends or is cancelled, also
+with Ctrl+C and Ctrl+Break. Only a program which is terminated by force, for
+example in Task Manager, leaves echo off.
+
 ## What is refused
 
 | Request | Reason |
 | --- | --- |
 | `--ssh`, `--stdio` | SSH mode supports Linux and macOS only. |
 | `client run` without `--windows-session-idle` | A client which keeps running needs the [session gate](#session-gate). |
-| `client relay` | Hidden token entry and the owner check of a token file are not implemented on Windows. Use `OUR_CLIPBOARD_RELAY_TOKEN`. |
 | `--logind-idle`, `--macos-session-idle` | Other systems' session gates; use `--windows-session-idle`. |
 
 ## What CI checks
 
 The `test (windows-2025)` job runs the access checks in temporary directories
 (`src/private/windows_tests.rs`): what the program creates passes; inherited
-access, any other principal, another owner, links and junctions are refused. It
-also runs `tests/pilot_relay.rs`: a relay process and two pilot processes on
+access, any other principal, another owner, links and junctions are refused. The
+[token file](#token-file) rule is checked in the same way, except that its refusal of
+other owners is only tested on given data. The hidden prompt runs on a console
+without a window which the test creates: an entry, a cancelled one and a
+generated Ctrl+Break all leave the console mode as it was. The job also runs `tests/pilot_relay.rs`: a relay process and two pilot processes on
 loopback exchange offers, confirm fingerprints, connect, calibrate both clocks,
 report status and exit. The `native-identity (windows-2025)` job does the same
 with two identity profiles in Credential Manager, saved peers and launch files.
@@ -142,7 +173,9 @@ both directions. Tests with injected observations check on every system that
 The same job has a helper really hold the runner clipboard open, for 0.5 s around
 a local copy and a received write, and for longer than the limit. The
 `native-identity (windows-2025)` job also runs two `client run` processes
-with the gate and Idle markers, and checks the refusal without the gate.
+with the gate and Idle markers, one of them with a saved relay and token, and
+checks the refusal without the gate; and it saves, shows and forgets a relay with
+a token file and with a pipe.
 The hosted runner is always unlocked, so **no lock or unlock has been observed**.
 `tests/cli.rs` checks the refusals and the session diagnostics.
 
