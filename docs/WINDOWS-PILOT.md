@@ -11,38 +11,76 @@ before leaving the computer. A console warning at start says the same.
 
 ## What works
 
-`our-clipboard pilot --replace-clipboard --relay ...` with fresh unsigned public
-offers, exactly as in [the outbound pilot](OUTBOUND-PILOT.md): `--room`, `--side`,
-`--offer`, `--peer-offer`, and the fingerprint typed on both computers. Also
-`--relay-ca`, `--reconnect`, `--status-json` (stdout carries status records
-only), `--idle-file`, `--pause-file`, `--seconds` and `--ttl-ms`.
+`our-clipboard pilot --replace-clipboard --relay ...` as in [the outbound
+pilot](OUTBOUND-PILOT.md): fresh unsigned or device-signed offers, saved peers,
+`--approved-pair` and `pilot --config` launch files. Also `--relay-ca`,
+`--reconnect`, `--status-json` (stdout carries status records only),
+`--idle-file`, `--pause-file`, `--seconds` and `--ttl-ms`.
 
 The clipboard adapter is used by the same session code as on the other systems.
 A clipboard that another program holds open can still end the session.
+
+## Private files
+
+Where Unix uses modes 0600 and 0700, Windows uses an access control list. It
+applies to the identity profile directory and everything in it (pins, peer
+approvals, admission counters, membership, pairing limits, relay settings), to
+launch files and to the TLS key of `relay`.
+
+What the program creates is owned by the current user, inherits nothing and has
+one entry: full access for that user. Before it uses a file it checks, on an open
+handle, that the owner is the current user, that inheritance is disabled, that no
+entry allows anybody else and that it is not a symlink, junction or other reparse
+point. Anything else is refused and never repaired. The one exception is the
+journal that SQLite creates beside a database: it inherits from its checked
+directory, so it must only allow the current user, and Administrators may own it.
+
+SYSTEM and Administrators get no entry. A user's own process does not need one,
+and administrators of the computer can reach any file anyway by taking ownership
+or through backup privileges, as root can on Unix. Like Unix modes, this protects
+against other ordinary users, not against administrators, against other programs
+of the same user, or against someone who holds the disk. The directories above the
+profile are not checked, and file systems without access control lists are
+refused.
+
+A launch file or TLS key that you write yourself must be protected first:
+
+```powershell
+icacls FILE /setowner "$(whoami)"
+icacls FILE /reset
+icacls FILE /inheritance:r /grant:r "$(whoami):F"
+```
+
+`/reset` drops entries set on the file itself, which the last command would keep.
+Run them again if an editor replaced the file.
+
+A profile directory created by an earlier build only inherited its access and is
+now refused. Remove it, run `identity init` again (the key stays in Credential
+Manager, so the fingerprint does not change) and approve the peers again.
 
 ## What is refused
 
 | Request | Reason |
 | --- | --- |
-| `--identity-profile`, `--peer-name`, `--approved-pair` | The profile directory, peer approvals and admission counters rely on Unix owner and mode checks. No Windows ACL check exists yet. |
-| `pilot --config` | A launch file always selects an identity profile, and its ownership is not verified on Windows. |
 | `--ssh`, `--stdio` | SSH mode supports Linux and macOS only. |
-| `client run` | Needs an identity profile and a saved approval. |
+| `client run`, `client relay`, `client consent` | The persistent client requires lock detection, which Windows does not have yet. |
 | `--logind-idle`, `--macos-session-idle` | Other systems' session gates. There is no Windows gate and no substitute. |
-
-The commands that never start a pilot keep working: `pilot config-check`
-validates a launch file's schema, `pilot pause` and `pilot controls` handle
-markers, and `pilot preflight` reads the local identity and peer approval. A
-passed preflight does not mean the Windows pilot can run that configuration, and
-its output says so. The `relay` command does not check the permissions of its TLS
-key on Windows: restrict access to that file yourself.
 
 ## What CI checks
 
-The `test (windows-2025)` job runs `tests/pilot_relay.rs`: a relay process and two
-pilot processes on loopback exchange offers, confirm fingerprints, connect,
-calibrate both clocks, report status and exit. Both hold an Idle marker from the
-start, so **neither opens a clipboard**. `tests/cli.rs` checks the refusals.
+The `test (windows-2025)` job runs the access checks in temporary directories
+(`src/private/windows_tests.rs`): what the program creates passes; inherited
+access, any other principal, another owner, links and junctions are refused. It
+also runs `tests/pilot_relay.rs`: a relay process and two pilot processes on
+loopback exchange offers, confirm fingerprints, connect, calibrate both clocks,
+report status and exit. The `native-identity (windows-2025)` job does the same
+with two identity profiles in Credential Manager, saved peers and launch files.
+All of these pilots hold an Idle marker from the start, so **none opens a
+clipboard**. `tests/cli.rs` checks the refusals.
+
+The hosted runner is elevated. Behaviour under an ordinary account on desktop
+Windows, with redirected or network profile directories, or with security software
+that rewrites access lists, is untested.
 
 ## Still open
 
@@ -51,7 +89,6 @@ start, so **neither opens a clipboard**. `tests/cli.rs` checks the refusals.
 | W3 | Two pilots with two real clipboards, in two window stations. |
 | W4, W5 | Lock-state observer and an opt-in session gate. |
 | W6 | Bounded retry when another program holds the clipboard. |
-| W8 | ACL checks, then identity profiles, saved peers and launch files. |
 | Physical testing | Lock, sleep, user switching, RDP and real applications on Windows 11 x64. |
 
 ## Hosted runner facts as of 2026-12-22, commit 656824a

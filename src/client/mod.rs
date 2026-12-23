@@ -34,7 +34,7 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
         _ => return Err("Usage: our-clipboard client run ...; see our-clipboard client --help."),
     };
     let (options, remembered) = session_options(options, &stored::Profile)?;
-    // Identity profiles are refused on Windows until their files can be checked.
+    // The persistent client requires lock detection, which Windows does not have yet.
     if cfg!(windows) {
         return Err(WINDOWS);
     }
@@ -55,7 +55,7 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
     }
     Ok(String::new())
 }
-const WINDOWS: &str = "The client is not supported on Windows yet: owner-only access to identity and approval files is not verified. See docs/WINDOWS-PILOT.md.";
+const WINDOWS: &str = "The client is not supported on Windows yet: screen lock and session changes are not detected there, and a client that keeps running needs that. See docs/WINDOWS-PILOT.md.";
 /// Stdout carries only status records when they were requested.
 fn paused_message(options: &[String]) -> String {
     if options.iter().any(|o| o == "--status-json") {
@@ -257,11 +257,7 @@ mod tests {
         let file = path.to_str().unwrap();
         let save = |value: &serde_json::Value| {
             std::fs::write(&path, value.to_string()).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            }
+            crate::private::restrict(&path).unwrap();
         };
         let good = serde_json::json!({"version":1,"relay":"wss://relay.invalid/our-clipboard/v1","approved_pair":true,"identity_profile":"workstation","peer_name":"remote","max_drift_ppm":1000,"clock_granularity_ms":1,"reconnect":true});
         save(&good);

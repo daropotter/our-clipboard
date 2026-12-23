@@ -5,6 +5,13 @@ use std::process::Command;
 #[path = "identity/linux_store.rs"]
 mod linux_store;
 
+#[path = "support/private.rs"]
+#[cfg(feature = "clipboard")]
+mod private;
+#[path = "support/relay.rs"]
+#[cfg(all(windows, feature = "clipboard"))]
+mod relay;
+
 fn unique_profile() -> String {
     let mut nonce = [0; 12];
     getrandom::fill(&mut nonce).unwrap();
@@ -164,11 +171,7 @@ fn check_native_identity(check_preflight: bool) {
         let launch = config.path().join("launch.json");
         let data = serde_json::json!({"version":1,"relay":"wss://relay.invalid/our-clipboard/v1","room":"1".repeat(64),"side":"a","identity_profile":profile,"peer_name":"remote","offer":"own.offer","peer_offer":"pending.offer","max_drift_ppm":1000,"clock_granularity_ms":1});
         std::fs::write(&launch, data.to_string()).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&launch, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        private::protect(&launch);
         let checked = preflight(&executable, config.path());
         assert!(
             checked.status.success(),
@@ -225,6 +228,126 @@ fn check_native_identity(check_preflight: bool) {
         );
         assert!(!config.path().join("own.offer").exists());
         assert!(!config.path().join("pending.offer").exists());
+    }
+}
+
+/// Identity profiles, peer approvals, admission state and launch files on
+/// Windows: two real pilots use them. Both hold an Idle marker from the start, so
+/// neither opens a clipboard.
+#[cfg(all(windows, feature = "clipboard"))]
+#[test]
+#[ignore = "writes ephemeral credentials; use disposable OS stores"]
+fn windows_pilots_run_with_identity_profiles_and_launch_files() {
+    use std::io::Write;
+    let profiles = [unique_profile(), unique_profile()];
+    let _cleanup = profiles.clone().map(Cleanup);
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let config = root.join("identities");
+    let token = "a".repeat(64);
+    let room = "1".repeat(64);
+    let (_relay, port) = relay::relay(root, &token);
+    let address = format!("wss://127.0.0.1:{port}/our-clipboard/v1");
+    let call = |arguments: &[&str]| {
+        let mut command = Command::new(executable());
+        command
+            .args(arguments)
+            .current_dir(root)
+            .env("OUR_CLIPBOARD_CONFIG_DIR", &config)
+            .env("OUR_CLIPBOARD_RELAY_TOKEN", &token);
+        command
+    };
+    let fingerprints = profiles.clone().map(|profile| {
+        let made = call(&["identity", "init", "--profile", &profile])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "identity init failed");
+        let text = String::from_utf8(made.stdout).unwrap();
+        let at = text.find("ed25519-sha256-v1:").unwrap();
+        text[at..].split_whitespace().next().unwrap().to_owned()
+    });
+    let sides = ["a", "b"];
+    let finish = |mut a: relay::Process, mut b: relay::Process| {
+        a.line("SYNCHRONIZED:");
+        b.line("SYNCHRONIZED:");
+        std::fs::write(root.join("pause-a"), []).unwrap();
+        let (status_a, _, errors_a) = a.finish();
+        let (status_b, _, errors_b) = b.finish();
+        assert!(status_a.success(), "{errors_a}");
+        assert!(status_b.success(), "{errors_b}");
+        for errors in [errors_a, errors_b] {
+            assert!(!errors.contains("READY:"), "a clipboard was opened");
+        }
+        std::fs::remove_file(root.join("pause-a")).unwrap();
+    };
+    for side in sides {
+        std::fs::write(root.join(format!("idle-{side}")), []).unwrap();
+    }
+
+    // Fresh signed offers: the identity profile alone.
+    let signed = [0, 1].map(|i| {
+        let side = sides[i];
+        let mut command = call(&["pilot", "--replace-clipboard", "--relay", &address]);
+        command
+            .args(["--relay-ca", "relay.pem", "--room", &room, "--side", side])
+            .args(["--identity-profile", &profiles[i]])
+            .args(["--offer", &format!("{side}.offer")])
+            .args(["--peer-offer", &format!("{side}.received")])
+            .args(["--idle-file", &format!("idle-{side}")])
+            .args(["--pause-file", &format!("pause-{side}")])
+            .args(["--max-drift-ppm", "1000", "--clock-granularity-ms", "1"])
+            // The quiet period before SYNCHRONIZED lasts one TTL.
+            .args(["--ttl-ms", "1000"]);
+        relay::Process::spawn(command)
+    });
+    let [mut a, mut b] = signed;
+    a.line("Own PUBLIC signed offer saved.");
+    b.line("Own PUBLIC signed offer saved.");
+    for (from, to) in [("a", "b"), ("b", "a")] {
+        let part = root.join("transfer.part");
+        std::fs::copy(root.join(format!("{from}.offer")), &part).unwrap();
+        std::fs::rename(part, root.join(format!("{to}.received"))).unwrap();
+    }
+    writeln!(a.stdin(), "{}", fingerprints[1]).unwrap();
+    writeln!(b.stdin(), "{}", fingerprints[0]).unwrap();
+    finish(a, b);
+
+    // Saved peers, from the offers just exchanged.
+    for (i, profile) in profiles.iter().enumerate() {
+        let other = 1 - i;
+        let mut command = call(&["peer", "trust", "--profile", profile]);
+        command
+            .args(["--name", "remote", "--room", &room])
+            .args(["--side", sides[other]])
+            .args(["--offer", &format!("{}.offer", sides[other])]);
+        let mut trust = relay::Process::spawn(command);
+        writeln!(trust.stdin(), "{}", fingerprints[other]).unwrap();
+        let (status, _, errors) = trust.finish();
+        assert!(status.success(), "{errors}");
+    }
+
+    // An approved pair from launch files, twice: the second run reopens the
+    // admission state that the first one created.
+    let files = [0, 1].map(|i| {
+        let side = sides[i];
+        let path = root.join(format!("launch-{side}.json"));
+        let data = serde_json::json!({
+            "version": 1, "relay": address, "relay_ca": "relay.pem", "approved_pair": true,
+            "identity_profile": profiles[i], "peer_name": "remote",
+            "idle_file": format!("idle-{side}"), "pause_file": format!("pause-{side}"),
+            "max_drift_ppm": 1000, "clock_granularity_ms": 1, "ttl_ms": 1000,
+        });
+        std::fs::write(&path, data.to_string()).unwrap();
+        private::protect(&path);
+        path
+    });
+    for _ in 0..2 {
+        let [a, b] = files.clone().map(|path| {
+            let mut command = call(&["pilot", "--replace-clipboard", "--config"]);
+            command.arg(path);
+            relay::Process::spawn(command)
+        });
+        finish(a, b);
     }
 }
 

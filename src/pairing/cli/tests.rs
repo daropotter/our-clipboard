@@ -52,12 +52,7 @@ fn only_the_member_decides_rights_and_only_the_joiner_its_label() {
     };
     let _serial = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let profile = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let private = std::fs::Permissions::from_mode(0o700);
-        std::fs::set_permissions(profile.path(), private).unwrap();
-    }
+    crate::private::restrict(profile.path()).unwrap();
     let options = |text: &str| {
         options(&args(&format!("start --relay u {text}")))
             .ok()

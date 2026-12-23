@@ -54,8 +54,8 @@ The existing per-profile lock serializes identity and peer metadata operations.
 The current local public identity pin must match the loaded owner key. Reads are
 bounded and reject non-regular records, wrong owner/name, altered signatures,
 truncation and trailing bytes. On Unix the profile/peer directories must be
-private (0700); symlink peer directories/files are rejected. Windows inherits the
-account's configuration-directory ACLs; use trusted account-private local storage.
+private (0700); symlink peer directories/files are rejected. On Windows they need
+an [owner-only access list](WINDOWS-PILOT.md#private-files).
 New files are created atomically without clobbering any existing name, with file
 sync and Unix directory sync before success. These are local filesystem checks,
 not hardware power-loss certification or network-filesystem support.

@@ -19,8 +19,8 @@ on their respective computers. Edit each copy before use:
   own offer files are never overwritten or removed automatically.
 
 On Unix protect the launch file with `chmod 600 FILE`. It must belong to the
-current user and must not be group/world-writable. Use an account-private local
-directory on Windows and all other platforms. Treat launch settings and their
+current user and must not be group/world-writable. On Windows it must allow
+nobody but the current user; see [private files](WINDOWS-PILOT.md#private-files). Treat launch settings and their
 parent directories as trusted local configuration: they select the destination
 peer/relay and local controls. They are not authenticated membership manifests or
 protected against a malicious same-account/administrator change or rollback.

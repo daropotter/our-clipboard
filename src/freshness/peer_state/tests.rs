@@ -5,11 +5,7 @@ use crate::events::{EventContext, SignedTextEvent};
 
 fn profile() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    crate::private::restrict(directory.path()).unwrap();
     directory
 }
 fn key() -> [u8; 32] {

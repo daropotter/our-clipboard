@@ -19,6 +19,7 @@ mod origin;
 pub mod pairing;
 #[cfg(feature = "os-keyring")]
 pub mod peer_trust;
+mod private;
 pub mod receipts;
 #[cfg(feature = "clipboard")]
 pub mod session;

@@ -36,12 +36,7 @@ struct Device {
 impl Device {
     fn new(seed: u8) -> Self {
         let profile = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let private = std::fs::Permissions::from_mode(0o700);
-            std::fs::set_permissions(profile.path(), private).unwrap();
-        }
+        crate::private::restrict(profile.path()).unwrap();
         let identity = DeviceIdentity::from_test_seed(seed);
         Self { profile, identity }
     }

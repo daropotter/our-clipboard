@@ -886,7 +886,9 @@ pub fn serve(listen: SocketAddr, certificate: &Path, key: &Path, token: Arc<Acce
             return Err(RelayError::Configuration);
         }
     }
-    let key = rustls::pki_types::PrivateKeyDer::from_pem_file(key)
+    // On Windows the handle that is read is the one whose access was checked.
+    let key = crate::private::open(key).map_err(|_| RelayError::Configuration)?;
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_reader(key)
         .map_err(|_| RelayError::Configuration)?;
     let tls = outer_server_config(certs, key)?;
     let listener = TcpListener::bind(listen).map_err(|_| RelayError::Transport)?;
