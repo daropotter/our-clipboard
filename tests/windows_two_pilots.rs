@@ -420,6 +420,20 @@ impl Fixture {
         assert_eq!(self.helper(side, "read"), label, "side {side}: {what}");
     }
 
+    /// Sets the Idle marker and waits for the Idle this causes. The session gate
+    /// reports Idle too while it starts, so an earlier one does not count.
+    fn enter_idle(&self, marker: &str, process: &Process) {
+        let before = process.count("idle");
+        self.set(marker);
+        process.reached("idle", before + 1);
+    }
+
+    fn leave_idle(&self, marker: &str, process: &Process) {
+        let before = process.count("ready");
+        self.clear(marker);
+        process.reached("ready", before + 1);
+    }
+
     fn marker(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
@@ -704,8 +718,7 @@ fn two_pilots_share_two_windows_clipboards() {
     // a: 2 selected, 1 applied, 2 confirmed. b: 1, 2, 1.
 
     step("idle: nothing is read or written, and the buffered text expires");
-    f.set("idle-b");
-    b.reached("idle", 1);
+    f.enter_idle("idle-b", &b);
     f.seed("b", "before-b");
     f.seed("a", "first");
     b.reached("peer_buffered_idle", 1);
@@ -713,8 +726,7 @@ fn two_pilots_share_two_windows_clipboards() {
     f.holds("a", "first", "a copy made while Idle was sent");
     a.reached("local_event_expired", 1);
     thread::sleep(SETTLE);
-    f.clear("idle-b");
-    b.reached("ready", 2);
+    f.leave_idle("idle-b", &b);
     thread::sleep(SETTLE);
     f.holds("b", "before-b", "an expired buffered text was applied");
     f.holds("a", "first", "a copy made while Idle was replayed");
@@ -723,8 +735,7 @@ fn two_pilots_share_two_windows_clipboards() {
     // a: 3, 2, 2. b: 2, 2, 2.
 
     step("idle: a text still valid at resume is applied once");
-    f.set("idle-b");
-    b.reached("idle", 2);
+    f.enter_idle("idle-b", &b);
     f.seed("a", "first");
     b.reached("peer_buffered_idle", 2);
     f.holds("b", "second", "an Idle pilot wrote the clipboard");
@@ -794,8 +805,7 @@ fn two_pilots_share_two_windows_clipboards() {
     // a: 10, 3, 6. b (new): 1, 1, 1.
 
     step("pause: a buffered text is discarded");
-    f.set("idle-a");
-    a.until("idle", |process| process.state() == "idle");
+    f.enter_idle("idle-a", &a);
     let buffered = a.count("peer_buffered_idle");
     f.seed("b", "before-b");
     a.reached("peer_buffered_idle", buffered + 1);
