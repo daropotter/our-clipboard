@@ -18,7 +18,7 @@ pub(in super::super) fn certified(identity: &Arc<DeviceIdentity>) -> CertifiedKe
 }
 /// Chosen role and room, unlike the derived ones of `ApprovedPair::new`.
 fn end(own: CertifiedKey, peer: &DeviceIdentity, side: Side) -> ApprovedPair {
-    ApprovedPair::with_role(own, peer.public_key(), Room([5; 32]), side).unwrap()
+    ApprovedPair::with_role(own, peer.public_key(), Room([5; 32]), side, ALPN).unwrap()
 }
 fn connection(end: &ApprovedPair) -> Connection {
     started(end.handshake().unwrap())
@@ -71,14 +71,14 @@ const PIN: rustls::Error =
 #[test]
 fn room_and_side_are_stable_symmetric_and_domain_separated() {
     let (low, high) = ([1; 32], [2; 32]);
-    let (room, side) = rendezvous(&low, &high).unwrap();
+    let (room, side) = rendezvous(&low, &high, None).unwrap();
     // Computed independently: SHA-256(domain || low || high).
     let expected = "0eef92c13b10d37e5b4f943d11d29446ee845f265c922365c06fa5a227b5ec75";
     assert!(room == Room::parse(expected).unwrap());
     assert!(side == Side::A);
-    let (same, other) = rendezvous(&high, &low).unwrap();
+    let (same, other) = rendezvous(&high, &low, None).unwrap();
     assert!(same == room && other == Side::B);
-    assert!(rendezvous(&low, &[3; 32]).unwrap().0 != room);
+    assert!(rendezvous(&low, &[3; 32], None).unwrap().0 != room);
     let mut raw = low.to_vec();
     raw.extend(high);
     let undomained = ring::digest::digest(&ring::digest::SHA256, &raw);
@@ -89,7 +89,7 @@ fn room_and_side_are_stable_symmetric_and_domain_separated() {
     ] {
         assert_ne!(room.0.as_slice(), id);
     }
-    assert!(rendezvous(&low, &low).is_err());
+    assert!(rendezvous(&low, &low, None).is_err());
     let own = device();
     assert!(ApprovedPair::new(own.clone(), own.public_key()).is_err());
 }
@@ -324,7 +324,7 @@ fn unapproved_key_in_the_right_room_never_gets_a_stream() {
     let approved = ApprovedPair::new(a.clone(), b.public_key()).unwrap();
     let room = approved.room;
     let intruder =
-        ApprovedPair::with_role(certified(&other), a.public_key(), room, Side::B).unwrap();
+        ApprovedPair::with_role(certified(&other), a.public_key(), room, Side::B, ALPN).unwrap();
     let (left, right) = (dial(&h, approved), dial(&h, intruder));
     assert!(matches!(
         left.join().unwrap(),
@@ -349,5 +349,47 @@ fn a_missing_or_different_inner_protocol_is_refused() {
             right.join().unwrap(),
             Err(RelayError::PeerAuthentication)
         ));
+    }
+}
+
+#[test]
+fn a_group_has_its_own_stable_rooms() {
+    let (low, high, group) = ([1; 32], [2; 32], GroupId([9; 32]));
+    let (room, side) = rendezvous(&low, &high, Some(&group)).unwrap();
+    // Computed independently: SHA-256(domain || group || low || high).
+    let expected = "5b30be44511892d28ac8bdbc1fae0438c3a2a26f908f42256b7773dab35d0595";
+    assert!(room == Room::parse(expected).unwrap() && side == Side::A);
+    let (same, other) = rendezvous(&high, &low, Some(&group)).unwrap();
+    assert!(same == room && other == Side::B);
+    assert!(rendezvous(&low, &high, Some(&GroupId([8; 32]))).unwrap().0 != room);
+    assert!(rendezvous(&low, &high, None).unwrap().0 != room);
+    assert!(rendezvous(&low, &low, Some(&group)).is_err());
+}
+#[test]
+fn group_members_meet_and_never_connect_to_a_pair_or_another_key() {
+    let h = Harness::new();
+    let ((a, b), other, group) = (devices(), device(), GroupId([9; 32]));
+    let member = |own: &Arc<DeviceIdentity>, peer: &DeviceIdentity| {
+        ApprovedPair::in_group(own.clone(), group, peer.public_key()).unwrap()
+    };
+    let (left, right) = (dial(&h, member(&a, &b)), dial(&h, member(&b, &a)));
+    let (_reader, mut writer, _a) = left.join().unwrap().unwrap();
+    let (mut reader, _writer, _b) = right.join().unwrap().unwrap();
+    writer
+        .write_all(b"hello")
+        .and_then(|_| writer.flush())
+        .unwrap();
+    let mut bytes = [0; 5];
+    reader.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"hello");
+
+    // Even in the right room, the other mode and another device get no connection.
+    let room = || member(&a, &b).room;
+    let to_a = |own, protocol| {
+        ApprovedPair::with_role(certified(own), a.public_key(), room(), Side::B, protocol).unwrap()
+    };
+    for wrong in [to_a(&b, ALPN), to_a(&other, GROUP_ALPN)] {
+        let (left, right) = (dial(&h, member(&a, &b)), dial(&h, wrong));
+        assert!(left.join().unwrap().is_err() && right.join().unwrap().is_err());
     }
 }

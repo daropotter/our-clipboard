@@ -7,10 +7,10 @@ const HELPER_PROFILE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_PROFILE";
 const HELPER_MODE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_MODE";
 
 // Forked crash helpers briefly inherit other tests' locks, so these share the state test lock.
-fn serial() -> MutexGuard<'static, ()> {
+pub(crate) fn serial() -> MutexGuard<'static, ()> {
     STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
-fn profile() -> tempfile::TempDir {
+pub(crate) fn profile() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
     crate::private::restrict(directory.path()).unwrap();
     directory
@@ -21,15 +21,15 @@ fn mode(path: &Path, bits: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
 }
 
-fn device(seed: u8) -> DeviceIdentity {
+pub(crate) fn device(seed: u8) -> DeviceIdentity {
     DeviceIdentity::from_test_seed(seed)
 }
-fn key(seed: u8) -> [u8; 32] {
+pub(crate) fn key(seed: u8) -> [u8; 32] {
     device(seed).public_key()
 }
-const OWNER: u8 = 1;
+pub(crate) const OWNER: u8 = 1;
 
-fn sign(body: RevisionBody) -> Revision {
+pub(crate) fn sign(body: RevisionBody) -> Revision {
     let signatures = body
         .signers
         .iter()
@@ -53,7 +53,7 @@ fn member(seed: u8, manages: bool) -> Member {
         label: format!("device {seed}"),
     }
 }
-fn genesis() -> Revision {
+pub(crate) fn genesis() -> Revision {
     sign(RevisionBody {
         kind: RevisionKind::Genesis,
         group: None,
@@ -69,7 +69,7 @@ fn genesis() -> Revision {
         signers: vec![key(OWNER)],
     })
 }
-fn group() -> GroupId {
+pub(crate) fn group() -> GroupId {
     genesis().body().group_id().unwrap()
 }
 fn child(parent: &Revision, kind: RevisionKind) -> RevisionBody {
@@ -84,7 +84,7 @@ fn child(parent: &Revision, kind: RevisionKind) -> RevisionBody {
         ..body.clone()
     }
 }
-fn join(parent: &Revision, by: u8, new: u8, manages: bool) -> Revision {
+pub(crate) fn join(parent: &Revision, by: u8, new: u8, manages: bool) -> Revision {
     let mut body = child(parent, RevisionKind::Join);
     body.members.push(member(new, manages));
     body.members.sort_by_key(|member| member.key);
@@ -92,7 +92,7 @@ fn join(parent: &Revision, by: u8, new: u8, manages: bool) -> Revision {
     body.signers.sort();
     sign(body)
 }
-fn remove(parent: &Revision, by: u8, gone: u8) -> Revision {
+pub(crate) fn remove(parent: &Revision, by: u8, gone: u8) -> Revision {
     let mut body = child(parent, RevisionKind::Remove);
     body.members.retain(|member| member.key != key(gone));
     body.signers = vec![key(by)];
@@ -105,7 +105,10 @@ fn base() -> Vec<Revision> {
     let third = join(&second, OWNER, 3, false);
     vec![first, second, third]
 }
-fn create(directory: &Path, history: &[Revision]) -> Result<MembershipStore, StoreError> {
+pub(crate) fn create(
+    directory: &Path,
+    history: &[Revision],
+) -> Result<MembershipStore, StoreError> {
     MembershipStore::initialize(directory, key(OWNER), group(), history)
 }
 fn open(directory: &Path) -> Result<MembershipStore, StoreError> {

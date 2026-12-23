@@ -38,7 +38,7 @@ use std::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// A new member never gets a right its approver lacks. The product has one member-management
 /// right (adding and removing together), so this refuses nothing it creates.
