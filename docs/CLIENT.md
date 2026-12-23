@@ -306,6 +306,22 @@ in a group the state of each link, and the delay which was announced for the nex
 session before. `last_error` is the latest failure state of this run and stays after the client has recovered.
 It never holds clipboard text or anything about it, names, keys, addresses or credentials.
 
+### Reasons
+
+`reasons` says why something does not work, with the names of the [events](PILOT-STATUS.md#events).
+In a group each link has its own list. The list beside `state` is for the client as a whole, which
+includes the connection of an approved pair. Without `--json` each reason is a sentence which says
+what to do.
+
+| Reason | Listed until |
+| --- | --- |
+| `clock_round_trip_too_long` | the connection is ready or lost |
+| `ttl_too_short_for_link` | the connection is lost, also if it has become faster meanwhile |
+| `peer_clock_beyond_date`, `own_clock_far_ahead` | a connection becomes ready |
+| `own_clock_lowered` | a connection becomes ready |
+
+`pause` and `resume` clear all of them. Without a reason the field is left out.
+
 ```json
 {"last_error":"backoff","requested":"run","running":true,"state":"ready","version":1}
 {"running":false,"version":1}

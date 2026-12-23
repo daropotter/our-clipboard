@@ -52,6 +52,15 @@ enum Peers {
     /// Every other member of a group.
     Group(group::Roster),
 }
+/// The status records of a run which is over.
+pub(crate) struct Finished(Reporter);
+impl Finished {
+    /// Stop ended the client. A run which was paused has not said so yet; otherwise this changes
+    /// nothing.
+    pub fn stopped(&mut self) -> std::result::Result<(), &'static str> {
+        self.0.state(StatusState::Ended).map_err(|_| OUTPUT)
+    }
+}
 /// A run which has not met its peer or peers yet.
 pub(crate) struct Host {
     session: engine::Config,
@@ -231,13 +240,17 @@ impl Host {
         }
         Ok(())
     }
+    /// End a run which never got as far as a session.
+    pub fn finished(self) -> Finished {
+        Finished(self.status)
+    }
     /// Run the session until Pause or a failure which the policy does not retry. A pair needs its
     /// first contact; a group makes its own.
     pub fn run(
         mut self,
         contact: Option<Contact>,
         supervision: &mut dyn Supervision,
-    ) -> std::result::Result<(), &'static str> {
+    ) -> std::result::Result<Finished, &'static str> {
         let (signing, durable, status) = (self.signing, self.durable, &mut self.status);
         let store = match &self.peers {
             Peers::Group(roster) => roster.member.closed(),
@@ -274,7 +287,8 @@ impl Host {
         while result.is_ok() && store.strong_count() > 0 && paused() {
             thread::sleep(Duration::from_millis(10));
         }
-        result.map_err(client_error)
+        result.map_err(client_error)?;
+        Ok(Finished(self.status))
     }
 }
 impl Peers {

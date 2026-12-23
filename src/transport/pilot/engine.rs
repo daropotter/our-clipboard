@@ -642,6 +642,9 @@ impl<'a> Session<'a> {
         self.peers.report_links(self.supervision, self.status)?;
         if self.peers.connected() {
             let ready = self.peers.channels.iter().any(Channel::ready);
+            if self.peers.roster.is_none() {
+                self.status.pair_ready(ready);
+            }
             self.status.state(StatusState::session(
                 true,
                 ready,
