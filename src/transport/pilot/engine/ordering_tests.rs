@@ -372,7 +372,9 @@ fn a_copy_dropped_by_idle_does_not_outrank_a_later_peer_copy() {
     a.wait("idle", 1);
     b.copy("copied during idle");
     a.wait("peer_buffered_idle", 1);
-    std::fs::remove_file(a.path("idle")).unwrap();
+    // Not deleted: on Windows a deletion in progress is an error to the polling
+    // engine, which then stops by design.
+    std::fs::rename(a.path("idle"), a.path("idle-ended")).unwrap();
     assert_eq!(a.receives().as_deref(), Some("copied during idle"));
     a.stop().unwrap();
     let _ = b.stop();
