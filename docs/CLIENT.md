@@ -55,10 +55,9 @@ the same launch file.
 `client run` requires `--windows-session-idle` (launch file:
 `"windows_session_idle": true`) and refuses to start without it. See the
 [session gate](WINDOWS-PILOT.md#session-gate): it has not been seen reacting to a
-real lock, and the client has not run on desktop Windows. `client relay` is not
-available, so give the relay with `--relay` or the launch file and the token in
-`OUR_CLIPBOARD_RELAY_TOKEN`; `client consent` works. A clipboard which another
-program holds open can still end the client.
+real lock, and the client has not run on desktop Windows. `client relay` and
+`client consent` work; a token file has [its own rule](WINDOWS-PILOT.md#token-file).
+A clipboard which another program holds open can still end the client.
 
 ## Saved relay and consent
 
@@ -78,12 +77,13 @@ our-clipboard client consent revoke --profile workstation
 
 `relay set` asks for the token without echo. It also reads it from standard
 input when that is not a terminal (a pipe or any redirected descriptor), or from
-`--token-file FILE`, which must be yours and closed to group and others.
+`--token-file FILE`, which must be yours and closed to group and others (on
+Windows see [token file](WINDOWS-PILOT.md#token-file)).
 `consent grant` works only in a terminal and needs `yes` typed.
 
 | What | Where | Removed by |
 | --- | --- | --- |
-| Relay token | System credential store (Secret Service or Keychain), service `org.daropotter.our-clipboard`, account `relay-token-v1:PROFILE` | `relay forget` |
+| Relay token | System credential store (Secret Service, Keychain or Credential Manager), service `org.daropotter.our-clipboard`, account `relay-token-v1:PROFILE` | `relay forget` |
 | Relay address and CA path | `relay.json` in the profile directory, mode 0600 | `relay forget` |
 | Clipboard consent | `clipboard-consent` in the profile directory, mode 0600, signed by the device key | `consent revoke` |
 
