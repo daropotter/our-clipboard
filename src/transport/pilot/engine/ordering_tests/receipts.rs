@@ -583,7 +583,7 @@ fn a_member_which_restarts_stays_counted_and_answers_for_later_copies() {
 }
 
 /// The new session is ready while the copy is still valid. A real one cannot be: its quiet period
-/// is as long as the TTL. All rounds are at the same time, so that the copy does not expire here.
+/// is as long as the TTL. All rounds are at the last moment of the copy, when a repetition is due.
 #[test]
 fn a_new_session_is_not_sent_what_was_copied_before_it_was_met() {
     let _alone = alone();
@@ -599,13 +599,20 @@ fn a_new_session_is_not_sent_what_was_copied_before_it_was_met() {
         let at = steps.at(3);
         let known = steps.session.peers.channels[at].known.unwrap().0;
         assert!(known.session == restarted.session && steps.told().is_none());
+        let created = {
+            let out = steps.session.outgoing.as_ref().unwrap();
+            out.event.context().created_boot_ms
+        };
+        let last_moment = created + u64::from(TTL) - 1;
+        let other = steps.at(2);
+        steps.session.peers.channels[other].last_sent = Some(0);
         for _ in 0..10 {
-            let now = steps.session.outgoing.as_ref().unwrap().send_after;
-            steps.session.show_local_copy().unwrap();
-            steps.session.publish(now).unwrap();
+            steps.session.publish(last_moment).unwrap();
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(steps.session.outgoing.is_some(), "nothing was left to send");
+        // Device 2, which has not answered, was sent it.
+        let repeated = steps.session.peers.channels[other].last_sent;
+        assert_eq!(repeated, Some(last_moment));
         steps.local_copy("after the restart");
         steps.pass_copy();
         // Closes the link, after what was queued on it.
