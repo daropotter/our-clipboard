@@ -38,13 +38,15 @@ mod command;
 // Without a credential store there is no profile to run, and so no endpoint outside the tests.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 pub(super) mod endpoint;
+mod notice;
 mod wire;
 
 pub use command::run as command;
+pub(crate) use notice::Notice;
 
 use crate::transport::pilot::host::State;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -67,6 +69,11 @@ struct Shared {
     retry_in_ms: Option<u64>,
     links: BTreeMap<usize, (State, Option<u64>)>,
     last_error: Option<State>,
+    /// Why something does not work, for the client as a whole, which includes the connection of a
+    /// pair, and for the links of a group.
+    notices: BTreeSet<Notice>,
+    link_notices: BTreeMap<usize, BTreeSet<Notice>>,
+    pair_ready: bool,
 }
 impl Default for Control {
     fn default() -> Self {
@@ -78,6 +85,9 @@ impl Default for Control {
             retry_in_ms: None,
             links: BTreeMap::new(),
             last_error: None,
+            notices: BTreeSet::new(),
+            link_notices: BTreeMap::new(),
+            pair_ready: false,
         };
         Self(Arc::new((Mutex::new(shared), Condvar::new())))
     }
@@ -91,6 +101,10 @@ impl Control {
     pub fn publish(&self, state: State, retry_in_ms: Option<u64>) {
         let mut shared = self.shared();
         (shared.state, shared.retry_in_ms) = (state, retry_in_ms);
+        if !connected(state) {
+            shared.notices.retain(|n| !n.ends_with_connection());
+            shared.pair_ready = false;
+        }
         shared.note(state);
     }
     /// The state of one link of a group, counted from 1. An ended link is not listed any more.
@@ -98,10 +112,44 @@ impl Control {
         let mut shared = self.shared();
         if state == State::Ended {
             shared.links.remove(&link);
+            shared.link_notices.remove(&link);
         } else {
-            shared.links.insert(link, (state, retry_in_ms));
+            let before = shared.links.insert(link, (state, retry_in_ms));
+            if let Some(notices) = shared.link_notices.get_mut(&link)
+                && !connected(state)
+            {
+                notices.retain(|n| !n.ends_with_connection());
+            }
+            // Only the change: an event of a ready link can name a reason as well.
+            if state == State::Ready && before.is_none_or(|(before, _)| before != State::Ready) {
+                if let Some(notices) = shared.link_notices.get_mut(&link) {
+                    notices.retain(|n| !n.ends_when_ready());
+                }
+                shared.notices.retain(|n| !n.ends_when_ready());
+            }
         }
         shared.note(state);
+    }
+    /// Whether the connection of a pair is ready, also while the client is Idle.
+    pub fn pair_ready(&self, ready: bool) {
+        let mut shared = self.shared();
+        if ready && !shared.pair_ready {
+            shared.notices.retain(|n| !n.ends_when_ready());
+        }
+        shared.pair_ready = ready;
+    }
+    /// An event has named a reason, for a link of a group or for the client as a whole.
+    pub fn notice(&self, link: Option<usize>, notice: Notice) {
+        let mut shared = self.shared();
+        match link {
+            Some(link) => shared.link_notices.entry(link).or_default().insert(notice),
+            None => shared.notices.insert(notice),
+        };
+    }
+    /// The answer to `status`, as a caller gets it.
+    #[cfg(test)]
+    pub fn answer(&self) -> serde_json::Value {
+        serde_json::to_value(self.shared().status()).unwrap()
     }
     /// The state in which a command ends the running session, if one does.
     pub fn interruption(&self) -> Option<State> {
@@ -126,13 +174,13 @@ impl Control {
                 Wanted::Stop => return Ok(false),
                 Wanted::Run => {
                     (shared.interrupted, shared.parked) = (false, false);
-                    shared.links.clear();
+                    shared.forget_session();
                     (shared.state, shared.retry_in_ms) = (State::Starting, None);
                     return Ok(true);
                 }
                 Wanted::Pause => {
                     (shared.state, shared.retry_in_ms) = (State::Paused, None);
-                    shared.links.clear();
+                    shared.forget_session();
                     shared.parked = true;
                     let waited = self.0.1.wait_timeout(shared, MARKER_POLL);
                     drop(waited.unwrap_or_else(PoisonError::into_inner));
@@ -158,7 +206,20 @@ impl Control {
         Ok(shared.status())
     }
 }
+/// A state in which there is an authenticated connection, for a pair or a link.
+fn connected(state: State) -> bool {
+    matches!(state, State::Synchronizing | State::Ready | State::Idle)
+}
+fn names(notices: &BTreeSet<Notice>) -> Vec<String> {
+    notices.iter().map(|n| n.name().into()).collect()
+}
 impl Shared {
+    fn forget_session(&mut self) {
+        self.links.clear();
+        self.link_notices.clear();
+        self.notices.clear();
+        self.pair_ready = false;
+    }
     fn status(&self) -> Status {
         let shared = self;
         Status {
@@ -173,9 +234,11 @@ impl Shared {
                     link: *link,
                     link_state: *link_state,
                     retry_in_ms: *retry_in_ms,
+                    reasons: shared.link_notices.get(link).map(names).unwrap_or_default(),
                 })
                 .collect(),
             last_error: shared.last_error,
+            reasons: names(&shared.notices),
         }
     }
     /// Remember the kind of a failure after the client has recovered from it.

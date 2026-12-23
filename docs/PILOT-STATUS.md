@@ -67,7 +67,7 @@ State changes are deduplicated. The states are:
 - `paused`: a Pause marker ended/prevented the session. This is terminal; pending
   text is discarded and a new run needs fresh offers unless it uses an approved pair.
   After `client pause` it is not terminal: the client keeps running, and `starting`
-  follows once it is resumed. If it is stopped instead, no further record follows.
+  follows once it is resumed. If it is stopped instead, `ended` follows.
 - `ended`: the run ended normally (duration or disconnect without reconnect).
 - `failed`: runtime setup/session failed. Read the content-free diagnostic on stderr.
 
@@ -97,7 +97,8 @@ what needs a person (`relay_access_denied`, `membership_conflict`, `membership_r
 
 ### Events
 
-Events are independent of readiness transitions:
+Events are independent of readiness transitions. The client also keeps those which say why
+something does not work, for [`client status`](CLIENT.md#reasons):
 
 - `local_copy_selected`: a new local copy was observed, not proof of sending.
 - `local_applied`: a peer event was successfully applied to the local clipboard,
