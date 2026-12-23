@@ -156,6 +156,10 @@ with tempfile.TemporaryDirectory() as directory:
             step("wayland-backend-selection")
             doctor = subprocess.run([binary, "doctor", "--clipboard"], env=display_environment(":91"), capture_output=True, timeout=5)
             assert doctor.returncode == 0 and b"Wayland data-control" in doctor.stdout, "Fixture did not select native Wayland"
+            expected = os.environ["OUR_CLIPBOARD_TEST_PROTOCOL"]
+            probe = subprocess.run([binary, "watch-probe", "--observe-clipboard", "1"], env=display_environment(":91"), capture_output=True, timeout=5)
+            assert probe.stdout.decode().startswith(f"Watching: Wayland {expected}."), "Compositor uses another data-control protocol"
+            print("Data-control protocol: " + expected, flush=True)
             missing_env = display_environment(":91")
             missing_env["WAYLAND_DISPLAY"] = "missing-wayland-socket"
             refused = subprocess.run([helper, "--replace-clipboard", "check-data-control"],

@@ -125,7 +125,8 @@ cargo test --locked --test clipboard -- --ignored --test-threads=1
 ```
 
 CI runs these tests in disposable Windows/macOS runners, Xvfb, headless Sway,
-and KWin 6 with a virtual output. The KWin environment uses Debian 13 and
+and KWin 6 with a virtual output. Sway 1.9 and KWin 6.3 cover wlr-data-control;
+Sway 1.11 and KWin 6.6 cover ext-data-control. The KWin environments use
 software rendering, with no XWayland, physical GPU, or host clipboard access.
 This tests native clipboard data-control, not a full Plasma desktop session.
 A separate headless GNOME Shell 46 job tests the extension adapter without XWayland.
@@ -204,8 +205,9 @@ produce notifications; a notification is not yet a publishable text event.
 
 On Wayland, ext-data-control is preferred, with wlr-data-control as fallback.
 The initial compositor selection is consumed as a baseline, PRIMARY is ignored,
-and offered MIME metadata is discarded without requesting payloads. The observer
-uses the first advertised seat; hotplug/reselection needs further coverage.
+and offered MIME metadata is discarded without requesting payloads. Every seat has
+its own clipboard, so observation needs exactly one: it does not start with several
+and stops when a second one appears.
 Windows uses a message-only window subscribed to WM_CLIPBOARDUPDATE. macOS
 observes the native NSPasteboard changeCount (metadata polling; no text polling).
 Watchers stay on their creating thread and stop at the requested deadline.

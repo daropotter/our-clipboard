@@ -29,7 +29,9 @@ access. The client requires clipboard read/write data-control **and** native
 selection-change observation. At session initialization it uses data-control-only
 constructors, including when rebaselining after Idle. Missing socket/protocol/seat
 access fails rather than selecting an X11 or GNOME adapter, even if `DISPLAY`
-points to a reachable X11 server. No clipboard contents are logged.
+points to a reachable X11 server. So do several seats, whose clipboards are
+separate, and `WAYLAND_SOCKET`, which passes only one connection. No clipboard
+contents are logged.
 
 On Linux, Wayland session selection without the explicit option is rejected before
 credential access or offer publication. The option is relay-only, requires a
@@ -56,8 +58,16 @@ and a new quiet period; a local control request is not process acknowledgement.
 
 ## Validation scope
 
-CI runs Sway 1.9 / wlroots 0.17 from Ubuntu 24.04 and KWin 6.3.6 from
-Debian 13 (trixie) as separate disposable compositor fixtures. Each exchanges
+CI runs four disposable compositor fixtures and checks which protocol each one uses:
+
+| Compositor | From | Offers | Used |
+| --- | --- | --- | --- |
+| Sway 1.9 / wlroots 0.17 | Ubuntu 24.04 | wlr | `wlr-data-control-unstable-v1` |
+| Sway 1.11 / wlroots 0.19 | Ubuntu 26.04 | ext and wlr | `ext-data-control-v1` |
+| KWin 6.3 | Debian 13 (trixie) | wlr | `wlr-data-control-unstable-v1` |
+| KWin 6.6 | Ubuntu 26.04 | ext | `ext-data-control-v1` |
+
+Each exchanges
 text with an independent Xvfb clipboard through a private WSS relay. KWin uses
 a virtual output and its own D-Bus session; this is not a Plasma lock-screen test.
 The same client opt-in and launch-file format apply to both compositors.

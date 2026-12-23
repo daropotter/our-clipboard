@@ -1,6 +1,8 @@
-FROM debian:trixie-slim
+# trixie: KWin 6.3, only wlr-data-control. ubuntu:26.04: KWin 6.6, only ext-data-control.
+ARG BASE=debian:trixie-slim
+FROM ${BASE}
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    kwin-wayland qt6-wayland dbus-daemon libgcc-s1 \
+    kwin-wayland qt6-wayland dbus-daemon libgcc-s1 libcap2-bin \
     && rm -rf /var/lib/apt/lists/*
 # Avoid a file capability requiring elevated container permissions.
 RUN setcap -r /usr/bin/kwin_wayland
