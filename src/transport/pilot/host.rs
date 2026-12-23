@@ -36,14 +36,18 @@ pub(crate) struct Host {
     _cancel: link::Cancel,
     status: Reporter,
     pause_file: Option<String>,
+    stored_token: bool,
 }
+const TOKEN_VARIABLE: &str = "OUR_CLIPBOARD_RELAY_TOKEN";
 impl Host {
-    /// `args` are pilot options for an approved pair, consent included.
+    /// `args` are pilot options for an approved pair, consent included;
+    /// `remembered_consent` means that consent is the saved one, still unverified.
     /// Returns None when a Pause marker prevents the run.
     pub fn open(
         args: &[String],
         window: Duration,
         tcp_wait: Duration,
+        remembered_consent: bool,
     ) -> std::result::Result<Option<Self>, &'static str> {
         let mut o = options(args)?;
         if !o.approved_pair {
@@ -63,14 +67,42 @@ impl Host {
         let mut status = Reporter::new(o.status_json.then_some(output));
         status.state(StatusState::Starting).map_err(|_| OUTPUT)?;
         let loaded = (|| {
-            let token = AccessToken::from_env().map_err(|e| e.message())?;
+            let profile = o.identity_profile.clone().unwrap_or_default();
+            let url = o.relay.clone().unwrap_or_default();
+            // The environment overrides the store, and without saved settings
+            // the store is not asked.
+            let from_environment = || AccessToken::from_env().map_err(|e| e.message());
+            let environment = if std::env::var_os(TOKEN_VARIABLE).is_some()
+                || !crate::client::has_saved_relay(&profile)
+            {
+                Some(from_environment()?)
+            } else {
+                None
+            };
             let outer = outbound::relay_roots(o.relay_ca.as_deref().map(Path::new))
                 .map_err(|e| e.message())?;
             let (tls, enrollment) = approved_pair(&mut o)?;
             let enrollment = enrollment.ok_or("The client needs an approved pair.")?;
-            Ok::<_, &'static str>((token, outer, tls, enrollment))
+            let owner = enrollment.signing.public().key;
+            if remembered_consent {
+                crate::client::verify_consent(&profile, &owner)?;
+                eprintln!(
+                    "Clipboard replacement: using the consent remembered for this profile (`client consent revoke` withdraws it)."
+                );
+            }
+            let (token, stored) = match environment {
+                Some(token) => (token, false),
+                None => match crate::client::stored_token(&profile, &owner, &url)? {
+                    Some(token) => {
+                        eprintln!("Relay token: read from the credential store.");
+                        (token, true)
+                    }
+                    None => (from_environment()?, false),
+                },
+            };
+            Ok::<_, &'static str>((token, stored, outer, tls, enrollment))
         })();
-        let (token, outer, tls, enrollment) = match loaded {
+        let (token, stored_token, outer, tls, enrollment) = match loaded {
             Ok(loaded) => loaded,
             Err(message) => {
                 status.finish(false).map_err(|_| OUTPUT)?;
@@ -95,7 +127,11 @@ impl Host {
             enrollment,
             status,
             pause_file: o.pause_file,
+            stored_token,
         }))
+    }
+    pub fn stored_token(&self) -> bool {
+        self.stored_token
     }
     pub fn role(&self) -> &'static str {
         self.session.role
@@ -211,6 +247,7 @@ impl TestHost<'_> {
             },
             status: Reporter::new(Some(File::create(self.status).unwrap())),
             pause_file: Some(pause),
+            stored_token: false,
         }
     }
 }

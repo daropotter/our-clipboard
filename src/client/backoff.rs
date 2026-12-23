@@ -30,6 +30,8 @@ enum Phase {
 
 pub(super) struct Backoff {
     role: &'static str,
+    /// The relay token was read from the credential store.
+    stored_token: bool,
     transient: u32,
     refused: u32,
     phase: Phase,
@@ -38,10 +40,15 @@ impl Backoff {
     pub fn new(role: &'static str) -> Self {
         Self {
             role,
+            stored_token: false,
             transient: 0,
             refused: 0,
             phase: Phase::Waiting(State::Disconnected, None),
         }
+    }
+    pub fn stored_token(mut self, stored: bool) -> Self {
+        self.stored_token = stored;
+        self
     }
 }
 impl Supervision for Backoff {
@@ -84,6 +91,11 @@ impl Supervision for Backoff {
             delay(REFUSED_FIRST_MS, REFUSED_CAP_MS, failures, jitter)
         };
         eprintln!("[{role}] RETRY: {reason}; next attempt in {delay} ms.");
+        if state == State::RelayAccessDenied && self.stored_token && self.refused == 1 {
+            eprintln!(
+                "[{role}] HINT: the relay token comes from the credential store; if it is wrong or outdated, run `our-clipboard client relay set` and restart the client."
+            );
+        }
         self.phase = Phase::Waiting(state, Some(delay));
         Some(delay)
     }
