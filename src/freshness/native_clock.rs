@@ -71,7 +71,10 @@ pub(crate) mod scenario {
     use super::{BootClock, SystemBootClock};
     use std::{
         cell::RefCell,
-        sync::{Arc, Mutex, MutexGuard},
+        sync::{
+            Arc, Mutex, MutexGuard,
+            atomic::{AtomicU64, Ordering},
+        },
         time::Duration,
     };
     fn real_ms() -> u64 {
@@ -98,6 +101,7 @@ pub(crate) mod scenario {
     pub(crate) struct Clock(Arc<Mutex<Time>>);
     thread_local! {
         static CLOCK: RefCell<Option<Clock>> = const { RefCell::new(None) };
+        static WRITES: Arc<AtomicU64> = Arc::default();
     }
     impl Clock {
         fn time(&self) -> MutexGuard<'_, Time> {
@@ -136,7 +140,12 @@ pub(crate) mod scenario {
     }
     /// Held while state is written on this thread.
     pub(crate) fn writing() -> Option<Hold> {
+        WRITES.with(|writes| writes.fetch_add(1, Ordering::Relaxed));
         CLOCK.with_borrow(Option::clone).map(Clock::hold)
+    }
+    /// How often this thread has written state. Goes on counting.
+    pub(crate) fn count_writes() -> Arc<AtomicU64> {
+        WRITES.with(Arc::clone)
     }
     /// From now on time passes only in [`pass`].
     pub(crate) fn by_hand() -> Hold {

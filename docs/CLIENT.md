@@ -225,7 +225,8 @@ ceiling = (milliseconds since 1970 + 600,000) × 65,536
   judged from it, only from clocks which run since the computer was started and from signed clock
   replies. A wrong date makes no text live longer.
 - The ceiling rises by 65,536 each millisecond, and the counter by one for each own or received
-  copy, each of which is first written to disk. So the counter cannot keep up with the ceiling.
+  copy, each of which is first written to disk. A clock which was only heard of on a running
+  connection is written at most twice a second, and before the next copy made here. So the counter cannot keep up with the ceiling.
 - Ordinary counters stay small. Even a computer whose date is back at 1970 allows 39 billion
   copies. **As long as no member raises the clock on purpose, a wrong date has no effect here.**
 - A value up to ten minutes above the ceiling is not taken over yet, but the connection stays; the

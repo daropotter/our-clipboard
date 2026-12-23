@@ -5,6 +5,7 @@ use super::super::peer_protocol::{Flaw, Protocol, Refused, Retried, Settings, Ve
 use super::channel::{Channel, Outcome, Own};
 use super::gate::SessionGate;
 use super::group::Roster;
+use super::limit::{self, Allowance};
 use super::link::{self, Failure, Link, Reconnector, Supervision};
 use super::source::{Arrival, Held};
 use super::status::{Event as StatusEvent, Reporter, State as StatusState};
@@ -504,8 +505,10 @@ struct Session<'a> {
     /// Group only: earlier copies, for receipts which are still on their way.
     ledger: DeliveryLedger,
     copies: u64,
-    /// The highest clock which a member has told in this round. See [`Self::take_stated`].
+    /// The highest clock which a member has told, if it is not written to the disk yet. See
+    /// [`Self::note_clock`].
     stated: u64,
+    clock_writes: Allowance,
     clipboard: Option<Box<dyn NativeSession>>,
     idle: bool,
     next_retry: u64,
@@ -552,6 +555,7 @@ impl<'a> Session<'a> {
             ledger: DeliveryLedger::default(),
             copies: 0,
             stated: 0,
+            clock_writes: Allowance::default(),
             clipboard: None,
             idle: false,
             next_retry: now,
@@ -626,10 +630,13 @@ impl<'a> Session<'a> {
         eprintln!("[{role}] Pilot duration ended; temporary session buffers discarded.");
         Ok(())
     }
+    /// The next local copy is ordered after this.
+    fn clock(&self) -> u64 {
+        self.protocol.watermark().max(self.stated)
+    }
     /// For the hellos of later connections.
     fn publish_clock(&self) {
-        let clock = self.protocol.watermark();
-        self.own.watermark.store(clock, Ordering::Relaxed);
+        self.own.watermark.store(self.clock(), Ordering::Relaxed);
     }
     /// A peer states its clock, in its hello or in an event which it has signed. Taken over now, or
     /// later if this computer's time does not allow it yet. What is [`Reach::Beyond`] has been
@@ -645,9 +652,10 @@ impl<'a> Session<'a> {
     /// time the way out is the same: continue from a plausible clock, and learn from the next
     /// hellos how far those of the others are. As long as the date is wrong those are refused.
     fn check_own_clock(&mut self, now: u64) -> Result<()> {
-        if self.own.wall.reach(self.protocol.watermark()) != Reach::Beyond {
+        if self.own.wall.reach(self.clock()) != Reach::Beyond {
             return Ok(());
         }
+        self.stated = 0;
         discard(&mut self.protocol, &mut self.outgoing)?;
         self.protocol.forget_beyond(self.own.wall.ceiling())?;
         self.publish_clock();
@@ -964,9 +972,32 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
-    /// Take over what others have told about the clock, before the next local copy. Together, since
-    /// each new value is written to the disk.
+    /// The clock of an event which is not judged now, because this end is not ready for it. Every
+    /// event from the current session of its source moves the clock, whatever becomes of it.
+    /// Otherwise a later local copy could rank below what the source already holds. That never makes
+    /// the event acceptable: replay and winner stay as they are. The caller has judged the clock by
+    /// [`WallClock::reach`]. `source` is the member whose event it is, whatever link it came on:
+    /// nobody speaks for another one.
+    fn note_clock(&mut self, event: &SignedTextEvent, source: &PublicPeer) {
+        let lamport = event.context().lamport;
+        if lamport > self.clock() && self.protocol.is_from(event, source) {
+            self.stated = lamport;
+        }
+    }
+    /// Write what others have told about the clock to the disk, all of it together. How often they
+    /// do that is up to them, so there is a limit. Beyond it the value waits in memory: only a local
+    /// copy needs it, which writes it first.
     fn take_stated(&mut self) -> Result<()> {
+        let now = wire::now()?;
+        if self.stated > self.protocol.watermark() {
+            if !self.clock_writes.has(limit::CLOCKS, now) {
+                return Ok(());
+            }
+            self.clock_writes.take(limit::CLOCKS, now);
+        }
+        self.write_stated()
+    }
+    fn write_stated(&mut self) -> Result<()> {
         let stated = std::mem::take(&mut self.stated);
         if stated <= self.protocol.watermark() {
             return Ok(());
@@ -1015,7 +1046,7 @@ impl<'a> Session<'a> {
         self.at_head(|session| session.frames(at))
     }
     /// Reader/writer queues each hold one bounded frame; backpressure never blocks the event loop.
-    /// No more than one event which moves the clock for each round and link, since that is written to
+    /// No more than one event which is admitted for each round and link, since that is written to
     /// the disk: a member which sends them all the time may not hold up the clock replies of the
     /// others until those are too late to be used. Repeated events cost nothing and do not count.
     fn frames(&mut self, at: usize) -> Result<()> {
@@ -1339,11 +1370,13 @@ impl<'a> Session<'a> {
             // The peer repeats the event, and its clock is taken over when it is due.
             eprintln!("[{name}] Peer event skipped: its logical clock is not allowed yet.");
             if direct {
-                return Ok(self.hear(at, lamport)?);
+                self.peers.beyond_date(at, self.status)?;
             }
-            // The peer has taken this clock over as well, but it is not the one who has set it.
-            let clock = self.peers.channels[at].hear(lamport, &self.own.wall);
-            return Ok(clock.map_or(Ok(()), |clock| self.protocol.observe_watermark(clock))?);
+            // Another peer has taken this clock over as well, but it is not the one who has set it.
+            if let Some(clock) = self.peers.channels[at].hear(lamport, &self.own.wall) {
+                self.stated = self.stated.max(clock);
+            }
+            return Ok(());
         }
         if Protocol::is_clock_statement(event) {
             if let Some(flaw) = flaw(&self.protocol) {
@@ -1353,7 +1386,8 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         if !self.peers.channels[at].ready() {
-            return Ok(self.protocol.observe_event_clock(event, peer)?);
+            self.note_clock(event, peer);
+            return Ok(());
         }
         // The event is about to be ordered against a local copy which no peer may have seen.
         // Show it now, so that it cannot be retracted after outranking the event. Its regular
@@ -1362,10 +1396,12 @@ impl<'a> Session<'a> {
         let unseen = |out: &Outgoing| !out.published && out.event.context().lamport >= lamport;
         if self.outgoing.as_ref().is_some_and(unseen) {
             // Not possible just now. The peer repeats the event.
-            return Ok(self.protocol.observe_event_clock(event, peer)?);
+            self.note_clock(event, peer);
+            return Ok(());
         }
         let Some(estimate) = &self.peers.channels[from].source.estimate else {
-            return Ok(self.protocol.observe_event_clock(event, peer)?);
+            self.note_clock(event, peer);
+            return Ok(());
         };
         let result = if self.idle {
             self.protocol.receive_idle(event, peer, estimate)
@@ -1374,14 +1410,15 @@ impl<'a> Session<'a> {
                 .receive_live(event, peer, estimate, session.as_mut())
         } else {
             // Startup needs a ready transport; the peer repeats it.
-            return Ok(self.protocol.observe_event_clock(event, peer)?);
+            self.note_clock(event, peer);
+            return Ok(());
         };
         let result = result.inspect_err(|_e| {
             eprintln!("[{name}] Receive admission failed.");
         })?;
         if result == Some(DeliveryDecision::Skipped(Freshness::TooYoung)) {
-            self.hold(from, arrival, event)?;
-            return Ok(self.protocol.observe_event_clock(event, peer)?);
+            self.stated = self.stated.max(lamport);
+            return Ok(self.hold(from, arrival, event)?);
         }
         if self.protocol.is_winner(event) {
             for (i, channel) in self.peers.channels.iter_mut().enumerate() {
@@ -1438,7 +1475,9 @@ impl<'a> Session<'a> {
                 );
             }
         }
-        Ok(self.protocol.observe_event_clock(event, peer)?)
+        // Also if it was refused by age. An admitted one has already moved the clock beyond its own.
+        self.stated = self.stated.max(lamport);
+        Ok(())
     }
     /// The source was told something on its own link. If that one is broken, it is not the fault of
     /// the link `at` which the event arrived on.
@@ -1467,13 +1506,14 @@ impl<'a> Session<'a> {
     fn greet(&mut self, at: usize, now: u64) -> Result<()> {
         let channel = &mut self.peers.channels[at];
         if let Some(clock) = channel.due(&self.own.wall) {
-            self.protocol.observe_watermark(clock)?;
+            self.stated = self.stated.max(clock);
             if !channel.sent_ready {
                 // It was the clock of the hello. See [`Self::adopt`] on copies made before it.
                 channel.since = now;
                 let device = channel.device;
                 self.withdraw(device)?;
             }
+            self.take_stated()?;
         }
         let channel = &mut self.peers.channels[at];
         let known = channel.source.known;
@@ -1550,6 +1590,7 @@ impl<'a> Session<'a> {
         eprintln!("[{role}] New local copy selected.");
         self.retire()?;
         self.copies += 1;
+        self.write_stated()?;
         let event = self.protocol.sign(&text)?;
         self.protocol.record_local(&event).inspect_err(|_e| {
             eprintln!("[{role}] Local order commit failed.");

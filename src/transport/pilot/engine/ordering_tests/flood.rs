@@ -6,6 +6,12 @@ use super::*;
 /// An event of the current session of this peer, made without its disk. It is old enough that its
 /// age does not stand in the way. The clock is also its sequence, which only has to rise.
 pub(super) fn event_at(peer: &Peer, clock: u64, text: &str) -> SignedTextEvent {
+    let event = event_made(peer, clock, text, wire::now().unwrap());
+    pass(300);
+    event
+}
+/// The same with this time of creation. No time passes.
+pub(super) fn event_made(peer: &Peer, clock: u64, text: &str, created: u64) -> SignedTextEvent {
     let context = crate::events::EventContext {
         group: members::group().0,
         membership: peer.protocol.membership(),
@@ -13,14 +19,12 @@ pub(super) fn event_at(peer: &Peer, clock: u64, text: &str) -> SignedTextEvent {
         sequence: clock,
         lamport: clock,
         created_unix_ms: 1,
-        created_boot_ms: wire::now().unwrap(),
+        created_boot_ms: created,
         ttl_ms: TTL,
     };
     let own = peer.protocol.own().key;
     let seed = (1..=3).find(|seed| members::key(*seed) == own).unwrap();
-    let event = SignedTextEvent::sign(context, text, &process(seed).identity).unwrap();
-    pass(300);
-    event
+    SignedTextEvent::sign(context, text, &process(seed).identity).unwrap()
 }
 impl Peer {
     /// The same session on a new connection to device 1, with this membership.

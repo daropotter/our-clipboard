@@ -193,7 +193,7 @@ fn an_older_member_is_never_sent_an_unknown_frame() {
     stop_all([a]);
 }
 
-fn kinds(frames: &[(Kind, Vec<u8>)], kind: Kind) -> usize {
+pub(super) fn kinds(frames: &[(Kind, Vec<u8>)], kind: Kind) -> usize {
     frames.iter().filter(|(k, _)| *k == kind).count()
 }
 fn outcomes(frames: &[(Kind, Vec<u8>)]) -> Vec<DeliveryOutcome> {
