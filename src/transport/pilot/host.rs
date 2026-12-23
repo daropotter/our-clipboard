@@ -222,8 +222,8 @@ impl Host {
         supervision: &mut dyn Supervision,
     ) -> std::result::Result<(), &'static str> {
         let (signing, durable, status) = (self.signing, self.durable, &mut self.status);
-        let member = match &self.peers {
-            Peers::Group(roster) => Arc::downgrade(&roster.member),
+        let store = match &self.peers {
+            Peers::Group(roster) => roster.member.closed(),
             Peers::Pair(..) => std::sync::Weak::new(),
         };
         let result = match (self.peers, contact) {
@@ -247,14 +247,14 @@ impl Host {
             _ => Err(Error::Setup),
         };
         self.status.finish(result.is_ok()).map_err(|_| OUTPUT)?;
-        // Cancelled attempts end on their own threads, and until then hold the membership store,
-        // which the next session of this client has to open.
-        let until = std::time::Instant::now() + ATTEMPTS_END;
+        // Cancelled attempts end on their own threads, within their own limits, and until then hold
+        // the membership store. The next session of this client has to open it.
         let paused = || {
             let control = self.session.control.as_ref();
             control.and_then(Control::interruption) == Some(State::Paused)
+                && pause_marker(self.session.pause_file.as_deref()) == Ok(false)
         };
-        while member.strong_count() > 0 && paused() && std::time::Instant::now() < until {
+        while result.is_ok() && store.strong_count() > 0 && paused() {
             thread::sleep(Duration::from_millis(10));
         }
         result.map_err(client_error)
@@ -346,9 +346,6 @@ impl TestHost<'_> {
         }
     }
 }
-/// An attempt does not notice its cancellation during a TCP connect, at most 5 seconds for each
-/// address of the relay.
-const ATTEMPTS_END: Duration = Duration::from_secs(12);
 const MARKER: &str = "Pause marker unavailable; client stopped.";
 const OUTPUT: &str = "Client status output failed.";
 const NEEDS_GATE: &str = "On Windows the client needs --windows-session-idle (launch file: \"windows_session_idle\": true), so that it stays Idle while the computer is locked. See docs/WINDOWS-PILOT.md.";

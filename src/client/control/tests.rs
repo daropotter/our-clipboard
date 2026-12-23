@@ -104,8 +104,14 @@ fn a_quick_resume_still_ends_the_session_and_drops_its_text() {
     control.command(Request::Pause).unwrap();
     control.command(Request::Resume).unwrap();
     assert_eq!(control.interruption(), Some(State::Paused));
+    // What is still shown is the old session.
+    control.publish_link(2, State::Ready, None);
+    assert!(control.command(Request::Status).unwrap().pending);
     assert_eq!(control.next_session(no_marker), Ok(true));
     assert_eq!(control.interruption(), None);
+    let status = control.command(Request::Status).unwrap();
+    assert_eq!((status.state, status.pending), (State::Starting, false));
+    assert_eq!(status.links, []);
 }
 #[test]
 fn stop_is_final() {
@@ -123,7 +129,10 @@ fn stop_is_final() {
 #[test]
 fn a_marker_ends_a_paused_client() {
     let control = Control::default();
+    // The state alone comes from a session which is about to end.
     control.command(Request::Pause).unwrap();
+    control.publish(State::Paused, None);
+    assert!(control.command(Request::Status).unwrap().pending);
     let looks = std::cell::Cell::new(0);
     let marker = || {
         looks.set(looks.get() + 1);
@@ -131,7 +140,7 @@ fn a_marker_ends_a_paused_client() {
     };
     assert_eq!(control.next_session(marker), Ok(false));
     let status = control.command(Request::Status).unwrap();
-    assert_eq!(status.state, State::Paused);
+    assert_eq!((status.state, status.pending), (State::Paused, false));
     assert_eq!(
         control.next_session(|| Err("unavailable")),
         Err("unavailable")

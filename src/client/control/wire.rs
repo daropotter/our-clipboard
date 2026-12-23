@@ -82,6 +82,10 @@ pub(super) enum Wanted {
 pub(super) struct Status {
     pub state: State,
     pub requested: Wanted,
+    /// The request was accepted, but the session before it has not ended completely or the next
+    /// one has not begun.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_in_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

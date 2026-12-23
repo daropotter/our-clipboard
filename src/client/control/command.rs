@@ -117,7 +117,7 @@ fn execute(directory: &std::path::Path, request: Request) -> Result<Outcome, &'s
             Ok(Answer::Ok { status: now }) => status = now,
             Err(CallError::NotRunning) if request == Request::Stop => return Ok(Outcome::Stopped),
             Err(CallError::NotRunning) => {
-                return Err("The client has ended instead; see its own output.");
+                return Err(ENDED);
             }
             // An ending client leaves callers without an answer.
             Ok(Answer::Refused { .. }) | Err(CallError::Failed(_)) => {}
@@ -125,15 +125,20 @@ fn execute(directory: &std::path::Path, request: Request) -> Result<Outcome, &'s
     }
     Ok(Outcome::Status(status))
 }
+const ENDED: &str = "The client has ended instead; see its own output.";
 /// Whether the client has done what was asked. Fails if another command came in between.
 fn done(request: Request, status: &Status) -> Result<bool, &'static str> {
+    let settled = !status.pending;
     let (wanted, done) = match request {
         Request::Status => return Ok(true),
-        Request::Pause => (Wanted::Pause, status.state == State::Paused),
+        Request::Pause => (Wanted::Pause, settled && status.state == State::Paused),
         // Until then it is not known whether the session can start.
+        Request::Resume if settled && matches!(status.state, State::Failed | State::Ended) => {
+            return Err(ENDED);
+        }
         Request::Resume => (
             Wanted::Run,
-            !matches!(status.state, State::Paused | State::Starting),
+            settled && !matches!(status.state, State::Paused | State::Starting),
         ),
         // Shown by nobody being there any more.
         Request::Stop => (Wanted::Stop, false),
@@ -222,6 +227,7 @@ mod tests {
         let status = Outcome::Status(Status {
             state: State::Ready,
             requested: Wanted::Run,
+            pending: false,
             retry_in_ms: None,
             links: vec![LinkStatus {
                 link: 2,
@@ -248,9 +254,10 @@ mod tests {
     /// The answer to a command only says that it was accepted.
     #[test]
     fn a_command_is_done_when_the_state_says_so() {
-        let status = |state, requested| Status {
+        let status = |state, requested, pending| Status {
             state,
             requested,
+            pending,
             retry_in_ms: None,
             links: Vec::new(),
             last_error: None,
@@ -262,13 +269,17 @@ mod tests {
             (Request::Resume, State::Paused, Wanted::Run, Some(false)),
             (Request::Resume, State::Starting, Wanted::Run, Some(false)),
             (Request::Resume, State::Backoff, Wanted::Run, Some(true)),
+            (Request::Resume, State::Failed, Wanted::Run, None),
             (Request::Resume, State::Ended, Wanted::Stop, None),
             (Request::Stop, State::Ended, Wanted::Stop, Some(false)),
             // Another client took the place of the stopped one.
             (Request::Stop, State::Ready, Wanted::Run, None),
         ] {
-            let result = done(request, &status(state, requested)).ok();
+            let result = done(request, &status(state, requested, false)).ok();
             assert_eq!(result, expected, "{request:?} {state:?} {requested:?}");
+            // Until it is settled the state is that of the session before.
+            let pending = done(request, &status(state, requested, true));
+            assert_ne!(pending, Ok(true), "{request:?} {state:?} {requested:?}");
         }
     }
 }

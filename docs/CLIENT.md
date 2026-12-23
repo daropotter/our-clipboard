@@ -231,12 +231,15 @@ which was copied before or during the pause, here or elsewhere, is sent or appli
 
 The client accepts a command at once and the session follows, normally within a fraction of a
 second. The commands wait up to 15 seconds for that: `pause` until no session is left, `resume`
-until the client connects, `stop` until the client has ended.
+until the client connects, `stop` until the client has ended. A client which is busy with
+something else, for example while the credential store asks you to unlock it, takes longer. The
+command then fails with exit code 2, but stays accepted.
 
 The answer has the values of the [status records](PILOT-STATUS.md): the state of the client,
 in a group the state of each link, and the delay which was announced for the next attempt.
 `requested` is what was asked for last: `run`, `pause` or `stop`.
-`last_error` is the latest failure state of this run and stays after the client has recovered.
+`"pending":true` means that it was accepted but is not done, so the state is still that of the
+session before. `last_error` is the latest failure state of this run and stays after the client has recovered.
 It never holds clipboard text or anything about it, names, keys, addresses or credentials.
 
 ```json

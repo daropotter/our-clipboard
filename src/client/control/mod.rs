@@ -61,6 +61,8 @@ struct Shared {
     /// The running session has to end. Resume does not take it back, so that a quick Pause and
     /// Resume still ends the session.
     interrupted: bool,
+    /// No session is left, and none of what it held.
+    parked: bool,
     state: State,
     retry_in_ms: Option<u64>,
     links: BTreeMap<usize, (State, Option<u64>)>,
@@ -71,6 +73,7 @@ impl Default for Control {
         let shared = Shared {
             wanted: Wanted::Run,
             interrupted: false,
+            parked: false,
             state: State::Starting,
             retry_in_ms: None,
             links: BTreeMap::new(),
@@ -122,13 +125,15 @@ impl Control {
             match shared.wanted {
                 Wanted::Stop => return Ok(false),
                 Wanted::Run => {
-                    shared.interrupted = false;
+                    (shared.interrupted, shared.parked) = (false, false);
+                    shared.links.clear();
                     (shared.state, shared.retry_in_ms) = (State::Starting, None);
                     return Ok(true);
                 }
                 Wanted::Pause => {
                     (shared.state, shared.retry_in_ms) = (State::Paused, None);
                     shared.links.clear();
+                    shared.parked = true;
                     let waited = self.0.1.wait_timeout(shared, MARKER_POLL);
                     drop(waited.unwrap_or_else(PoisonError::into_inner));
                 }
@@ -159,6 +164,7 @@ impl Shared {
         Status {
             state: shared.state,
             requested: shared.wanted,
+            pending: shared.interrupted && !(shared.parked && shared.wanted == Wanted::Pause),
             retry_in_ms: shared.retry_in_ms,
             links: shared
                 .links

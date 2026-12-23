@@ -487,7 +487,9 @@ fn a_paused_client_keeps_its_profile_and_resumes_with_a_new_session() {
     }
     let answer = b.request("pause");
     assert_eq!(answer["requested"], "pause");
-    b.wait_status("paused", |s| s["state"] == "paused");
+    b.wait_status("paused", |s| {
+        s["state"] == "paused" && s["pending"].is_null()
+    });
     b.wait("paused", "state", "paused", 1);
     a.wait("b gone", "state", "disconnected", 1);
     a.wait("waiting for b", "state", "waiting_for_peer", 1);
