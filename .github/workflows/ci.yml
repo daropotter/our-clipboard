@@ -263,6 +263,16 @@ jobs:
             -v "$PWD/tests/identity/peer_pin_scenario.py:/peer_pin_scenario.py:ro" \
             -v "$PWD/tests/identity/run-relay.sh:/run-signed-relay.sh:ro" \
             our-clipboard-signed-relay-tests bash /run-signed-relay.sh /pilot /helper
+  delivery-partition:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --bin our-clipboard
+      - run: docker build -t our-clipboard-delivery-tests -f tests/delivery/Dockerfile tests/delivery
+      - name: Three group members, one pair cut and restored
+        run: python3 tests/delivery/partition_scenario.py
   wayland-relay-pilot:
     name: wayland-relay-pilot (${{ matrix.name }})
     strategy:
