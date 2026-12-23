@@ -323,12 +323,17 @@ fn relay_trust_is_checked_before_the_room_is_revealed() {
     );
 }
 
-fn end(own: CertifiedKey, identity: &DeviceIdentity, side: Side, protocol: &[u8]) -> Connection {
+fn end(
+    own: CertifiedKey,
+    identity: &DeviceIdentity,
+    side: Side,
+    protocols: &[&[u8]],
+) -> Connection {
     let rule = AnyOtherDevice {
         own: identity.public_key(),
     };
     started(
-        Config::raw_key(own, rule, side, protocol)
+        Config::raw_key(own, rule, side, protocols)
             .unwrap()
             .handshake()
             .unwrap(),
@@ -445,7 +450,7 @@ fn a_missing_inner_protocol_is_refused_through_the_relay() {
         (&h.url, &h.token, h.outer.clone()),
         number.room(),
         Handshake::A(client_connection(config).unwrap()),
-        Some(ALPN),
+        ALPN,
         None,
     );
     assert!(left.is_err());

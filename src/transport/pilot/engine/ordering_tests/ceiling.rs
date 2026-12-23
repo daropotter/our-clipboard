@@ -425,7 +425,8 @@ fn a_copy_made_right_after_the_clock_was_lowered_is_not_sent_to_a_peer_met_befor
             ttl: TTL,
             watermark: clock,
         };
-        let (link, _) = Link::open_member(input, output, hello, end, None, None).unwrap();
+        let (link, _) =
+            Link::open_member(input, output, hello, end, Version::First, None, None).unwrap();
         let (mut their_input, _their_output) = theirs.join().unwrap();
         let (now, key) = (wire::now().unwrap(), members::key(3));
         steps.session.adopt(key, link, now).unwrap();
@@ -445,7 +446,7 @@ fn a_copy_made_right_after_the_clock_was_lowered_is_not_sent_to_a_peer_met_befor
         steps.pass_text();
         // Closes the link, after what was queued on it.
         steps.session.peers.channels[at].link = None;
-        let frames = std::iter::from_fn(|| wire::read_any(&mut their_input).ok());
+        let frames = std::iter::from_fn(|| wire::read_frame(&mut their_input, Version::First).ok());
         let clocks = frames
             .filter(|(kind, _)| *kind == Kind::Event)
             .map(|(_, bytes)| SignedTextEvent::from_wire(&bytes).unwrap())

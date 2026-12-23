@@ -547,7 +547,7 @@ impl Steps<'_, '_> {
                 watermark: 0,
             };
             let end = (member.clone(), members::key(seed));
-            let link = Link::open_member(input, output, hello, end, None, None);
+            let link = Link::open_member(input, output, hello, end, Version::First, None, None);
             links.push(link.unwrap().0);
         }
         let mut roster = Roster::new(member.clone(), None).unwrap();

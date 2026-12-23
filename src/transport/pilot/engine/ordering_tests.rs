@@ -1,6 +1,7 @@
 //! Which copy wins after a restart, an outage or Idle: the real session loop over
 //! a loopback relay or memory pipes, with a clipboard that only exists in the test.
 use super::super::{group::Member, outbound::tests::Harness};
+use super::wire::Version;
 use super::*;
 use crate::{
     events::SessionId,
@@ -404,7 +405,7 @@ impl Device {
             let member = member.clone();
             thread::spawn(move || {
                 let end = (member, key);
-                let link = Link::open_member(input, output, hello, end, None, None);
+                let link = Link::open_member(input, output, hello, end, Version::First, None, None);
                 _ = sender.send(link.map(|(link, _)| link));
             });
             let channel = channels.iter_mut().find(|c| c.key == key).unwrap();

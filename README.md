@@ -516,8 +516,10 @@ unconfirmed. Forwarders preserve original receipt bytes and cannot sign for the
 destination. Late original application receipts can be recorded after text TTL
 expires; the ledger does not reinterpret them as new clipboard writes.
 
-This API currently represents successful application only. Idle/buffering, skip
-and error results need separate explicit states; they are not inferred as applied.
+`SignedReceipt`, version 2, has the same bindings under its own signature domain and one
+of four outcomes: applied, buffered, skipped with a reason, or failed. The answers of a
+receiver are numbered, so late and repeated receipts change nothing. No device
+sends version 2 yet.
 The ledger retains metadata only and is not durable. Its owner must bound the
 number and lifetime of concurrent trackers. Group membership, routing and UI
 integration remain future increments. The two-clipboard TLS fixture exercises

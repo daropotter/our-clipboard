@@ -5,6 +5,8 @@ mod pair;
 mod signed_offer;
 #[cfg(feature = "clipboard")]
 pub(crate) use pair::connect_pair_controlled;
+#[cfg(feature = "clipboard")]
+pub(crate) use pair::second_group_version;
 pub use pair::{ApprovedPair, connect_pair};
 use rustls::pki_types::pem::PemObject;
 pub use signed_offer::SignedRelayOffer;
@@ -371,6 +373,13 @@ enum Secure {
     B(StreamOwned<ServerConnection, ByteStream>),
 }
 impl Secure {
+    /// The ALPN protocol which both ends agreed on.
+    fn protocol(&self) -> Option<&[u8]> {
+        match self {
+            Self::A(s) => s.conn.alpn_protocol(),
+            Self::B(s) => s.conn.alpn_protocol(),
+        }
+    }
     fn network(&mut self) -> R<&mut Network> {
         let ws = match self {
             Self::A(s) => &mut s.sock.ws,
@@ -703,7 +712,7 @@ pub(crate) fn connect_controlled(
             server_config(&identity.0, &peer.0).map_err(|_| RelayError::Configuration)?,
         )?),
     };
-    connect_inner((url, token, outer), room, handshake, None, control)
+    connect_inner((url, token, outer), room, handshake, &[], control)
 }
 /// Inner TLS endpoint which has not exchanged anything yet; side A is the client.
 enum Handshake {
@@ -719,21 +728,21 @@ fn client_connection(config: Arc<ClientConfig>) -> R<ClientConnection> {
 fn server_connection(config: Arc<ServerConfig>) -> R<ServerConnection> {
     ServerConnection::new(config).map_err(|_| RelayError::Configuration)
 }
-/// `protocol` is the ALPN value the peer must have agreed to, if the mode has one.
+/// `protocols` are the ALPN values of which the peer must have agreed to one, if the mode has any.
 fn connect_inner(
     relay: (&str, &AccessToken, Arc<ClientConfig>),
     room: Room,
     handshake: Handshake,
-    protocol: Option<&[u8]>,
+    protocols: &[&[u8]],
     control: Option<&SetupControl>,
 ) -> R<RelayParts> {
-    connect_patiently(relay, room, handshake, protocol, control, None)
+    connect_patiently(relay, room, handshake, protocols, control, None)
 }
 fn connect_patiently(
     (url, token, outer): (&str, &AccessToken, Arc<ClientConfig>),
     room: Room,
     handshake: Handshake,
-    protocol: Option<&[u8]>,
+    protocols: &[&[u8]],
     control: Option<&SetupControl>,
     patience: Option<&Patience>,
 ) -> R<RelayParts> {
@@ -744,7 +753,7 @@ fn connect_patiently(
     if let (Some(p), MaybeTlsStream::Rustls(s)) = (patience, opened.0.ws.get_mut()) {
         s.sock.joined = Some(p.joined.clone());
     }
-    let (mut secure, guard) = establish(opened, room, handshake, protocol, control)?;
+    let (mut secure, guard) = establish(opened, room, handshake, protocols, control)?;
     let network = secure.network()?;
     network.paired();
     if let Some(c) = control {
@@ -764,7 +773,7 @@ fn establish(
     (mut stream, guard): (ByteStream, RelayLifetime),
     room: Room,
     handshake: Handshake,
-    protocol: Option<&[u8]>,
+    protocols: &[&[u8]],
     control: Option<&SetupControl>,
 ) -> R<(Secure, RelayLifetime)> {
     let side = match handshake {
@@ -834,11 +843,11 @@ fn establish(
         }
     };
     // TLS itself continues when one end offers no ALPN at all.
-    let agreed = match &secure {
-        Secure::A(s) => s.conn.alpn_protocol(),
-        Secure::B(s) => s.conn.alpn_protocol(),
+    let accepted = match secure.protocol() {
+        Some(agreed) => protocols.contains(&agreed),
+        None => protocols.is_empty(),
     };
-    if agreed != protocol {
+    if !accepted {
         return Err(RelayError::PeerAuthentication);
     }
     Ok((secure, guard))

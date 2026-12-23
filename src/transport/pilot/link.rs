@@ -1,6 +1,7 @@
 //! One disposable transport generation; application protocol state stays in the owner loop.
 use super::group::Member;
 use super::status::State as StatusState;
+use super::wire::Version;
 use super::*;
 use crate::freshness::{Reach, WallClock};
 use outbound::{RelayError, RelayLifetime, RelayParts};
@@ -38,14 +39,16 @@ pub(super) struct Link {
     pub told: u64,
     /// None for an approved pair, whose context follows from the two keys.
     pub context: Option<Context>,
+    pub version: Version,
 }
 fn read_frames(
     mut input: impl Read,
+    version: Version,
     incoming: SyncSender<Result<(Kind, Vec<u8>)>>,
     failed: Arc<AtomicU8>,
 ) {
     loop {
-        let frame = wire::read_any(&mut input);
+        let frame = wire::read_frame(&mut input, version);
         let stop = frame.is_err();
         if let Err(error) = frame.as_ref() {
             failed.fetch_max(code(*error), Ordering::Relaxed);
@@ -112,7 +115,7 @@ impl Link {
             if hello_tx.send(peer).is_err() || !valid {
                 return;
             }
-            read_frames(input, incoming_tx, failed);
+            read_frames(input, Version::First, incoming_tx, failed);
         });
         let hello = await_setup(&hello_rx, Duration::from_secs(15), control).ok_or(Error::Io)??;
         if expected.is_some_and(|e| !same_peer(e, hello.peer)) {
@@ -129,6 +132,7 @@ impl Link {
                 ttl: hello.ttl,
                 told,
                 context: None,
+                version: Version::First,
             },
             hello,
         ))
@@ -140,6 +144,7 @@ impl Link {
         mut output: impl Write + Send + 'static,
         own: Hello,
         (member, peer): (Arc<Member>, [u8; 32]),
+        version: Version,
         guard: Option<RelayLifetime>,
         control: Option<&outbound::SetupControl>,
     ) -> std::result::Result<(Self, Hello), Failure> {
@@ -156,7 +161,7 @@ impl Link {
         let (incoming_tx, incoming) = mpsc::sync_channel(1);
         let fault = Arc::new(AtomicU8::new(0));
         let failed = fault.clone();
-        thread::spawn(move || read_frames(input, incoming_tx, failed));
+        thread::spawn(move || read_frames(input, version, incoming_tx, failed));
         Ok((
             Self {
                 incoming,
@@ -168,6 +173,7 @@ impl Link {
                 ttl: hello.ttl,
                 told,
                 context: Some(context),
+                version,
             },
             hello,
         ))
@@ -191,6 +197,10 @@ impl Link {
         self.fault.fetch_max(1, Ordering::Relaxed);
     }
     pub fn queue(&self, kind: Kind, bytes: Vec<u8>) -> Result<bool> {
+        // An older member would take it for invalid data.
+        if !self.version.has(kind) {
+            return Err(Error::Worker);
+        }
         if let Some(error) = self.failure() {
             return if error == Error::Io {
                 Ok(false)
@@ -462,7 +472,11 @@ impl Reconnector {
                 let (guard, setup) = (Some(guard), Some(&control));
                 let (link, hello) = match member {
                     Some((member, _)) => {
-                        Link::open_member(input, output, own, member, guard, setup)?
+                        let version = match outbound::second_group_version(&input)? {
+                            true => Version::Second,
+                            false => Version::First,
+                        };
+                        Link::open_member(input, output, own, member, version, guard, setup)?
                     }
                     None => Link::open(input, output, own, Some(expected), guard, setup)
                         .map_err(Failure::of_hello)?,
@@ -487,6 +501,35 @@ pub(super) fn delay_ms(failures: u32, jitter: u8) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Endless frames which a later version may have added.
+    struct Flood(Arc<std::sync::atomic::AtomicUsize>);
+    impl Read for Flood {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            const FRAME: &[u8; 10] = b"OCdf\x01\x80\0\0\0\0";
+            for byte in buffer.iter_mut() {
+                *byte = FRAME[self.0.fetch_add(1, Ordering::Relaxed) % FRAME.len()];
+            }
+            Ok(buffer.len())
+        }
+    }
+    #[test]
+    fn ignored_frames_wait_for_the_session_like_all_others() {
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (incoming_tx, incoming) = mpsc::sync_channel(1);
+        let input = Flood(read.clone());
+        let reader = thread::spawn(move || {
+            read_frames(input, Version::Second, incoming_tx, Default::default())
+        });
+        for taken in 1..=5 {
+            let frame = incoming.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(frame, Ok((Kind::Ignored, Vec::new())));
+            thread::sleep(Duration::from_millis(20));
+            // One in the queue and one which waits for room there.
+            assert!(read.load(Ordering::Relaxed) <= (taken + 2) * 10);
+        }
+        drop(incoming);
+        reader.join().unwrap();
+    }
     #[test]
     fn only_the_same_public_key_and_session_can_resume() {
         let a = SigningPeer::new().unwrap().public();

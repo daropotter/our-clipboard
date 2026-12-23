@@ -1010,7 +1010,8 @@ impl<'a> Session<'a> {
                     }
                 }
             }
-            Kind::Retry | Kind::Rejected => return Err(Error::Frame),
+            Kind::Ignored => {}
+            Kind::Receipt | Kind::Retry | Kind::Rejected => return Err(Error::Frame),
         }
         Ok(())
     }
