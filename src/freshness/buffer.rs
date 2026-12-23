@@ -126,6 +126,10 @@ impl BufferedDelivery {
     pub fn clock(&self) -> u64 {
         self.delivery.clock()
     }
+    /// See [`Admission::winner_clock`].
+    pub fn winner_clock(&self) -> u64 {
+        self.delivery.winner_clock()
+    }
     pub fn reserve_publication(&mut self) -> Result<(u64, u64), BufferError> {
         self.healthy()?;
         if self.idle {

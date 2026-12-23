@@ -250,6 +250,16 @@ impl Protocol {
         settings: Settings,
         durable: Option<PeerState>,
     ) -> Result<Self> {
+        let mut protocol = Self::without_peers(signing, settings, durable)?;
+        protocol.admit_member(peer)?;
+        Ok(protocol)
+    }
+    /// A group session which has admitted nobody yet. Its quiet period starts now.
+    pub fn without_peers(
+        signing: SigningPeer,
+        settings: Settings,
+        durable: Option<PeerState>,
+    ) -> Result<Self> {
         let now = now()?;
         let gate = ReceiverSession::after_authenticated_handshake(
             ReceiverBinding {
@@ -275,22 +285,14 @@ impl Protocol {
                 (state, Some(directory))
             }
         };
-        let mut delivery = BufferedDelivery::new(
+        let delivery = BufferedDelivery::new(
             DeliveryReceiver::new(state),
             crate::text::MAX_TEXT_BYTES + TEXT_EVENT_WIRE_OVERHEAD,
         )
         .map_err(|_| Error::Setup)?;
-        delivery
-            .activate_authenticated_source(SessionBinding {
-                group: settings.group,
-                membership: settings.membership,
-                source: DeviceId::from_public_key(&peer.key),
-                session: peer.session,
-            })
-            .map_err(|_| Error::Frame)?;
         Ok(Self {
             signing,
-            peers: vec![peer],
+            peers: Vec::new(),
             retired: Vec::new(),
             former: Vec::new(),
             delivery,
@@ -339,6 +341,8 @@ impl Protocol {
         Ok(false)
     }
     /// From now on events of this session are considered, if they name the current membership.
+    /// There is room for a limited number of devices over the life of a group; being one too many
+    /// concerns that device alone.
     fn activate(&mut self, peer: PublicPeer) -> Result<()> {
         self.delivery
             .activate_authenticated_source(SessionBinding {
@@ -347,7 +351,7 @@ impl Protocol {
                 source: DeviceId::from_public_key(&peer.key),
                 session: peer.session,
             })
-            .map_err(|_| Error::Worker)
+            .map_err(receive_error)
     }
     /// The only peer of a controlled fixture.
     fn sole_peer(&self) -> PublicPeer {
@@ -447,6 +451,11 @@ impl Protocol {
     /// Current Lamport clock, advertised in the next hello.
     pub fn watermark(&self) -> u64 {
         self.delivery.clock()
+    }
+    /// Lamport clock of the copy which currently wins here. A device which has not been told of
+    /// it can make copies that lose here.
+    pub fn winner_clock(&self) -> u64 {
+        self.delivery.winner_clock()
     }
     /// Raise the clock to that of an event from this current peer session, even if
     /// the event itself is refused by age or arrives before this end is ready.
@@ -1009,6 +1018,33 @@ mod tests {
             sides[to].set_idle(false).unwrap();
         }
         counters
+    }
+    /// `Error::Frame` closes one connection, anything else would end the session.
+    #[test]
+    fn one_device_too_many_over_the_life_of_a_group_is_its_own_problem() {
+        let directory = profile();
+        let own = SigningPeer::with_identity(DeviceIdentity::from_test_seed(1)).unwrap();
+        let state = PeerState::acquire_group(directory.path(), own.public().key, [7; 32]).unwrap();
+        let settings = Settings {
+            group: [7; 32],
+            membership: [8; 32],
+            ttl: 1000,
+            policy: ClockPolicy::new(100, 20_000, Some(1000), Some(1)).unwrap(),
+        };
+        let mut protocol = Protocol::without_peers(own, settings, Some(state)).unwrap();
+        let mut devices = (0..=crate::freshness::ADMISSION_CAPACITY as u8).map(|number| {
+            let identity = DeviceIdentity::from_test_seed(100 + number);
+            SigningPeer::with_identity(identity).unwrap().public()
+        });
+        let last = devices.next_back().unwrap();
+        let mut head = 8;
+        for device in devices {
+            head += 1;
+            protocol.rebind_membership([head; 32]).unwrap();
+            protocol.admit_member(device).unwrap();
+        }
+        assert!(matches!(protocol.admit_member(last), Err(Error::Frame)));
+        assert!(protocol.sign("still working").is_ok());
     }
     #[test]
     fn durable_restarts_keep_counting_and_a_reset_side_recovers_through_the_hello() {

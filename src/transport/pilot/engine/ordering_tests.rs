@@ -10,12 +10,14 @@ use crate::{
         store::{MembershipStore, tests as members},
     },
 };
-use link::{Context, Failure, Relay};
+use link::{Attempt, Context, Failure, LinkId, Relay};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     sync::mpsc::{Receiver, Sender, channel},
 };
+
+mod several;
 
 const WAIT: Duration = Duration::from_secs(20);
 /// Long enough that a busy test machine still delivers within it.
@@ -134,6 +136,44 @@ fn pipes() -> (Streams, Streams) {
     )
 }
 
+/// Tries a lost link again at once. Every other failure ends the session, as in a pilot, or only
+/// ends its link for the rest of the test.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Policy {
+    #[default]
+    Pilot,
+    Patient,
+}
+/// What differs from an ordinary run.
+#[derive(Clone, Copy, Default)]
+struct How {
+    policy: Policy,
+    sample_lifetime_ms: Option<u64>,
+    /// A group member which this device cannot reach.
+    cut_off: Option<u8>,
+}
+struct Retry(Policy, std::collections::BTreeMap<LinkId, StatusState>);
+impl Supervision for Retry {
+    fn attempting(&mut self, _: LinkId) {}
+    fn failed(&mut self, link: LinkId, failure: Failure, _: bool, _: u32) -> Option<u64> {
+        let state = match failure {
+            Failure::Transport | Failure::Capacity | Failure::Timeout => return Some(250),
+            _ if self.0 == Policy::Pilot => return None,
+            Failure::MembershipConflict => StatusState::MembershipConflict,
+            Failure::MembershipRefused => StatusState::MembershipRefused,
+            _ => StatusState::PeerRejected,
+        };
+        self.1.insert(link, state);
+        Some(60_000)
+    }
+    fn connected(&mut self, link: LinkId) {
+        self.1.remove(&link);
+    }
+    fn status(&self, link: LinkId, _: bool) -> (StatusState, Option<u64>) {
+        let state = self.1.get(&link).copied();
+        (state.unwrap_or(StatusState::Disconnected), None)
+    }
+}
 /// One computer: a real session on its own thread with a fake clipboard.
 struct Device {
     directory: tempfile::TempDir,
@@ -152,10 +192,10 @@ impl Device {
         streams: Option<Streams>,
         relay: Option<&Harness>,
     ) -> Self {
-        Self::with_sample_lifetime(None, mode, seed, peer, streams, relay)
+        Self::open(How::default(), mode, seed, peer, streams, relay)
     }
-    fn with_sample_lifetime(
-        lifetime_ms: Option<u64>,
+    fn open(
+        how: How,
         mode: &Mode,
         seed: u8,
         peer: u8,
@@ -184,23 +224,14 @@ impl Device {
         let member = mode
             .store(seed, directory.path())
             .map(|store| Arc::new(Member::new(signing.identity.clone(), store).unwrap()));
-        let tls = || match &member {
-            Some(member) => PeerTls::Group(member.clone()),
-            None => PeerTls::Approved(mode.end(&signing, peer)),
-        };
-        let reconnect = relay.map(|relay| {
-            Arc::new(Reconnector {
-                tls: tls(),
-                relay: Relay {
-                    url: relay.url.clone(),
-                    token: relay.token.clone(),
-                    outer: relay.outer.clone(),
-                    window: RECONNECT_WINDOW,
-                    tcp_wait: RECONNECT_TCP_WAIT,
-                },
-                cancel: Arc::new(AtomicBool::new(false)),
-            })
+        let relay = relay.map(|relay| Relay {
+            url: relay.url.clone(),
+            token: relay.token.clone(),
+            outer: relay.outer.clone(),
+            window: RECONNECT_WINDOW,
+            tcp_wait: RECONNECT_TCP_WAIT,
         });
+        let approved = mode.end(&signing, peer);
         let enrollment = Enrollment {
             signing,
             peer: ExpectedPeer {
@@ -223,19 +254,22 @@ impl Device {
                 content: held,
                 unreported: false,
             }));
-            SAMPLE_LIFETIME_MS.set(lifetime_ms);
-            let _cancel = reconnect.as_ref().map(|r| r.cancel_on_drop());
+            SAMPLE_LIFETIME_MS.set(how.sample_lifetime_ms);
             let mut status = Reporter::new(Some(status));
             if let Some(member) = member {
-                return Self::run_member(
-                    member,
-                    streams,
-                    &config,
-                    reconnect,
-                    enrollment,
-                    &mut status,
-                );
+                let streams = streams.map(|streams| (peer, streams)).into_iter().collect();
+                let roster = Roster::new(member, relay).unwrap();
+                let signing = enrollment.signing;
+                return Self::run_member(roster, streams, &config, signing, how, &mut status);
             }
+            let reconnect = relay.map(|relay| {
+                Arc::new(Reconnector {
+                    tls: PeerTls::Approved(approved),
+                    relay,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                })
+            });
+            let _cancel = reconnect.as_ref().map(|r| r.cancel_on_drop());
             let ((input, output), guard) = match streams {
                 Some(streams) => (streams, None),
                 None => {
@@ -267,43 +301,57 @@ impl Device {
             thread: Some(thread),
         }
     }
-    /// Groups meet as the client does it, through a link which is set up first.
+    /// The session of a group as the client runs it. `streams` replace the first attempts to
+    /// reach these peers.
     fn run_member(
-        member: Arc<Member>,
-        streams: Option<Streams>,
+        mut roster: Roster,
+        streams: Vec<(u8, Streams)>,
         config: &Config,
-        reconnect: Option<Arc<Reconnector>>,
-        enrollment: Enrollment,
+        signing: SigningPeer,
+        how: How,
         status: &mut Reporter,
     ) -> Result<()> {
-        let own = enrollment.signing.public();
-        let link = match (streams, &reconnect) {
-            (Some((input, output)), _) => {
-                let hello = Hello {
-                    peer: own,
-                    ttl: config.ttl,
-                    watermark: 0,
-                };
-                Link::open_member(input, output, hello, member, None, None).map(|(link, _)| link)
-            }
-            (None, Some(relay)) => relay
-                .spawn(
-                    own,
-                    config.ttl,
-                    Arc::new(AtomicU64::new(0)),
-                    enrollment.peer,
-                    None,
-                    WAIT,
-                )
-                .result
-                .recv()
-                .unwrap(),
-            (None, None) => unreachable!("neither streams nor a relay"),
+        let member = roster.member.clone();
+        let own = Own::new(&signing, None, config, wire::now()?);
+        let mut channels = Vec::new();
+        roster.fill(&mut channels, wire::now()?);
+        for (peer, (input, output)) in streams {
+            let key = members::key(peer);
+            let hello = Hello {
+                peer: own.peer,
+                ttl: config.ttl,
+                watermark: 0,
+            };
+            let (sender, result) = std::sync::mpsc::sync_channel(1);
+            let member = member.clone();
+            thread::spawn(move || {
+                let end = (member, key);
+                let link = Link::open_member(input, output, hello, end, None, None);
+                _ = sender.send(link.map(|(link, _)| link));
+            });
+            let channel = channels.iter_mut().find(|c| c.key == key).unwrap();
+            channel.attempt = Some(Attempt {
+                result,
+                joined: Arc::new(AtomicBool::new(true)),
+            });
         }
-        .map_err(Failure::error)?;
-        let mut retry = link::PilotRetry::default();
-        let signing = enrollment.signing;
-        run_linked(link, signing, None, config, reconnect, &mut retry, status)
+        for channel in &mut channels {
+            if how.cut_off.map(members::key) == Some(channel.key) {
+                channel.relay = None;
+            }
+        }
+        let peers = Peers {
+            channels,
+            roster: Some(roster),
+        };
+        run_peers(
+            peers,
+            own,
+            (signing, None),
+            config,
+            &mut Retry(how.policy, Default::default()),
+            status,
+        )
     }
     fn path(&self, name: &str) -> PathBuf {
         self.directory.path().join(name)
@@ -591,12 +639,16 @@ fn a_local_copy_is_ordered_after_a_peer_event_refused_by_age(mode: Mode) {
 /// Late or lost clock replies let the last sample expire on a working connection.
 /// Ages are then unknown: text is not applied, but the session must survive.
 fn an_expired_clock_sample_skips_peer_text_without_ending_the_session(mode: Mode) {
+    const SAMPLE_LIFETIME_MS: u64 = TTL as u64 + 2500;
     let ended = [true, false].map(|idle| {
         let (ours, theirs) = pipes();
         // Outlives the quiet period by enough for a slow machine to buffer the first event, but
         // not that event. The peer answers no further probe.
-        let a = Device::with_sample_lifetime(
-            Some(u64::from(TTL) + 2500),
+        let a = Device::open(
+            How {
+                sample_lifetime_ms: Some(SAMPLE_LIFETIME_MS),
+                ..How::default()
+            },
             &mode,
             1,
             2,
@@ -613,7 +665,8 @@ fn an_expired_clock_sample_skips_peer_text_without_ending_the_session(mode: Mode
             b.send(&buffered);
             a.wait("peer_buffered_idle", 1);
         }
-        thread::sleep(Duration::from_millis(3000));
+        // The last sample was taken before this end was ready, on a slow machine only just before.
+        thread::sleep(Duration::from_millis(SAMPLE_LIFETIME_MS + 100));
         let event = b.copy("arrives after the sample expired");
         b.send(&event);
         thread::sleep(Duration::from_millis(300));
@@ -711,7 +764,9 @@ fn members_on_two_branches_never_start_a_session() {
         assert_eq!(ended, Err(Error::Authentication));
         assert!(applied.try_recv().is_err());
         let status = std::fs::read_to_string(path.path().join("status")).unwrap();
-        assert_eq!(status, "", "a session was reported");
+        for state in ["synchronizing", "ready"] {
+            assert!(!status.contains(state), "a session was reported: {status}");
+        }
     }
 }
 
@@ -748,7 +803,9 @@ fn text_sent_before_the_update_ends_the_connection_unread() {
     hello[82..114].copy_from_slice(&own.public().key);
     hello[114..130].copy_from_slice(&own.public().session.0);
     output.write_all(&hello).unwrap();
-    wire::send(&mut output, Kind::Event, &text.to_wire()).unwrap();
+    // The device may refuse the first bytes and close before the rest is written. Its own result
+    // tells how it ended.
+    let _ = wire::send(&mut output, Kind::Event, &text.to_wire());
     let ended = a.thread.unwrap().join().unwrap();
     assert_eq!(ended, Err(Error::Frame));
     assert!(a.applied.try_recv().is_err());

@@ -4,6 +4,7 @@
 mod backoff;
 mod commands;
 mod contact;
+mod links;
 #[cfg(test)]
 mod loopback_tests;
 #[cfg(any(feature = "os-keyring", test))]
@@ -42,9 +43,14 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
     let Some(mut host) = Host::open(&options, PEER_WAIT, TCP_WAIT, remembered)? else {
         return Ok(paused_message(&options));
     };
+    if host.is_group() {
+        let mut supervision = links::Links::new(host.stored_token());
+        host.run(None, &mut supervision)?;
+        return Ok(String::new());
+    }
     let mut supervision = backoff::Backoff::new(host.role()).stored_token(host.stored_token());
     match contact::first(&mut host, &mut supervision) {
-        Ok(Some(link)) => host.run(link, &mut supervision)?,
+        Ok(Some(link)) => host.run(Some(link), &mut supervision)?,
         Ok(None) => {
             host.report(crate::transport::pilot::host::State::Paused, None)?;
             eprintln!("PAUSED: client stopped before meeting the peer.");

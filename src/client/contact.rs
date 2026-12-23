@@ -63,7 +63,7 @@ pub(super) fn first<D: Dialer>(
 }
 
 impl Dialer for Host {
-    type Attempt = Dialing;
+    type Attempt = Option<Dialing>;
     type Link = Contact;
     fn paused(&self) -> Result<bool, &'static str> {
         Host::paused(self)
@@ -71,14 +71,18 @@ impl Dialer for Host {
     fn report(&mut self, state: State, retry_in_ms: Option<u64>) -> Result<(), &'static str> {
         Host::report(self, state, retry_in_ms)
     }
-    fn dial(&mut self) -> Dialing {
+    fn dial(&mut self) -> Option<Dialing> {
         Host::dial(self)
     }
-    fn joined(&self, attempt: &Dialing) -> bool {
-        attempt.joined()
+    fn joined(&self, attempt: &Option<Dialing>) -> bool {
+        attempt.as_ref().is_some_and(Dialing::joined)
     }
-    fn outcome(&mut self, attempt: &Dialing) -> Option<Result<Contact, Failure>> {
-        attempt.outcome()
+    fn outcome(&mut self, attempt: &Option<Dialing>) -> Option<Result<Contact, Failure>> {
+        match attempt {
+            Some(attempt) => attempt.outcome(),
+            // Only a pair is met this way.
+            None => Some(Err(Failure::Local)),
+        }
     }
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);

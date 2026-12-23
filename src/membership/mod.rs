@@ -31,6 +31,9 @@ const GROUP_ID_DOMAIN: &[u8] = b"our-clipboard/group-id/v1\0";
 /// Largest accepted revision, signatures included. The largest legal one is about 10 KiB.
 pub const MAX_REVISION_BYTES: usize = 16 * 1024;
 pub const MAX_MEMBERS: usize = 32;
+/// How many devices a group may have in practice, because each pair of them has a connection of
+/// its own. An operating limit of this version and not part of the format.
+pub const MAX_GROUP_DEVICES: usize = 5;
 pub const MAX_PARENTS: usize = 2;
 pub const MAX_SIGNERS: usize = 2;
 pub const MAX_ALIASES: usize = 8;

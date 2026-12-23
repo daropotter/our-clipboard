@@ -1,7 +1,7 @@
 //! Real client attempts and sessions through a loopback relay. Identities are
 //! test keys and both sides hold an Idle marker, so no credential store or
 //! clipboard is touched.
-use super::{backoff::Backoff, contact};
+use super::{backoff::Backoff, contact, links::Links};
 use crate::{
     membership::{
         Revision,
@@ -104,9 +104,12 @@ impl Client {
         }
         .open();
         let thread = thread::spawn(move || {
+            if host.is_group() {
+                return host.run(None, &mut Links::new(false));
+            }
             let mut supervision = Backoff::new(host.role());
             match contact::first(&mut host, &mut supervision)? {
-                Some(link) => host.run(link, &mut supervision),
+                Some(link) => host.run(Some(link), &mut supervision),
                 None => Ok(()),
             }
         });
@@ -315,4 +318,49 @@ fn a_group_client_never_meets_an_approved_pair() {
     }
     a.pause("stop a");
     b.pause("stop b");
+}
+
+/// Device 3 stands on another branch. The two others meet, and only the link to device 3 waits as
+/// long as a refused peer has to.
+#[test]
+fn one_conflicting_member_does_not_stop_the_other_link() {
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let third: &dyn Fn(&Revision) -> Revision = &|head| members::join(head, 1, 3, true);
+    let ours = history(&[third, &|head| members::join(head, 1, 4, false), &|head| {
+        members::remove(head, 1, 4)
+    }]);
+    let theirs = history(&[third, &|head| members::join(head, 3, 5, false), &|head| {
+        members::remove(head, 3, 5)
+    }]);
+    let profiles = [(1, &ours), (2, &ours), (3, &theirs)].map(|(seed, h)| Profile::new(seed, h));
+    let clients: Vec<_> = ["a", "b", "c"]
+        .into_iter()
+        .zip(&profiles)
+        .map(|(name, profile)| Client::member(&relay, name, profile.0, profile.open()))
+        .collect();
+    for client in &clients[..2] {
+        client.wait("the working link", "link_state", "ready", 1);
+        client.wait("the other link", "link_state", "membership_conflict", 1);
+        client.wait("the client", "state", "idle", 1);
+        assert_eq!(client.count("state", "membership_conflict"), 0);
+    }
+    clients[2].wait("alone", "state", "membership_conflict", 1);
+    assert_eq!(clients[2].count("state", "synchronizing"), 0);
+    for client in &clients {
+        let records = client.records();
+        let conflicts = records
+            .iter()
+            .filter(|r| r["link_state"] == "membership_conflict");
+        for record in conflicts {
+            let delay = record["retry_in_ms"].as_u64().unwrap();
+            assert!((22_500..=30_000).contains(&delay), "{delay}");
+        }
+    }
+    for client in clients {
+        client.pause("stop");
+    }
+    for (profile, history) in profiles.iter().zip([&ours, &ours, &theirs]) {
+        assert_eq!(profile.open().head().unwrap(), first_head(history));
+    }
 }

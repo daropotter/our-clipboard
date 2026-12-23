@@ -27,7 +27,8 @@ Each line is exactly one of these records:
 ```
 
 The [foreground client](CLIENT.md) writes the same stream and may add
-`retry_in_ms` to a state record: the delay before its next attempt.
+`retry_in_ms` to a state record: the delay before its next attempt. With `--group`
+it also writes [records of single links](#links-of-a-group).
 
 State changes are deduplicated. The states are:
 
@@ -46,10 +47,11 @@ State changes are deduplicated. The states are:
 - `relay_access_denied` (client only): the relay's TLS or the access credential
   was refused; `retry_in_ms` follows.
 - `peer_rejected` (client only): the other end did not authenticate as the
-  approved peer or sent invalid protocol data; `retry_in_ms` follows.
-- `membership_conflict` (client with `--group` only): the two devices hold group
+  approved peer or sent invalid protocol data, in a group also a logical clock
+  far beyond this device's; `retry_in_ms` follows.
+- `membership_conflict` (client with `--group` only): this device and a member hold group
   memberships which exclude each other. No text is shared; `retry_in_ms` follows.
-- `membership_refused` (client with `--group` only): one of the devices is not a
+- `membership_refused` (client with `--group` only): one of the two devices is not a
   member, or did not accept the other one's membership state. No text is shared;
   `retry_in_ms` follows.
 - `disconnected`: transport loss was detected. With reconnect enabled the same
@@ -72,6 +74,26 @@ failures before stdout isolation may exit without JSON records. Successful norma
 runs end in `ended` or `paused`; runtime errors attempt to emit `failed` and exit 2.
 Abrupt termination or a broken output stream may leave no terminal record.
 
+### Links of a group
+
+A group session has one link to each other member. A record tells how one of them is:
+
+```json
+{"version":1,"link":2,"link_state":"membership_conflict","retry_in_ms":30000}
+```
+
+`link` counts from 1 in the order in which this run met the members in its member list; it is
+not an identity and means nothing to another run or device. `link_state` takes one of the values
+above from `connecting` to `ready`, or `ended` when the device is no longer a member. The number of
+an ended link is not used again.
+
+`state` stays the state of the client as a whole. It is `ready` as soon as one member can receive
+text, whatever the others do. While no member is connected it shows the state of one link: first
+what needs a person (`relay_access_denied`, `membership_conflict`, `membership_refused`,
+`peer_rejected`), then `waiting_for_peer`, then the rest.
+
+### Events
+
 Events are independent of readiness transitions:
 
 - `local_copy_selected`: a new local copy was observed, not proof of sending.
@@ -81,13 +103,18 @@ Events are independent of readiness transitions:
 - `peer_buffered_idle`: the peer's event was admitted to the local Idle buffer;
   it has not been applied and no application ACK is implied.
 - `peer_application_confirmed`: the selected peer's authenticated application
-  receipt completed the tracker for the latest outstanding local event.
+  receipt completed the tracker for the latest outstanding local event. A group writes one
+  record for each member which applied it, for example
+  `{"version":1,"event":"peer_application_confirmed","applied":1,"expected":2}`: `applied` members of
+  the `expected` ones to which the text was sent. A member which was away is not expected; it
+  is once it returns in time to get the text.
 - `local_event_expired`: the outstanding local event reached its original TTL
-  without a confirmed peer application. This does not prove it was never applied.
-- `peer_session_replaced`: the approved peer of an approved-pair session
+  without a confirmed peer application. In a group, at least one expected member did not
+  confirm, or no member was there. This does not prove it was never applied.
+- `peer_session_replaced`: the approved peer of an approved-pair session, or a group member,
   reconnected with a new application session, normally after a restart. The old
   session is retired and any unconfirmed local copy is discarded without a
-  `local_event_expired` record. Readiness is checked again.
+  `local_event_expired` record; other members of a group still get it. Readiness is checked again.
 - `membership_updated` (client with `--group` only): a running session moved to
   a newer membership state of its group. An unconfirmed local copy and a buffered
   peer event are discarded without a record. Readiness is checked again.
@@ -95,7 +122,8 @@ Events are independent of readiness transitions:
 The schema carries no text, text length/hash, event/device/session IDs, names,
 paths, URLs, fingerprints, credentials or backend error strings. It is operational
 metadata: observation/application timing remains visible. It is not a history,
-per-event audit log, persistent snapshot, heartbeat or multi-peer delivery API.
+per-event audit log, persistent snapshot or heartbeat, and it never says which member
+confirmed a text.
 Multiple local copies can replace an outstanding event, and ordinary admission
 rejections/maintenance drops need not emit a record. Consumers must tolerate future
 versions/event names and use process exit/liveness independently; the last `ready`

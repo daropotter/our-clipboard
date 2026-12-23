@@ -32,6 +32,8 @@ pub(super) struct Link {
     /// Peer session and TTL from the same hello.
     pub peer: PublicPeer,
     pub ttl: u32,
+    /// Lamport clock which this device's own hello stated on this transport.
+    pub told: u64,
     /// None for an approved pair, whose context follows from the two keys.
     pub context: Option<Context>,
 }
@@ -95,6 +97,7 @@ impl Link {
         guard: Option<RelayLifetime>,
         control: Option<&outbound::SetupControl>,
     ) -> Result<(Self, Hello)> {
+        let told = own.watermark;
         own.send(&mut output)?;
         let (hello_tx, hello_rx) = mpsc::sync_channel(1);
         let (incoming_tx, incoming) = mpsc::sync_channel(1);
@@ -122,6 +125,7 @@ impl Link {
                 watermark: hello.watermark,
                 peer: hello.peer,
                 ttl: hello.ttl,
+                told,
                 context: None,
             },
             hello,
@@ -133,13 +137,14 @@ impl Link {
         mut input: impl Read + Send + 'static,
         mut output: impl Write + Send + 'static,
         own: Hello,
-        member: Arc<Member>,
+        (member, peer): (Arc<Member>, [u8; 32]),
         guard: Option<RelayLifetime>,
         control: Option<&outbound::SetupControl>,
     ) -> std::result::Result<(Self, Hello), Failure> {
+        let told = own.watermark;
         let (met_tx, met) = mpsc::sync_channel(1);
         thread::spawn(move || {
-            let result = member.meet(own, &mut input, &mut output);
+            let result = member.meet(&peer, own, &mut input, &mut output);
             // Without a receiver the wait is over, and this closes the streams.
             let _ = met_tx.send(result.map(|agreed| (agreed, input, output)));
         });
@@ -159,6 +164,7 @@ impl Link {
                 watermark: hello.watermark,
                 peer: hello.peer,
                 ttl: hello.ttl,
+                told,
                 context: Some(context),
             },
             hello,
@@ -216,7 +222,8 @@ pub(super) enum PeerTls {
         side: Side,
     },
     Approved(ApprovedPair),
-    Group(Arc<Member>),
+    /// One other member, by its key.
+    Group(Arc<Member>, [u8; 32]),
 }
 impl PeerTls {
     /// What a replacement transport must present. Offers bind one peer session.
@@ -224,7 +231,7 @@ impl PeerTls {
     pub fn resume_expectation(&self, peer: PublicPeer) -> ExpectedPeer {
         match self {
             Self::Offers { .. } => peer.into(),
-            Self::Approved(_) | Self::Group(_) => ExpectedPeer {
+            Self::Approved(_) | Self::Group(..) => ExpectedPeer {
                 key: peer.key,
                 session: None,
             },
@@ -301,6 +308,14 @@ pub(crate) trait Supervision {
     fn connected(&mut self, link: LinkId);
     /// State of a disconnected link, with the delay announced for the next attempt.
     fn status(&self, link: LinkId, joined: bool) -> (StatusState, Option<u64>);
+    /// One state for all links, while none is connected.
+    fn overall(&self, links: &[(LinkId, bool)]) -> (StatusState, Option<u64>) {
+        links
+            .first()
+            .map_or((StatusState::Disconnected, None), |(link, joined)| {
+                self.status(*link, *joined)
+            })
+    }
 }
 /// A pilot repeats transport failures quickly and stops on every other one.
 #[derive(Default)]
@@ -381,7 +396,7 @@ impl Reconnector {
                 );
             }
             PeerTls::Approved(pair) => pair,
-            PeerTls::Group(_) => member.ok_or(RelayError::Configuration)?,
+            PeerTls::Group(..) => member.ok_or(RelayError::Configuration)?,
         };
         outbound::connect_pair_controlled(pair, url, token, outer, control, patience)
     }
@@ -416,7 +431,9 @@ impl Reconnector {
                     finished: Arc::new(AtomicBool::new(false)),
                 };
                 let member = match &config.tls {
-                    PeerTls::Group(member) => Some((member.clone(), member.pair()?)),
+                    PeerTls::Group(member, peer) => {
+                        Some(((member.clone(), *peer), member.pair(peer)?))
+                    }
                     _ => None,
                 };
                 let (input, output, guard) = config.connect(

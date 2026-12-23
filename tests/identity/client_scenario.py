@@ -160,7 +160,9 @@ class Client:
         for record in self.records():
             assert record["version"] == 1, f"{current_step}: unexpected version"
             assert set(record) in ({"version", "state"}, {"version", "state", "retry_in_ms"},
-                                   {"version", "event"}), f"{current_step}: unexpected fields"
+                                   {"version", "event"}, {"version", "link", "link_state"},
+                                   {"version", "link", "link_state", "retry_in_ms"},
+                                   {"version", "event", "applied", "expected"}), f"{current_step}: unexpected fields"
         for text in ("Synthetic Our Clipboard", "Synthetic reply"):
             assert not self.log(text) and text not in self.status_path.read_text(), f"{current_step}: text logged"
 
