@@ -588,9 +588,10 @@ fn a_local_copy_is_ordered_after_a_peer_event_refused_by_age(mode: Mode) {
 fn an_expired_clock_sample_skips_peer_text_without_ending_the_session(mode: Mode) {
     let ended = [true, false].map(|idle| {
         let (ours, theirs) = pipes();
-        // Outlives the quiet period; the next regular probe comes only after 5 s.
+        // Outlives the quiet period by enough for a slow machine to buffer the first event, but
+        // not that event. The peer answers no further probe.
         let a = Device::with_sample_lifetime(
-            Some(u64::from(TTL) + 1000),
+            Some(u64::from(TTL) + 2500),
             &mode,
             1,
             2,
@@ -607,7 +608,7 @@ fn an_expired_clock_sample_skips_peer_text_without_ending_the_session(mode: Mode
             b.send(&buffered);
             a.wait("peer_buffered_idle", 1);
         }
-        thread::sleep(Duration::from_millis(1500));
+        thread::sleep(Duration::from_millis(3000));
         let event = b.copy("arrives after the sample expired");
         b.send(&event);
         thread::sleep(Duration::from_millis(300));
