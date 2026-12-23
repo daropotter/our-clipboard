@@ -157,10 +157,10 @@ example in Task Manager, leaves echo off.
 The `test (windows-2025)` job runs the access checks in temporary directories
 (`src/private/windows_tests.rs`): what the program creates passes; inherited
 access, any other principal, another owner, links and junctions are refused. The
-[token file](#token-file) rule is checked in the same way, and the hidden prompt on
-a console without a window which the test creates: what is typed there, a cancelled
-entry and Ctrl+Break all leave the console mode as it was. The job
-also runs `tests/pilot_relay.rs`: a relay process and two pilot processes on
+[token file](#token-file) rule is checked in the same way, except that its refusal of
+other owners is only tested on given data. The hidden prompt runs on a console
+without a window which the test creates: an entry, a cancelled one and a
+generated Ctrl+Break all leave the console mode as it was. The job also runs `tests/pilot_relay.rs`: a relay process and two pilot processes on
 loopback exchange offers, confirm fingerprints, connect, calibrate both clocks,
 report status and exit. The `native-identity (windows-2025)` job does the same
 with two identity profiles in Credential Manager, saved peers and launch files.

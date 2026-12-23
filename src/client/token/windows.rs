@@ -3,8 +3,8 @@
 //! The input mode belongs to the console, not to this process: the shell keeps
 //! what a program leaves behind. While the token is typed, Ctrl+C arrives as a
 //! character and cancels like any other. Ctrl+Break, and Ctrl+C sent by another
-//! process, are always signals which end the process without unwinding, so a
-//! handler restores the mode first. Only a forced termination leaves it changed.
+//! process, are always signals which end the process, whether or not it unwinds, so
+//! a handler restores the mode first. Only a forced termination leaves it changed.
 use super::{TERMINAL, Token, typed_line};
 use std::{
     fs::File,
