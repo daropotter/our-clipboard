@@ -4,6 +4,9 @@ A **group** is a signed list of devices which trust each other. `group create` f
 `pair start` and `pair join` add a second computer to it with a six-digit code. Both computers
 only connect out to your [relay](RELAY-HOSTING.md).
 
+Two computers with an [approved pair](PEER-TRUST.md) can
+[become a group without a code](#from-an-approved-pair-to-a-group).
+
 The two devices of a group can synchronize their clipboards with the experimental
 [`client run --group`](CLIENT.md#group-session-experimental). Joining a group saves no peer
 approval and changes none, and [approved pairs](PEER-TRUST.md) work without a group. The protocol
@@ -65,6 +68,34 @@ fingerprint and one device label.
 - Rights cannot be changed, members cannot be removed, and a device cannot leave yet.
 - Two groups cannot be merged; a device in a group cannot join another one.
 
+## From an approved pair to a group
+
+Two computers which have [approved each other](PEER-TRUST.md) need no code: both users have already
+compared the full key fingerprints.
+
+```sh
+# On one of the two computers, unless it has a group already
+our-clipboard group create --name Home --label Desk
+# On both, within 110 seconds; NAME is each computer's own approval of the other one
+our-clipboard peer upgrade --name NAME --relay wss://HOST/our-clipboard/v1
+```
+
+Both show the exact member list, and both users approve it, as in step 3 above. `--label` and
+`--manage-members` work as for `pair`. Afterwards run `client run --group` on both.
+
+- Each computer connects only to the exact key it has approved. If only one of them has approved the
+  other, they never meet, and nothing changes.
+- The result is always a group of these two devices. It is refused if the group has another
+  second member, if both computers have a group, or if neither has one.
+- An interrupted upgrade is an [interrupted join](#if-a-join-is-interrupted): run `peer upgrade`
+  again on both. Until then the new device joins nothing else.
+- The approvals are only read. They stay as they are, and `--peer-name` sessions keep working. A
+  profile runs either those or a group session at one time.
+- New copies in the group never count as older than the pair's last ones: see
+  [group sessions](CLIENT.md#group-session-experimental).
+- The signed member list says that no code was involved. Whoever joins this way is as trustworthy as
+  the fingerprint comparison was when the pair was approved.
+
 ## If a join is interrupted
 
 The computer with the group decides: the new device is a member from the moment that computer
@@ -80,7 +111,7 @@ has stored the change. The new device stores its approval before it signs, and k
 
 `group show` on the new device says `Join: PENDING` and that it is not a member. While a join is
 pending, the device pairs with no other one. It accepts only the exact list you approved, from the
-device whose key was confirmed with the code, together with later changes by members. If one of the
+device whose key was confirmed with the code or by an approval, together with later changes by members. If one of the
 two says that it did **not** see a confirmation, look at `group show` on the other one.
 
 `group cancel-join` forgets a pending join. Prefer pairing the two again: if the other computer had

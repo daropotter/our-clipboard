@@ -1,4 +1,6 @@
-//! From a confirmed code to one stored membership change: a device joins a group.
+//! From a confirmed code to one stored membership change: a device joins a group. The same steps
+//! follow when two devices which approved each other before upgrade to a group; see
+//! [`crate::membership::upgrade`].
 //!
 //! ```text
 //!  Member (adds)                                       New device (joins)
@@ -34,7 +36,7 @@
 //!
 //! [`Commit`] does no network input or output. It takes the [`Event`]s of the pairing dialogue and
 //! returns [`Step`]s; every commit to disk happens before the step which depends on it.
-use super::session::{Agreed, Event, Paired, Resumed, Stop};
+use super::session::{Agreed, Event, Grounds, Resumed, Stop};
 use crate::{
     identity::DeviceIdentity,
     membership::{
@@ -191,9 +193,23 @@ impl<'a> Message<'a> {
     }
 }
 
+/// Tells the other device that this one stored nothing and will not. For a dialogue which ends
+/// before there is a [`Commit`].
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+pub(crate) fn encode_stop(reason: Stop) -> Vec<u8> {
+    Message::Stop(reason).encode()
+}
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+pub(crate) fn decode_stop(bytes: &[u8]) -> Option<Stop> {
+    match Message::decode(bytes)? {
+        Message::Stop(reason) => Some(reason),
+        _ => None,
+    }
+}
+
 /// What the new device can accept.
 enum Expected {
-    /// The change which the code confirmed.
+    /// The change which the code confirmed, or which the approved device announced.
     New {
         group: GroupId,
         change: [u8; 32],
@@ -283,35 +299,36 @@ impl<'a> Commit<'a> {
         }
     }
 
-    /// On the member, after the code. `offer` has to be the one whose hello the code confirmed.
+    /// On the member, after the code or for an approved device. `offer` has to be the one whose hello the code confirmed.
     pub fn add(
         store: &'a mut MembershipStore,
         identity: &'a DeviceIdentity,
         offer: JoinOffer,
-        paired: Paired,
+        grounds: impl Into<Grounds>,
         now: Instant,
     ) -> Self {
+        let grounds = grounds.into();
         let limit = HISTORY_LIMIT + DECISION_LIMIT;
-        let peer = paired.peer_key();
+        let peer = grounds.peer_key;
         let mut commit = Self::new(Party::Member(store), identity, peer, limit, now);
-        match commit.propose(offer, paired) {
+        match commit.propose(offer, grounds) {
             Ok(state) => commit.state = state,
             Err(failure) => commit.fail(failure),
         }
         commit
     }
 
-    /// On the new device, after the code.
+    /// On the new device, after the code or with an approved device.
     pub fn join(
         profile: &'a Path,
         identity: &'a DeviceIdentity,
-        paired: Paired,
+        grounds: impl Into<Grounds>,
         now: Instant,
     ) -> Self {
-        let peer = paired.peer_key();
-        let pairing = (paired.request_id(), paired.pairing_binding());
+        let grounds = grounds.into();
+        let (peer, pairing) = (grounds.peer_key, grounds.pairing);
         let mut commit = Self::new(Party::New(profile), identity, peer, HISTORY_LIMIT, now);
-        match paired.agreed {
+        match grounds.agreed {
             Agreed::Joining {
                 group,
                 change,
@@ -557,9 +574,9 @@ impl<'a> Commit<'a> {
         }
     }
 
-    fn propose(&mut self, offer: JoinOffer, paired: Paired) -> Result<State, CommitFailure> {
-        let pairing = (paired.request_id(), paired.pairing_binding());
-        let Agreed::Adding { label } = paired.agreed else {
+    fn propose(&mut self, offer: JoinOffer, grounds: Grounds) -> Result<State, CommitFailure> {
+        let pairing = grounds.pairing;
+        let Agreed::Adding { label } = grounds.agreed else {
             return Err(CommitFailure::InvalidMessage);
         };
         let own_key = self.identity.public_key();

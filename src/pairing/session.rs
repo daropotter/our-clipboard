@@ -204,7 +204,7 @@ impl Failure {
         }
     }
     /// What to tell the other device, if it does not know already.
-    fn stop(self) -> Option<Stop> {
+    pub(crate) fn stop(self) -> Option<Stop> {
         match self {
             Self::Cancelled => Some(Stop::Cancelled),
             Self::Refused => Some(Stop::Refused),
@@ -264,7 +264,7 @@ pub struct Paired {
 }
 /// The part of the other hello which the membership change needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Agreed {
+pub(crate) enum Agreed {
     Nothing,
     /// This device adds the other one, under this label.
     Adding {
@@ -279,6 +279,21 @@ pub(super) enum Agreed {
         label: String,
     },
 }
+impl Agreed {
+    /// What `peer`, whose hello had `nonce`, adds to this device's own plan.
+    pub(crate) fn new(plan: &Plan, peer: Operation, nonce: [u8; hello::NONCE_BYTES]) -> Self {
+        match (plan, peer) {
+            (Plan::Add(_), Operation::Join { label }) => Self::Adding { label },
+            (Plan::Join { label }, Operation::Add { group, change, .. }) => Self::Joining {
+                group,
+                change,
+                nonce,
+                label: label.clone(),
+            },
+            _ => Self::Nothing,
+        }
+    }
+}
 impl Paired {
     pub fn peer_key(&self) -> [u8; 32] {
         self.peer_key
@@ -292,14 +307,49 @@ impl Paired {
     }
 }
 
+/// What entitles [`super::commit`] to ask both users about a membership change.
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grounds {
+    pub(super) peer_key: [u8; 32],
+    /// Request ID and binding of the pairing; the signed change names them.
+    pub(super) pairing: ([u8; 16], [u8; 32]),
+    pub(super) agreed: Agreed,
+}
+impl From<Paired> for Grounds {
+    fn from(paired: Paired) -> Self {
+        Self {
+            peer_key: paired.peer_key,
+            pairing: (paired.request_id(), paired.pairing_binding()),
+            agreed: paired.agreed,
+        }
+    }
+}
+impl Grounds {
+    /// Without a code, for [`crate::membership::upgrade`] only: this device's user has approved
+    /// `peer_key` before, by its full fingerprint, and TLS has proved it on this channel. A zero
+    /// pairing in the signed change says that there was none.
+    #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+    pub(crate) fn approved(peer_key: [u8; 32], agreed: Agreed) -> Self {
+        Self {
+            peer_key,
+            pairing: ([0; 16], [0; 32]),
+            agreed,
+        }
+    }
+    pub fn peer_key(&self) -> [u8; 32] {
+        self.peer_key
+    }
+}
+
 /// Two devices which can finish an earlier join. No code was compared: whoever continues has to
 /// rely on what was approved and stored before, for exactly this peer key.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Resumed {
-    pub(super) peer_key: [u8; 32],
-    pub(super) group: GroupId,
-    pub(super) revision: RevisionId,
+    pub(crate) peer_key: [u8; 32],
+    pub(crate) group: GroupId,
+    pub(crate) revision: RevisionId,
 }
 impl Resumed {
     pub fn peer_key(&self) -> [u8; 32] {
@@ -661,18 +711,8 @@ impl<'l, C: Clock> Session<'l, C> {
                         return Ok(State::Over);
                     }
                 };
-                self.agreed = match (&self.plan, operation) {
-                    (Plan::Add(_), Operation::Join { label }) => Agreed::Adding { label },
-                    (Plan::Join { label }, Operation::Add { group, change, .. }) => {
-                        Agreed::Joining {
-                            group,
-                            change,
-                            nonce: hello::nonce(&peer).try_into().expect("32 bytes"),
-                            label: label.clone(),
-                        }
-                    }
-                    _ => Agreed::Nothing,
-                };
+                let nonce = hello::nonce(&peer).try_into().expect("32 bytes");
+                self.agreed = Agreed::new(&self.plan, operation, nonce);
                 let ChannelFacts {
                     side,
                     channel_binding,

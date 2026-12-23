@@ -3,7 +3,8 @@
 `peer trust` saves one independently approved device key under a local name.
 `peer show` authenticates and displays that approval in a later process. These
 commands need the `os-keyring` feature (enabled by default), but no graphical
-session, relay credential, network connection or clipboard access.
+session, relay credential, network connection or clipboard access. The experimental
+`peer upgrade` is different: it connects through the relay.
 
 Initialize the local identity explicitly if it does not exist:
 
@@ -72,6 +73,8 @@ These approvals authorize only an explicitly selected local experimental peer
 relationship. They are not group membership, invitation/removal rights, a group
 manifest, relay access credentials or the final six-digit-code enrollment flow.
 The experimental [`pair` commands](PAIRING.md) neither read nor write them.
+[`peer upgrade`](PAIRING.md#from-an-approved-pair-to-a-group) reads one, to make a group of the two
+devices after both users have approved its member list. It changes no approval.
 Pilots use these records only when explicitly given a name; no automatic peer
 search, enrollment or replacement is performed.
 

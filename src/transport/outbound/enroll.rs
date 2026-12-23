@@ -5,6 +5,8 @@
 //! proves that the peer holds the key it presents. It does **not** prove whose key that is: the
 //! partner may be a stranger or someone sitting between the two devices. Only the pairing code
 //! can decide this later, bound to the three public values of [`EnrollmentChannel`].
+//! [`connect_approved`] is the exception: it opens the same kind of channel, but only to one device
+//! which this one has approved before.
 //!
 //! An [`EnrollmentChannel`] is not a session. It shares no type with [`RelayParts`], implements
 //! neither `Read` nor `Write`, and carries only a few small messages for a limited time:
@@ -34,7 +36,7 @@
 //! }
 //! ```
 use super::{
-    pair::{Config, DeviceKey, KeyRule, refuse_key, spki},
+    pair::{ApprovedPair, Config, DeviceKey, KeyRule, refuse_key, spki},
     *,
 };
 use crate::{identity::DeviceIdentity, membership::MAX_REVISION_BYTES};
@@ -56,6 +58,10 @@ pub const CHANNEL_LIFETIME: Duration = Duration::from_secs(220);
 /// How often a waiting read looks for new data.
 const READ_INTERVAL: Duration = Duration::from_millis(2);
 const TCP_WAIT: Duration = Duration::from_secs(5);
+/// Two approved devices always meet in the same room. An attempt which was killed there stays with
+/// the relay for up to two minutes and turns the next one away; this outlasts it.
+const RETRY_FOR: Duration = Duration::from_secs(150);
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Enough for a hello with one group name and one device label, and for the code exchange.
 pub const MAX_MESSAGE: usize = 1024;
 /// Time for the membership change which follows a right code: the history, up to five minutes for
@@ -180,7 +186,8 @@ pub struct EnrollmentRelay<'a> {
     pub outer: Arc<ClientConfig>,
 }
 
-/// Encrypted, but to an **unverified** partner. See the module documentation.
+/// Encrypted, but to an **unverified** partner, unless it comes from [`connect_approved`]. See the
+/// module documentation.
 ///
 /// Until the pairing code is confirmed, send nothing about members, relays or addresses.
 pub struct EnrollmentChannel {
@@ -217,7 +224,7 @@ pub fn connect(
 fn connect_within(
     identity: Arc<DeviceIdentity>,
     number: ConnectionNumber,
-    EnrollmentRelay { url, token, outer }: EnrollmentRelay<'_>,
+    relay: EnrollmentRelay<'_>,
     cancel: Arc<AtomicBool>,
     (meeting, lifetime): (Duration, Duration),
 ) -> Result<EnrollmentChannel, EnrollError> {
@@ -227,19 +234,57 @@ fn connect_within(
     };
     let handshake =
         Config::raw_key(DeviceKey::certified(identity.clone()), rule, side, ALPN)?.handshake()?;
+    let end = (room, side, handshake, ALPN);
+    open(&identity, end, &relay, cancel, (meeting, lifetime))
+}
+/// Meet the device with the key `peer`, which this device's user has approved before; TLS accepts
+/// no other one. For turning the approved pair into a group.
+///
+/// Blocks until the other device comes, for up to 110 s; a lost connection is tried again for some
+/// time before. `cancel` works as for [`connect`].
+pub fn connect_approved(
+    identity: Arc<DeviceIdentity>,
+    peer: [u8; 32],
+    relay: EnrollmentRelay<'_>,
+    cancel: Arc<AtomicBool>,
+) -> Result<EnrollmentChannel, EnrollError> {
+    let pair = ApprovedPair::for_upgrade(identity.clone(), peer)?;
+    let retry_until = Instant::now() + RETRY_FOR;
+    loop {
+        let end = (pair.room, pair.side(), pair.handshake()?, pair.protocol);
+        let limits = (MEETING_TIMEOUT, CHANNEL_LIFETIME);
+        match open(&identity, end, &relay, cancel.clone(), limits) {
+            // An unreachable relay fails before anything looks at `cancel`.
+            Err(EnrollError::Transport) if cancel.load(Ordering::Relaxed) => {
+                return Err(EnrollError::Cancelled);
+            }
+            Err(EnrollError::Transport) if Instant::now() < retry_until => {
+                thread::sleep(RETRY_DELAY)
+            }
+            result => return result,
+        }
+    }
+}
+fn open(
+    identity: &DeviceIdentity,
+    (room, side, handshake, protocol): (Room, Side, Handshake, &'static [u8]),
+    EnrollmentRelay { url, token, outer }: &EnrollmentRelay<'_>,
+    cancel: Arc<AtomicBool>,
+    (meeting, lifetime): (Duration, Duration),
+) -> Result<EnrollmentChannel, EnrollError> {
     // Never marked as finished, so that deadline and cancellation stay in force on the socket.
     let control = SetupControl {
         until: Instant::now() + meeting,
         cancel: cancel.clone(),
         finished: Arc::new(AtomicBool::new(false)),
     };
-    let established = open_wss_within(url, token, outer, Some(&control), TCP_WAIT)
-        .and_then(|opened| establish(opened, room, handshake, Some(ALPN), Some(&control)));
+    let established = open_wss_within(url, token, outer.clone(), Some(&control), TCP_WAIT)
+        .and_then(|opened| establish(opened, room, handshake, Some(protocol), Some(&control)));
     if cancel.load(Ordering::Relaxed) {
         return Err(EnrollError::Cancelled);
     }
     let (stream, guard) = established?;
-    EnrollmentChannel::new(&identity, side, (stream, guard), lifetime, cancel)
+    EnrollmentChannel::new(identity, side, (stream, guard), lifetime, cancel)
 }
 impl EnrollmentChannel {
     fn new(
@@ -294,14 +339,15 @@ impl EnrollmentChannel {
     pub fn channel_binding(&self) -> [u8; 32] {
         self.binding
     }
-    /// Side B showed the connection number and side A typed it. This orders the two ends; it
+    /// Side B showed the connection number and side A typed it; of two approved devices, the one
+    /// with the lower key is side A. This orders the two ends; it
     /// does not say on which device the pairing code is typed.
     pub fn side(&self) -> Side {
         self.side
     }
     /// Allows the size and time of a membership change. Only for a partner who is not a stranger
     /// any more: `verified` is the key which the pairing code confirmed, now or for the join being
-    /// finished. The limits stay as they are for any other key.
+    /// finished, or an approved one. The limits stay as they are for any other key.
     pub fn authenticated(&mut self, verified: [u8; 32]) -> Result<(), EnrollError> {
         if verified != self.peer_key {
             return Err(EnrollError::PeerSetup);

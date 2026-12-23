@@ -197,6 +197,9 @@ runs from them alone, and checks refusals after removal and with a missing or
 locked credential service, and that no argument, environment, log or file holds
 the token. The same script pairs two devices with a code and runs a group session
 between them: copies both ways, Idle, a relay restart, a restarted member and
-Pause, on X11 and between Sway and X11. A member which is behind and a membership
+Pause, on X11 and between Sway and X11. It also turns the approved pair into a
+group, first interrupted and then completed, and checks that the group's clock
+continues, that copies work both ways, and that approvals and pair counters stay
+as they were. A member which is behind and a membership
 conflict are tested only in memory and over a loopback relay, because no command
 can create them with two devices yet.

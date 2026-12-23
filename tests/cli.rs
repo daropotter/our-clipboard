@@ -456,11 +456,31 @@ fn signed_pilot_never_creates_an_offer_or_falls_back_when_identity_store_is_miss
 #[test]
 fn peer_commands_require_explicit_context_before_opening_any_store() {
     assert!(cli(&["peer", "--help"]).status.success());
+    assert!(cli(&["peer", "upgrade", "--help"]).status.success());
     for args in [
         vec!["peer", "trust", "--name", "remote"],
         vec!["peer", "show", "--name", "../remote"],
         vec!["peer", "show", "--name", "x", "--offer", "ignored"],
         vec!["peer", "show", "--name", "x", "--name", "y"],
+        vec!["peer", "upgrade", "--name", "x"],
+        vec!["peer", "upgrade", "--relay", "wss://relay.invalid/x"],
+        vec![
+            "peer",
+            "upgrade",
+            "--name",
+            "../x",
+            "--relay",
+            "wss://relay.invalid/x",
+        ],
+        // Its output is no terminal, so nobody could approve anything.
+        vec![
+            "peer",
+            "upgrade",
+            "--name",
+            "x",
+            "--relay",
+            "wss://relay.invalid/x",
+        ],
     ] {
         let output = cli(&args);
         assert_eq!(output.status.code(), Some(2));

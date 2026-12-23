@@ -25,6 +25,9 @@ const ROOM_DOMAIN: &[u8] = b"our-clipboard/approved-pair-room/v1\0";
 /// The same for two members of a group. The separate name keeps the two modes apart.
 const GROUP_ALPN: &[u8] = b"our-clipboard-group/1";
 const GROUP_ROOM_DOMAIN: &[u8] = b"our-clipboard/group-member-room/v1\0";
+/// The same for turning an approved pair into a group. It carries membership and never text.
+pub(super) const UPGRADE_ALPN: &[u8] = b"our-clipboard-pair-upgrade/1";
+const UPGRADE_ROOM_DOMAIN: &[u8] = b"our-clipboard/pair-upgrade-room/v1\0";
 
 pub(super) fn spki(public: &[u8; 32]) -> SubjectPublicKeyInfoDer<'static> {
     public_key_to_spki(&alg_id::ED25519, public)
@@ -221,18 +224,20 @@ impl<K: KeyRule> ClientCertVerifier for RawKeyVerifier<K> {
 /// can compute it. It differs from every other identifier of the pair. In a group
 /// it also depends on the group, so it differs from the room of an approved pair.
 fn rendezvous(own: &[u8; 32], peer: &[u8; 32], group: Option<&GroupId>) -> R<(Room, Side)> {
+    match group {
+        None => room_of(own, peer, &[ROOM_DOMAIN]),
+        Some(group) => room_of(own, peer, &[GROUP_ROOM_DOMAIN, &group.0]),
+    }
+}
+fn room_of(own: &[u8; 32], peer: &[u8; 32], purpose: &[&[u8]]) -> R<(Room, Side)> {
     let (side, low, high) = match own.cmp(peer) {
         std::cmp::Ordering::Less => (Side::A, own, peer),
         std::cmp::Ordering::Greater => (Side::B, peer, own),
         std::cmp::Ordering::Equal => return Err(RelayError::Configuration),
     };
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-    match group {
-        None => digest.update(ROOM_DOMAIN),
-        Some(group) => {
-            digest.update(GROUP_ROOM_DOMAIN);
-            digest.update(&group.0);
-        }
+    for part in purpose {
+        digest.update(part);
     }
     digest.update(low);
     digest.update(high);
@@ -305,10 +310,10 @@ impl Config {
 /// authenticated local approval, or from the current member list of this device's
 /// group; never from the network.
 pub struct ApprovedPair {
-    room: Room,
+    pub(super) room: Room,
     side: Side,
     config: Config,
-    protocol: &'static [u8],
+    pub(super) protocol: &'static [u8],
 }
 impl ApprovedPair {
     pub fn new(identity: Arc<DeviceIdentity>, peer: [u8; 32]) -> R<Self> {
@@ -320,6 +325,18 @@ impl ApprovedPair {
     pub fn in_group(identity: Arc<DeviceIdentity>, group: GroupId, peer: [u8; 32]) -> R<Self> {
         let (room, side) = rendezvous(&identity.public_key(), &peer, Some(&group))?;
         Self::with_role(DeviceKey::certified(identity), peer, room, side, GROUP_ALPN)
+    }
+    /// The approved pair, meeting to become a group. A session of the pair, which may be waiting
+    /// in its own room meanwhile, is never met.
+    pub(super) fn for_upgrade(identity: Arc<DeviceIdentity>, peer: [u8; 32]) -> R<Self> {
+        let (room, side) = room_of(&identity.public_key(), &peer, &[UPGRADE_ROOM_DOMAIN])?;
+        Self::with_role(
+            DeviceKey::certified(identity),
+            peer,
+            room,
+            side,
+            UPGRADE_ALPN,
+        )
     }
     fn with_role(
         own: CertifiedKey,
