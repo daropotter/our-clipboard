@@ -15,7 +15,10 @@ use crate::{
     },
     identity::{DeviceId, DeviceIdentity},
 };
-pub(super) const CLOCK_MAX_RTT_MS: u64 = 100;
+/// A probe crosses the relay twice, so this is twice the sum of both devices' latencies to it.
+/// Each age interval contains the measured round trip of its own sample: a slower one costs usable
+/// TTL, never safety. Both ends decide for themselves; nothing on the wire carries this.
+pub(super) const CLOCK_MAX_RTT_MS: u64 = 1000;
 pub(super) const CLOCK_SAMPLE_LIFETIME_MS: u64 = 20_000;
 // Avoid creating the first event exactly on the uncertain quiet-period boundary.
 // Every candidate still undergoes the full interval-based freshness check.
@@ -524,8 +527,13 @@ impl Protocol {
         )
         .map_err(|_| Error::Frame)
     }
-    pub fn ready(&self) -> Result<bool> {
-        Ok(now()? >= self.ready_at)
+    /// Whether the peer may be told to copy. Its first copy must be younger than the quiet
+    /// boundary beyond the uncertainty of the clock sample, or no wait could make it acceptable.
+    pub fn ready(&self, estimate: &ClockEstimate) -> Result<bool> {
+        let now = now()?;
+        let uncertainty = estimate.uncertainty_ms(now).map_err(|_| Error::Setup)?;
+        let extra = uncertainty.saturating_sub(QUIET_BOUNDARY_MARGIN_MS);
+        Ok(now >= self.ready_at.saturating_add(extra))
     }
     pub fn close(&mut self) {
         self.delivery.close();
@@ -583,13 +591,11 @@ impl Protocol {
     pub fn finish_probe(
         &self,
         probe: ClockProbe,
-        bytes: &[u8],
+        reply: &ClockReply,
         peer: &PublicPeer,
-    ) -> Result<ClockEstimate> {
-        let reply = ClockReply::from_wire(bytes).map_err(|_| Error::Frame)?;
-        probe
-            .finish(&reply, &peer.key, now()?, self.settings.policy)
-            .map_err(|_| Error::Frame)
+    ) -> std::result::Result<ClockEstimate, ClockError> {
+        let now = SystemBootClock.now_ms()?;
+        probe.finish(reply, &peer.key, now, self.settings.policy)
     }
     pub fn clock_reply(&self, bytes: &[u8], peer: &PublicPeer) -> Result<Vec<u8>> {
         let request = ClockRequest::from_wire(bytes).map_err(|_| Error::Frame)?;
@@ -930,7 +936,11 @@ mod tests {
         let probe = receiver.start_probe(&peer).unwrap();
         let reply = source.clock_reply(&probe.request().to_wire(), &own);
         receiver
-            .finish_probe(probe, &reply.unwrap(), &peer)
+            .finish_probe(
+                probe,
+                &ClockReply::from_wire(&reply.unwrap()).unwrap(),
+                &peer,
+            )
             .unwrap()
     }
     #[test]

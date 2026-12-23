@@ -108,6 +108,7 @@ in_pair_and_group! {
     a_local_copy_is_ordered_after_a_peer_event_refused_by_age
     an_expired_clock_sample_skips_peer_text_without_ending_the_session
     simultaneous_copies_converge_on_one_text
+    an_event_faster_than_the_clock_sample_is_held_and_applied_once
 }
 impl Mode {
     /// Always a new store, as if the device had been given this history before it started.
@@ -446,6 +447,8 @@ struct Peer {
     session: PublicPeer,
     input: Box<dyn Read + Send>,
     output: Box<dyn Write + Send>,
+    /// How long each clock reply is on its way.
+    reply_delay: Duration,
 }
 impl Peer {
     /// `before_hello` runs once the session's hello has arrived and before this
@@ -507,6 +510,7 @@ impl Peer {
             session: hello.peer,
             input,
             output,
+            reply_delay: Duration::ZERO,
         }
     }
     /// Answer the session until it says it is ready, then say so as well.
@@ -523,6 +527,7 @@ impl Peer {
             match wire::read_any(&mut self.input).unwrap() {
                 (Kind::Request, bytes) => {
                     let reply = self.protocol.clock_reply(&bytes, &self.session).unwrap();
+                    thread::sleep(self.reply_delay);
                     wire::send(&mut self.output, Kind::Reply, &reply).unwrap();
                 }
                 (Kind::Ready, _) => break,
@@ -556,6 +561,37 @@ impl Peer {
         self.protocol.record_local(&event).unwrap();
         event
     }
+}
+
+/// The source may be gone before it could repeat the event, so it is sent only once here.
+fn an_event_faster_than_the_clock_sample_is_held_and_applied_once(mode: Mode) {
+    let (ours, theirs) = pipes();
+    let a = Device::start(&mode, 1, 2, Some(ours), None);
+    let mut b = Peer::meet(&mode, 2, theirs, || {});
+    b.reply_delay = Duration::from_millis(800);
+    b.synchronize();
+    a.wait("ready", 1);
+    // An older one is replaced, not applied later.
+    for text in ["replaced", "held"] {
+        let event = b.copy(text);
+        wire::send(&mut b.output, Kind::Event, &event.to_wire()).unwrap();
+    }
+    let sent = Instant::now();
+    assert_eq!(a.receives().as_deref(), Some("held"));
+    // By its sample the event could come from the future for this long.
+    let waited = sent.elapsed();
+    assert!(
+        waited >= Duration::from_millis(700),
+        "judged after {waited:?}"
+    );
+    thread::sleep(Duration::from_millis(600));
+    assert!(a.applied.try_recv().is_err(), "applied again");
+    // A held event ends with the connection, as any text which was not applied yet.
+    let event = b.copy("lost");
+    wire::send(&mut b.output, Kind::Event, &event.to_wire()).unwrap();
+    drop(b);
+    assert_eq!(a.receives(), None);
+    a.stop().unwrap();
 }
 
 /// The peer learns this clock from the hello alone. Copies selected after that

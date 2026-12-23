@@ -48,14 +48,49 @@ output while running; protocol bytes use a dedicated pipe and statuses go to
 stderr, without clipboard text or private key material.
 
 The clock bounds above are **explicit test assumptions**, not validated universal
-Linux/macOS guarantees. The pilot requires RTT ≤100 ms, refreshes signed samples
+Linux/macOS guarantees. The pilot requires RTT ≤1 s, refreshes signed samples
 every five seconds and stops rather than falling back to UTC if safe age
 assessment fails. While a side has no usable calibration (first contact, after a
 reconnect or peer replacement, or after the 20-second lifetime ran out) a rejected
 sample is instead followed by a new probe after 250 ms, judged by the same bounds;
 an unanswered probe is still repeated after one second. A link that never passes
-therefore stays unusable and carries at most four probes a second from each side. A small bounded delay before sending keeps messages away from
-clock uncertainty boundaries; it does not renew TTL.
+therefore stays unusable, says so once per connection (`CLOCK:`, and
+[`clock_round_trip_too_long`](PILOT-STATUS.md#events)), and carries at most four
+probes a second from each side. A small bounded delay before sending keeps messages
+away from clock uncertainty boundaries; it does not renew TTL.
+
+### What a slow link costs
+
+Through a relay the round trip is twice the sum of both devices' latencies to it.
+A sample does not say how that time is divided between the two directions, so the
+age of a text is only known to lie in a range of this width at most:
+
+`W = RTT + 8·g + 2·⌈H·d / (1 − d)⌉`
+
+RTT is the measured round trip of the sample used, never the limit; `g` is the granularity,
+`d` the drift bound, and `H` the age of the sample plus its RTT plus the time between
+the sample and the copy. Text is applied only if the whole range lies between
+zero and the TTL. A slower sample therefore never lets expired text through; it takes
+up to `W` from the usable TTL, both ends together:
+
+| RTT of the sample | `W` at most (1000 ppm, 1 ms) | Usable of 30 s |
+| --- | --- | --- |
+| 10 ms | 0.10 s | 29.9 s |
+| 100 ms | 0.19 s | 29.8 s |
+| 1 s, the limit | 1.09 s | 28.9 s |
+
+- **At the old end** text is dropped up to `W` before its TTL. A TTL not longer than `W`
+  can therefore apply nothing on such a link; use several seconds.
+- **At the young end** text which arrives much faster than the sample did is held in memory and
+  judged again every 250 ms, for less than `W`. Only the latest one is held,
+  and it is discarded with the connection or at its TTL.
+- Of several samples the narrowest is used while it is less than 20 seconds old, so one slow
+  reply does not widen a good calibration.
+- `READY` follows the quiet period by up to `W`.
+
+Each side applies its own limit, and the connection does not carry it. A version with
+the former limit of 100 ms never becomes ready on a slower link, and so neither does its peer:
+both stay `synchronizing` and nothing is lost or applied wrongly. Update both.
 
 The example's 1000 ppm means a 0.1% bound on relative clock-rate difference;
 1 ms is an assumed clock-read granularity bound. These are supervised-test
@@ -67,7 +102,7 @@ samples alone do not establish those worst-case bounds.
 
 The send holdback uses a **40-second drift horizon**: two 20-second calibration
 lifetimes for elapsed sample age and source-timestamp distance. It is independent
-of the 100 ms maximum measured RTT; the base delay and granularity margin are
+of the one-second maximum measured RTT; the base delay and granularity margin are
 additional. Clock-policy errors should be reported with content-free statuses;
 changing the assumptions is a new test policy, not proof that the clocks improved.
 

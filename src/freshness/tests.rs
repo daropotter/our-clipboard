@@ -24,6 +24,15 @@ impl Fixture {
     pub(super) fn estimate(&self) -> ClockEstimate {
         self.sample(40_000, 40_000, 50_000, 50_000)
     }
+    /// The reply took 800 ms of the round trip.
+    pub(super) fn slow_estimate(&self) -> ClockEstimate {
+        let probe = ClockProbe::start(self.binding, 40_000).unwrap();
+        let reply = ClockReply::sign(probe.request(), &self.source, 50_000, 50_000).unwrap();
+        let policy = ClockPolicy::new(1000, 120_000, Some(0), Some(0)).unwrap();
+        probe
+            .finish(&reply, &self.source.public_key(), 40_800, policy)
+            .unwrap()
+    }
     fn sample(
         &self,
         sent: u64,
@@ -424,13 +433,15 @@ fn exhausted_watermark_is_rejected_without_moving_the_clock() {
     assert_eq!(clock.tick(), Err(AdmissionError::LogicalClockExhausted));
 }
 
+/// The bounds in docs/PILOT.md: 1 s (100 ms before), 20 s, 1000 ppm and 1 ms.
+fn documented(max_rtt_ms: u64) -> ClockPolicy {
+    ClockPolicy::new(max_rtt_ms, 20_000, Some(1000), Some(1)).unwrap()
+}
 fn documented_sample(f: &Fixture, sent: u64, received: u64, remote: u64) -> ClockEstimate {
     let probe = ClockProbe::start(f.binding, sent).unwrap();
     let reply = ClockReply::sign(probe.request(), &f.source, remote, remote).unwrap();
-    // The bounds in docs/PILOT.md: 100 ms, 20 s, 1000 ppm and 1 ms.
-    let policy = ClockPolicy::new(100, 20_000, Some(1000), Some(1)).unwrap();
     probe
-        .finish(&reply, &f.source.public_key(), received, policy)
+        .finish(&reply, &f.source.public_key(), received, documented(1000))
         .unwrap()
 }
 
@@ -443,6 +454,189 @@ fn a_round_trip_exactly_at_the_bound_is_accepted_and_one_above_is_not() {
         let result = probe.finish(&reply, &f.source.public_key(), received, Fixture::policy());
         assert_eq!(result.is_ok(), accepted, "{received}");
     }
+}
+
+/// Two clocks with a known relation, in microseconds of the receiver's clock.
+struct Truth {
+    /// The source runs faster by this much, at most the declared bound of 1000 ppm.
+    ppm: i64,
+}
+impl Truth {
+    /// What the receiver reads at `at`; both clocks round down to a millisecond.
+    fn local(at: i64) -> u64 {
+        u64::try_from(at / 1000).unwrap()
+    }
+    fn source(&self, at: i64) -> u64 {
+        Self::local(7_000_000_000 + at + at * self.ppm / 1_000_000)
+    }
+    /// A probe sent at `at` whose request and reply take these times.
+    fn sample(
+        &self,
+        f: &Fixture,
+        at: i64,
+        (request, reply): (i64, i64),
+        max_rtt_ms: u64,
+    ) -> Result<ClockEstimate, ClockError> {
+        let probe = ClockProbe::start(f.binding, Self::local(at)).unwrap();
+        let remote = self.source(at + request);
+        let signed = ClockReply::sign(probe.request(), &f.source, remote, remote).unwrap();
+        let received = Self::local(at + request + reply);
+        probe.finish(
+            &signed,
+            &f.source.public_key(),
+            received,
+            documented(max_rtt_ms),
+        )
+    }
+}
+/// The bound of docs/PILOT.md for the width of an age interval.
+fn width(rtt: i64, horizon: i64) -> i64 {
+    rtt + 8 + 2 * (horizon + 998) / 999
+}
+
+/// The invariant and its price. Whatever the round trip, how it is divided between the two
+/// directions, and the drift: text past its TTL is never fresh, and text is fresh if it is
+/// further than the uncertainty inside its TTL.
+#[test]
+fn no_accepted_round_trip_makes_expired_text_fresh_or_wastes_more_than_the_uncertainty() {
+    const TTL_US: i64 = 30_000_000;
+    let f = Fixture::new();
+    let receiver = f.receiver(0);
+    let key = f.source.public_key();
+    let probed = 100_000_999;
+    let (mut fresh, mut sequence) = (0, 0);
+    for max_rtt in [100, 1000] {
+        for rtt in [0, 100, 101, 999, 1000, 1001] {
+            for request in [0, rtt / 2, rtt] {
+                for ppm in [-1000, 0, 1000] {
+                    let truth = Truth { ppm };
+                    let legs = (request * 1000, (rtt - request) * 1000);
+                    let sample = truth.sample(&f, probed, legs, max_rtt);
+                    if rtt > i64::try_from(max_rtt).unwrap() {
+                        assert_eq!(sample.err(), Some(ClockError::RoundTripTooLong));
+                        continue;
+                    }
+                    let sample = sample.unwrap();
+                    let sampled = probed + rtt * 1000;
+                    // Copied before, during and after the measurement.
+                    for created in [-29_000_000, -1_000_000, 0, 500_001, 19_000_000] {
+                        let created = sampled + created;
+                        sequence += 1;
+                        let event = f.event(sequence, sequence, truth.source(created), 1);
+                        let event = event.verify_with_trusted_key(&key).unwrap();
+                        let distance = (created - sampled).abs();
+                        let w = width(rtt, (20_000_000 + rtt * 1000 + distance) / 1000 + 1) * 1000;
+                        let edges = [0, w, TTL_US - w, TTL_US];
+                        for age in edges.iter().flat_map(|edge| {
+                            [-w, -1000, -999, -1, 0, 1, 1000, w].map(|step| edge + step)
+                        }) {
+                            let now = created + age;
+                            if age < 0 || !(sampled..=sampled + 20_000_000).contains(&now) {
+                                continue;
+                            }
+                            let context = (max_rtt, rtt, request, ppm, created, age);
+                            let result = sample.assess(&event, &receiver, Truth::local(now));
+                            let result = result.unwrap();
+                            if age >= TTL_US {
+                                assert_ne!(result, Freshness::Fresh, "expired: {context:?}");
+                                assert_ne!(result, Freshness::TooYoung, "held: {context:?}");
+                            } else {
+                                assert_ne!(result, Freshness::Expired, "{context:?}");
+                            }
+                            if age > w && age < TTL_US - w {
+                                assert_eq!(result, Freshness::Fresh, "wasted: {context:?}");
+                                fresh += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(fresh > 500, "too few cases: {fresh}");
+}
+
+#[test]
+fn the_documented_worst_case_uncertainty_holds() {
+    let f = Fixture::new();
+    // The whole sample lifetime, for something created at its end.
+    for (rtt, expected) in [(0, 90), (100, 190), (1000, 1092)] {
+        let sample = documented_sample(&f, 60_000, 60_000 + rtt, 70_000);
+        assert_eq!(sample.uncertainty_ms(80_000 + rtt), Ok(expected));
+    }
+}
+
+#[test]
+fn text_is_too_young_only_until_its_age_is_certain_and_never_when_it_may_have_expired() {
+    let f = Fixture::new();
+    // The reply was measured to take up to a second, but the event arrives at once.
+    let sample = documented_sample(&f, 60_000, 61_000, 70_000);
+    let receiver = f.receiver(0);
+    let key = f.source.public_key();
+    let event = f.event(1, 1, 71_000, 1);
+    let event = event.verify_with_trusted_key(&key).unwrap();
+    for (now, expected) in [
+        (61_000, Freshness::TooYoung),
+        // 1000 ms of the round trip, 4 ms of granularity and 4 ms of drift.
+        (62_007, Freshness::TooYoung),
+        (62_008, Freshness::Fresh),
+    ] {
+        assert_eq!(sample.assess(&event, &receiver, now), Ok(expected), "{now}");
+    }
+    // A TTL shorter than the uncertainty is never certain at either end.
+    let receiver = ReceiverSession::after_authenticated_handshake(receiver.binding, 0, 900);
+    let receiver = receiver.unwrap();
+    let results: Vec<_> = (61_000..64_000)
+        .map(|now| sample.assess(&event, &receiver, now).unwrap())
+        .collect();
+    assert!(!results.contains(&Freshness::Fresh));
+    let last = results.iter().rposition(|r| *r == Freshness::TooYoung);
+    let uncertain = results.iter().position(|r| *r == Freshness::Uncertain);
+    assert!(last < uncertain, "{last:?} {uncertain:?}");
+    assert_eq!(results.last(), Some(&Freshness::Expired));
+}
+
+#[test]
+fn a_slower_sample_does_not_replace_a_better_one_within_its_lifetime() {
+    let mut f = Fixture::new();
+    let fast = documented_sample(&f, 60_000, 60_010, 70_005);
+    let slow = |f: &Fixture, at| documented_sample(f, at, at + 900, at + 10_450);
+    let alone = slow(&f, 65_000);
+    let both = slow(&f, 65_000).keeping_best_of(Some(&fast));
+    assert!(alone.uncertainty_ms(65_900).unwrap() > 900);
+    assert!(both.uncertainty_ms(65_900).unwrap() < 50);
+    // Kept through several slow samples, until its own lifetime ends; the newest still serves.
+    let later = slow(&f, 70_000).keeping_best_of(Some(&both));
+    assert_eq!(later.uncertainty_ms(80_010), Ok(100));
+    assert!(later.uncertainty_ms(80_011).unwrap() > 900);
+    // A better one replaces it, an outdated or foreign one is not taken over.
+    let better = documented_sample(&f, 75_000, 75_000, 85_000).keeping_best_of(Some(&later));
+    assert!(better.uncertainty_ms(75_000).unwrap() < 10);
+    let expired = slow(&f, 80_000).keeping_best_of(Some(&fast));
+    assert!(expired.uncertainty_ms(80_900).unwrap() > 900);
+    let receiver = f.receiver(0);
+    let event = f.event(1, 1, 75_900, 1);
+    let event = event
+        .verify_with_trusted_key(&f.source.public_key())
+        .unwrap();
+    assert_eq!(
+        alone.assess(&event, &receiver, 66_000),
+        Ok(Freshness::TooYoung)
+    );
+    assert_eq!(both.assess(&event, &receiver, 66_000), Ok(Freshness::Fresh));
+    // The source clock jumped by a minute: the older sample contradicts the newer one.
+    let jumped = documented_sample(&f, 65_000, 65_900, 135_450).keeping_best_of(Some(&fast));
+    let event = f.event(2, 2, 105_450, 1);
+    let event = event
+        .verify_with_trusted_key(&f.source.public_key())
+        .unwrap();
+    assert_ne!(
+        jumped.assess(&event, &receiver, 66_000),
+        Ok(Freshness::Fresh)
+    );
+    f.binding.source_session = SessionId([9; 16]);
+    let other = slow(&f, 65_000).keeping_best_of(Some(&fast));
+    assert!(other.uncertainty_ms(65_900).unwrap() > 900);
 }
 
 #[test]

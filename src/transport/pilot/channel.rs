@@ -16,6 +16,13 @@ pub(super) struct Own {
     pub watermark: Arc<AtomicU64>,
     pub end: u64,
 }
+/// Text of the peer whose age is not certain yet.
+pub(super) struct Held {
+    pub event: Arc<SignedTextEvent>,
+    /// It was created before this, so its TTL has passed at the latest one TTL later.
+    pub since: u64,
+    pub next_check: u64,
+}
 /// What became of an attempt.
 pub(super) enum Outcome {
     Pending,
@@ -55,6 +62,8 @@ pub(super) struct Channel {
     pub last_sent: Option<u64>,
     /// The peer has seen this Lamport clock of ours, so its next copy is ordered after it.
     pub told: u64,
+    /// Its latest event, if that is too young to be judged. At most one.
+    pub held: Option<Held>,
     pub resumed: bool,
     pub announced_resume: bool,
 }
@@ -88,6 +97,7 @@ impl Channel {
             peer_ready: false,
             last_sent: None,
             told: 0,
+            held: None,
             resumed: false,
             announced_resume: false,
         }
@@ -118,6 +128,7 @@ impl Channel {
     /// clock estimate of the peer's session stays valid for its own lifetime.
     pub fn reset(&mut self, now: u64) {
         self.link = None;
+        self.held = None;
         self.joined = false;
         self.probes.reset(now);
         self.calibrated = false;

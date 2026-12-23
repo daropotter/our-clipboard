@@ -33,6 +33,8 @@ pub enum ClockError {
     Unauthenticated,
     ClockRegressed,
     InvalidSample,
+    /// The reply is genuine, but took longer than the policy accepts.
+    RoundTripTooLong,
     InvalidPolicy,
     StaleCalibration,
 }
@@ -51,7 +53,8 @@ impl ClockError {
             Self::ClockRegressed => {
                 "Boot clock moved backwards; establish a new authenticated session."
             }
-            Self::InvalidSample => "Clock sample is inconsistent or exceeds the round-trip limit.",
+            Self::InvalidSample => "Clock sample is inconsistent.",
+            Self::RoundTripTooLong => "Clock sample exceeds the round-trip limit.",
             Self::InvalidPolicy => {
                 "Explicit usable clock drift, granularity and lifetime bounds are required."
             }
@@ -87,6 +90,13 @@ impl ClockPolicy {
             max_relative_drift_ppm,
             granularity_ms,
         })
+    }
+    /// What drift over this time and rounded clock readings can add to each bound of an age.
+    fn margin(&self, horizon_ms: u128) -> Result<i128, ClockError> {
+        let drift = u128::from(self.max_relative_drift_ppm);
+        let growth = (horizon_ms * drift).div_ceil(1_000_000 - drift);
+        let growth = i128::try_from(growth).map_err(|_| ClockError::InvalidPolicy)?;
+        Ok(growth + 2 * i128::from(self.granularity_ms))
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,20 +140,118 @@ pub enum Freshness {
     Muted,
     BeforeSession,
     Future,
+    /// Inside its TTL for certain, but by this sample it could still come from the future. Unlike
+    /// `Uncertain`, waiting settles this.
+    TooYoung,
     Expired,
     Uncertain,
 }
-/// Bounds stay anchored to the original authenticated measurement and never renew with forwarding.
-pub struct ClockEstimate {
-    binding: ClockBinding,
+/// One authenticated measurement: how far the source clock was ahead of the local one.
+#[derive(Clone, Copy)]
+struct Sample {
     sampled_at_ms: u64,
     source_sent_ms: u64,
+    /// As measured. The accepted maximum only decides whether a sample is used at all.
     rtt_ms: u64,
     offset_lower: i128,
     offset_upper: i128,
+}
+impl Sample {
+    fn elapsed(&self, now_ms: u64) -> Result<u64, ClockError> {
+        now_ms
+            .checked_sub(self.sampled_at_ms)
+            .ok_or(ClockError::ClockRegressed)
+    }
+    fn usable(&self, policy: &ClockPolicy, now_ms: u64) -> bool {
+        self.elapsed(now_ms)
+            .is_ok_and(|elapsed| elapsed <= policy.max_sample_age_ms)
+    }
+    /// The least and the greatest possible age of something created at this source time.
+    fn age(
+        &self,
+        policy: &ClockPolicy,
+        created_ms: u64,
+        now_ms: u64,
+    ) -> Result<(i128, i128), ClockError> {
+        let distance = created_ms.abs_diff(self.source_sent_ms);
+        let horizon =
+            u128::from(self.elapsed(now_ms)?) + u128::from(self.rtt_ms) + u128::from(distance);
+        let margin = policy.margin(horizon)?;
+        let nominal = i128::from(now_ms) - i128::from(created_ms);
+        Ok((
+            nominal + self.offset_lower - margin,
+            nominal + self.offset_upper + margin,
+        ))
+    }
+    /// How wide that range is for something created about now.
+    fn uncertainty(&self, policy: &ClockPolicy, now_ms: u64) -> Result<i128, ClockError> {
+        let horizon = 2 * u128::from(self.elapsed(now_ms)?) + u128::from(self.rtt_ms);
+        Ok(self.offset_upper - self.offset_lower + 2 * policy.margin(horizon)?)
+    }
+}
+/// Bounds stay anchored to the original authenticated measurement and never renew with forwarding.
+#[derive(Clone, Copy)]
+pub struct ClockEstimate {
+    binding: ClockBinding,
     policy: ClockPolicy,
+    /// Decides how long this estimate may be used.
+    latest: Sample,
+    /// The narrowest one at the time of the latest. Used within its own lifetime.
+    best: Sample,
 }
 impl ClockEstimate {
+    fn new(binding: ClockBinding, policy: ClockPolicy, sample: Sample) -> Self {
+        Self {
+            binding,
+            policy,
+            latest: sample,
+            best: sample,
+        }
+    }
+    /// Keep a narrower sample of the previous estimate beside this newer one, so that a single
+    /// slow reply does not widen a good calibration.
+    #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
+    pub(crate) fn keeping_best_of(mut self, previous: Option<&Self>) -> Self {
+        let now = self.latest.sampled_at_ms;
+        for sample in previous
+            .filter(|previous| previous.binding == self.binding)
+            .into_iter()
+            .flat_map(|previous| [previous.latest, previous.best])
+            .filter(|sample| sample.usable(&self.policy, now))
+        {
+            let width = |sample: &Sample| sample.uncertainty(&self.policy, now);
+            if let (Ok(kept), Ok(best)) = (width(&sample), width(&self.best))
+                && kept < best
+            {
+                self.best = sample;
+            }
+        }
+        self
+    }
+    /// How far apart the bounds are for the age of something created about now.
+    #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
+    pub(crate) fn uncertainty_ms(&self, now_ms: u64) -> Result<u64, ClockError> {
+        let mut width = self.latest.uncertainty(&self.policy, now_ms)?;
+        if self.best.usable(&self.policy, now_ms) {
+            width = width.min(self.best.uncertainty(&self.policy, now_ms)?);
+        }
+        u64::try_from(width).map_err(|_| ClockError::InvalidPolicy)
+    }
+    /// Every sample bounds the true age, so the narrowest one may be used alone.
+    fn age(&self, created_ms: u64, now_ms: u64) -> Result<(i128, i128), ClockError> {
+        let latest = self.latest.age(&self.policy, created_ms, now_ms)?;
+        if !self.best.usable(&self.policy, now_ms) {
+            return Ok(latest);
+        }
+        let best = self.best.age(&self.policy, created_ms, now_ms)?;
+        // Samples which exclude each other show that a clock broke its bounds since the older one.
+        let agree = best.0 <= latest.1 && latest.0 <= best.1;
+        Ok(if agree && best.1 - best.0 < latest.1 - latest.0 {
+            best
+        } else {
+            latest
+        })
+    }
     pub fn assess(
         &self,
         event: &VerifiedTextEvent<'_>,
@@ -164,28 +272,17 @@ impl ClockEstimate {
         {
             return Err(ClockError::WrongContext);
         }
-        let elapsed = now_ms
-            .checked_sub(self.sampled_at_ms)
-            .ok_or(ClockError::ClockRegressed)?;
+        self.latest.elapsed(now_ms)?;
         if now_ms < receiver.ready_ms {
             return Err(ClockError::ClockRegressed);
         }
         if now_ms < receiver.accept_after_ms {
             return Ok(Freshness::Muted);
         }
-        if elapsed > self.policy.max_sample_age_ms {
+        if !self.latest.usable(&self.policy, now_ms) {
             return Err(ClockError::StaleCalibration);
         }
-        let distance = context.created_boot_ms.abs_diff(self.source_sent_ms);
-        let horizon = u128::from(elapsed) + u128::from(self.rtt_ms) + u128::from(distance);
-        let drift = u128::from(self.policy.max_relative_drift_ppm);
-        let growth = (horizon * drift).div_ceil(1_000_000 - drift);
-        let margin = i128::try_from(growth).map_err(|_| ClockError::InvalidPolicy)?
-            + 2 * i128::from(self.policy.granularity_ms);
-        let age_min =
-            i128::from(now_ms) - i128::from(context.created_boot_ms) + self.offset_lower - margin;
-        let age_max =
-            i128::from(now_ms) - i128::from(context.created_boot_ms) + self.offset_upper + margin;
+        let (age_min, age_max) = self.age(context.created_boot_ms, now_ms)?;
         let earliest = i128::from(now_ms) - age_max;
         let latest = i128::from(now_ms) - age_min;
         if latest < i128::from(receiver.accept_after_ms) {
@@ -197,15 +294,15 @@ impl ClockEstimate {
         if age_max < 0 {
             return Ok(Freshness::Future);
         }
-        if age_min < 0 {
-            return Ok(Freshness::Uncertain);
-        }
         let ttl = i128::from(context.ttl_ms.min(receiver.max_ttl_ms));
         if age_min >= ttl {
             return Ok(Freshness::Expired);
         }
         if age_max >= ttl {
             return Ok(Freshness::Uncertain);
+        }
+        if age_min < 0 {
+            return Ok(Freshness::TooYoung);
         }
         Ok(Freshness::Fresh)
     }
