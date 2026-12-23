@@ -1108,3 +1108,47 @@ fn pairing_refuses_a_captured_terminal_before_anything_else() {
             .contains("EXPERIMENTAL")
     );
 }
+
+/// Asked with a private configuration directory, so no real profile or credential store is used.
+#[cfg(all(
+    feature = "os-keyring",
+    feature = "clipboard",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn a_client_which_does_not_run_has_its_own_exit_code() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let status = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_our-clipboard"))
+            .args(["client", "status"])
+            .args(args)
+            .env("OUR_CLIPBOARD_CONFIG_DIR", root.path())
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let (code, out, err) = status(&["--json"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("does not exist"), "{err}");
+
+    let profile = root.path().join("work");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (code, out, err) = status(&["--profile", "work", "--json"]);
+    assert_eq!((code, err.as_str()), (Some(3), ""));
+    let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out, serde_json::json!({"version": 1, "running": false}));
+    let (code, out, _) = status(&["--profile", "work"]);
+    assert_eq!(code, Some(3));
+    assert!(out.starts_with("No client is running"), "{out}");
+    assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 0);
+
+    for args in [&["--profile", "../work"][..], &["work"]] {
+        assert_eq!(status(args).0, Some(2), "{args:?}");
+    }
+}

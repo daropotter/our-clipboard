@@ -26,7 +26,8 @@ Each line is exactly one of these records:
 {"version":1,"event":"peer_application_confirmed"}
 ```
 
-The [foreground client](CLIENT.md) writes the same stream and may add
+The [foreground client](CLIENT.md) writes the same stream, can also be
+[asked for its status](CLIENT.md#status-of-a-running-client), and may add
 `retry_in_ms` to a state record: the delay before its next attempt. With `--group`
 it also writes [records of single links](#links-of-a-group).
 

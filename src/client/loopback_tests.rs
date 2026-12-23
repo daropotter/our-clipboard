@@ -1,7 +1,9 @@
 //! Real client attempts and sessions through a loopback relay. Identities are
 //! test keys and both sides hold an Idle marker, so no credential store or
 //! clipboard is touched.
-use super::{backoff::Backoff, contact, links::Links};
+#[cfg(unix)]
+use super::control::endpoint::Endpoint;
+use super::{backoff::Backoff, contact, control::Control, links::Links};
 use crate::{
     membership::{
         Revision,
@@ -67,6 +69,9 @@ impl Relay {
 struct Client {
     status: PathBuf,
     pause: PathBuf,
+    /// Stands for the profile directory, with nothing but the control socket.
+    #[cfg(unix)]
+    profile: PathBuf,
     thread: Option<thread::JoinHandle<Result<(), &'static str>>>,
 }
 impl Client {
@@ -90,6 +95,16 @@ impl Client {
         std::fs::write(&idle, []).unwrap();
         let pause = relay.path(&format!("{name}.pause"));
         let status = relay.path(&format!("{name}.jsonl"));
+        let control = Control::default();
+        #[cfg(unix)]
+        let (profile, endpoint) = {
+            let profile = relay.path(&format!("{name}.profile"));
+            if !profile.exists() {
+                crate::private::create_directory(&profile).unwrap();
+            }
+            let endpoint = Endpoint::open(&profile, control.clone()).unwrap();
+            (profile, endpoint)
+        };
         let mut host = TestHost {
             url: &relay.url,
             token,
@@ -100,10 +115,13 @@ impl Client {
             idle_file: &idle,
             pause_file: &pause,
             status: &status,
+            control: &control,
             store,
         }
         .open();
         let thread = thread::spawn(move || {
+            #[cfg(unix)]
+            let _endpoint = endpoint;
             if host.is_group() {
                 return host.run(None, &mut Links::new(false));
             }
@@ -116,6 +134,8 @@ impl Client {
         Self {
             status,
             pause,
+            #[cfg(unix)]
+            profile,
             thread: Some(thread),
         }
     }
@@ -149,6 +169,23 @@ impl Client {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(thread.join().unwrap(), Ok(()), "{step}");
+    }
+}
+#[cfg(unix)]
+impl Client {
+    fn asked(&self) -> serde_json::Value {
+        super::control::ask(&self.profile).expect("no answer")
+    }
+    fn wait_status(&self, step: &str, check: impl Fn(&serde_json::Value) -> bool) {
+        let until = Instant::now() + WAIT;
+        loop {
+            let status = self.asked();
+            if check(&status) {
+                return;
+            }
+            assert!(Instant::now() < until, "{step}: {status}");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 fn read(path: &Path) -> String {
@@ -363,4 +400,65 @@ fn one_conflicting_member_does_not_stop_the_other_link() {
     for (profile, history) in profiles.iter().zip([&ours, &ours, &theirs]) {
         assert_eq!(profile.open().head().unwrap(), first_head(history));
     }
+}
+
+/// The answers follow the session of a pair, and callers which break the rules change nothing.
+#[cfg(unix)]
+#[test]
+fn a_running_client_tells_its_status_whatever_other_callers_do() {
+    use std::{io::Write, os::unix::net::UnixStream};
+    let relay = Relay::start();
+    let start = |name: &str, seed| Client::start(&relay, name, seed, 3 - seed, &relay.token);
+    let a = start("a", 1);
+    a.wait_status("alone", |s| s["state"] == "waiting_for_peer");
+    let b = start("b", 2);
+    for client in [&a, &b] {
+        client.wait_status("connected", |s| s["state"] == "idle");
+        assert_eq!(client.asked()["links"], serde_json::Value::Null);
+    }
+    let socket = a.profile.join(super::control::endpoint::SOCKET);
+    // Some never say anything, others too much. They stay connected until the end.
+    let _callers: Vec<_> = (0..12)
+        .map(|number| {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            if number % 2 == 1 {
+                let _ = stream.write_all(&[b'x'; 4096]);
+            }
+            stream
+        })
+        .collect();
+    let calls = Instant::now();
+    b.pause("stop b");
+    a.wait("b gone", "state", "disconnected", 1);
+    assert!(
+        calls.elapsed() < Duration::from_secs(3),
+        "callers held it up"
+    );
+    fs_remove(&relay.path("b.pause"));
+    let b = start("b", 2);
+    a.wait("replacement", "event", "peer_session_replaced", 1);
+    a.wait_status("connected again", |s| s["state"] == "idle");
+    b.pause("stop b again");
+    a.pause("stop a");
+}
+#[cfg(unix)]
+#[test]
+fn a_group_client_tells_the_state_of_each_link() {
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let third: &dyn Fn(&Revision) -> Revision = &|head| members::join(head, 1, 3, true);
+    let history = history(&[third]);
+    let profiles = [1, 2].map(|seed| Profile::new(seed, &history));
+    let a = Client::member(&relay, "a", 1, profiles[0].open());
+    let b = Client::member(&relay, "b", 2, profiles[1].open());
+    // Device 3 never comes.
+    a.wait_status("one of two", |status| {
+        let count = |state: &str| {
+            let links = status["links"].as_array().into_iter().flatten();
+            links.filter(|link| link["link_state"] == state).count()
+        };
+        status["state"] == "idle" && count("ready") == 1 && count("waiting_for_peer") == 1
+    });
+    a.pause("stop a");
+    b.pause("stop b");
 }
