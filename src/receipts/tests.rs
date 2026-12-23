@@ -310,7 +310,16 @@ fn signed(
     receiver: &DeviceIdentity,
     outcome: DeliveryOutcome,
 ) -> SignedReceipt {
-    SignedReceipt::sign(context(event, receiver), outcome, receiver).unwrap()
+    numbered_answer(event, receiver, outcome, 1)
+}
+fn numbered_answer(
+    event: &VerifiedTextEvent<'_>,
+    receiver: &DeviceIdentity,
+    outcome: DeliveryOutcome,
+    number: u8,
+) -> SignedReceipt {
+    let answer = Answer { outcome, number };
+    SignedReceipt::sign(context(event, receiver), answer, receiver).unwrap()
 }
 fn skipped(reason: SkipReason) -> DeliveryOutcome {
     DeliveryOutcome::Skipped(reason)
@@ -363,7 +372,7 @@ fn second_version_has_one_encoding_for_each_outcome_and_detects_every_change() {
     // Nobody can sign for another device.
     let context = context(&event, &receiver);
     assert!(matches!(
-        SignedReceipt::sign(context, DeliveryOutcome::Applied, &other),
+        SignedReceipt::sign(context, Answer::first(DeliveryOutcome::Applied), &other),
         Err(ReceiptError::WrongContext)
     ));
 }
@@ -381,6 +390,14 @@ fn unknown_outcomes_and_reasons_are_refused_before_the_signature() {
         .collect();
     let known = [0x100, 0x200, 0x301, 0x302, 0x303, 0x304, 0x305, 0x400];
     assert_eq!(accepted, known);
+    let mut bytes = signed(&event, &receiver, DeliveryOutcome::Applied).to_wire();
+    let accepted: Vec<_> = (0..=u8::MAX)
+        .filter(|number| {
+            bytes[207] = *number;
+            SignedReceipt::from_wire(&bytes).is_ok()
+        })
+        .collect();
+    assert_eq!(accepted, Vec::from_iter(1..=MAX_ANSWERS));
 }
 #[test]
 fn a_receipt_of_one_version_is_nothing_in_the_other() {
@@ -392,14 +409,14 @@ fn a_receipt_of_one_version_is_nothing_in_the_other() {
     assert!(SignedReceipt::from_wire(&first).is_err());
     assert!(SignedApplicationReceipt::from_wire(&second).is_err());
     // Also with a corrected layout: the signature is for one version.
-    let mut upgraded = [&first[..206], &[0], &first[206..]].concat();
+    let mut upgraded = [&first[..206], &[0, 1], &first[206..]].concat();
     upgraded[4] = 2;
     let upgraded = SignedReceipt::from_wire(&upgraded).unwrap();
     assert_eq!(
         upgraded.verify_with_trusted_key(&receiver.public_key()),
         Err(ReceiptError::Signature)
     );
-    let mut lowered = [&second[..206], &second[207..]].concat();
+    let mut lowered = [&second[..206], &second[208..]].concat();
     lowered[4] = 1;
     let lowered = SignedApplicationReceipt::from_wire(&lowered).unwrap();
     assert_eq!(
@@ -407,52 +424,149 @@ fn a_receipt_of_one_version_is_nothing_in_the_other() {
         Err(ReceiptError::Signature)
     );
 }
+fn permutations<T: Copy>(items: &[T]) -> Vec<Vec<T>> {
+    if items.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut all = Vec::new();
+    for at in 0..items.len() {
+        let mut rest = items.to_vec();
+        let first = rest.remove(at);
+        for mut order in permutations(&rest) {
+            order.insert(0, first);
+            all.push(order);
+        }
+    }
+    all
+}
+/// Each history is one which a receiver can have. In whatever order its receipts arrive, and however
+/// often, the last one wins, and a final answer is never opened again.
 #[test]
-fn the_highest_rank_counts_in_any_order() {
+fn the_latest_answer_wins_in_any_order() {
     let [source, a, b] = [(); 3].map(|_| DeviceIdentity::generate().unwrap());
     let event = event(&source);
     let event = event.verify_with_trusted_key(&source.public_key()).unwrap();
-    let older = skipped(SkipReason::Older);
-    let (buffered, applied) = (DeliveryOutcome::Buffered, DeliveryOutcome::Applied);
-    for order in [
-        [buffered, older, applied],
-        [buffered, applied, older],
-        [older, buffered, applied],
-        [older, applied, buffered],
-        [applied, buffered, older],
-        [applied, older, buffered],
-    ] {
-        let mut tracker = DeliveryTracker::without_targets(&event);
-        for device in [&a, &b] {
-            let device = device.id();
-            let session = SESSION;
-            tracker
-                .expect(ExpectedReceiver { device, session })
-                .unwrap();
+    let (buffered, failed) = (DeliveryOutcome::Buffered, DeliveryOutcome::Failed);
+    let applied = DeliveryOutcome::Applied;
+    let [older, expired, unknown] = [
+        SkipReason::Older,
+        SkipReason::Expired,
+        SkipReason::AgeUnknown,
+    ]
+    .map(skipped);
+    let histories: [&[DeliveryOutcome]; 8] = [
+        &[failed, older],
+        &[failed, buffered],
+        &[unknown, expired],
+        &[unknown, buffered, applied],
+        &[failed, unknown, failed],
+        &[buffered, failed, buffered, failed],
+        &[buffered, unknown, buffered, unknown, buffered],
+        &[buffered, failed, buffered, older, applied],
+    ];
+    for history in histories {
+        let mut known = None;
+        let answers = history.iter().map(|outcome| {
+            assert!(Answer::after(known, *outcome).is_some());
+            known = Answer::after(known, *outcome);
+            assert_eq!(Answer::after(known, *outcome), None, "nothing new");
+            known.unwrap()
+        });
+        for order in permutations(&Vec::from_iter(answers)) {
+            let mut tracker = DeliveryTracker::without_targets(&event);
+            for device in [&a, &b] {
+                let device = device.id();
+                let session = SESSION;
+                tracker
+                    .expect(ExpectedReceiver { device, session })
+                    .unwrap();
+            }
+            let mut closed = false;
+            for answer in order.iter().chain(&order) {
+                let receipt = numbered_answer(&event, &a, answer.outcome, answer.number);
+                let receipt = receipt.verify_with_trusted_key(&a.public_key()).unwrap();
+                tracker.observe(&receipt).unwrap();
+                assert_eq!(tracker.observe(&receipt), Ok(ReceiptDecision::Duplicate));
+                let now = tracker.outcome(a.id()).unwrap();
+                let is_final = now == applied || now == older || now == expired;
+                assert!(is_final || !closed, "{history:?} was opened again");
+                closed = is_final;
+            }
+            assert_eq!(tracker.outcome(a.id()), history.last().copied());
+            assert_eq!(tracker.outcome(b.id()), None);
+            assert_eq!(tracker.outcomes(3).unconfirmed, 2);
         }
-        let mut highest = 0;
-        for outcome in order {
-            let receipt = signed(&event, &a, outcome);
-            let receipt = receipt.verify_with_trusted_key(&a.public_key()).unwrap();
-            let new = outcome.rank() > highest;
-            highest = highest.max(outcome.rank());
-            for new in [new, false] {
-                let expected = match new {
-                    true => ReceiptDecision::New,
-                    false => ReceiptDecision::Duplicate,
-                };
-                assert_eq!(tracker.observe(&receipt), Ok(expected));
+    }
+}
+/// A receiver which keeps losing a text has the last word for a loss.
+#[test]
+fn the_answers_end_with_one_after_which_the_text_is_sent_again() {
+    let mut known = None;
+    let mut last = 0;
+    for _ in 0..20 {
+        for outcome in [DeliveryOutcome::Buffered, DeliveryOutcome::Failed] {
+            if let Some(next) = Answer::after(known, outcome) {
+                assert!(next.number > last && next.number <= MAX_ANSWERS);
+                last = next.number;
+                known = Some(next);
             }
         }
-        assert_eq!(tracker.outcome(a.id()), Some(applied));
-        assert_eq!(tracker.outcome(b.id()), None);
-        let counts = OutcomeCounts {
-            applied: 1,
-            unconfirmed: 2,
-            ..OutcomeCounts::default()
-        };
-        assert_eq!(tracker.outcomes(3), counts);
     }
+    let known = known.unwrap();
+    assert!(!known.outcome.settled());
+    // It can still be settled for good.
+    for outcome in [skipped(SkipReason::Expired), DeliveryOutcome::Applied] {
+        let next = Answer::after(Some(known), outcome).unwrap();
+        assert!(next.number <= MAX_ANSWERS && next.outcome.settled());
+    }
+}
+/// The session of a receiver ends after it has confirmed. The event does not wait for it, and
+/// the receiver is not taken for one which said nothing.
+#[test]
+fn a_withdrawn_receiver_is_still_counted_with_what_it_said() {
+    let [source, a, b, c] = [(); 4].map(|_| DeviceIdentity::generate().unwrap());
+    let event = event(&source);
+    let event = event.verify_with_trusted_key(&source.public_key()).unwrap();
+    let mut tracker = DeliveryTracker::without_targets(&event);
+    let target = |device: &DeviceIdentity, session| ExpectedReceiver {
+        device: device.id(),
+        session,
+    };
+    for device in [&a, &b, &c] {
+        tracker.expect(target(device, SESSION)).unwrap();
+    }
+    let applied = |device: &DeviceIdentity| {
+        let receipt = signed(&event, device, DeliveryOutcome::Applied);
+        let key = device.public_key();
+        receipt.verify_with_trusted_key(&key).unwrap()
+    };
+    let counts = |applied, unconfirmed| OutcomeCounts {
+        applied,
+        unconfirmed,
+        ..OutcomeCounts::default()
+    };
+    tracker.observe(&applied(&a)).unwrap();
+    for device in [&a, &a, &b] {
+        tracker.withdraw(device.id());
+    }
+    assert_eq!(tracker.outcomes(3), counts(1, 2));
+    // Neither expected nor heard any more.
+    let progress = (tracker.progress().expected, tracker.progress().applied);
+    assert_eq!(progress, (1, 0));
+    assert_eq!(
+        (tracker.outcome(a.id()), tracker.is_applied(a.id())),
+        (None, None)
+    );
+    for device in [&a, &b] {
+        let late = tracker.observe(&applied(device));
+        assert_eq!(late, Err(ReceiptError::UnknownTarget));
+    }
+    tracker.observe(&applied(&c)).unwrap();
+    assert_eq!(tracker.outcomes(3), counts(2, 1));
+    assert!(tracker.progress().complete());
+    // If it is expected again, only its new session speaks for it.
+    tracker.expect(target(&a, SessionId([5; 16]))).unwrap();
+    assert_eq!(tracker.outcomes(3), counts(1, 2));
 }
 #[test]
 fn only_an_outcome_which_a_repetition_can_change_is_not_settled() {
