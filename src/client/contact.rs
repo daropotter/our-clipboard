@@ -78,11 +78,15 @@ impl Dialer for Host {
         attempt.as_ref().is_some_and(Dialing::joined)
     }
     fn outcome(&mut self, attempt: &Option<Dialing>) -> Option<Result<Contact, Failure>> {
-        match attempt {
-            Some(attempt) => attempt.outcome(),
+        let outcome = match attempt {
+            Some(attempt) => attempt.outcome()?,
             // Only a pair is met this way.
-            None => Some(Err(Failure::Local)),
-        }
+            None => Err(Failure::Local),
+        };
+        Some(outcome.map_err(|failure| match self.explain(failure) {
+            Ok(()) => failure,
+            Err(_) => Failure::Local,
+        }))
     }
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);

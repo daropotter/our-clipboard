@@ -115,6 +115,15 @@ impl BufferedDelivery {
             .observe_watermark(watermark)
             .map_err(|e| BufferError::Delivery(DeliveryError::State(e)))
     }
+    /// See [`Admission::forget_beyond`]. A buffered event may hold a place which is forgotten, so
+    /// it is dropped.
+    pub fn forget_beyond(&mut self, ceiling: u64) -> Result<(), BufferError> {
+        self.healthy()?;
+        self.pending = None;
+        self.delivery
+            .forget_beyond(ceiling)
+            .map_err(|e| BufferError::Delivery(DeliveryError::State(e)))
+    }
     /// See [`DurableAdmission::retract_unpublished`]. Allowed while Idle, which is
     /// one reason to drop an unsent event.
     pub fn retract_unpublished(&mut self) -> Result<(), BufferError> {

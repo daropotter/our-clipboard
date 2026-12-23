@@ -144,16 +144,8 @@ our-clipboard client run --group --replace-clipboard \
   conflict yet.
 - A member is trusted. One which runs modified software can still disturb the group:
   it can add more devices than are supported, after which every session refuses to
-  run, or push the logical clock ahead. There is no command to undo either yet.
-- A clock more than 2^32 ahead of this device's is refused (`peer_rejected`), but a
-  jump up to that limit is taken over. So one valid copy or connection of a malicious
-  member, made to one device only, can separate that device from another honest one:
-  its clock is now too far ahead for the other, which refuses its connections and
-  copies. Neither a restart nor removing the malicious member heals this, because
-  each device keeps its clock on disk. The two meet again only when the clock of the
-  device which is behind is within 2^32 of the other's. It takes over a higher clock
-  from any member which it still accepts, and each own copy adds one. That can be
-  enough after a single jump, which ends just beyond the limit, but not after several.
+  run. There is no command to undo that yet. What it can do with the logical clock is
+  [limited](#the-logical-clock-and-the-date).
 - Over its whole life a group has room for the clock state of 64 devices. A later one
   is refused by this device while the others go on.
 - An absent, refused or faulty member does not stop the others. It is retried on its
@@ -180,6 +172,60 @@ our-clipboard client run --group --replace-clipboard \
   shorter on this device.
 - Five devices use 20 relay connections in 10 rooms; a [relay](RELAY-HOSTING.md) has 32
   connections. `pilot` and `pilot preflight` do not support groups.
+
+### The logical clock and the date
+
+Copies are ordered by a logical clock: a counter which goes up with every copy and which each
+device raises to the highest value it hears from another one. So that nobody can push it out of
+reach of the others, a device takes over no value above a ceiling which all of them compute alike
+from the date:
+
+```text
+ceiling = (milliseconds since 1970 + 600,000) × 65,536
+```
+
+- The date only says whether a **counter** is plausible. The **age** of a text and its TTL are never
+  judged from it, only from clocks which run since the computer was started and from signed clock
+  replies. A wrong date makes no text live longer.
+- The ceiling rises by 65,536 each millisecond, and the counter by one for each own or received
+  copy, each of which is first written to disk. So the counter cannot keep up with the ceiling.
+- Ordinary counters stay small. Even a computer whose date is back at 1970 allows 39 billion
+  copies. **As long as no member raises the clock on purpose, a wrong date has no effect here.**
+- A value up to ten minutes above the ceiling is not taken over yet, but the connection stays; the
+  value is accepted when its time comes. Anything beyond is refused (`peer_rejected`), and
+  [`peer_clock_beyond_date`](PILOT-STATUS.md#events) names the reason.
+- A device whose own clock is found more than those ten minutes above its ceiling lowers it, makes
+  all connections again, and learns from them how far the others are. Text copied before a
+  connection is back is not sent on it
+  (`own_clock_lowered`). Nothing has to be repaired by hand. A connection which
+  was refused is tried again at least every five minutes.
+
+Once a malicious member has raised the clock of a group to the ceiling, this is what a wrong date
+does. "The others" have the right date:
+
+| Date of this computer | Late | Early |
+| --- | --- | --- |
+| 1 minute | It takes over a raised clock up to one minute later. Until then text of the others waits, and is lost if its TTL ends first; text copied here can lose against an older one and is then not applied there. A new connection becomes ready only after that time, and text copied here before is not sent on it. | The same happens on the other computers in their connection with this one. |
+| 1 day or 10 years | It refuses the others and says so. Once the date is right it accepts them. | It can be raised beyond what the others accept. They then refuse it and say so, and it shows `own_clock_far_ahead`. Once the date is right it lowers its clock and is accepted. |
+
+In each case only the connections of the computer with the wrong date are affected; the others go
+on with each other.
+
+A malicious member can raise the clocks to the ceiling, but no further, however often it tries. All
+devices with the same time accept that, so one valid copy made to one device only no longer
+separates it from another one. What remains: as long as such a member stays connected and keeps
+raising one device to the very ceiling, text from that device reaches another one late by the
+difference between their dates, and not at all if that is longer than the TTL; for that time text
+of the other one can lose as well. This ends with
+its removal. Computers which set their time over the network differ by far less.
+
+The same ceiling holds for an approved pair. There a value beyond it ends the session like other
+invalid data; the client retries a connection which was refused for it.
+
+Versions before this rule refuse a clock more than 2^32 ahead of their own, and accept steps up to
+that. They work with this version as long as nobody raises the clock. After that they refuse a
+device which was raised by more; no text passes between the two until the older one is updated.
+Nothing which they send is refused here unless it is beyond the ceiling.
 
 The protocol has not been reviewed by anyone outside the project.
 

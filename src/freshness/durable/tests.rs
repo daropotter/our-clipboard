@@ -696,3 +696,44 @@ fn only_the_latest_unsent_local_event_can_be_retracted() {
     assert_eq!(state.retract_unpublished(), Ok(false));
     assert_eq!(state.winner_source(), Some(f.source.id()));
 }
+
+/// A clock from a time when this computer's date was wrong.
+#[test]
+fn implausible_clocks_are_forgotten_durably_without_allowing_a_replay() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const CEILING: u64 = 1000;
+    let d = private_directory();
+    let mut f = Fixture::new();
+    let key = f.source.public_key();
+    let mut s = DurableAdmission::initialize(d.path(), f.gate(), 2).unwrap();
+    s.activate_authenticated_source(f.source()).unwrap();
+    s.reserve_publication().unwrap();
+    s.reserve_publication().unwrap();
+    let raised = f.event(7, 1 << 60, 60_000);
+    let raised = raised.verify_with_trusted_key(&key).unwrap();
+    let admitted = s.admit(&raised, &f.estimate(), 50_001);
+    assert_eq!(admitted, Ok(AdmissionDecision::WinnerSelected));
+    assert_eq!(s.clock(), (1 << 60) + 1);
+
+    s.forget_beyond(CEILING).unwrap();
+    // Not below the own sequence, or the stored state would be invalid.
+    assert_eq!((s.clock(), s.winner_clock()), (2, 0));
+    let again = s.admit(&raised, &f.estimate(), 50_001);
+    assert_eq!(again, Ok(AdmissionDecision::Duplicate));
+    drop(s);
+    f.restart();
+    let mut s = DurableAdmission::open(d.path(), f.gate(), 2).unwrap();
+    assert_eq!((s.clock(), s.winner_source()), (2, None));
+    s.activate_authenticated_source(f.source()).unwrap();
+    let again = s.admit(&raised, &f.estimate(), 50_001);
+    assert_eq!(again, Ok(AdmissionDecision::RetiredSequence));
+    // The source, whose clock was lowered as well, is heard again.
+    let next = f.event(8, 5, 60_000);
+    let next = next.verify_with_trusted_key(&key).unwrap();
+    let admitted = s.admit(&next, &f.estimate(), 50_001);
+    assert_eq!(admitted, Ok(AdmissionDecision::WinnerSelected));
+    // What is plausible stays.
+    s.forget_beyond(CEILING).unwrap();
+    assert_eq!((s.clock(), s.winner_clock()), (6, 5));
+    assert_eq!(s.reserve_publication(), Ok((3, 7)));
+}

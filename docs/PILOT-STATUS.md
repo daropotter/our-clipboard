@@ -48,8 +48,8 @@ State changes are deduplicated. The states are:
 - `relay_access_denied` (client only): the relay's TLS or the access credential
   was refused; `retry_in_ms` follows.
 - `peer_rejected` (client only): the other end did not authenticate as the
-  approved peer or sent invalid protocol data, in a group also a logical clock
-  far beyond this device's; `retry_in_ms` follows.
+  approved peer or sent invalid protocol data, or its logical clock is beyond what this computer's
+  date and time allow (`peer_clock_beyond_date`); `retry_in_ms` follows.
 - `membership_conflict` (client with `--group` only): this device and a member hold group
   memberships which exclude each other. No text is shared; `retry_in_ms` follows.
 - `membership_refused` (client with `--group` only): one of the two devices is not a
@@ -132,6 +132,20 @@ Events are independent of readiness transitions:
   [applies none](PILOT.md#what-a-slow-link-costs). Use a longer TTL on both computers. Written
   at most once per connection, with the number of the link in a group. It does not
   change the state, and text passes again if the link becomes faster.
+
+- `peer_clock_beyond_date`: the logical clock of the other device is above
+  [what this computer's date and time allow](CLIENT.md#the-logical-clock-and-the-date), so its text
+  is not accepted. Check the date and time on both computers. Up to ten minutes above, the connection
+  stays and the text is accepted once the time has come; beyond, the state is `peer_rejected`.
+  Written once per connection, or once for several refused ones in a row, with the number of the
+  link in a group.
+- `own_clock_far_ahead`: the other device closed the connection before text could pass, and this
+  device's logical clock is far ahead of its own. It may have refused it for that. Check the
+  date and time on both computers, and use the same version on both. Written once until a
+  connection becomes ready, with the number of the link in a group.
+- `own_clock_lowered`: this device's logical clock was beyond what its own date and time allow, so
+  the date is wrong now or was wrong before. The clock was lowered and all connections are made
+  again. An unconfirmed local copy and a buffered peer event are discarded without a record.
 
 The schema carries no text, text length/hash, event/device/session IDs, names,
 paths, URLs, fingerprints, credentials or backend error strings. It is operational

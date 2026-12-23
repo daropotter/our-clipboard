@@ -155,9 +155,10 @@ again, which is accepted because every run is a new session, and the peer's
 watermark in the authenticated hello raises its Lamport clock above everything it
 sent before. A lost database is deliberately not repaired this way on its own, so
 that loss or tampering is noticed. Restoring an older copy of the state is not
-detected. The approved peer is trusted not to advertise an absurd clock: a
-watermark near the maximum is persisted and would exhaust this pair's clock until
-both sides reset.
+detected. An approved peer cannot use up the pair's clock: a value beyond
+[what this computer's date allows](CLIENT.md#the-logical-clock-and-the-date) is
+refused and not stored, and a stored one which turns out to be beyond it, because
+the date was wrong, is lowered without a reset.
 
 CI tests authenticated reload, byte tampering, wrong owner/name, immutable names,
 missing/corrupt records, locks, path validation, symlinks and exposed directories.

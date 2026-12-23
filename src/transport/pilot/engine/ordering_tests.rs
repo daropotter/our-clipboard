@@ -3,6 +3,8 @@
 use super::super::{group::Member, outbound::tests::Harness};
 use super::*;
 use crate::{
+    events::SessionId,
+    freshness::{ReceiverBinding, ReceiverSession},
     identity::DeviceIdentity,
     membership::{
         Revision,
@@ -17,12 +19,19 @@ use std::{
     sync::mpsc::{Receiver, Sender, channel},
 };
 
+mod ceiling;
 mod gated;
 mod several;
 
 const WAIT: Duration = Duration::from_secs(20);
 /// Long enough that a busy test machine still delivers within it.
 const TTL: u32 = 3000;
+
+/// What the right clocks show when a test starts. The real date is never used.
+const TODAY: u64 = 1_800_000_000_000;
+fn date(wrong_by_ms: i64) -> u64 {
+    TODAY.checked_add_signed(wrong_by_ms).unwrap()
+}
 
 thread_local! {
     static FAKE: RefCell<Option<Fake>> = const { RefCell::new(None) };
@@ -130,6 +139,29 @@ impl Mode {
         .unwrap()
     }
 }
+/// The state of a device whose last session ended with this clock.
+fn stored(mode: &Mode, profile: &Path, seed: u8, peer: u8, clock: u64) -> PeerState {
+    crate::private::restrict(profile).unwrap();
+    let (own, peer) = (members::key(seed), members::key(peer));
+    let acquire = || match mode {
+        Mode::Pair => PeerState::acquire(profile, own, peer).unwrap(),
+        Mode::Group(_) => PeerState::acquire_group(profile, own, members::group().0).unwrap(),
+    };
+    let binding = ReceiverBinding {
+        group: match mode {
+            Mode::Pair => pair_group(own, peer),
+            Mode::Group(_) => members::group().0,
+        },
+        membership: [0; 32],
+        receiver: DeviceId::from_public_key(&own),
+        session: SessionId::random().unwrap(),
+    };
+    let session = ReceiverSession::after_authenticated_handshake(binding, 0, 1).unwrap();
+    let mut state = acquire().open(session).unwrap();
+    state.observe_watermark(clock).unwrap();
+    drop(state);
+    acquire()
+}
 type Streams = (Box<dyn Read + Send>, Box<dyn Write + Send>);
 /// Two connected ends in memory. Dropping one end disconnects the other.
 fn pipes() -> (Streams, Streams) {
@@ -154,6 +186,10 @@ enum Policy {
 struct How {
     policy: Policy,
     sample_lifetime_ms: Option<u64>,
+    /// How far the date of this computer is off, in milliseconds.
+    wrong_by_ms: i64,
+    /// The logical clock which an earlier run has left on disk, if not zero.
+    stored_clock: u64,
     /// A group member which this device cannot reach.
     cut_off: Option<u8>,
     gate: Gate,
@@ -178,6 +214,11 @@ impl Supervision for Retry {
             _ if self.0 == Policy::Pilot => return None,
             Failure::MembershipConflict => StatusState::MembershipConflict,
             Failure::MembershipRefused => StatusState::MembershipRefused,
+            // Soon enough to see that a corrected date is all it takes.
+            Failure::ClockBeyondDate => {
+                self.1.insert(link, StatusState::PeerRejected);
+                return Some(500);
+            }
             _ => StatusState::PeerRejected,
         };
         self.1.insert(link, state);
@@ -200,6 +241,8 @@ struct Device {
     content: Arc<Mutex<String>>,
     /// Whether the session has opened its clipboard.
     opened: Arc<AtomicBool>,
+    /// The date and time of this computer.
+    wall: WallClock,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
 impl Device {
@@ -234,7 +277,9 @@ impl Device {
             pause_file: Some(path("pause").to_str().unwrap().into()),
             control: None,
             session_idle: !matches!(how.gate, Gate::Off),
+            wall: WallClock::at(date(how.wrong_by_ms)),
         };
+        let wall = config.wall.clone();
         let status = File::create(path("status")).unwrap();
         let signing = process(seed);
         let member = mode
@@ -248,13 +293,15 @@ impl Device {
             tcp_wait: RECONNECT_TCP_WAIT,
         });
         let approved = mode.end(&signing, peer);
+        let durable = (how.stored_clock != 0)
+            .then(|| stored(mode, directory.path(), seed, peer, how.stored_clock));
         let enrollment = Enrollment {
             signing,
             peer: ExpectedPeer {
                 key: DeviceIdentity::from_test_seed(peer).public_key(),
                 session: None,
             },
-            durable: None,
+            durable,
             runtime: None,
         };
         let (copies, copied) = channel();
@@ -286,8 +333,8 @@ impl Device {
             if let Some(member) = member {
                 let streams = streams.map(|streams| (peer, streams)).into_iter().collect();
                 let roster = Roster::new(member, relay).unwrap();
-                let signing = enrollment.signing;
-                return Self::run_member(roster, streams, &config, signing, how, &mut status);
+                let own = (enrollment.signing, enrollment.durable);
+                return Self::run_member(roster, streams, &config, own, how, &mut status);
             }
             let reconnect = relay.map(|relay| {
                 Arc::new(Reconnector {
@@ -326,6 +373,7 @@ impl Device {
             applied,
             content,
             opened,
+            wall,
             thread: Some(thread),
         }
     }
@@ -335,12 +383,12 @@ impl Device {
         mut roster: Roster,
         streams: Vec<(u8, Streams)>,
         config: &Config,
-        signing: SigningPeer,
+        (signing, durable): (SigningPeer, Option<PeerState>),
         how: How,
         status: &mut Reporter,
     ) -> Result<()> {
         let member = roster.member.clone();
-        let own = Own::new(&signing, None, config, wire::now()?);
+        let own = Own::new(&signing, durable.as_ref(), config, wire::now()?);
         let mut channels = Vec::new();
         roster.fill(&mut channels, wire::now()?);
         for (peer, (input, output)) in streams {
@@ -375,7 +423,7 @@ impl Device {
         run_peers(
             peers,
             own,
-            (signing, None),
+            (signing, durable),
             config,
             &mut Retry(how.policy, Default::default()),
             status,
@@ -427,6 +475,7 @@ fn by_hand() -> Config {
         pause_file: None,
         control: None,
         session_idle: false,
+        wall: WallClock::at(TODAY),
     }
 }
 fn introduction(own: &SigningPeer) -> Introduction {

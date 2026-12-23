@@ -288,6 +288,15 @@ impl DurableAdmission {
         }
         self.commit(next, self.sequence)
     }
+    /// See [`Admission::forget_beyond`]. In one commit; the stored state is as valid as before.
+    pub fn forget_beyond(&mut self, ceiling: u64) -> Result<(), StateError> {
+        self.healthy()?;
+        let mut next = self.state.clone();
+        next.forget_beyond(ceiling, self.sequence);
+        self.commit(next, self.sequence)?;
+        self.local = None;
+        Ok(())
+    }
     pub fn admit(
         &mut self,
         event: &VerifiedTextEvent<'_>,
@@ -323,52 +332,57 @@ impl DurableAdmission {
         sequence: u64,
         capacity: usize,
     ) -> Result<(), StateError> {
-        let tx = self
-            .connection
-            .transaction()
-            .map_err(|_| StateError::Storage)?;
-        let binding = state.receiver.binding;
-        let (wc, ws, wh) = match &state.winner {
-            Some(w) => (
-                Some(w.order.0.to_be_bytes().to_vec()),
-                Some(w.order.1.0.to_vec()),
-                Some(w.hash.to_vec()),
-            ),
-            None => (None, None, None),
-        };
+        save(&mut self.connection, state, sequence, capacity)
+    }
+}
+fn save(
+    connection: &mut Connection,
+    state: &Admission,
+    sequence: u64,
+    capacity: usize,
+) -> Result<(), StateError> {
+    let tx = connection.transaction().map_err(|_| StateError::Storage)?;
+    let binding = state.receiver.binding;
+    let (wc, ws, wh) = match &state.winner {
+        Some(w) => (
+            Some(w.order.0.to_be_bytes().to_vec()),
+            Some(w.order.1.0.to_vec()),
+            Some(w.hash.to_vec()),
+        ),
+        None => (None, None, None),
+    };
+    tx.execute(
+        "INSERT OR REPLACE INTO local VALUES (1,1,?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            binding.group.as_slice(),
+            binding.receiver.0.as_slice(),
+            binding.session.0.as_slice(),
+            capacity as u32,
+            sequence.to_be_bytes().as_slice(),
+            state.clock().to_be_bytes().as_slice(),
+            wc,
+            ws,
+            wh
+        ],
+    )
+    .map_err(|_| StateError::Storage)?;
+    tx.execute("DELETE FROM sources", [])
+        .map_err(|_| StateError::Storage)?;
+    for (binding, sequence, lamport) in state.replay.watermarks() {
         tx.execute(
-            "INSERT OR REPLACE INTO local VALUES (1,1,?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO sources VALUES (?1,?2,?3,?4,?5)",
             params![
-                binding.group.as_slice(),
-                binding.receiver.0.as_slice(),
+                binding.source.0.as_slice(),
+                binding.membership.as_slice(),
                 binding.session.0.as_slice(),
-                capacity as u32,
                 sequence.to_be_bytes().as_slice(),
-                state.clock().to_be_bytes().as_slice(),
-                wc,
-                ws,
-                wh
+                lamport.to_be_bytes().as_slice()
             ],
         )
         .map_err(|_| StateError::Storage)?;
-        tx.execute("DELETE FROM sources", [])
-            .map_err(|_| StateError::Storage)?;
-        for (binding, sequence, lamport) in state.replay.watermarks() {
-            tx.execute(
-                "INSERT INTO sources VALUES (?1,?2,?3,?4,?5)",
-                params![
-                    binding.source.0.as_slice(),
-                    binding.membership.as_slice(),
-                    binding.session.0.as_slice(),
-                    sequence.to_be_bytes().as_slice(),
-                    lamport.to_be_bytes().as_slice()
-                ],
-            )
-            .map_err(|_| StateError::Storage)?;
-        }
-        tx.commit().map_err(|_| StateError::Storage)?;
-        Ok(())
     }
+    tx.commit().map_err(|_| StateError::Storage)?;
+    Ok(())
 }
 struct Saved {
     state: Admission,
@@ -508,6 +522,24 @@ pub(super) fn stored_clock(
         connect(&path)?
     };
     Ok(load(&connection, receiver, capacity)?.state.clock())
+}
+/// See [`Admission::forget_beyond`]. Done before a session exists, so that already its first hello
+/// states a plausible clock. The caller holds the lock.
+pub(super) fn lower_stored_clock(
+    directory: &Path,
+    receiver: ReceiverSession,
+    capacity: usize,
+    ceiling: u64,
+) -> Result<u64, StateError> {
+    let mut connection = connect(&existing_database(directory)?)?;
+    let Saved {
+        mut state,
+        sequence,
+        ..
+    } = load(&connection, receiver, capacity)?;
+    state.forget_beyond(ceiling, sequence);
+    save(&mut connection, &state, sequence, capacity)?;
+    Ok(state.clock())
 }
 fn array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], StateError> {
     bytes.try_into().map_err(|_| StateError::InvalidState)

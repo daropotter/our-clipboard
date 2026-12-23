@@ -28,7 +28,7 @@ fn group_state(profile: &Path) -> PeerState {
     PeerState::acquire_group(profile, OWN, GROUP.0).unwrap()
 }
 fn go_on(profile: &Path, members: &[[u8; 32]]) -> Result<(), StateError> {
-    continue_clock(profile, OWN, GROUP, members.iter().copied())
+    continue_clock(profile, OWN, GROUP, members.iter().copied(), 1 << 50)
 }
 fn files(directory: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
@@ -112,5 +112,20 @@ fn unusable_counters_of_a_pair_stop_the_group_and_are_not_reset() {
     fs::write(&database, good).unwrap();
     crate::private::restrict(&database).unwrap();
     go_on(profile, &[PEER]).unwrap();
+    assert_eq!(group_state(profile).watermark(), 5);
+}
+/// The approved peer has raised it. The other members would refuse this device for it.
+#[test]
+fn an_implausible_clock_of_a_pair_is_not_continued() {
+    let _serial = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    crate::private::restrict(root.path()).unwrap();
+    let profile = root.path();
+    pair_session(profile, PEER, 5);
+    pair_session(profile, [4; 32], 3);
+    let go_on = |ceiling| continue_clock(profile, OWN, GROUP, [PEER, [4; 32]], ceiling);
+    go_on(4).unwrap();
+    assert_eq!(group_state(profile).watermark(), 3);
+    go_on(5).unwrap();
     assert_eq!(group_state(profile).watermark(), 5);
 }

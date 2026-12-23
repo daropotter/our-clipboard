@@ -103,6 +103,21 @@ impl ReplayGuard {
             .iter()
             .try_for_each(|binding| self.activate_authenticated_session(*binding))
     }
+    /// Lower the Lamport watermarks above `ceiling` and return a clock after all the others. The
+    /// sequences, which are what prevents a replay within a session, stay.
+    pub(crate) fn forget_beyond(&mut self, ceiling: u64) -> u64 {
+        let mut after = 0;
+        for state in self.states.values_mut() {
+            if state.lamport >= ceiling {
+                // Zero would mean that no event was ever seen.
+                state.lamport = state.sequence.min(1);
+            }
+            if state.lamport != 0 {
+                after = after.max(state.lamport + 1);
+            }
+        }
+        after
+    }
     pub fn check(&self, event: &VerifiedTextEvent<'_>) -> Result<ReplayDecision, EventError> {
         let context = event.context();
         let state = self

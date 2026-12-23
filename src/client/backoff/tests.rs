@@ -75,6 +75,7 @@ fn a_refused_credential_or_peer_is_never_retried_in_a_tight_loop() {
     for failure in [
         Failure::AccessDenied,
         Failure::PeerRejected,
+        Failure::ClockBeyondDate,
         Failure::Protocol,
         Failure::MembershipConflict,
         Failure::MembershipRefused,

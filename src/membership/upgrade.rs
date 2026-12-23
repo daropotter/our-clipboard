@@ -259,6 +259,9 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
 /// one of `members`; it never lowers it. Repeating it is harmless, so an interruption needs no
 /// recovery, and copies made with the pair in between are counted as well.
 ///
+/// A clock above `ceiling`, which this computer's date gives, is no count of copies, and the other
+/// members would refuse it. It is left out.
+///
 /// No session of this profile may be running. A pair without stored counters has nothing to
 /// continue. Counters which are lost or damaged are an error, as they are for the pair itself.
 #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
@@ -267,11 +270,15 @@ pub(crate) fn continue_clock(
     own: [u8; 32],
     group: GroupId,
     members: impl IntoIterator<Item = [u8; 32]>,
+    ceiling: u64,
 ) -> Result<(), StateError> {
     let mut clock = 0;
     for member in members {
         if PeerState::inspect(profile, own, member)? != PeerStateStatus::Absent {
-            clock = clock.max(PeerState::acquire(profile, own, member)?.watermark());
+            let pair = PeerState::acquire(profile, own, member)?.watermark();
+            if pair <= ceiling {
+                clock = clock.max(pair);
+            }
         }
     }
     if clock == 0 {

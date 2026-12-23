@@ -19,14 +19,6 @@ use std::{
 
 const TOO_MANY: &str = "This group has more than five devices, which sessions do not support.";
 
-/// How far the Lamport clock of a member may be ahead of this device's, in a hello or an event.
-/// Copies made by people never get near it. Without a limit one absurd value would be taken over
-/// by every device and leave no room for any further copy.
-const MAX_CLOCK_LEAD: u64 = 1 << 32;
-pub(super) fn plausible_clock(clock: u64, own: u64) -> bool {
-    clock.saturating_sub(own) <= MAX_CLOCK_LEAD
-}
-
 pub(super) struct Member {
     identity: Arc<DeviceIdentity>,
     group: GroupId,
@@ -148,7 +140,6 @@ impl Member {
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> std::result::Result<(Hello, Context), Failure> {
-        let clock = own.watermark;
         let own = Introduction {
             key: own.peer.key,
             session: own.peer.session,
@@ -157,9 +148,6 @@ impl Member {
         };
         let (GroupHello { from, .. }, head) =
             exchange::meet(&self.store, peer, own, input, output).map_err(refused)?;
-        if !plausible_clock(from.watermark, clock) {
-            return Err(Failure::PeerRejected);
-        }
         let hello = Hello {
             peer: PublicPeer {
                 key: from.key,

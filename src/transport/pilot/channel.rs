@@ -5,7 +5,11 @@ use super::engine::Config;
 use super::link::{self, Attempt, Failure, Link, LinkId, Reconnector, Supervision};
 use super::probe::ProbeSchedule;
 use super::*;
-use crate::{events::SignedTextEvent, freshness::ClockEstimate, identity::DeviceId};
+use crate::{
+    events::SignedTextEvent,
+    freshness::{ClockEstimate, Reach, WallClock},
+    identity::DeviceId,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What every hello of this session says, and until when the session runs.
@@ -15,6 +19,8 @@ pub(super) struct Own {
     /// The Lamport clock, shared with attempts, which send their hello from another thread.
     pub watermark: Arc<AtomicU64>,
     pub end: u64,
+    /// Only for the plausibility of Lamport clocks, never for the age of text.
+    pub wall: WallClock,
 }
 /// Text of the peer whose age is not certain yet.
 pub(super) struct Held {
@@ -62,6 +68,18 @@ pub(super) struct Channel {
     pub last_sent: Option<u64>,
     /// The peer has seen this Lamport clock of ours, so its next copy is ordered after it.
     pub told: u64,
+    /// The peer's clock of its last hello.
+    pub heard: u64,
+    /// Its clock, while that is only [`Reach::Soon`]: the first value which has to wait, and the
+    /// highest. Each is taken over as soon as the time allows it, so that a peer whose clock keeps
+    /// rising is followed at a distance and not never.
+    pub ahead: Option<(u64, u64)>,
+    /// The own clock was lowered since the last connection.
+    pub lowered: bool,
+    /// Whether it was said that the peer's clock is above the ceiling.
+    pub announced_beyond: bool,
+    /// Whether it was said that the peer may refuse the own clock.
+    pub announced_own_lead: bool,
     /// Its latest event, if that is too young to be judged. At most one.
     pub held: Option<Held>,
     /// Whether it was said that the TTL is too short for this link.
@@ -99,6 +117,11 @@ impl Channel {
             peer_ready: false,
             last_sent: None,
             told: 0,
+            heard: 0,
+            ahead: None,
+            lowered: false,
+            announced_beyond: false,
+            announced_own_lead: false,
             held: None,
             announced_short_ttl: false,
             resumed: false,
@@ -127,11 +150,30 @@ impl Channel {
         self.told = self.told.max(context.lamport);
         Ok(true)
     }
+    /// The peer states its clock. Returns it if it may be taken over now.
+    pub fn hear(&mut self, clock: u64, wall: &WallClock) -> Option<u64> {
+        if wall.reach(clock) == Reach::Allowed {
+            return Some(clock);
+        }
+        let (first, highest) = self.ahead.unwrap_or((clock, clock));
+        self.ahead = Some((first.min(clock), highest.max(clock)));
+        None
+    }
+    /// A clock which had to wait, once its time has come.
+    pub fn due(&mut self, wall: &WallClock) -> Option<u64> {
+        let (first, highest) = self.ahead?;
+        if wall.reach(first) != Reach::Allowed {
+            return None;
+        }
+        self.ahead = (first < highest).then_some((highest, highest));
+        Some(first)
+    }
     /// The transport is gone or new: everything measured or said on the last one is void. The
     /// clock estimate of the peer's session stays valid for its own lifetime.
     pub fn reset(&mut self, now: u64) {
         self.link = None;
         self.held = None;
+        self.ahead = None;
         self.announced_short_ttl = false;
         self.joined = false;
         self.probes.reset(now);
@@ -144,6 +186,8 @@ impl Channel {
         self.reset(now);
         self.known = Some((link.peer, link.ttl));
         self.told = link.told;
+        self.heard = link.watermark;
+        self.announced_beyond = false;
         self.last_verified_clock = now;
         self.link = Some(link);
     }
@@ -166,7 +210,7 @@ impl Channel {
                 Err(mpsc::TryRecvError::Empty) => return Ok(outcome),
             };
             self.attempt = None;
-            match finished {
+            match finished.and_then(|link| link.check_date(&own.wall)) {
                 Ok(link) => return Ok(Outcome::Met(link)),
                 Err(failure) => {
                     self.retry(failure, now, supervision)?;

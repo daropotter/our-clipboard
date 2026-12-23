@@ -15,7 +15,7 @@ use super::outbound::{
 };
 use super::peer_protocol::{self as wire, ExpectedPeer, Hello, Kind, PublicPeer, SigningPeer};
 use super::*;
-use crate::freshness::PeerState;
+use crate::freshness::{PeerState, WallClock};
 use engine::{Enrollment, idle_requested, session};
 use link::{PeerTls, Reconnector, Relay};
 use probe::PROBE_TIMEOUT_MS;
@@ -346,6 +346,7 @@ fn session_config(o: &Options) -> engine::Config {
         control: None,
         // `platform_options` has refused the gates of the other systems.
         session_idle: o.logind_idle || o.macos_session_idle || o.windows_session_idle,
+        wall: WallClock::default(),
     }
 }
 fn quoted(s: &str) -> String {
@@ -557,8 +558,14 @@ fn group_member(o: &Options) -> std::result::Result<GroupProfile, &'static str> 
             .standing()
             .map_err(|_| "The group membership could not be read.")?
             .peers;
-        crate::membership::upgrade::continue_clock(&directory, own, group, members)
-            .map_err(wire::state_message)?;
+        crate::membership::upgrade::continue_clock(
+            &directory,
+            own,
+            group,
+            members,
+            WallClock::default().ceiling(),
+        )
+        .map_err(wire::state_message)?;
         let durable =
             PeerState::acquire_group(&directory, own, group.0).map_err(wire::state_message)?;
         eprintln!(

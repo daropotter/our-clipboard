@@ -27,14 +27,18 @@ impl Output {
 /// The first authenticated link to the approved peer.
 pub(crate) struct Contact(Link);
 /// A first-contact attempt on its own thread.
-pub(crate) struct Dialing(Attempt);
+pub(crate) struct Dialing(Attempt, WallClock);
 impl Dialing {
     pub fn joined(&self) -> bool {
         self.0.joined.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub fn outcome(&self) -> Option<std::result::Result<Contact, Failure>> {
         match self.0.result.try_recv() {
-            Ok(outcome) => Some(outcome.map(Contact)),
+            Ok(outcome) => Some(
+                outcome
+                    .and_then(|link| link.check_date(&self.1))
+                    .map(Contact),
+            ),
             Err(mpsc::TryRecvError::Disconnected) => Some(Err(Failure::Transport)),
             Err(mpsc::TryRecvError::Empty) => None,
         }
@@ -58,6 +62,7 @@ pub(crate) struct Host {
     _runtime: Option<File>,
     status: Reporter,
     stored_token: bool,
+    announced_beyond: bool,
 }
 const TOKEN_VARIABLE: &str = "OUR_CLIPBOARD_RELAY_TOKEN";
 impl Host {
@@ -173,6 +178,7 @@ impl Host {
             _runtime,
             status,
             stored_token,
+            announced_beyond: false,
         }))
     }
     pub fn stored_token(&self) -> bool {
@@ -200,19 +206,30 @@ impl Host {
         self.status.finish(success).map_err(|_| OUTPUT)
     }
     /// None for a group, whose session makes all connections itself.
-    pub fn dial(&self) -> Option<Dialing> {
+    pub fn dial(&mut self) -> Option<Dialing> {
+        engine::check_stored_clock(self.durable.as_mut(), &self.session, &mut self.status).ok()?;
         let Peers::Pair(relay, peer, _) = &self.peers else {
             return None;
         };
         let watermark = self.durable.as_ref().map_or(0, PeerState::watermark);
-        Some(Dialing(relay.spawn(
+        let attempt = relay.spawn(
             self.signing.public(),
             self.session.ttl,
             Arc::new(std::sync::atomic::AtomicU64::new(watermark)),
             *peer,
             None,
             relay.relay.window,
-        )))
+        );
+        Some(Dialing(attempt, self.session.wall.clone()))
+    }
+    /// An attempt has failed. The status also names a reason which its states cannot.
+    pub fn explain(&mut self, failure: Failure) -> std::result::Result<(), &'static str> {
+        if failure == Failure::ClockBeyondDate && !self.announced_beyond {
+            self.announced_beyond = true;
+            engine::say_beyond_date(self.session.role, None, &mut self.status)
+                .map_err(|_| OUTPUT)?;
+        }
+        Ok(())
     }
     /// Run the session until Pause or a failure which the policy does not retry. A pair needs its
     /// first contact; a group makes its own.
@@ -330,6 +347,7 @@ impl TestHost<'_> {
             pause_file: Some(pause),
             control: Some(self.control.clone()),
             session_idle: false,
+            wall: WallClock::at(1_800_000_000_000),
         };
         Host {
             session,
@@ -342,6 +360,7 @@ impl TestHost<'_> {
             ))
             .with_control(self.control),
             stored_token: false,
+            announced_beyond: false,
         }
     }
 }
