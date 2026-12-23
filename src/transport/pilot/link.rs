@@ -521,7 +521,7 @@ mod tests {
             read_frames(input, Version::Second, incoming_tx, Default::default())
         });
         for taken in 1..=5 {
-            let frame = incoming.recv().unwrap();
+            let frame = incoming.recv_timeout(Duration::from_secs(10)).unwrap();
             assert_eq!(frame, Ok((Kind::Ignored, Vec::new())));
             thread::sleep(Duration::from_millis(20));
             // One in the queue and one which waits for room there.
