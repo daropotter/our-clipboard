@@ -361,6 +361,8 @@ fn two_devices_which_both_stored_an_implausible_clock_meet_again() {
         let start = |seed, peer, stored_clock, streams| {
             let how = How {
                 stored_clock,
+                // Longer than two slow disks need to store a copy.
+                ttl: Some(10_000),
                 ..PATIENT
             };
             Device::open(how, &mode, seed, peer, Some(streams), None)
@@ -389,7 +391,10 @@ fn a_copy_made_right_after_the_clock_was_lowered_is_not_sent_to_a_peer_met_befor
         let event = copy_at(c, wall.ceiling(), "highest");
         thread::sleep(Duration::from_millis(300));
         steps.offer(&event);
-        steps.pass_text();
+        // Without the round which sends: nobody confirms the ordinary copy here, so it would be
+        // repeated if the storage took longer than SEND_RETRY_INTERVAL_MS since the last one.
+        let at = steps.at(3);
+        steps.session.receive(at).unwrap();
         wall.set(date(-DAY));
         let now = wire::now().unwrap();
         steps.session.check_own_clock(now).unwrap();
@@ -422,18 +427,31 @@ fn a_copy_made_right_after_the_clock_was_lowered_is_not_sent_to_a_peer_met_befor
         };
         let (link, _) =
             Link::open_member(input, output, hello, end, Version::First, None, None).unwrap();
-        let _theirs = theirs.join().unwrap();
+        let (mut their_input, _their_output) = theirs.join().unwrap();
         let (now, key) = (wire::now().unwrap(), members::key(3));
         steps.session.adopt(key, link, now).unwrap();
         let out = steps.session.outgoing.as_ref().unwrap();
         let at = steps.at(3);
         assert!(out.event.context().created_boot_ms < steps.session.peers.channels[at].since);
         assert_eq!(out.event.context().lamport, clock);
+        // Not even once text may pass.
+        let channel = &mut steps.session.peers.channels[at];
+        (channel.calibrated, channel.sent_ready, channel.peer_ready) = (true, true, true);
+        steps.pass_text();
         // What is copied now is ordered after the hello.
         steps.local_copy("in time");
         let out = steps.session.outgoing.as_ref().unwrap();
         assert_eq!(out.event.context().lamport, 101);
         assert!(out.event.context().created_boot_ms >= steps.session.peers.channels[at].since);
+        steps.pass_text();
+        // Closes the link, after what was queued on it.
+        steps.session.peers.channels[at].link = None;
+        let frames = std::iter::from_fn(|| wire::read_frame(&mut their_input, Version::First).ok());
+        let clocks = frames
+            .filter(|(kind, _)| *kind == Kind::Event)
+            .map(|(_, bytes)| SignedTextEvent::from_wire(&bytes).unwrap())
+            .map(|event| event.context().lamport);
+        assert_eq!(clocks.collect::<Vec<_>>(), [101]);
     });
     assert_eq!(sent, [["ordinary"], ["ordinary"]]);
 }
