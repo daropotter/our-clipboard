@@ -4,6 +4,7 @@
 //! input and output are a terminal. So a redirected or captured output never contains a code.
 //! Everything else except the connection number and the final result goes to standard error.
 use super::{
+    hello::Plan,
     limits::{Clock, LimitError, Limiter, Policy, SystemClock},
     pake::PairingCode,
     session::{Ended, Event, Output, Paired, Role, Session},
@@ -149,7 +150,7 @@ impl<S: Write, N: Write> Terminal<S, N> {
     }
     fn show(&mut self, output: &Output) {
         match output {
-            Output::AskApproval => {
+            Output::AskApproval(_) => {
                 self.question = Question::Approval;
                 self.note("Continue with this device? Type yes or no (60 seconds):");
             }
@@ -168,7 +169,7 @@ impl<S: Write, N: Write> Terminal<S, N> {
             Output::WrongCode { tries_left } => {
                 self.note(&format!("Wrong code. Tries left: {tries_left}."));
             }
-            Output::Send(_) | Output::Finished(_) => {}
+            Output::Send(_) | Output::Resumed(_) | Output::Finished(_) => {}
         }
     }
     /// The next answer to the current question. Anything typed before its question is dropped.
@@ -217,7 +218,13 @@ pub(crate) fn drive<C: Clock>(
     role: Role,
     terminal: &mut Terminal<impl Write, impl Write>,
 ) -> Result<Paired, Ended> {
-    let mut session = Session::start(limiter, role, (&*channel).into(), Instant::now());
+    let mut session = Session::start(
+        limiter,
+        role,
+        Plan::Confirm,
+        (&*channel).into(),
+        Instant::now(),
+    );
     loop {
         while let Some(output) = session.next_output() {
             terminal.show(&output);

@@ -254,6 +254,27 @@ fn message_sizes_are_enforced_in_both_directions() {
     }
 }
 #[test]
+fn only_a_verified_partner_may_send_more_and_stay_longer() {
+    let h = Harness::new();
+    let limits = (LIMITS.0, Duration::from_secs(3));
+    let (mut a, mut b) = meet(&h, &device(), &device(), limits);
+    let large = vec![7; MAX_AUTHENTICATED_MESSAGE];
+    let (key_a, key_b) = (a.own_key(), b.own_key());
+    assert_eq!(a.authenticated(key_a), Err(EnrollError::PeerSetup));
+    assert_eq!(a.send(&large), Err(EnrollError::InvalidMessage));
+    a.authenticated(key_b).unwrap();
+    b.authenticated(key_a).unwrap();
+    a.send(&large).unwrap();
+    assert_eq!(b.receive().unwrap(), large);
+    let larger = vec![7; MAX_AUTHENTICATED_MESSAGE + 1];
+    assert_eq!(a.send(&larger), Err(EnrollError::InvalidMessage));
+    thread::sleep(limits.1 + Duration::from_millis(200));
+    exchange(&mut a, &mut b);
+    // What has ended cannot be extended.
+    let (mut a, b) = meet(&h, &device(), &device(), (LIMITS.0, Duration::ZERO));
+    assert_eq!(a.authenticated(b.own_key()), Err(EnrollError::Timeout));
+}
+#[test]
 fn a_message_in_pieces_is_kept_between_short_waits() {
     let h = Harness::new();
     let (mut a, mut b) = meet(&h, &device(), &device(), LIMITS);

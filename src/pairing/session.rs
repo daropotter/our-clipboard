@@ -29,7 +29,8 @@
 //! request_id = first 16 bytes of SHA-256("our-clipboard/pairing-request/v1\0" || H || exporter)
 //! ```
 //!
-//! `H` covers protocol version, role, operation and both nonces. It enters the CPace channel
+//! `H` covers protocol version, role, both nonces and the group change this pairing is for; see
+//! [`super::hello`]. It enters the CPace channel
 //! identifier together with **both device keys in role order**, the TLS exporter, `request_id` and
 //! the attempt number; see [`PairingContext`]. The exporter alone does not cover the key of side A.
 //!
@@ -41,15 +42,19 @@
 //! [`Event`]s and returns [`Output`]s. An attempt is committed to disk before the output which
 //! could reveal whether the code was right.
 use super::{
+    hello::{self, Course, Operation, PROTOCOL_VERSION, Partner, Plan},
     limits::{Clock, LimitError, Limiter, Policy},
     pake::{
         CODE_DIGITS, Confirmed, Displayer, DisplayerUnconfirmed, PairingCode, PairingContext,
         PakeError, SHARE_BYTES, Share, TAG_BYTES, Tag, Typer, TyperUnconfirmed,
     },
 };
-use crate::transport::outbound::{
-    Side,
-    enroll::{CHANNEL_LIFETIME, EnrollError, EnrollmentChannel},
+use crate::{
+    membership::{GroupId, RevisionId},
+    transport::outbound::{
+        Side,
+        enroll::{CHANNEL_LIFETIME, EnrollError, EnrollmentChannel},
+    },
 };
 use ring::digest;
 use std::{
@@ -75,13 +80,6 @@ const _: () = assert!(
         < CHANNEL_LIFETIME.as_secs()
 );
 
-const PROTOCOL_VERSION: u16 = 1;
-/// Confirm the code and nothing else. A group operation needs another value, so a device which
-/// offers one never pairs with a device which only knows this one.
-const OPERATION_CONFIRM_ONLY: u8 = 1;
-const HELLO_MAGIC: &[u8; 4] = b"OCEH";
-const NONCE_BYTES: usize = 32;
-const HELLO_BYTES: usize = 4 + 2 + 1 + 1 + NONCE_BYTES;
 const HELLO_DOMAIN: &[u8] = b"our-clipboard/pairing-hello/v1\0";
 const REQUEST_DOMAIN: &[u8] = b"our-clipboard/pairing-request/v1\0";
 
@@ -93,7 +91,7 @@ pub enum Role {
     Typer,
 }
 impl Role {
-    fn byte(self) -> u8 {
+    pub(super) fn byte(self) -> u8 {
         match self {
             Self::Displayer => 1,
             Self::Typer => 2,
@@ -110,6 +108,22 @@ pub enum Stop {
     /// It must wait after failed sessions, or cannot record attempts.
     Unavailable = 4,
     InvalidData = 5,
+    /// The two devices are in the same group already.
+    AlreadyMember = 6,
+}
+
+impl Stop {
+    pub(super) fn from_wire(byte: u8) -> Option<Self> {
+        Some(match byte {
+            1 => Self::Cancelled,
+            2 => Self::Refused,
+            3 => Self::TimedOut,
+            4 => Self::Unavailable,
+            5 => Self::InvalidData,
+            6 => Self::AlreadyMember,
+            _ => return None,
+        })
+    }
 }
 
 /// Contains no code, key, number or received data.
@@ -132,6 +146,21 @@ pub enum Failure {
     /// Another protocol version or operation.
     Unsupported,
     InvalidMessage,
+    /// The devices have the same group already.
+    AlreadyMember,
+    /// Neither device has a group.
+    NoGroup,
+    /// Each device has another group.
+    TwoGroups,
+    /// This device's group takes no further device.
+    GroupFull,
+    /// This device approved a join with another device than this one, and does not know its end.
+    OtherJoinPending,
+    /// The approved join belongs to another group than the other device's.
+    OtherGroup,
+    /// On the member: an unverified device asked to finish a join of another group.
+    NothingToFinish,
+    InvalidLabel,
     RandomUnavailable,
     Limit(LimitError),
     Channel(EnrollError),
@@ -146,6 +175,20 @@ impl Failure {
             Self::Stopped(Stop::TimedOut) => "The other device stopped waiting.",
             Self::Stopped(Stop::Unavailable) => "The other device cannot pair now; try later.",
             Self::Stopped(Stop::InvalidData) => "The other device rejected the pairing data.",
+            Self::AlreadyMember | Self::Stopped(Stop::AlreadyMember) => {
+                "The two devices are in the same group already, or its member list still names the device which wants to join."
+            }
+            Self::NoGroup => "Neither device has a group. Run 'group create' on one of them first.",
+            Self::TwoGroups => "Both devices have a group. Groups cannot be merged yet.",
+            Self::GroupFull => "This device's group cannot take another member.",
+            Self::OtherJoinPending => {
+                "A join approved with another device is still pending; see 'group show'."
+            }
+            Self::OtherGroup => {
+                "The pending join belongs to another group than the other device's."
+            }
+            Self::NothingToFinish => "Pairing ended. Nothing changed on this device.",
+            Self::InvalidLabel => "A label has at most 64 bytes and no control characters.",
             Self::Timeout => "Pairing timed out. Start again with a new number.",
             Self::CodeExpired => "The pairing code has expired. Start again with a new number.",
             Self::CodeRejected => "Three wrong codes. This code is no longer valid.",
@@ -164,10 +207,17 @@ impl Failure {
             Self::Cancelled => Some(Stop::Cancelled),
             Self::Refused => Some(Stop::Refused),
             Self::Timeout | Self::CodeExpired => Some(Stop::TimedOut),
-            Self::Limit(_) | Self::RandomUnavailable => Some(Stop::Unavailable),
+            Self::Limit(_)
+            | Self::RandomUnavailable
+            | Self::GroupFull
+            | Self::OtherJoinPending
+            | Self::InvalidLabel => Some(Stop::Unavailable),
+            Self::AlreadyMember => Some(Stop::AlreadyMember),
             Self::PeerNotConfirmed | Self::SameRole | Self::Unsupported | Self::InvalidMessage => {
                 Some(Stop::InvalidData)
             }
+            // Both devices see these from the two hellos.
+            Self::NoGroup | Self::TwoGroups | Self::OtherGroup | Self::NothingToFinish => None,
             Self::Stopped(_) | Self::CodeRejected | Self::Channel(_) => None,
         }
     }
@@ -200,13 +250,32 @@ pub struct Ended {
 /// Proof that the user of the device with `peer_key` had the code of this session.
 ///
 /// This is **not** an approval: it grants no trust, membership or clipboard access. The next step
-/// has to ask both users about the exact change and to sign [`Paired::pairing_binding`].
+/// is [`super::commit`]: it asks both users about the exact change and has both devices sign it.
 #[must_use]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paired {
-    peer_key: [u8; 32],
-    request_id: [u8; 16],
-    confirmed: Confirmed,
+    pub(super) peer_key: [u8; 32],
+    pub(super) request_id: [u8; 16],
+    pub(super) confirmed: Confirmed,
+    /// What the other device said it wants; confirmed by the code.
+    pub(super) agreed: Agreed,
+}
+/// The part of the other hello which the membership change needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Agreed {
+    Nothing,
+    /// This device adds the other one, under this label.
+    Adding {
+        label: String,
+    },
+    /// This device joins `group`; `change` with its nonce fixes the content.
+    Joining {
+        group: GroupId,
+        change: [u8; 32],
+        nonce: [u8; 32],
+        /// The label this device gave itself.
+        label: String,
+    },
 }
 impl Paired {
     pub fn peer_key(&self) -> [u8; 32] {
@@ -218,6 +287,21 @@ impl Paired {
     /// Public hash of the confirmed transcript, equal on both devices. Not a key.
     pub fn pairing_binding(&self) -> [u8; 32] {
         self.confirmed.pairing_binding()
+    }
+}
+
+/// Two devices which can finish an earlier join. No code was compared: whoever continues has to
+/// rely on what was approved and stored before, for exactly this peer key.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resumed {
+    pub(super) peer_key: [u8; 32],
+    pub(super) group: GroupId,
+    pub(super) revision: RevisionId,
+}
+impl Resumed {
+    pub fn peer_key(&self) -> [u8; 32] {
+        self.peer_key
     }
 }
 
@@ -298,8 +382,8 @@ pub enum Event {
 /// Deliberately without `Debug`: it can hold a code.
 pub enum Output {
     Send(Vec<u8>),
-    /// Ask whether to continue with the partner, whose key nobody has verified.
-    AskApproval,
+    /// Ask whether to continue with the partner, whose key and claims nobody has verified.
+    AskApproval(Partner),
     /// Show the code to the user of this device.
     ShowCode(ShownCode),
     AskCode,
@@ -307,12 +391,14 @@ pub enum Output {
     WrongCode {
         tries_left: u8,
     },
-    /// Always the last one.
+    /// The last one if an earlier join can be finished.
+    Resumed(Resumed),
+    /// The last one otherwise.
     Finished(Result<Paired, Ended>),
 }
 
 enum Message {
-    Hello([u8; HELLO_BYTES]),
+    Hello(Vec<u8>),
     Accept,
     CodeReady,
     Share(u8, Share),
@@ -324,7 +410,7 @@ enum Message {
 impl Message {
     fn encode(&self) -> Vec<u8> {
         match self {
-            Self::Hello(hello) => hello.to_vec(),
+            Self::Hello(hello) => hello.clone(),
             Self::Accept => vec![2],
             Self::CodeReady => vec![3],
             Self::Share(attempt, share) => [&[4, *attempt], &share[..]].concat(),
@@ -342,7 +428,7 @@ impl Message {
                 if rest.first_chunk() != Some(&PROTOCOL_VERSION.to_be_bytes()) {
                     return Err(Failure::Unsupported);
                 }
-                Self::Hello(bytes.try_into().map_err(|_| Failure::InvalidMessage)?)
+                Self::Hello(bytes.to_vec())
             }
             [2] => Self::Accept,
             [3] => Self::CodeReady,
@@ -354,27 +440,10 @@ impl Message {
             }
             [6, attempt] => Self::Wrong(*attempt),
             [7] => Self::Done,
-            [8, reason] => Self::Stop(match reason {
-                1 => Stop::Cancelled,
-                2 => Stop::Refused,
-                3 => Stop::TimedOut,
-                4 => Stop::Unavailable,
-                5 => Stop::InvalidData,
-                _ => return Err(Failure::InvalidMessage),
-            }),
+            [8, reason] => Self::Stop(Stop::from_wire(*reason).ok_or(Failure::InvalidMessage)?),
             _ => return Err(Failure::InvalidMessage),
         })
     }
-}
-
-fn hello(role: Role) -> Result<[u8; HELLO_BYTES], Failure> {
-    let mut hello = [0; HELLO_BYTES];
-    hello[..4].copy_from_slice(HELLO_MAGIC);
-    hello[4..6].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
-    hello[6] = role.byte();
-    hello[7] = OPERATION_CONFIRM_ONLY;
-    getrandom::fill(&mut hello[8..]).map_err(|_| Failure::RandomUnavailable)?;
-    Ok(hello)
 }
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
@@ -393,18 +462,13 @@ struct Request {
     id: [u8; 16],
 }
 impl Request {
-    fn new(
-        own: &[u8; HELLO_BYTES],
-        peer: &[u8; HELLO_BYTES],
-        side: Side,
-        exporter: &[u8; 32],
-    ) -> Self {
+    fn new(own: &[u8], peer: &[u8], side: Side, exporter: &[u8; 32]) -> Self {
         let (a, b) = match side {
             Side::A => (own, peer),
             Side::B => (peer, own),
         };
-        let length = (HELLO_BYTES as u16).to_be_bytes();
-        let hello_hash = sha256(&[HELLO_DOMAIN, &length, a, &length, b]);
+        let length = |hello: &[u8]| (hello.len() as u16).to_be_bytes();
+        let hello_hash = sha256(&[HELLO_DOMAIN, &length(a), a, &length(b), b]);
         let id = sha256(&[REQUEST_DOMAIN, &hello_hash, exporter]);
         Self {
             hello_hash,
@@ -415,7 +479,7 @@ impl Request {
 
 enum State {
     Hello {
-        own: [u8; HELLO_BYTES],
+        own: Vec<u8>,
     },
     Approval {
         request: Request,
@@ -461,6 +525,8 @@ pub struct Session<'l, C: Clock> {
     limiter: &'l mut Limiter<C>,
     role: Role,
     channel: ChannelFacts,
+    plan: Plan,
+    agreed: Agreed,
     state: State,
     /// End of the current step.
     until: Instant,
@@ -473,6 +539,7 @@ impl<'l, C: Clock> Session<'l, C> {
     pub fn start(
         limiter: &'l mut Limiter<C>,
         role: Role,
+        plan: Plan,
         channel: ChannelFacts,
         now: Instant,
     ) -> Self {
@@ -480,20 +547,32 @@ impl<'l, C: Clock> Session<'l, C> {
             limiter,
             role,
             channel,
+            plan,
+            agreed: Agreed::Nothing,
             state: State::Over,
             until: now + HELLO_LIMIT,
             code_until: None,
             outputs: VecDeque::new(),
         };
-        let allowed = session.limiter.check(channel.unverified_peer_key);
-        match allowed.map_err(Failure::from).and_then(|()| hello(role)) {
+        match session.open() {
             Ok(own) => {
-                session.send(Message::Hello(own));
+                session.send(Message::Hello(own.clone()));
                 session.state = State::Hello { own };
             }
             Err(failure) => session.fail(failure),
         }
         session
+    }
+
+    /// The own hello, unless this partner must not get one.
+    fn open(&mut self) -> Result<Vec<u8>, Failure> {
+        let peer = self.channel.unverified_peer_key;
+        self.limiter.check(peer)?;
+        match &self.plan {
+            // Nobody else learns of the pending join.
+            Plan::Finish { approver, .. } if *approver != peer => Err(Failure::OtherJoinPending),
+            plan => hello::build(self.role, plan),
+        }
     }
 
     /// The next thing to do. Take all of them before the next event.
@@ -564,19 +643,41 @@ impl<'l, C: Clock> Session<'l, C> {
     fn receive(&mut self, now: Instant, state: State, message: Message) -> Result<State, Failure> {
         match (state, message) {
             (State::Hello { own }, Message::Hello(peer)) => {
-                match (peer[6], peer[7]) {
-                    (role, _) if role == self.role.byte() => return Err(Failure::SameRole),
-                    (1 | 2, OPERATION_CONFIRM_ONLY) => {}
-                    (1 | 2, _) => return Err(Failure::Unsupported),
-                    _ => return Err(Failure::InvalidMessage),
+                let (role, operation) = hello::parse(&peer)?;
+                if role == self.role.byte() {
+                    return Err(Failure::SameRole);
                 }
+                let peer_key = self.channel.unverified_peer_key;
+                let partner = match hello::course(&self.plan, &operation, &peer_key)? {
+                    Course::Code(partner) => partner,
+                    Course::Finish(group, revision) => {
+                        self.outputs.push_back(Output::Resumed(Resumed {
+                            peer_key,
+                            group,
+                            revision,
+                        }));
+                        return Ok(State::Over);
+                    }
+                };
+                self.agreed = match (&self.plan, operation) {
+                    (Plan::Add(_), Operation::Join { label }) => Agreed::Adding { label },
+                    (Plan::Join { label }, Operation::Add { group, change, .. }) => {
+                        Agreed::Joining {
+                            group,
+                            change,
+                            nonce: hello::nonce(&peer).try_into().expect("32 bytes"),
+                            label: label.clone(),
+                        }
+                    }
+                    _ => Agreed::Nothing,
+                };
                 let ChannelFacts {
                     side,
                     channel_binding,
                     ..
                 } = self.channel;
                 self.until = now + APPROVAL_LIMIT;
-                self.outputs.push_back(Output::AskApproval);
+                self.outputs.push_back(Output::AskApproval(partner));
                 Ok(State::Approval {
                     request: Request::new(&own, &peer, side, &channel_binding),
                     own: false,
@@ -767,6 +868,7 @@ impl<'l, C: Clock> Session<'l, C> {
             peer_key: self.channel.unverified_peer_key,
             request_id: request.id,
             confirmed,
+            agreed: std::mem::replace(&mut self.agreed, Agreed::Nothing),
         })));
         Ok(State::Over)
     }

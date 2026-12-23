@@ -1,5 +1,10 @@
+use super::super::hello::HEADER_BYTES;
 use super::*;
-use crate::{freshness::STATE_TEST_LOCK, transport::outbound::enroll::MAX_MESSAGE};
+use crate::{
+    freshness::STATE_TEST_LOCK,
+    membership::change::{JoinOffer, MANAGES_MEMBERS, NO_RIGHTS},
+    transport::outbound::enroll::MAX_MESSAGE,
+};
 use std::{
     cell::Cell,
     fs,
@@ -12,6 +17,8 @@ use std::{
 const DISPLAYER: [u8; 32] = [1; 32];
 const TYPER: [u8; 32] = [2; 32];
 const EXPORTER: [u8; 32] = [7; 32];
+const GROUP: GroupId = GroupId([3; 32]);
+const REVISION: RevisionId = RevisionId([4; 32]);
 /// Messages of a session in which the first code is right.
 const MESSAGES: usize = 9;
 use Failure as F;
@@ -104,15 +111,23 @@ impl World {
     }
     fn run_with<R>(
         &self,
+        facts: (ChannelFacts, ChannelFacts),
+        test: impl FnOnce(Duo<'_>) -> R,
+    ) -> R {
+        self.run_plans(facts, (Plan::Add(offer()), joining()), test)
+    }
+    fn run_plans<R>(
+        &self,
         (at_d, at_t): (ChannelFacts, ChannelFacts),
+        (by_d, by_t): (Plan, Plan),
         test: impl FnOnce(Duo<'_>) -> R,
     ) -> R {
         let (mut d, mut t) = (self.d.open(), self.t.open());
         let now = Instant::now();
         test(Duo {
             world: self,
-            d: Session::start(&mut d, D, at_d, now),
-            t: Session::start(&mut t, T, at_t, now),
+            d: Session::start(&mut d, D, by_d, at_d, now),
+            t: Session::start(&mut t, T, by_t, at_t, now),
             now,
             elapsed: Duration::ZERO,
             sent: Vec::new(),
@@ -120,9 +135,34 @@ impl World {
             alter: None,
             code: None,
             tries: Vec::new(),
-            asked: [false; 2],
-            results: [None; 2],
+            asked: [None, None],
+            results: [None, None],
+            resumed: [None; 2],
         })
+    }
+}
+/// The displayer's group, of which the typer is no member.
+fn offer() -> JoinOffer {
+    JoinOffer {
+        group: GROUP,
+        name: "Home".into(),
+        approver_label: "desk".into(),
+        head: RevisionId([5; 32]),
+        rights: MANAGES_MEMBERS,
+        members: [DISPLAYER].into(),
+        full: false,
+    }
+}
+fn joining() -> Plan {
+    Plan::Join {
+        label: "laptop".into(),
+    }
+}
+fn finishing() -> Plan {
+    Plan::Finish {
+        approver: DISPLAYER,
+        group: GROUP,
+        revision: REVISION,
     }
 }
 /// What both ends of one TLS connection see. As in the application, the typer is side A.
@@ -157,9 +197,10 @@ struct Duo<'l> {
     alter: Option<Alter<'l>>,
     code: Option<String>,
     tries: Vec<(Role, u8)>,
-    /// Whether the displayer's and the typer's user has to approve.
-    asked: [bool; 2],
+    /// What the displayer's and the typer's user has to approve.
+    asked: [Option<Partner>; 2],
     results: [Option<Result<Paired, Ended>>; 2],
+    resumed: [Option<Resumed>; 2],
 }
 impl<'l> Duo<'l> {
     fn end(&mut self, role: Role) -> &mut Session<'l, TestClock> {
@@ -195,7 +236,8 @@ impl<'l> Duo<'l> {
                         self.end(to).handle(now, Event::Message(message));
                     }
                 }
-                Output::AskApproval => self.asked[role as usize] = true,
+                Output::AskApproval(partner) => self.asked[role as usize] = Some(partner),
+                Output::Resumed(resumed) => self.resumed[role as usize] = Some(resumed),
                 Output::ShowCode(code) => {
                     assert!(role == D && self.code.is_none());
                     self.code = Some(code.digits().to_owned());
@@ -217,7 +259,7 @@ impl<'l> Duo<'l> {
     fn approve(&mut self) {
         self.pump();
         for role in [T, D] {
-            if self.asked[role as usize] {
+            if self.asked[role as usize].is_some() {
                 self.user(role, Event::Approve);
             }
         }
@@ -247,6 +289,7 @@ impl<'l> Duo<'l> {
     }
     fn failure(&self, role: Role) -> F {
         self.results[role as usize]
+            .clone()
             .unwrap()
             .expect_err("no pairing")
             .failure
@@ -270,12 +313,37 @@ fn the_right_code_pairs_both_devices_with_the_same_proof() {
     world.run(|mut duo| {
         duo.approve();
         duo.enter_right();
-        let [Some(Ok(at_d)), Some(Ok(at_t))] = duo.results else {
+        let [Some(Ok(at_d)), Some(Ok(at_t))] = duo.results.clone() else {
             panic!("not paired")
         };
         assert_eq!((at_d.peer_key(), at_t.peer_key()), (TYPER, DISPLAYER));
         assert_eq!(at_d.pairing_binding(), at_t.pairing_binding());
         assert_eq!(at_d.request_id(), at_t.request_id());
+        // Each device learned, and the code confirmed, what the change needs.
+        let hello = &duo.sent[0].1;
+        let nonce: [u8; 32] = hello[8..40].try_into().unwrap();
+        let label = || "laptop".to_owned();
+        assert_eq!(at_d.agreed, Agreed::Adding { label: label() });
+        assert_eq!(
+            at_t.agreed,
+            Agreed::Joining {
+                group: GROUP,
+                change: offer().commitment(&nonce),
+                nonce,
+                label: label(),
+            }
+        );
+        assert_eq!(
+            duo.asked,
+            [
+                Some(Partner::Joins { label: label() }),
+                Some(Partner::Adds {
+                    group: GROUP,
+                    name: "Home".into(),
+                    label: "desk".into(),
+                }),
+            ]
+        );
         let expected = [
             (D, HELLO),
             (T, HELLO),
@@ -323,7 +391,7 @@ fn the_third_wrong_code_ends_the_session_and_three_sessions_lock() {
                 duo.enter_wrong();
             }
             assert_eq!(duo.failures(), (F::CodeRejected, F::CodeRejected));
-            for result in duo.results {
+            for result in duo.results.clone() {
                 let refused = result.unwrap().unwrap_err().delay.unwrap();
                 assert_eq!(refused.retry_after_secs(), Some(delay));
                 assert_eq!(
@@ -346,7 +414,7 @@ fn the_third_wrong_code_ends_the_session_and_three_sessions_lock() {
     // Nobody is asked and no code is created while a delay runs.
     world.run(|mut duo| {
         duo.pump();
-        assert_eq!(duo.asked, [false, false]);
+        assert_eq!(duo.asked, [None, None]);
         assert!(duo.code.is_none());
         assert_eq!(kinds(&duo.sent), [(D, 8), (T, 8)]);
         let locked = F::Limit(LimitError::LockedOut {
@@ -395,34 +463,175 @@ fn the_right_code_fails_when_the_devices_see_different_channels() {
         });
     }
 }
+/// Whatever a person in between changes in a hello, the code confirms another request: another
+/// group, parent or rights (both in `change`), name, label or nonce.
 #[test]
-fn a_changed_nonce_makes_the_right_code_fail() {
+fn a_code_never_confirms_another_change() {
     let world = World::new();
-    for sender in [D, T] {
+    let change = HEADER_BYTES + 32;
+    // The first byte of a name or label, and one byte of every other field.
+    let of_d = [
+        HEADER_BYTES - 1,
+        change - 1,
+        change,
+        change + 33,
+        change + 38,
+    ];
+    let of_t = [HEADER_BYTES - 1, HEADER_BYTES + 1];
+    let cases = of_d
+        .map(|at| (D, at))
+        .into_iter()
+        .chain(of_t.map(|at| (T, at)));
+    for (sender, index) in cases {
         world.next_case();
         world.run(|mut duo| {
             duo.alter = Some(Box::new(move |from, message| {
                 let mut message = message.to_vec();
                 if from == sender && message[0] == HELLO {
-                    message[HELLO_BYTES - 1] ^= 1;
+                    message[index] ^= 1;
                 }
                 vec![message]
             }));
             duo.approve();
             duo.enter_right();
-            assert_eq!(duo.tries, [(D, 2), (T, 2)]);
+            assert_eq!(duo.tries, [(D, 2), (T, 2)], "{sender:?} {index}");
             assert!(!duo.paired());
             duo.user(D, Event::Cancel);
         });
     }
 }
 #[test]
+fn the_offered_change_is_fixed_but_not_shown() {
+    let nonce = [6; 32];
+    let first = offer().commitment(&nonce);
+    let mut others = vec![offer().commitment(&[7; 32])];
+    for alter in [
+        |o: &mut JoinOffer| o.group.0[0] ^= 1,
+        |o: &mut JoinOffer| o.head.0[31] ^= 1,
+        |o: &mut JoinOffer| o.rights = NO_RIGHTS,
+        |o: &mut JoinOffer| o.rights.may_remove = false,
+    ] {
+        let mut other = offer();
+        alter(&mut other);
+        others.push(other.commitment(&nonce));
+    }
+    assert!(!others.contains(&first));
+    // SHA-256("our-clipboard/pairing-change/v1\0" || nonce || group || head || rights).
+    let hex: String = first.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        hex,
+        "d6fcf0addb1149489e9aa49e2760dcde68d06754c80c6ce490c0cb97b57b6221"
+    );
+    // Before the code, neither the parent revision nor the rights are in any message.
+    let world = World::new();
+    world.run(|mut duo| {
+        duo.approve();
+        for (_, message) in &duo.sent {
+            assert!(!message.windows(32).any(|w| w == offer().head.0));
+        }
+    });
+}
+#[test]
+fn only_matching_plans_lead_to_a_code() {
+    let add = || Plan::Add(offer());
+    let add_with = |alter: fn(&mut JoinOffer)| {
+        let mut offer = offer();
+        alter(&mut offer);
+        Plan::Add(offer)
+    };
+    let world = World::new();
+    let cases = [
+        (joining(), joining(), F::NoGroup, F::NoGroup),
+        (joining(), finishing(), F::NoGroup, F::NoGroup),
+        (add(), add(), F::AlreadyMember, F::AlreadyMember),
+        (
+            add(),
+            add_with(|o| o.group = GroupId([9; 32])),
+            F::TwoGroups,
+            F::TwoGroups,
+        ),
+        (
+            add_with(|o| o.group = GroupId([9; 32])),
+            finishing(),
+            F::NothingToFinish,
+            F::OtherGroup,
+        ),
+        (Plan::Confirm, joining(), F::Unsupported, F::Unsupported),
+    ];
+    for (by_d, by_t, at_d, at_t) in cases {
+        world.run_plans(honest(), (by_d, by_t), |mut duo| {
+            duo.pump();
+            assert_eq!(duo.failures(), (at_d, at_t));
+            assert_eq!(duo.asked, [None, None]);
+            assert_eq!(duo.resumed, [None, None]);
+        });
+    }
+    // Only this device knows its own list; the other one is told why.
+    let member = add_with(|o| {
+        o.members.insert(TYPER);
+    });
+    for (by_d, at_d, at_t) in [
+        (member, F::AlreadyMember, Stop::AlreadyMember),
+        (add_with(|o| o.full = true), F::GroupFull, Stop::Unavailable),
+    ] {
+        world.run_plans(honest(), (by_d, joining()), |mut duo| {
+            duo.pump();
+            assert_eq!(duo.failures(), (at_d, F::Stopped(at_t)));
+            assert_eq!(duo.asked[D as usize], None);
+        });
+    }
+    let label = "x".repeat(65);
+    world.run_plans(honest(), (add(), Plan::Join { label }), |mut duo| {
+        duo.pump();
+        assert_eq!(duo.failure(T), F::InvalidLabel);
+    });
+    assert_eq!(world.delays(), (None, None));
+}
+#[test]
+fn an_earlier_join_is_finished_only_with_the_device_which_approved_it() {
+    let world = World::new();
+    // Also when the group has become full, perhaps through this very join.
+    let mut full = offer();
+    (full.full, full.members) = (true, [DISPLAYER, TYPER].into());
+    world.run_plans(honest(), (Plan::Add(full), finishing()), |mut duo| {
+        duo.pump();
+        for (role, peer_key) in [(D, TYPER), (T, DISPLAYER)] {
+            assert_eq!(
+                duo.resumed[role as usize],
+                Some(Resumed {
+                    peer_key,
+                    group: GROUP,
+                    revision: REVISION,
+                })
+            );
+        }
+        assert!(duo.asked == [None, None] && duo.results == [None, None] && duo.code.is_none());
+    });
+    // Somebody else does not even learn that there is one.
+    let (mut at_d, mut at_t) = honest();
+    (at_d.own_key, at_t.unverified_peer_key) = ([9; 32], [9; 32]);
+    world.run_plans(
+        (at_d, at_t),
+        (Plan::Add(offer()), finishing()),
+        |mut duo| {
+            duo.pump();
+            assert_eq!(duo.failure(T), F::OtherJoinPending);
+            assert_eq!(kinds(&duo.sent)[..2], [(D, HELLO), (T, 8)]);
+            assert_eq!(duo.resumed, [None, None]);
+        },
+    );
+    assert_eq!(world.delays(), (None, None));
+}
+#[test]
 fn only_a_complementary_hello_of_this_version_is_accepted() {
     let world = World::new();
-    let cases: [(usize, u8, F); 6] = [
-        (5, 2, F::Unsupported),
+    let cases: [(usize, u8, F); 8] = [
+        (5, 1, F::Unsupported),
+        (5, 3, F::Unsupported),
         (4, 1, F::Unsupported),
-        (7, 2, F::Unsupported),
+        (7, 5, F::Unsupported),
+        // The fields of another operation.
+        (7, 2, F::InvalidMessage),
         (6, D.byte(), F::SameRole),
         (6, 0, F::InvalidMessage),
         (6, 3, F::InvalidMessage),
@@ -439,7 +648,7 @@ fn only_a_complementary_hello_of_this_version_is_accepted() {
             }));
             duo.pump();
             assert_eq!(duo.failure(D), failure);
-            assert!(!duo.asked[D as usize]);
+            assert!(duo.asked[D as usize].is_none());
         });
         assert_eq!(world.delays(), (None, None));
     }
@@ -610,7 +819,7 @@ fn either_user_can_cancel_at_every_step() {
                 duo.approve();
                 duo.enter_right();
                 duo.deliver = usize::MAX;
-                let open = duo.results.map(|r| r.is_none());
+                let open = duo.results.clone().map(|r| r.is_none());
                 duo.user(who, Event::Cancel);
                 let other = if who == D { T } else { D };
                 if open[who as usize] {
@@ -764,19 +973,34 @@ fn the_code_is_in_no_message_file_or_result() {
 }
 #[test]
 fn the_request_values_match_an_independent_computation() {
-    let of = |role: Role, nonce: u8| {
-        let mut hello = [nonce; HELLO_BYTES];
-        hello[..8].copy_from_slice(&[b'O', b'C', b'E', b'H', 0, 1, role.byte(), 1]);
-        hello
+    let of = |role: Role, operation: u8, nonce: u8, fields: &[u8]| {
+        let header = [b'O', b'C', b'E', b'H', 0, 2, role.byte(), operation];
+        [&header[..], &[nonce; 32], fields].concat()
     };
-    let (a, b) = (of(T, 0xaa), of(D, 0xbb));
+    let adding = [&[3; 32][..], &[5; 32], b"\x04Home\x04desk"].concat();
+    let (a, b) = (of(T, 3, 0xaa, b"\x06laptop"), of(D, 2, 0xbb, &adding));
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    for (own, peer, side) in [(a, b, Side::A), (b, a, Side::B)] {
-        let request = Request::new(&own, &peer, side, &EXPORTER);
+    for (own, peer, side) in [(&a, &b, Side::A), (&b, &a, Side::B)] {
+        let request = Request::new(own, peer, side, &EXPORTER);
         assert_eq!(
             hex(&request.hello_hash),
-            "24df9cd29292bbf86a5e0d4240036fcc8aa86e09e25b0a64f03ec40549358613"
+            "e48819ff9683bafde432a7f47227b0ec6023d2699b9b8f791e62f85f01688d28"
         );
-        assert_eq!(hex(&request.id), "a743729ebea83f97a98dbc2a82455699");
+        assert_eq!(hex(&request.id), "479e0ee07a7c57387d6a4f68ea85f7ed");
+        let (_, operation) = hello::parse(own).unwrap();
+        let joins = matches!(&operation, Operation::Join { label } if label == "laptop");
+        let adds = matches!(&operation, Operation::Add { group, change, name, label }
+            if *group == GROUP && *change == [5; 32] && name == "Home" && label == "desk");
+        assert!(joins || adds);
+        // Nothing shorter, longer or with other text is a hello.
+        for end in 0..own.len() {
+            assert!(hello::parse(&own[..end]).is_err());
+        }
+        assert!(hello::parse(&[own.as_slice(), &[0]].concat()).is_err());
+        for bad in [0x07, 0xff] {
+            let mut text = own.clone();
+            *text.last_mut().unwrap() = bad;
+            assert!(hello::parse(&text).is_err());
+        }
     }
 }

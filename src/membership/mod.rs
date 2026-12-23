@@ -5,11 +5,14 @@
 //! It does **not** decide whether a revision is allowed: the signers' rights in the parent, the
 //! difference between parent and child, ancestry and forks need the history and are judged by
 //! [`chain`]. A revision with valid signatures is therefore not yet a trusted one. [`store`]
-//! keeps the accepted revisions of this device's group on disk.
+//! keeps the accepted revisions of this device's group on disk. [`change`] builds the changes a
+//! device can propose, and [`pending`] remembers a join which was approved but not completed.
 use crate::identity::{DeviceId, DeviceIdentity};
 use ring::digest;
 pub mod chain;
+pub mod change;
 mod codec;
+pub mod pending;
 pub mod store;
 #[cfg(test)]
 mod tests;

@@ -37,7 +37,7 @@ use super::{
     pair::{Config, DeviceKey, KeyRule, refuse_key, spki},
     *,
 };
-use crate::identity::DeviceIdentity;
+use crate::{identity::DeviceIdentity, membership::MAX_REVISION_BYTES};
 use rustls::pki_types::SubjectPublicKeyInfoDer;
 use std::result::Result;
 mod number;
@@ -58,6 +58,12 @@ const READ_INTERVAL: Duration = Duration::from_millis(2);
 const TCP_WAIT: Duration = Duration::from_secs(5);
 /// Enough for a hello with one group name and one device label, and for the code exchange.
 pub const MAX_MESSAGE: usize = 1024;
+/// Time for the membership change which follows a right code: the history, up to five minutes for
+/// two people to read the exact member list, and the last answers. `pairing::commit` checks at
+/// compile time that its steps fit.
+pub const AUTHENTICATED_LIFETIME: Duration = Duration::from_secs(400);
+/// Then a message can hold one membership revision with its kind.
+pub const MAX_AUTHENTICATED_MESSAGE: usize = MAX_REVISION_BYTES + 1;
 
 /// Contains no number, key, address or received data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +191,7 @@ pub struct EnrollmentChannel {
     binding: [u8; 32],
     side: Side,
     until: Instant,
+    max_message: usize,
     cancel: Arc<AtomicBool>,
     failed: Option<EnrollError>,
     /// The start of a message, with its length, whose rest has not arrived yet.
@@ -266,6 +273,7 @@ impl EnrollmentChannel {
             binding,
             side,
             until,
+            max_message: MAX_MESSAGE,
             cancel,
             failed: None,
             partial: Vec::new(),
@@ -291,9 +299,22 @@ impl EnrollmentChannel {
     pub fn side(&self) -> Side {
         self.side
     }
-    /// Send one message of 1 to [`MAX_MESSAGE`] bytes.
+    /// Allows the size and time of a membership change. Only for a partner who is not a stranger
+    /// any more: `verified` is the key which the pairing code confirmed, now or for the join being
+    /// finished. The limits stay as they are for any other key.
+    pub fn authenticated(&mut self, verified: [u8; 32]) -> Result<(), EnrollError> {
+        if verified != self.peer_key {
+            return Err(EnrollError::PeerSetup);
+        }
+        self.in_force()?;
+        self.until = Instant::now() + AUTHENTICATED_LIFETIME;
+        self.max_message = MAX_AUTHENTICATED_MESSAGE;
+        self.stream.network()?.deadline = Some(self.until);
+        Ok(())
+    }
+    /// Send one message of 1 to [`MAX_MESSAGE`] bytes, or more once [`Self::authenticated`].
     pub fn send(&mut self, message: &[u8]) -> Result<(), EnrollError> {
-        if message.is_empty() || message.len() > MAX_MESSAGE {
+        if message.is_empty() || message.len() > self.max_message {
             return Err(EnrollError::InvalidMessage);
         }
         let mut frame = Vec::with_capacity(2 + message.len());
@@ -316,12 +337,13 @@ impl EnrollmentChannel {
     /// completely; what has is kept for the next call.
     pub fn receive_within(&mut self, wait: Duration) -> Result<Option<Vec<u8>>, EnrollError> {
         let until = Instant::now() + wait;
+        let max_message = self.max_message;
         self.exchange(|stream, partial| {
             loop {
                 let missing = match partial.as_slice() {
                     [high, low, body @ ..] => {
                         let length = usize::from(u16::from_be_bytes([*high, *low]));
-                        if !(1..=MAX_MESSAGE).contains(&length) {
+                        if !(1..=max_message).contains(&length) {
                             return Err(io::ErrorKind::InvalidData.into());
                         }
                         length - body.len()

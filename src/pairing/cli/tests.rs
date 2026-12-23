@@ -1,4 +1,4 @@
-use super::*;
+use super::{super::hello::Partner, *};
 use std::io::Cursor;
 
 fn args(text: &str) -> Vec<String> {
@@ -57,14 +57,14 @@ fn answers_count_only_for_the_question_asked() {
         let line = Zeroizing::new(line.as_bytes().to_vec());
         sender.send(Some(line)).unwrap();
     };
-    terminal.show(&Output::AskApproval);
+    terminal.show(&Output::AskApproval(Partner::Confirm));
     send("y\n");
     assert!(terminal.event().is_none());
     send(" YES\r\n");
     assert!(matches!(terminal.event(), Some(Event::Approve)));
     send("no\n");
     assert!(terminal.event().is_none());
-    terminal.show(&Output::AskApproval);
+    terminal.show(&Output::AskApproval(Partner::Confirm));
     send("no\n");
     assert!(matches!(terminal.event(), Some(Event::Refuse)));
     terminal.show(&Output::AskCode);
