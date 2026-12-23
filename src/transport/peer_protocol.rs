@@ -379,6 +379,10 @@ impl Protocol {
         self.delivery
             .drop_pending_from(DeviceId::from_public_key(peer));
     }
+    /// The device whose event is buffered.
+    pub fn pending_source(&self) -> Option<DeviceId> {
+        self.delivery.pending_source().map(|b| b.source)
+    }
     #[cfg(test)]
     pub fn own(&self) -> PublicPeer {
         self.signing.public
@@ -516,7 +520,7 @@ impl Protocol {
     pub fn maintain(&mut self, estimate: &ClockEstimate) -> Result<()> {
         match self.delivery.maintain(estimate, &SystemBootClock) {
             Ok(()) | Err(BufferError::Clock(ClockError::StaleCalibration)) => Ok(()),
-            Err(_) => Err(Error::Frame),
+            Err(error) => Err(receive_error(error)),
         }
     }
     pub fn receive_idle(
@@ -733,7 +737,8 @@ fn receive_error(error: BufferError) -> Error {
         )))
         | BufferError::Delivery(DeliveryError::Clock(
             ClockError::Unavailable | ClockError::ClockRegressed,
-        )) => Error::Setup,
+        ))
+        | BufferError::Clock(ClockError::Unavailable | ClockError::ClockRegressed) => Error::Setup,
         BufferError::Delivery(DeliveryError::State(StateError::Admission(_))) => Error::Frame,
         BufferError::Closed | BufferError::Delivery(DeliveryError::State(_)) => Error::Worker,
         _ => Error::Frame,

@@ -10,7 +10,7 @@ use crate::{
         store::{MembershipStore, tests as members},
     },
 };
-use link::{Context, Failure};
+use link::{Context, Failure, Relay};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -191,12 +191,14 @@ impl Device {
         let reconnect = relay.map(|relay| {
             Arc::new(Reconnector {
                 tls: tls(),
-                url: relay.url.clone(),
-                token: relay.token.clone(),
-                outer: relay.outer.clone(),
+                relay: Relay {
+                    url: relay.url.clone(),
+                    token: relay.token.clone(),
+                    outer: relay.outer.clone(),
+                    window: RECONNECT_WINDOW,
+                    tcp_wait: RECONNECT_TCP_WAIT,
+                },
                 cancel: Arc::new(AtomicBool::new(false)),
-                window: RECONNECT_WINDOW,
-                tcp_wait: RECONNECT_TCP_WAIT,
             })
         });
         let enrollment = Enrollment {

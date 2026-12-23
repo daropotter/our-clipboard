@@ -1,8 +1,8 @@
 //! What a long-running runner needs from the pilot: saved trust and relay
 //! settings, cancellable first-contact attempts and the same session engine.
 //! No protocol type leaves this module.
-use super::link::{Attempt, Link};
-pub(crate) use super::link::{Failure, Supervision};
+use super::link::{Attempt, Link, Relay};
+pub(crate) use super::link::{Failure, LinkId, Supervision};
 pub(crate) use super::status::State;
 use super::*;
 
@@ -115,12 +115,14 @@ impl Host {
         };
         let relay = Arc::new(Reconnector {
             tls,
-            url: o.relay.clone().unwrap_or_default(),
-            token,
-            outer,
+            relay: Relay {
+                url: o.relay.clone().unwrap_or_default(),
+                token,
+                outer,
+                window,
+                tcp_wait,
+            },
             cancel: Arc::new(AtomicBool::new(false)),
-            window,
-            tcp_wait,
         });
         let mut session = session_config(&o);
         session.seconds = None;
@@ -155,7 +157,7 @@ impl Host {
         self.status.finish(success).map_err(|_| OUTPUT)
     }
     pub fn dial(&self) -> Dialing {
-        let window = self.relay.window;
+        let window = self.relay.relay.window;
         Dialing(
             self.relay.spawn(
                 self.enrollment.signing.public(),
@@ -254,12 +256,14 @@ impl TestHost<'_> {
         };
         let relay = Arc::new(Reconnector {
             tls,
-            url: self.url.into(),
-            token: AccessToken::from_bytes_for_test(self.token.as_bytes()),
-            outer: outbound::relay_roots(Some(self.relay_ca)).unwrap(),
+            relay: Relay {
+                url: self.url.into(),
+                token: AccessToken::from_bytes_for_test(self.token.as_bytes()),
+                outer: outbound::relay_roots(Some(self.relay_ca)).unwrap(),
+                window: self.window,
+                tcp_wait: Duration::from_secs(5),
+            },
             cancel: Arc::new(AtomicBool::new(false)),
-            window: self.window,
-            tcp_wait: Duration::from_secs(5),
         });
         Host {
             session,

@@ -1,4 +1,5 @@
 //! Supervised two-machine pilot over pinned WSS or pretrusted SSH.
+mod channel;
 mod config;
 mod controls;
 mod engine;
@@ -15,7 +16,7 @@ use super::peer_protocol::{self as wire, ExpectedPeer, Hello, Kind, PublicPeer, 
 use super::*;
 use crate::freshness::PeerState;
 use engine::{Enrollment, idle_requested, session};
-use link::{PeerTls, Reconnector};
+use link::{PeerTls, Reconnector, Relay};
 use probe::PROBE_TIMEOUT_MS;
 use status::{Reporter, State as StatusState};
 use std::{
@@ -587,12 +588,14 @@ fn relay_pilot(o: &mut Options, status: &mut Reporter) -> std::result::Result<()
         .map_err(|_| "Pilot status output failed.")?;
     let config = Arc::new(Reconnector {
         tls,
-        url: o.relay.as_ref().unwrap().clone(),
-        token,
-        outer,
+        relay: Relay {
+            url: o.relay.as_ref().unwrap().clone(),
+            token,
+            outer,
+            window: RECONNECT_WINDOW,
+            tcp_wait: RECONNECT_TCP_WAIT,
+        },
         cancel: Arc::new(AtomicBool::new(false)),
-        window: RECONNECT_WINDOW,
-        tcp_wait: RECONNECT_TCP_WAIT,
     });
     let _cancel = config.cancel_on_drop();
     let (reader, writer, guard) = config.initial().map_err(|e| e.message())?;

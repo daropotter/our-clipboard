@@ -1,0 +1,199 @@
+//! One peer as the running session sees it: its transport, if there is one, the attempts to get a
+//! new one, and everything which is known about this peer alone. What does not depend on the peer
+//! stays with the session.
+use super::engine::Config;
+use super::link::{self, Attempt, Failure, Link, LinkId, Reconnector, Supervision};
+use super::probe::ProbeSchedule;
+use super::*;
+use crate::{events::SignedTextEvent, freshness::ClockEstimate, identity::DeviceId};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// What every hello of this session says, and until when the session runs.
+pub(super) struct Own {
+    pub peer: PublicPeer,
+    pub ttl: u32,
+    /// The Lamport clock, shared with attempts, which send their hello from another thread.
+    pub watermark: Arc<AtomicU64>,
+    pub end: u64,
+}
+/// What became of an attempt.
+pub(super) enum Outcome {
+    Pending,
+    Met(Link),
+    /// It failed and is repeated after the delay which the policy gave.
+    Failed(Failure),
+}
+pub(super) struct Channel {
+    /// Identifies this link to the retry policy and in the status, from 0 on.
+    pub id: LinkId,
+    /// Diagnostic prefix only.
+    pub name: String,
+    pub key: [u8; 32],
+    pub device: DeviceId,
+    /// None if this peer cannot be met again after a disconnection.
+    pub relay: Option<Arc<Reconnector>>,
+    pub link: Option<Link>,
+    pub attempt: Option<Attempt>,
+    /// Whether the latest attempt reached the relay room.
+    pub joined: bool,
+    pub next_attempt: u64,
+    /// The peer's session, with its TTL, once it was met in this run.
+    pub known: Option<(PublicPeer, u32)>,
+    /// Nothing which was copied before this may be sent to the peer.
+    pub since: u64,
+    pub probes: ProbeSchedule,
+    pub estimate: Option<ClockEstimate>,
+    pub last_verified_clock: u64,
+    pub calibrated: bool,
+    pub sent_ready: bool,
+    pub peer_ready: bool,
+    /// When the current publication was last sent to the peer.
+    pub last_sent: Option<u64>,
+    pub resumed: bool,
+    pub announced_resume: bool,
+}
+impl Channel {
+    pub fn new(
+        id: LinkId,
+        name: String,
+        key: [u8; 32],
+        relay: Option<Arc<Reconnector>>,
+        now: u64,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            key,
+            device: DeviceId::from_public_key(&key),
+            relay,
+            link: None,
+            attempt: None,
+            joined: false,
+            next_attempt: 0,
+            known: None,
+            since: now,
+            probes: ProbeSchedule::new(now),
+            estimate: None,
+            last_verified_clock: now,
+            calibrated: false,
+            sent_ready: false,
+            peer_ready: false,
+            last_sent: None,
+            resumed: false,
+            announced_resume: false,
+        }
+    }
+    /// Text may pass in both directions.
+    pub fn ready(&self) -> bool {
+        self.link.is_some() && self.calibrated && self.sent_ready && self.peer_ready
+    }
+    pub fn queue(&self, kind: Kind, bytes: Vec<u8>) -> Result<bool> {
+        match &self.link {
+            Some(link) => link.queue(kind, bytes),
+            None => Ok(false),
+        }
+    }
+    /// Send an own event, if the peer is ready for it.
+    pub fn publish(&mut self, event: &SignedTextEvent) -> Result<bool> {
+        let context = event.context();
+        if !self.ready() || context.created_boot_ms < self.since {
+            return Ok(false);
+        }
+        self.queue(Kind::Event, event.to_wire())
+    }
+    /// The transport is gone or new: everything measured or said on the last one is void. The
+    /// clock estimate of the peer's session stays valid for its own lifetime.
+    pub fn reset(&mut self, now: u64) {
+        self.link = None;
+        self.joined = false;
+        self.probes.reset(now);
+        self.calibrated = false;
+        self.sent_ready = false;
+        self.peer_ready = false;
+        self.next_attempt = now + link::delay_ms(0, 0);
+    }
+    pub fn attach(&mut self, link: Link, now: u64) {
+        self.reset(now);
+        self.known = Some((link.peer, link.ttl));
+        self.last_verified_clock = now;
+        self.link = Some(link);
+    }
+    /// Without a transport: look at the running attempt, or start one when it is due.
+    pub fn dial(
+        &mut self,
+        own: &Own,
+        now: u64,
+        supervision: &mut dyn Supervision,
+    ) -> Result<Outcome> {
+        let mut outcome = Outcome::Pending;
+        if self.link.is_some() {
+            return Ok(outcome);
+        }
+        if let Some(pending) = &self.attempt {
+            self.joined = pending.joined.load(Ordering::Relaxed);
+            let finished = match pending.result.try_recv() {
+                Ok(finished) => finished,
+                Err(mpsc::TryRecvError::Disconnected) => Err(Failure::Transport),
+                Err(mpsc::TryRecvError::Empty) => return Ok(outcome),
+            };
+            self.attempt = None;
+            match finished {
+                Ok(link) => return Ok(Outcome::Met(link)),
+                Err(failure) => {
+                    self.retry(failure, now, supervision)?;
+                    outcome = Outcome::Failed(failure);
+                }
+            }
+        }
+        if now >= self.next_attempt
+            && let Some(relay) = &self.relay
+        {
+            if self.known.is_some() {
+                eprintln!(
+                    "[{}] RECONNECTING: checking the pinned peer on a new transport.",
+                    self.name
+                );
+            }
+            supervision.attempting(self.id);
+            self.joined = false;
+            self.attempt = Some(relay.spawn(
+                own.peer,
+                own.ttl,
+                own.watermark.clone(),
+                match self.known {
+                    Some((peer, _)) => relay.tls.resume_expectation(peer),
+                    None => ExpectedPeer {
+                        key: self.key,
+                        session: None,
+                    },
+                },
+                self.known,
+                Duration::from_millis(own.end.saturating_sub(now)),
+            ));
+        }
+        Ok(outcome)
+    }
+    /// Plan the next attempt after a failure, unless it ends the session.
+    pub fn retry(
+        &mut self,
+        failure: Failure,
+        now: u64,
+        supervision: &mut dyn Supervision,
+    ) -> Result<()> {
+        let jitter = getrandom::u32().map_err(|_| Error::Setup)?;
+        let delay = supervision
+            .failed(self.id, failure, self.joined, jitter)
+            .ok_or(failure.error())?;
+        self.next_attempt = now + delay;
+        Ok(())
+    }
+    /// How long without a verified clock reply means that the transport is dead.
+    pub fn check_clock(&self, o: &Config, now: u64) {
+        if o.reconnect
+            && link::clock_stalled(now, self.last_verified_clock)
+            && let Some(link) = &self.link
+        {
+            link.disconnected();
+        }
+    }
+}
