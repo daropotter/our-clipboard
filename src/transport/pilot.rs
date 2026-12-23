@@ -410,10 +410,18 @@ fn wait_offer(path: &Path) -> std::result::Result<PublicOffer, &'static str> {
     PublicOffer::from_wire(&wait_offer_bytes(path, 32_777)?)
         .map_err(|_| "Peer public offer is invalid or oversized.")
 }
+/// Longest another program may keep the offer file to itself, as one copying it can.
+const OFFER_BUSY_LIMIT: Duration = Duration::from_secs(5);
+/// Windows `ERROR_SHARING_VIOLATION` and `ERROR_LOCK_VIOLATION` only.
+fn offer_in_use(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
+}
 fn wait_offer_bytes(path: &Path, limit: usize) -> std::result::Result<Vec<u8>, &'static str> {
+    const UNAVAILABLE: &str = "Peer public offer unavailable or wait expired.";
     let until = Instant::now() + Duration::from_secs(300);
+    let mut in_use_since = None;
     loop {
-        match File::open(path) {
+        let error = match File::open(path) {
             Ok(file) => {
                 if !file
                     .metadata()
@@ -423,20 +431,30 @@ fn wait_offer_bytes(path: &Path, limit: usize) -> std::result::Result<Vec<u8>, &
                     return Err("Peer offer must be a regular file.");
                 }
                 let mut bytes = Vec::new();
-                file.take((limit + 1) as u64)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| "Could not read peer offer.")?;
-                return if bytes.len() > limit {
-                    Err("Peer public offer is invalid or oversized.")
-                } else {
-                    Ok(bytes)
-                };
+                match file.take((limit + 1) as u64).read_to_end(&mut bytes) {
+                    Ok(_) if bytes.len() > limit => {
+                        return Err("Peer public offer is invalid or oversized.");
+                    }
+                    Ok(_) => return Ok(bytes),
+                    Err(error) if offer_in_use(&error) => error,
+                    Err(_) => return Err("Could not read peer offer."),
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && Instant::now() < until => {
-                thread::sleep(Duration::from_millis(100))
+            Err(error) => error,
+        };
+        if offer_in_use(&error) {
+            if in_use_since.get_or_insert_with(Instant::now).elapsed() >= OFFER_BUSY_LIMIT {
+                return Err(UNAVAILABLE);
             }
-            Err(_) => return Err("Peer public offer unavailable or wait expired."),
+        } else if error.kind() == std::io::ErrorKind::NotFound {
+            in_use_since = None;
+        } else {
+            return Err(UNAVAILABLE);
         }
+        if Instant::now() >= until {
+            return Err(UNAVAILABLE);
+        }
+        thread::sleep(Duration::from_millis(100));
     }
 }
 // Expected fingerprint plus CRLF and one overflow byte; bounded in either mode.
@@ -1198,5 +1216,34 @@ mod relay_tests {
             wait_offer(&path).unwrap().fingerprint(),
             offer.fingerprint()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_offer_file_held_for_a_moment_is_read_afterwards_and_not_for_ever() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("offer");
+        std::fs::write(&path, b"synthetic offer").unwrap();
+        let exclusive = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap()
+        };
+        let held = exclusive();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(held);
+        });
+        assert_eq!(wait_offer_bytes(&path, 100).unwrap(), b"synthetic offer");
+        release.join().unwrap();
+        let held = exclusive();
+        let started = Instant::now();
+        assert!(wait_offer_bytes(&path, 100).is_err());
+        assert!(started.elapsed() >= OFFER_BUSY_LIMIT);
+        assert!(started.elapsed() < OFFER_BUSY_LIMIT * 3);
+        drop(held);
     }
 }

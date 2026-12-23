@@ -80,3 +80,31 @@ fn the_runner_session_syncs_both_ways_through_the_windows_gate() {
     a.stop().unwrap();
     let _ = b.stop();
 }
+
+/// The same session loop while a helper really holds the clipboard, for a
+/// received write and for a local copy.
+#[cfg(windows)]
+#[test]
+#[ignore = "replaces and holds the clipboard of a disposable Windows runner"]
+fn a_clipboard_held_for_half_a_second_does_not_stop_the_running_session() {
+    use crate::{clipboard::TextClipboard, session::windows_tests::hold};
+    const INCOMING: &str = "Our Clipboard synthetic held test: incoming";
+    const OUTGOING: &str = "Our Clipboard synthetic held test: outgoing";
+    let (a, b) = pair(Gate::System);
+    a.wait("ready", 1);
+    b.wait("ready", 1);
+    let mut clipboard = TextClipboard::new().unwrap();
+
+    let helper = hold(Duration::from_millis(500));
+    b.copy(INCOMING);
+    b.wait("peer_application_confirmed", 1);
+    helper.join().unwrap();
+    assert!(clipboard.get_text().unwrap() == INCOMING);
+
+    clipboard.set_text(OUTGOING).unwrap();
+    let helper = hold(Duration::from_millis(500));
+    assert_eq!(b.receives().as_deref(), Some(OUTGOING));
+    helper.join().unwrap();
+    a.stop().unwrap();
+    let _ = b.stop();
+}

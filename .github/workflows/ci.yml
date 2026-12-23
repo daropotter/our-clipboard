@@ -52,6 +52,9 @@ jobs:
       - name: Windows lock-state observer on the runner session
         if: runner.os == 'Windows'
         run: cargo test --locked --lib windows_session::native -- --ignored --nocapture
+      - name: Windows clipboard held open by a helper
+        if: runner.os == 'Windows'
+        run: cargo test --locked --lib session::windows_tests -- --ignored --nocapture --test-threads=1
       - name: Windows session gate in front of the runner clipboard
         if: runner.os == 'Windows'
         run: |

@@ -38,5 +38,11 @@ fn open() -> Result<Clipboard, TextError> {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    Clipboard::new().map_err(|_| TextError::ReadFailed)
+    Clipboard::new().map_err(|error| {
+        if crate::origin::held_by_another(error.raw_code()) {
+            TextError::Busy
+        } else {
+            TextError::ReadFailed
+        }
+    })
 }
