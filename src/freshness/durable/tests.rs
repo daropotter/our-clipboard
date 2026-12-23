@@ -644,3 +644,58 @@ fn observed_watermark_survives_restart_and_never_moves_back() {
     assert_eq!(state.clock(), 7);
     assert_eq!(state.reserve_publication(), Ok((1, 8)));
 }
+
+#[test]
+fn only_the_latest_unsent_local_event_can_be_retracted() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = private_directory();
+    let mut f = Fixture::new();
+    let key = DeviceIdentity::generate().unwrap();
+    f.receiver = key.id();
+    let mut state = DurableAdmission::initialize(dir.path(), f.gate(), 1).unwrap();
+    let mut local = |state: &mut DurableAdmission| {
+        let (sequence, lamport) = state.reserve_publication().unwrap();
+        let event = SignedTextEvent::sign(
+            EventContext {
+                group: [1; 32],
+                membership: [2; 32],
+                session: f.session,
+                sequence,
+                lamport,
+                created_unix_ms: 1,
+                created_boot_ms: 50_000,
+                ttl_ms: 30_000,
+            },
+            "local",
+            &key,
+        )
+        .unwrap();
+        state
+            .record_local_event(&event.verify_with_trusted_key(&key.public_key()).unwrap())
+            .unwrap();
+    };
+    assert_eq!(state.retract_unpublished(), Ok(false));
+    local(&mut state);
+    let clock = state.clock();
+    assert_eq!(state.retract_unpublished(), Ok(true));
+    // The clock never goes back, and one event is retracted at most once.
+    assert_eq!((state.clock(), state.winner_source()), (clock, None));
+    assert_eq!(state.retract_unpublished(), Ok(false));
+    // The earlier winner still refuses an older peer event.
+    local(&mut state);
+    local(&mut state);
+    assert_eq!(state.retract_unpublished(), Ok(true));
+    assert_eq!(state.winner_source(), Some(key.id()));
+    // A peer event which has won since is never undone.
+    local(&mut state);
+    let newer = f.event(1, state.clock() + 1, 60_000);
+    let verified = newer
+        .verify_with_trusted_key(&f.source.public_key())
+        .unwrap();
+    assert!(matches!(
+        state.admit(&verified, &f.estimate(), 50_001),
+        Ok(AdmissionDecision::WinnerSelected)
+    ));
+    assert_eq!(state.retract_unpublished(), Ok(false));
+    assert_eq!(state.winner_source(), Some(f.source.id()));
+}

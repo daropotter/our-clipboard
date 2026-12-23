@@ -1,7 +1,7 @@
 //! One application session: hello, admission, buffering, application receipts,
 //! Idle/Pause and reconnect. The runner supplies the streams, settings and status
 //! output; nothing here parses arguments or establishes the first connection.
-use super::super::peer_protocol::{Created, Protocol, Settings};
+use super::super::peer_protocol::{Protocol, Settings};
 use super::link::{self, Attempt, Link, Reconnector, Supervision};
 use super::probe::ProbeSchedule;
 use super::status::{Event as StatusEvent, Reporter, State as StatusState};
@@ -19,7 +19,6 @@ use std::{
         mpsc,
     },
 };
-use zeroize::Zeroizing;
 // Bound network work per iteration so native observation/retries remain serviceable.
 const MAX_FRAMES_PER_TICK: usize = 8;
 const NATIVE_POLL_MS: u64 = 15;
@@ -62,46 +61,31 @@ fn resume_peer(
     protocol: &mut Protocol,
     link: &Link,
     estimate: &mut Option<ClockEstimate>,
-    copied: &mut Option<Copied>,
     outgoing: &mut Option<Outgoing>,
 ) -> Result<bool> {
     let replaced = protocol.replace_peer_session(link.peer)?;
     if replaced {
         *estimate = None;
-        *copied = None;
-        *outgoing = None;
+        discard(protocol, outgoing)?;
     }
     protocol.observe_watermark(link.watermark)?;
     Ok(replaced)
-}
-/// The newest local copy, not signed yet. Signing takes a Lamport value which every
-/// later peer copy has to exceed, so it waits until the peer can learn that value:
-/// until the copy is sent, or has to be ordered against an arriving peer event.
-/// A copy which expires or is dropped before that leaves no trace in the order.
-struct Copied {
-    text: Zeroizing<String>,
-    created: Created,
-    send_after: u64,
-}
-impl Copied {
-    fn sign(self, protocol: &mut Protocol, role: &str) -> Result<Outgoing> {
-        let event = protocol.sign_copied(&self.text, self.created)?;
-        protocol.record_local(&event).inspect_err(|_e| {
-            eprintln!("[{role}] Local order commit failed.");
-        })?;
-        Ok(Outgoing {
-            tracker: protocol.tracker(&event)?,
-            event,
-            send_after: self.send_after,
-            last_sent: None,
-        })
-    }
 }
 struct Outgoing {
     event: SignedTextEvent,
     tracker: DeliveryTracker,
     send_after: u64,
     last_sent: Option<u64>,
+    /// Handed to a transport, so the peer can learn its place in the order.
+    published: bool,
+}
+/// Drop the current publication. One which never left takes no place in the order:
+/// the peer cannot know about it, and its next copy would be ranked as older.
+fn discard(protocol: &mut Protocol, outgoing: &mut Option<Outgoing>) -> Result<()> {
+    if outgoing.take().is_some_and(|out| !out.published) {
+        protocol.retract_unpublished()?;
+    }
+    Ok(())
 }
 /// Signed mode: the identity, the peer its offer or approval bound and, for a named peer,
 /// the durable admission state.
@@ -263,7 +247,6 @@ pub(super) fn run_linked(
     let mut peer_ready = false;
     let mut sent_ready = false;
     let mut clipboard: Option<Box<dyn NativeSession>> = None;
-    let mut copied: Option<Copied> = None;
     let mut outgoing: Option<Outgoing> = None;
     let mut next_retry = started;
     let mut idle = false;
@@ -329,13 +312,8 @@ pub(super) fn run_linked(
                 match outcome {
                     Some(Ok(next)) => {
                         status.state(StatusState::Synchronizing)?;
-                        let replaced = resume_peer(
-                            &mut protocol,
-                            &next,
-                            &mut estimate,
-                            &mut copied,
-                            &mut outgoing,
-                        )?;
+                        let replaced =
+                            resume_peer(&mut protocol, &next, &mut estimate, &mut outgoing)?;
                         (peer, peer_ttl) = (next.peer, next.ttl);
                         link = Some(next);
                         attempt = None;
@@ -421,8 +399,7 @@ pub(super) fn run_linked(
             idle = requested;
             // Never publish a retained local copy after a pause; already queued frames
             // cannot be recalled. Fresh native changes are required after resuming.
-            copied = None;
-            outgoing = None;
+            discard(&mut protocol, &mut outgoing)?;
             if idle {
                 eprintln!(
                     "[{role}] IDLE: local observation, new sends and clipboard writes paused."
@@ -433,8 +410,7 @@ pub(super) fn run_linked(
                 );
             }
         }
-        // Everything that moves the clock needs a transport, so this value is final
-        // by the time a reconnect attempt advertises it.
+        // Admissions, local copies and peer watermarks all move the clock.
         watermark.store(protocol.watermark(), Ordering::Relaxed);
         // Publish control changes before processing any resulting clipboard application.
         report(
@@ -487,13 +463,13 @@ pub(super) fn run_linked(
                             && sent_ready
                             && peer_ready
                         {
-                            // A local copy exists already: order it first, and send it in
-                            // this iteration, so that the peer learns its place.
-                            if let Some(copy) = copied.take() {
-                                outgoing = Some(Outgoing {
-                                    send_after: 0,
-                                    ..copy.sign(&mut protocol, role)?
-                                });
+                            // The event is about to be ordered against a local copy which
+                            // the peer may not have seen. Show it now, so that it cannot be
+                            // retracted after outranking the event. Its regular send follows.
+                            if let Some(out) = &mut outgoing
+                                && !out.published
+                            {
+                                out.published = queue(&link, Kind::Event, out.event.to_wire())?;
                             }
                             let result = if idle {
                                 protocol.receive_idle(&event, estimate)
@@ -610,19 +586,24 @@ pub(super) fn run_linked(
             {
                 status.event(StatusEvent::LocalCopySelected)?;
                 eprintln!("[{role}] New local copy selected.");
-                let created = Created::now()?;
-                let send_after = created.boot_ms
+                discard(&mut protocol, &mut outgoing)?;
+                let event = protocol.sign(&text)?;
+                protocol.record_local(&event).inspect_err(|_e| {
+                    eprintln!("[{role}] Local order commit failed.");
+                })?;
+                watermark.store(protocol.watermark(), Ordering::Relaxed);
+                let tracker = protocol.tracker(&event)?;
+                let send_after = event.context().created_boot_ms
                     + BASE_SEND_HOLDBACK_MS
                     + (DRIFT_HORIZON_MS * u64::from(o.drift))
                         .div_ceil(1_000_000 - u64::from(o.drift))
                     + GRANULARITY_MARGIN_MULTIPLIER * o.granularity;
-                // It replaces the previous copy and any peer event still to be written.
-                outgoing = None;
-                protocol.discard_pending();
-                copied = Some(Copied {
-                    text: Zeroizing::new(text),
-                    created,
+                outgoing = Some(Outgoing {
+                    event,
+                    tracker,
                     send_after,
+                    last_sent: None,
+                    published: false,
                 });
             }
             if now >= next_retry {
@@ -666,17 +647,12 @@ pub(super) fn run_linked(
         if now >= end {
             break;
         }
-        let created = copied.as_ref().map(|copy| copy.created.boot_ms).or(outgoing
-            .as_ref()
-            .map(|out| out.event.context().created_boot_ms));
-        if created.is_some_and(|at| now.saturating_sub(at) >= u64::from(o.ttl)) {
-            copied = None;
-            outgoing = None;
+        if outgoing.as_ref().is_some_and(|out| {
+            now.saturating_sub(out.event.context().created_boot_ms) >= u64::from(o.ttl)
+        }) {
+            discard(&mut protocol, &mut outgoing)?;
             status.event(StatusEvent::LocalEventExpired)?;
             eprintln!("[{role}] Latest local event expired without a confirmed peer application.");
-        }
-        if transport_ready && let Some(copy) = copied.take_if(|copy| now >= copy.send_after) {
-            outgoing = Some(copy.sign(&mut protocol, role)?);
         }
         if transport_ready
             && let Some(out) = &mut outgoing
@@ -687,6 +663,7 @@ pub(super) fn run_linked(
             && queue(&link, Kind::Event, out.event.to_wire())?
         {
             out.last_sent = Some(now);
+            out.published = true;
         }
     }
     eprintln!("[{role}] Pilot duration ended; temporary session buffers discarded.");
@@ -723,6 +700,7 @@ mod tests {
             tracker,
             send_after: 0,
             last_sent: None,
+            published: true,
         })
     }
     /// A replacement transport on which the peer only said hello.
@@ -864,20 +842,15 @@ mod tests {
         ));
         assert_eq!(a.pending_session(), Some(b_public.session));
         let mut kept = Some(estimate(&a, &b));
-        let mut unsigned = Some(Copied {
-            text: Zeroizing::new("synthetic copy".into()),
-            created: Created::now().unwrap(),
-            send_after: 0,
-        });
         let clock = a.watermark();
 
         // The same session on a new transport changes nothing.
         let same = link(a_public, b_public, b.watermark());
         assert_eq!(
-            resume_peer(&mut a, &same, &mut kept, &mut unsigned, &mut unconfirmed),
+            resume_peer(&mut a, &same, &mut kept, &mut unconfirmed),
             Ok(false)
         );
-        assert!(kept.is_some() && unsigned.is_some() && unconfirmed.is_some());
+        assert!(kept.is_some() && unconfirmed.is_some());
         assert_eq!(a.pending_session(), Some(b_public.session));
 
         // B restarts, having lost its own clock.
@@ -886,10 +859,10 @@ mod tests {
         let mut b = Protocol::new(restarted, a_public).unwrap();
         let next = link(a_public, restarted_public, 0);
         assert_eq!(
-            resume_peer(&mut a, &next, &mut kept, &mut unsigned, &mut unconfirmed),
+            resume_peer(&mut a, &next, &mut kept, &mut unconfirmed),
             Ok(true)
         );
-        assert!(kept.is_none() && unsigned.is_none() && unconfirmed.is_none());
+        assert!(kept.is_none() && unconfirmed.is_none());
         assert_eq!(a.pending_session(), None);
         assert_eq!(a.watermark(), clock, "Lamport clock was not kept");
         // Late or duplicated frames of the retired session are refused.

@@ -195,24 +195,6 @@ impl SigningPeer {
         self.public
     }
 }
-/// When a copy was made. Its age counts from here, however late it is signed.
-#[derive(Clone, Copy)]
-pub(super) struct Created {
-    pub unix_ms: u64,
-    pub boot_ms: u64,
-}
-impl Created {
-    pub fn now() -> Result<Self> {
-        let utc = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| Error::Setup)?
-            .as_millis();
-        Ok(Self {
-            unix_ms: u64::try_from(utc).map_err(|_| Error::Setup)?,
-            boot_ms: now()?,
-        })
-    }
-}
 #[derive(Clone, Copy)]
 pub(super) struct Settings {
     pub group: [u8; 32],
@@ -409,19 +391,21 @@ impl Protocol {
         }
         self.observe_watermark(context.lamport)
     }
-    /// A newer local copy is waiting to be signed; see `BufferedDelivery`.
-    pub fn discard_pending(&mut self) {
-        self.delivery.discard_pending();
+    /// The last recorded local event was dropped before it was ever sent.
+    pub fn retract_unpublished(&mut self) -> Result<()> {
+        self.delivery
+            .retract_unpublished()
+            .map_err(|_| Error::Worker)
     }
     pub fn sign(&mut self, text: &str) -> Result<SignedTextEvent> {
-        self.sign_copied(text, Created::now()?)
-    }
-    /// Takes the next Lamport value now, but keeps the age of the copy.
-    pub fn sign_copied(&mut self, text: &str, created: Created) -> Result<SignedTextEvent> {
         let (sequence, lamport) = self
             .delivery
             .reserve_publication()
             .map_err(|_| Error::Worker)?;
+        let utc = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Setup)?
+            .as_millis();
         SignedTextEvent::sign(
             EventContext {
                 group: self.settings.group,
@@ -429,8 +413,8 @@ impl Protocol {
                 session: self.signing.public.session,
                 sequence,
                 lamport,
-                created_unix_ms: created.unix_ms,
-                created_boot_ms: created.boot_ms,
+                created_unix_ms: u64::try_from(utc).map_err(|_| Error::Setup)?,
+                created_boot_ms: now()?,
                 ttl_ms: self.settings.ttl,
             },
             text,
