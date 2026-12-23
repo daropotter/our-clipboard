@@ -124,9 +124,9 @@ impl Scope {
             Err(_) => Err(StateError::Storage),
         }
     }
-    /// The database session is irrelevant for validation; it is never written.
-    fn clock(&self, read_only: bool) -> Result<u64, StateError> {
-        let receiver = ReceiverSession::after_authenticated_handshake(
+    /// The database session is irrelevant for validation, and nobody else ever uses it.
+    fn receiver(&self) -> Result<ReceiverSession, StateError> {
+        ReceiverSession::after_authenticated_handshake(
             ReceiverBinding {
                 group: self.group,
                 membership: [0; 32],
@@ -136,7 +136,10 @@ impl Scope {
             0,
             1,
         )
-        .map_err(|_| StateError::InvalidState)?;
+        .map_err(|_| StateError::InvalidState)
+    }
+    fn clock(&self, read_only: bool) -> Result<u64, StateError> {
+        let receiver = self.receiver()?;
         durable::stored_clock(&self.directory, receiver, ADMISSION_CAPACITY, read_only)
     }
 }
@@ -209,6 +212,21 @@ impl PeerState {
     /// Stored Lamport clock, advertised in the first hello.
     pub fn watermark(&self) -> u64 {
         self.clock
+    }
+    /// Lower a stored clock which cannot be right by this computer's date. To be called before each
+    /// hello: two devices which both state such a clock would otherwise refuse each other, and
+    /// never start the session in which each would lower its own. Returns whether it was lowered.
+    pub fn check_date(&mut self, wall: &WallClock) -> Result<bool, StateError> {
+        if wall.reach(self.clock) != Reach::Beyond {
+            return Ok(false);
+        }
+        self.clock = durable::lower_stored_clock(
+            &self.scope.directory,
+            self.scope.receiver()?,
+            ADMISSION_CAPACITY,
+            wall.ceiling(),
+        )?;
+        Ok(true)
     }
     /// Start a new receiver session. Creation is recorded only after the database
     /// is durable; a database left without a record by a crash is adopted.

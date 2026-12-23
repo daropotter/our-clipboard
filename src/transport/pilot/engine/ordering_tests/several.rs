@@ -22,6 +22,7 @@ pub(super) const PATIENT: How = How {
     policy: Policy::Patient,
     sample_lifetime_ms: None,
     wrong_by_ms: 0,
+    stored_clock: 0,
     cut_off: None,
     gate: Gate::Off,
 };
@@ -513,7 +514,7 @@ type Frames = std::sync::mpsc::SyncSender<Result<(Kind, Vec<u8>)>>;
 /// that a test decides what happens between two steps.
 pub(super) struct Steps<'a, 'b> {
     pub(super) session: &'a mut Session<'b>,
-    member: Arc<Member>,
+    pub(super) member: Arc<Member>,
     copies: Sender<&'static str>,
     pub(super) applied: Receiver<String>,
     /// Keeps the replaced ends of `offer` open.
@@ -651,7 +652,7 @@ impl Steps<'_, '_> {
             next_check: 0,
         });
     }
-    fn local_copy(&mut self, text: &'static str) {
+    pub(super) fn local_copy(&mut self, text: &'static str) {
         self.copies.send(text).unwrap();
         self.session.local_copy().unwrap();
     }

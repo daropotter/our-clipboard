@@ -3,6 +3,8 @@
 use super::super::{group::Member, outbound::tests::Harness};
 use super::*;
 use crate::{
+    events::SessionId,
+    freshness::{ReceiverBinding, ReceiverSession},
     identity::DeviceIdentity,
     membership::{
         Revision,
@@ -137,6 +139,29 @@ impl Mode {
         .unwrap()
     }
 }
+/// The state of a device whose last session ended with this clock.
+fn stored(mode: &Mode, profile: &Path, seed: u8, peer: u8, clock: u64) -> PeerState {
+    crate::private::restrict(profile).unwrap();
+    let (own, peer) = (members::key(seed), members::key(peer));
+    let acquire = || match mode {
+        Mode::Pair => PeerState::acquire(profile, own, peer).unwrap(),
+        Mode::Group(_) => PeerState::acquire_group(profile, own, members::group().0).unwrap(),
+    };
+    let binding = ReceiverBinding {
+        group: match mode {
+            Mode::Pair => pair_group(own, peer),
+            Mode::Group(_) => members::group().0,
+        },
+        membership: [0; 32],
+        receiver: DeviceId::from_public_key(&own),
+        session: SessionId::random().unwrap(),
+    };
+    let session = ReceiverSession::after_authenticated_handshake(binding, 0, 1).unwrap();
+    let mut state = acquire().open(session).unwrap();
+    state.observe_watermark(clock).unwrap();
+    drop(state);
+    acquire()
+}
 type Streams = (Box<dyn Read + Send>, Box<dyn Write + Send>);
 /// Two connected ends in memory. Dropping one end disconnects the other.
 fn pipes() -> (Streams, Streams) {
@@ -163,6 +188,8 @@ struct How {
     sample_lifetime_ms: Option<u64>,
     /// How far the date of this computer is off, in milliseconds.
     wrong_by_ms: i64,
+    /// The logical clock which an earlier run has left on disk, if not zero.
+    stored_clock: u64,
     /// A group member which this device cannot reach.
     cut_off: Option<u8>,
     gate: Gate,
@@ -266,13 +293,15 @@ impl Device {
             tcp_wait: RECONNECT_TCP_WAIT,
         });
         let approved = mode.end(&signing, peer);
+        let durable = (how.stored_clock != 0)
+            .then(|| stored(mode, directory.path(), seed, peer, how.stored_clock));
         let enrollment = Enrollment {
             signing,
             peer: ExpectedPeer {
                 key: DeviceIdentity::from_test_seed(peer).public_key(),
                 session: None,
             },
-            durable: None,
+            durable,
             runtime: None,
         };
         let (copies, copied) = channel();
@@ -304,8 +333,8 @@ impl Device {
             if let Some(member) = member {
                 let streams = streams.map(|streams| (peer, streams)).into_iter().collect();
                 let roster = Roster::new(member, relay).unwrap();
-                let signing = enrollment.signing;
-                return Self::run_member(roster, streams, &config, signing, how, &mut status);
+                let own = (enrollment.signing, enrollment.durable);
+                return Self::run_member(roster, streams, &config, own, how, &mut status);
             }
             let reconnect = relay.map(|relay| {
                 Arc::new(Reconnector {
@@ -354,12 +383,12 @@ impl Device {
         mut roster: Roster,
         streams: Vec<(u8, Streams)>,
         config: &Config,
-        signing: SigningPeer,
+        (signing, durable): (SigningPeer, Option<PeerState>),
         how: How,
         status: &mut Reporter,
     ) -> Result<()> {
         let member = roster.member.clone();
-        let own = Own::new(&signing, None, config, wire::now()?);
+        let own = Own::new(&signing, durable.as_ref(), config, wire::now()?);
         let mut channels = Vec::new();
         roster.fill(&mut channels, wire::now()?);
         for (peer, (input, output)) in streams {
@@ -394,7 +423,7 @@ impl Device {
         run_peers(
             peers,
             own,
-            (signing, None),
+            (signing, durable),
             config,
             &mut Retry(how.policy, Default::default()),
             status,

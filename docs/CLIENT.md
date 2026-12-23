@@ -195,7 +195,8 @@ ceiling = (milliseconds since 1970 + 600,000) × 65,536
   value is accepted when its time comes. Anything beyond is refused (`peer_rejected`), and
   [`peer_clock_beyond_date`](PILOT-STATUS.md#events) names the reason.
 - A device whose own clock is found more than those ten minutes above its ceiling lowers it, makes
-  all connections again, and learns from them how far the others are
+  all connections again, and learns from them how far the others are. Text copied before a
+  connection is back is not sent on it
   (`own_clock_lowered`). Nothing has to be repaired by hand. A connection which
   was refused is tried again at least every five minutes.
 
@@ -204,7 +205,7 @@ does. "The others" have the right date:
 
 | Date of this computer | Late | Early |
 | --- | --- | --- |
-| 1 minute | It takes over a raised clock up to one minute later. Text of the others can be delayed that long, and is lost if its TTL ends first. | The same happens on the other computers with text of this one. |
+| 1 minute | It takes over a raised clock up to one minute later. Until then text of the others waits, and is lost if its TTL ends first; text copied here can lose against an older one and is then not applied there. A new connection becomes ready only after that time. | The same happens on the other computers in their connection with this one. |
 | 1 day or 10 years | It refuses the others and says so. Once the date is right it accepts them. | It can be raised beyond what the others accept. They then refuse it and say so, and it shows `own_clock_far_ahead`. Once the date is right it lowers its clock and is accepted. |
 
 In each case only the connections of the computer with the wrong date are affected; the others go
@@ -214,7 +215,8 @@ A malicious member can raise the clocks to the ceiling, but no further, however 
 devices with the same time accept that, so one valid copy made to one device only no longer
 separates it from another one. What remains: as long as such a member stays connected and keeps
 raising one device to the very ceiling, text from that device reaches another one late by the
-difference between their dates, and not at all if that is longer than the TTL. This ends with
+difference between their dates, and not at all if that is longer than the TTL; for that time text
+of the other one can lose as well. This ends with
 its removal. Computers which set their time over the network differ by far less.
 
 The same ceiling holds for an approved pair. There a value beyond it ends the session like other

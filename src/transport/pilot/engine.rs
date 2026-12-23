@@ -231,10 +231,11 @@ pub(super) fn session(
     enrollment: Option<Enrollment>,
     status: &mut Reporter,
 ) -> Result<()> {
-    let (signing, expected, durable, _runtime) = match enrollment {
+    let (signing, expected, mut durable, _runtime) = match enrollment {
         Some(e) => (e.signing, Some(e.peer), e.durable, e.runtime),
         None => (SigningPeer::new()?, None, None, None),
     };
+    check_stored_clock(durable.as_mut(), o, status)?;
     let own = signing.public();
     // Nothing was published under this session yet; only durable state has a clock.
     let hello = Hello {
@@ -304,12 +305,12 @@ pub(super) fn run_group(
 fn run_peers(
     peers: Peers,
     own: Own,
-    durable: (SigningPeer, Option<PeerState>),
+    mut durable: (SigningPeer, Option<PeerState>),
     o: &Config,
     supervision: &mut dyn Supervision,
     status: &mut Reporter,
 ) -> Result<()> {
-    match peers.first_contact(&own, o, supervision, status)? {
+    match peers.first_contact(&own, durable.1.as_mut(), o, supervision, status)? {
         Some((peers, at, first)) => {
             Session::start(peers, at, first, own, durable, o, supervision, status)?.run()
         }
@@ -340,6 +341,7 @@ impl Peers {
     fn first_contact(
         mut self,
         own: &Own,
+        mut durable: Option<&mut PeerState>,
         o: &Config,
         supervision: &mut dyn Supervision,
         status: &mut Reporter,
@@ -353,6 +355,11 @@ impl Peers {
             }
             if now >= own.end {
                 return Ok(None);
+            }
+            // Also the date can change while nobody is met.
+            check_stored_clock(durable.as_deref_mut(), o, status)?;
+            if let Some(durable) = &durable {
+                own.watermark.store(durable.watermark(), Ordering::Relaxed);
             }
             self.follow(now, status)?;
             for at in 0..self.channels.len() {
@@ -613,17 +620,13 @@ impl<'a> Session<'a> {
         self.protocol.forget_beyond(self.own.wall.ceiling())?;
         self.publish_clock();
         for channel in &mut self.peers.channels {
+            channel.lowered = true;
             if channel.link.is_some() {
                 channel.reset(now);
                 self.supervision.connected(channel.id);
             }
         }
-        self.status.event(StatusEvent::OwnClockLowered)?;
-        eprintln!(
-            "[{}] LOGICAL CLOCK LOWERED: it was beyond what this computer's date and time allow, so the date is wrong now or was wrong before. Check it. Connections are made again; unconfirmed text is not resent.",
-            self.role
-        );
-        Ok(())
+        say_lowered(self.role, self.status)
     }
     fn report(&mut self) -> Result<()> {
         self.peers.report_links(self.supervision, self.status)?;
@@ -818,8 +821,10 @@ impl<'a> Session<'a> {
         let heard = self.hear(at, stated);
         self.contain(at, now, heard)?;
         let channel = &mut self.peers.channels[at];
-        if replaced || !known {
+        if std::mem::take(&mut channel.lowered) || replaced || !known {
             // A session which this one has not met before gets only what is copied from now on.
+            // So does each one after the own clock was lowered: an earlier copy can have a lower
+            // clock than what the peer has seen of this device, which would refuse it as invalid.
             channel.since = now;
             self.withdraw(device)?;
         }
@@ -1159,7 +1164,14 @@ impl<'a> Session<'a> {
         let channel = &mut self.peers.channels[at];
         if let Some(clock) = channel.due(&self.own.wall) {
             self.protocol.observe_watermark(clock)?;
+            if !channel.sent_ready {
+                // It was the clock of the hello. See [`Self::adopt`] on copies made before it.
+                channel.since = now;
+                let device = channel.device;
+                self.withdraw(device)?;
+            }
         }
+        let channel = &mut self.peers.channels[at];
         let Some((peer, _)) = channel.known.filter(|_| channel.link.is_some()) else {
             return Ok(());
         };
@@ -1359,6 +1371,30 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
+}
+fn say_lowered(name: &str, status: &mut Reporter) -> Result<()> {
+    eprintln!(
+        "[{name}] LOGICAL CLOCK LOWERED: it was beyond what this computer's date and time allow, so the date is wrong now or was wrong before. Check it. Connections are made again; unconfirmed text is not resent."
+    );
+    status.event(StatusEvent::OwnClockLowered)
+}
+/// Before a hello states the stored clock. Later on, [`Session::check_own_clock`] does the same.
+pub(super) fn check_stored_clock(
+    durable: Option<&mut PeerState>,
+    o: &Config,
+    status: &mut Reporter,
+) -> Result<()> {
+    let Some(durable) = durable else {
+        return Ok(());
+    };
+    let lowered = durable.check_date(&o.wall).map_err(|error| {
+        eprintln!("{}", wire::state_message(error));
+        Error::Worker
+    })?;
+    if lowered {
+        say_lowered(o.role, status)?;
+    }
+    Ok(())
 }
 /// `link` only in a group.
 pub(super) fn say_beyond_date(

@@ -206,7 +206,8 @@ impl Host {
         self.status.finish(success).map_err(|_| OUTPUT)
     }
     /// None for a group, whose session makes all connections itself.
-    pub fn dial(&self) -> Option<Dialing> {
+    pub fn dial(&mut self) -> Option<Dialing> {
+        engine::check_stored_clock(self.durable.as_mut(), &self.session, &mut self.status).ok()?;
         let Peers::Pair(relay, peer, _) = &self.peers else {
             return None;
         };

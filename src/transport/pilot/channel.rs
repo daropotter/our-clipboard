@@ -70,8 +70,12 @@ pub(super) struct Channel {
     pub told: u64,
     /// The peer's clock of its last hello.
     pub heard: u64,
-    /// Its clock, while that is only [`Reach::Soon`]: taken over as soon as the time allows it.
-    pub ahead: Option<u64>,
+    /// Its clock, while that is only [`Reach::Soon`]: the first value which has to wait, and the
+    /// highest. Each is taken over as soon as the time allows it, so that a peer whose clock keeps
+    /// rising is followed at a distance and not never.
+    pub ahead: Option<(u64, u64)>,
+    /// The own clock was lowered since the last connection.
+    pub lowered: bool,
     /// Whether it was said that the peer's clock is above the ceiling.
     pub announced_beyond: bool,
     /// Whether it was said that the peer may refuse the own clock.
@@ -115,6 +119,7 @@ impl Channel {
             told: 0,
             heard: 0,
             ahead: None,
+            lowered: false,
             announced_beyond: false,
             announced_own_lead: false,
             held: None,
@@ -150,13 +155,18 @@ impl Channel {
         if wall.reach(clock) == Reach::Allowed {
             return Some(clock);
         }
-        self.ahead = self.ahead.max(Some(clock));
+        let (first, highest) = self.ahead.unwrap_or((clock, clock));
+        self.ahead = Some((first.min(clock), highest.max(clock)));
         None
     }
     /// A clock which had to wait, once its time has come.
     pub fn due(&mut self, wall: &WallClock) -> Option<u64> {
-        self.ahead
-            .take_if(|clock| wall.reach(*clock) == Reach::Allowed)
+        let (first, highest) = self.ahead?;
+        if wall.reach(first) != Reach::Allowed {
+            return None;
+        }
+        self.ahead = (first < highest).then_some((highest, highest));
+        Some(first)
     }
     /// The transport is gone or new: everything measured or said on the last one is void. The
     /// clock estimate of the peer's session stays valid for its own lifetime.

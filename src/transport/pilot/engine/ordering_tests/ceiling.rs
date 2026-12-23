@@ -264,12 +264,13 @@ fn a_device_which_is_far_ahead_separates_only_itself_and_recovers() {
     stop_all([a, b, d]);
 }
 
-/// The limit of earlier versions, which know no ceiling.
+/// The limit of earlier versions, which know no ceiling. The old side is only simulated: a peer
+/// driven by hand which ends the connection where an earlier version would.
 fn accepted_by_old(clock: u64, own: u64) -> bool {
     clock.saturating_sub(own) <= 1 << 32
 }
 #[test]
-fn an_earlier_version_works_with_this_one_until_a_clock_is_raised() {
+fn a_peer_with_the_earlier_limit_is_met_until_a_clock_is_raised() {
     let _alone = alone();
     let relay = Harness::new();
     let mode = members_up_to(3);
@@ -346,4 +347,113 @@ fn a_pair_refuses_a_clock_beyond_the_ceiling_too() {
     assert_eq!(ended, Err(Error::Frame));
     assert_eq!(said(a.path("status")), 1);
     assert!(a.applied.try_recv().is_err());
+}
+
+/// Both dates were wrong when the clocks were raised, or the pair is from before the ceiling. If
+/// each stated its stored clock, both would be refused before either could lower its own.
+#[test]
+fn two_devices_which_both_stored_an_implausible_clock_meet_again() {
+    let _serial = crate::freshness::STATE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for mode in [Mode::Pair, group()] {
+        let (ours, theirs) = pipes();
+        let start = |seed, peer, stored_clock, streams| {
+            let how = How {
+                stored_clock,
+                ..PATIENT
+            };
+            Device::open(how, &mode, seed, peer, Some(streams), None)
+        };
+        let a = start(1, 2, 1 << 63, ours);
+        let b = start(2, 1, WallClock::at(date(DAY)).ceiling(), theirs);
+        for device in [&a, &b] {
+            device.wait("ready", 1);
+            assert_eq!(device.count("own_clock_lowered"), 1);
+            assert_eq!(device.count("peer_clock_beyond_date"), 0);
+        }
+        both_ways([&a, &b], ["from a", "from b"]);
+        a.stop().unwrap();
+        let _ = b.stop();
+    }
+}
+/// A copy made after the own clock was lowered, before the next hello, can have a clock which the
+/// peer has already passed for this device. It would close the link for it.
+#[test]
+fn a_copy_made_right_after_the_clock_was_lowered_is_not_sent_to_a_peer_met_before() {
+    let _alone = alone();
+    let sent = Steps::run(|steps, c| {
+        let wall = steps.session.own.wall.clone();
+        steps.local_copy("ordinary");
+        steps.pass_text();
+        let event = copy_at(c, wall.ceiling(), "highest");
+        thread::sleep(Duration::from_millis(300));
+        steps.offer(&event);
+        steps.pass_text();
+        wall.set(date(-DAY));
+        let now = wire::now().unwrap();
+        steps.session.check_own_clock(now).unwrap();
+        steps.local_copy("too early");
+        thread::sleep(Duration::from_millis(5));
+        // Device 3 is met again in the same session.
+        let ((input, output), (their_input, mut their_output)) = pipes();
+        let end = (steps.member.clone(), members::key(3));
+        let (peer, clock) = (steps.session.own.peer, steps.session.protocol.watermark());
+        let session = c.protocol.own();
+        let theirs = thread::spawn(move || {
+            let directory = tempfile::tempdir().unwrap();
+            let store = members_up_to(3).store(3, directory.path()).unwrap();
+            let introduction = Introduction {
+                key: session.key,
+                session: session.session,
+                ttl_ms: TTL,
+                watermark: 100,
+            };
+            let mut input = their_input;
+            let store = Mutex::new(store);
+            let key = members::key(1);
+            exchange::meet(&store, &key, introduction, &mut input, &mut their_output).unwrap();
+            (input, their_output)
+        });
+        let hello = Hello {
+            peer,
+            ttl: TTL,
+            watermark: clock,
+        };
+        let (link, _) = Link::open_member(input, output, hello, end, None, None).unwrap();
+        let _theirs = theirs.join().unwrap();
+        let (now, key) = (wire::now().unwrap(), members::key(3));
+        steps.session.adopt(key, link, now).unwrap();
+        let out = steps.session.outgoing.as_ref().unwrap();
+        let at = steps.at(3);
+        assert!(out.event.context().created_boot_ms < steps.session.peers.channels[at].since);
+        assert_eq!(out.event.context().lamport, clock);
+        // What is copied now is ordered after the hello.
+        steps.local_copy("in time");
+        let out = steps.session.outgoing.as_ref().unwrap();
+        assert_eq!(out.event.context().lamport, 101);
+        assert!(out.event.context().created_boot_ms >= steps.session.peers.channels[at].since);
+    });
+    assert_eq!(sent, [["ordinary"], ["ordinary"]]);
+}
+/// A peer whose clock rises all the time is followed at a distance.
+#[test]
+fn a_waiting_clock_is_not_put_off_by_a_later_one() {
+    let wall = WallClock::at(TODAY);
+    let clock = |ms| WallClock::at(TODAY + ms).ceiling();
+    let mut channel = Channel::new(0, "test".into(), members::key(2), None, 0);
+    for ms in [120_000, 60_000, 180_000] {
+        assert_eq!(channel.hear(clock(ms), &wall), None);
+    }
+    let first = channel.ahead.unwrap().0;
+    assert_eq!(channel.due(&wall), None);
+    wall.set(TODAY + 90_000);
+    assert_eq!(channel.due(&wall), Some(first));
+    assert_eq!(channel.hear(clock(240_000), &wall), None);
+    wall.set(TODAY + 200_000);
+    assert!(channel.due(&wall).is_some());
+    assert_eq!(channel.due(&wall), None);
+    wall.set(TODAY + 300_000);
+    assert!(channel.due(&wall).is_some());
+    assert!(channel.ahead.is_none());
 }
