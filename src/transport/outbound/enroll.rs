@@ -46,7 +46,7 @@ mod number;
 pub use number::ConnectionNumber;
 
 /// Visible to the relay. An approved pair requires another value, so the two never meet.
-const ALPN: &[u8] = b"our-clipboard-enroll/1";
+const ALPN: &[&[u8]] = &[b"our-clipboard-enroll/1"];
 /// RFC 5705 leaves labels with this prefix to private use.
 const EXPORTER_LABEL: &[u8] = b"EXPERIMENTAL our-clipboard/enrollment-channel/v1";
 /// Below the relay's own limit, so that this device gives up first.
@@ -251,7 +251,7 @@ pub fn connect_approved(
     let pair = ApprovedPair::for_upgrade(identity.clone(), peer)?;
     let retry_until = Instant::now() + RETRY_FOR;
     loop {
-        let end = (pair.room, pair.side(), pair.handshake()?, pair.protocol);
+        let end = (pair.room, pair.side(), pair.handshake()?, pair.protocols);
         let limits = (MEETING_TIMEOUT, CHANNEL_LIFETIME);
         match open(&identity, end, &relay, cancel.clone(), limits) {
             // An unreachable relay fails before anything looks at `cancel`.
@@ -267,7 +267,7 @@ pub fn connect_approved(
 }
 fn open(
     identity: &DeviceIdentity,
-    (room, side, handshake, protocol): (Room, Side, Handshake, &'static [u8]),
+    (room, side, handshake, protocols): (Room, Side, Handshake, &[&[u8]]),
     EnrollmentRelay { url, token, outer }: &EnrollmentRelay<'_>,
     cancel: Arc<AtomicBool>,
     (meeting, lifetime): (Duration, Duration),
@@ -279,7 +279,7 @@ fn open(
         finished: Arc::new(AtomicBool::new(false)),
     };
     let established = open_wss_within(url, token, outer.clone(), Some(&control), TCP_WAIT)
-        .and_then(|opened| establish(opened, room, handshake, Some(protocol), Some(&control)));
+        .and_then(|opened| establish(opened, room, handshake, protocols, Some(&control)));
     if cancel.load(Ordering::Relaxed) {
         return Err(EnrollError::Cancelled);
     }

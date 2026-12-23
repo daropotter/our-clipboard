@@ -300,3 +300,169 @@ fn receivers_are_expected_and_withdrawn_one_by_one() {
     );
     assert!(tracker.progress().complete());
 }
+
+const SESSION: SessionId = SessionId([4; 16]);
+fn context(event: &VerifiedTextEvent<'_>, receiver: &DeviceIdentity) -> ReceiptContext {
+    receipt(event, receiver, SESSION).context()
+}
+fn signed(
+    event: &VerifiedTextEvent<'_>,
+    receiver: &DeviceIdentity,
+    outcome: DeliveryOutcome,
+) -> SignedReceipt {
+    SignedReceipt::sign(context(event, receiver), outcome, receiver).unwrap()
+}
+fn skipped(reason: SkipReason) -> DeliveryOutcome {
+    DeliveryOutcome::Skipped(reason)
+}
+const EVERY_OUTCOME: [DeliveryOutcome; 8] = [
+    DeliveryOutcome::Applied,
+    DeliveryOutcome::Buffered,
+    DeliveryOutcome::Failed,
+    DeliveryOutcome::Skipped(SkipReason::Older),
+    DeliveryOutcome::Skipped(SkipReason::Expired),
+    DeliveryOutcome::Skipped(SkipReason::AgeUnknown),
+    DeliveryOutcome::Skipped(SkipReason::BeforeSession),
+    DeliveryOutcome::Skipped(SkipReason::NoClipboard),
+];
+#[test]
+fn second_version_has_one_encoding_for_each_outcome_and_detects_every_change() {
+    let [source, receiver, other] = [(); 3].map(|_| DeviceIdentity::generate().unwrap());
+    let event = event(&source);
+    let event = event.verify_with_trusted_key(&source.public_key()).unwrap();
+    for outcome in EVERY_OUTCOME {
+        let receipt = signed(&event, &receiver, outcome);
+        let bytes = receipt.to_wire();
+        assert_eq!(bytes.len(), RECEIPT_V2_BYTES);
+        assert_eq!(&bytes[..5], b"OCAR\x02");
+        let parsed = SignedReceipt::from_wire(&bytes).unwrap();
+        let verified = parsed.verify_with_trusted_key(&receiver.public_key());
+        assert_eq!(verified.unwrap().outcome(), outcome);
+        assert_eq!(verified.unwrap().context(), context(&event, &receiver));
+        assert_eq!(parsed.to_wire(), bytes);
+        for index in 0..bytes.len() {
+            for bit in 0..8 {
+                let mut changed = bytes.clone();
+                changed[index] ^= 1 << bit;
+                if let Ok(parsed) = SignedReceipt::from_wire(&changed) {
+                    let key = receiver.public_key();
+                    assert!(parsed.verify_with_trusted_key(&key).is_err());
+                }
+            }
+        }
+        assert_eq!(
+            parsed.verify_with_trusted_key(&other.public_key()),
+            Err(ReceiptError::WrongContext)
+        );
+        for length in [0, 5, RECEIPT_BYTES, RECEIPT_V2_BYTES - 1] {
+            assert!(SignedReceipt::from_wire(&bytes[..length]).is_err());
+        }
+        let longer = [bytes.as_slice(), &[0]].concat();
+        assert!(SignedReceipt::from_wire(&longer).is_err());
+    }
+    // Nobody can sign for another device.
+    let context = context(&event, &receiver);
+    assert!(matches!(
+        SignedReceipt::sign(context, DeliveryOutcome::Applied, &other),
+        Err(ReceiptError::WrongContext)
+    ));
+}
+#[test]
+fn unknown_outcomes_and_reasons_are_refused_before_the_signature() {
+    let [source, receiver] = [(); 2].map(|_| DeviceIdentity::generate().unwrap());
+    let event = event(&source);
+    let event = event.verify_with_trusted_key(&source.public_key()).unwrap();
+    let mut bytes = signed(&event, &receiver, DeliveryOutcome::Applied).to_wire();
+    let accepted: Vec<_> = (0..=u16::MAX)
+        .filter(|code| {
+            bytes[205..207].copy_from_slice(&code.to_be_bytes());
+            SignedReceipt::from_wire(&bytes).is_ok()
+        })
+        .collect();
+    let known = [0x100, 0x200, 0x301, 0x302, 0x303, 0x304, 0x305, 0x400];
+    assert_eq!(accepted, known);
+}
+#[test]
+fn a_receipt_of_one_version_is_nothing_in_the_other() {
+    let [source, receiver] = [(); 2].map(|_| DeviceIdentity::generate().unwrap());
+    let event = event(&source);
+    let event = event.verify_with_trusted_key(&source.public_key()).unwrap();
+    let first = receipt(&event, &receiver, SESSION).to_wire();
+    let second = signed(&event, &receiver, DeliveryOutcome::Applied).to_wire();
+    assert!(SignedReceipt::from_wire(&first).is_err());
+    assert!(SignedApplicationReceipt::from_wire(&second).is_err());
+    // Also with a corrected layout: the signature is for one version.
+    let mut upgraded = [&first[..206], &[0], &first[206..]].concat();
+    upgraded[4] = 2;
+    let upgraded = SignedReceipt::from_wire(&upgraded).unwrap();
+    assert_eq!(
+        upgraded.verify_with_trusted_key(&receiver.public_key()),
+        Err(ReceiptError::Signature)
+    );
+    let mut lowered = [&second[..206], &second[207..]].concat();
+    lowered[4] = 1;
+    let lowered = SignedApplicationReceipt::from_wire(&lowered).unwrap();
+    assert_eq!(
+        lowered.verify_with_trusted_key(&receiver.public_key()),
+        Err(ReceiptError::Signature)
+    );
+}
+#[test]
+fn the_highest_rank_counts_in_any_order() {
+    let [source, a, b] = [(); 3].map(|_| DeviceIdentity::generate().unwrap());
+    let event = event(&source);
+    let event = event.verify_with_trusted_key(&source.public_key()).unwrap();
+    let older = skipped(SkipReason::Older);
+    let (buffered, applied) = (DeliveryOutcome::Buffered, DeliveryOutcome::Applied);
+    for order in [
+        [buffered, older, applied],
+        [buffered, applied, older],
+        [older, buffered, applied],
+        [older, applied, buffered],
+        [applied, buffered, older],
+        [applied, older, buffered],
+    ] {
+        let mut tracker = DeliveryTracker::without_targets(&event);
+        for device in [&a, &b] {
+            let device = device.id();
+            let session = SESSION;
+            tracker
+                .expect(ExpectedReceiver { device, session })
+                .unwrap();
+        }
+        let mut highest = 0;
+        for outcome in order {
+            let receipt = signed(&event, &a, outcome);
+            let receipt = receipt.verify_with_trusted_key(&a.public_key()).unwrap();
+            let new = outcome.rank() > highest;
+            highest = highest.max(outcome.rank());
+            for new in [new, false] {
+                let expected = match new {
+                    true => ReceiptDecision::New,
+                    false => ReceiptDecision::Duplicate,
+                };
+                assert_eq!(tracker.observe(&receipt), Ok(expected));
+            }
+        }
+        assert_eq!(tracker.outcome(a.id()), Some(applied));
+        assert_eq!(tracker.outcome(b.id()), None);
+        let counts = OutcomeCounts {
+            applied: 1,
+            unconfirmed: 2,
+            ..OutcomeCounts::default()
+        };
+        assert_eq!(tracker.outcomes(3), counts);
+    }
+}
+#[test]
+fn only_an_outcome_which_a_repetition_can_change_is_not_settled() {
+    let unsettled: Vec<_> = EVERY_OUTCOME.into_iter().filter(|o| !o.settled()).collect();
+    let age_unknown = skipped(SkipReason::AgeUnknown);
+    assert_eq!(unsettled, [DeliveryOutcome::Failed, age_unknown]);
+    // What is only put off is not reported at all.
+    for freshness in [Freshness::TooYoung, Freshness::Muted] {
+        let decision = Some(DeliveryDecision::Skipped(freshness));
+        assert_eq!(DeliveryOutcome::of(decision), None);
+    }
+    assert_eq!(DeliveryOutcome::of(None), Some(DeliveryOutcome::Failed));
+}

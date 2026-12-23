@@ -2,7 +2,8 @@
 use super::*;
 use crate::freshness::{BufferError, BufferedDelivery};
 use crate::receipts::{
-    DeliveryTracker, ExpectedReceiver, RECEIPT_BYTES, ReceiptDecision, SignedApplicationReceipt,
+    DeliveryTracker, ExpectedReceiver, RECEIPT_BYTES, RECEIPT_V2_BYTES, ReceiptDecision,
+    SignedApplicationReceipt,
 };
 use crate::session::NativeSession;
 use crate::{
@@ -36,7 +37,20 @@ const MAX_RETIRED_SESSIONS: usize = 64;
 const GROUP: [u8; 32] = [1; 32];
 const MEMBERSHIP: [u8; 32] = [2; 32];
 const FRAME_MAGIC: &[u8; 5] = b"OCdf\x01";
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Which frames a connection carries. Both ends agreed on it in the TLS handshake; pairs and older
+/// group members only know the first one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Version {
+    #[default]
+    First,
+    /// Receipts of version 2 instead of those of version 1, and frames which may be ignored.
+    Second,
+}
+/// In the second version a frame of an unknown kind from here on is skipped, so that later versions
+/// can add some. Every other unknown kind is invalid data, as in the first version.
+const FIRST_IGNORABLE_KIND: u8 = 128;
+const MAX_IGNORED_BYTES: usize = 64 * 1024;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Request = 1,
     Reply = 2,
@@ -45,6 +59,17 @@ pub(super) enum Kind {
     Ready = 5,
     Retry = 6,
     Rejected = 7,
+    /// A receipt of version 2.
+    Receipt = 8,
+}
+impl Version {
+    pub fn has(self, kind: Kind) -> bool {
+        match kind {
+            Kind::Applied => self == Self::First,
+            Kind::Receipt => self == Self::Second,
+            _ => true,
+        }
+    }
 }
 fn valid(kind: Kind, n: usize) -> bool {
     match kind {
@@ -54,6 +79,7 @@ fn valid(kind: Kind, n: usize) -> bool {
             ..=crate::text::MAX_TEXT_BYTES + TEXT_EVENT_WIRE_OVERHEAD)
             .contains(&n),
         Kind::Applied => n == RECEIPT_BYTES,
+        Kind::Receipt => n == RECEIPT_V2_BYTES,
         Kind::Retry | Kind::Rejected => n == 32,
         Kind::Ready => n == 1,
     }
@@ -81,9 +107,22 @@ pub(super) fn receive(stream: &mut impl Read, kind: Kind) -> Result<Vec<u8>> {
     stream.read_exact(&mut bytes).map_err(io_error)?;
     Ok(bytes)
 }
+#[cfg(test)]
 pub(super) fn read_any(stream: &mut impl Read) -> Result<(Kind, Vec<u8>)> {
+    read_frame(stream, Version::First)
+}
+pub(super) fn read_frame(stream: &mut impl Read, version: Version) -> Result<(Kind, Vec<u8>)> {
+    loop {
+        if let Some(frame) = read_or_skip(stream, version)? {
+            return Ok(frame);
+        }
+    }
+}
+/// None for a frame which was skipped.
+fn read_or_skip(stream: &mut impl Read, version: Version) -> Result<Option<(Kind, Vec<u8>)>> {
     let mut h = [0; 10];
     stream.read_exact(&mut h).map_err(io_error)?;
+    let n = u32::from_be_bytes(h[6..].try_into().map_err(|_| Error::Frame)?) as usize;
     let kind = match h[5] {
         1 => Kind::Request,
         2 => Kind::Reply,
@@ -92,15 +131,25 @@ pub(super) fn read_any(stream: &mut impl Read) -> Result<(Kind, Vec<u8>)> {
         5 => Kind::Ready,
         6 => Kind::Retry,
         7 => Kind::Rejected,
+        8 => Kind::Receipt,
+        FIRST_IGNORABLE_KIND.. if version == Version::Second => {
+            if &h[..5] != FRAME_MAGIC || n > MAX_IGNORED_BYTES {
+                return Err(Error::Frame);
+            }
+            let skipped = std::io::copy(&mut stream.take(n as u64), &mut std::io::sink());
+            return match skipped.map_err(io_error)? {
+                skipped if skipped == n as u64 => Ok(None),
+                _ => Err(Error::Io),
+            };
+        }
         _ => return Err(Error::Frame),
     };
-    let n = u32::from_be_bytes(h[6..].try_into().map_err(|_| Error::Frame)?) as usize;
-    if &h[..5] != FRAME_MAGIC || !valid(kind, n) {
+    if &h[..5] != FRAME_MAGIC || !version.has(kind) || !valid(kind, n) {
         return Err(Error::Frame);
     }
     let mut bytes = vec![0; n];
     stream.read_exact(&mut bytes).map_err(io_error)?;
-    Ok((kind, bytes))
+    Ok(Some((kind, bytes)))
 }
 #[derive(Clone, Copy)]
 pub(super) struct PublicPeer {
@@ -842,6 +891,56 @@ pub(super) fn expect_control_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn frame(kind: u8, length: usize) -> Vec<u8> {
+        let length_field = u32::try_from(length).unwrap().to_be_bytes();
+        [
+            FRAME_MAGIC.as_slice(),
+            &[kind],
+            &length_field,
+            &vec![0; length],
+        ]
+        .concat()
+    }
+    #[test]
+    fn each_version_has_its_own_receipts_and_only_the_second_skips_unknown_frames() {
+        let ready = frame(Kind::Ready as u8, 1);
+        for (version, applied, receipt) in [
+            (Version::First, true, false),
+            (Version::Second, false, true),
+        ] {
+            let accepts = |bytes: &[u8]| read_frame(&mut &bytes[..], version);
+            assert_eq!(accepts(&ready), Ok((Kind::Ready, vec![0])));
+            let old = accepts(&frame(Kind::Applied as u8, RECEIPT_BYTES));
+            assert_eq!(old.is_ok(), applied);
+            let new = accepts(&frame(Kind::Receipt as u8, RECEIPT_V2_BYTES));
+            assert_eq!(new.is_ok(), receipt);
+            for length in [RECEIPT_V2_BYTES - 1, RECEIPT_V2_BYTES + 1] {
+                let wrong = accepts(&frame(Kind::Receipt as u8, length));
+                assert_eq!(wrong, Err(Error::Frame));
+            }
+            for kind in [0, 9, 127] {
+                assert_eq!(accepts(&frame(kind, 0)), Err(Error::Frame));
+            }
+            for kind in [128, 255] {
+                for length in [0, 1, MAX_IGNORED_BYTES] {
+                    let later = [frame(kind, length), ready.clone()].concat();
+                    let expected = match version {
+                        Version::First => Err(Error::Frame),
+                        Version::Second => Ok((Kind::Ready, vec![0])),
+                    };
+                    assert_eq!(accepts(&later), expected);
+                }
+                // Refused by its header, and not waited for.
+                let header = &frame(kind, MAX_IGNORED_BYTES + 1)[..10];
+                assert_eq!(accepts(header), Err(Error::Frame));
+                let mut foreign = frame(kind, 0);
+                foreign[0] ^= 1;
+                assert_eq!(accepts(&foreign), Err(Error::Frame));
+            }
+        }
+        let cut_off = &frame(128, 5)[..12];
+        assert!(read_frame(&mut &cut_off[..], Version::Second).is_err());
+    }
     #[test]
     fn header_limits_are_checked_before_reading_or_allocating_payload() {
         for (kind, n) in [

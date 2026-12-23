@@ -107,7 +107,7 @@ fn approved_devices_authenticate_each_other_without_resumption() {
         for (end, peer) in [(&x, &b), (&y, &a)] {
             assert!(!end.is_handshaking());
             assert_eq!(end.protocol_version(), Some(ProtocolVersion::TLSv1_3));
-            assert_eq!(end.alpn_protocol(), Some(ALPN));
+            assert_eq!(end.alpn_protocol(), Some(ALPN[0]));
             assert!(matches!(
                 end.handshake_kind(),
                 Some(HandshakeKind::Full | HandshakeKind::FullWithHelloRetryRequest)
@@ -391,5 +391,67 @@ fn group_members_meet_and_never_connect_to_a_pair_or_another_key() {
     for wrong in [to_a(&b, ALPN), to_a(&other, GROUP_ALPN)] {
         let (left, right) = (dial(&h, member(&a, &b)), dial(&h, wrong));
         assert!(left.join().unwrap().is_err() && right.join().unwrap().is_err());
+    }
+}
+
+/// A member which knows the second version of the group protocol, or an older one.
+fn member(own: &Arc<DeviceIdentity>, peer: &DeviceIdentity, old: bool) -> ApprovedPair {
+    let (key, group) = (peer.public_key(), GroupId([9; 32]));
+    let (room, side) = rendezvous(&own.public_key(), &key, Some(&group)).unwrap();
+    let protocols: &[&[u8]] = match old {
+        true => &[GROUP_FIRST],
+        false => &[GROUP_SECOND, GROUP_FIRST],
+    };
+    let own = DeviceKey::certified(own.clone());
+    ApprovedPair::with_role(own, key, room, side, protocols).unwrap()
+}
+/// Which version two members agree on; a connection between any two versions works.
+#[cfg(feature = "clipboard")]
+#[test]
+fn members_agree_on_the_newest_version_which_both_know() {
+    let (a, b) = devices();
+    let h = Harness::new();
+    // The TLS client, side A, is the one with the lower key; either can be the older one.
+    for (old_a, old_b) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (left, right) = (member(&a, &b, old_a), member(&b, &a, old_b));
+        assert!(left.side() == Side::A && left.room == right.room);
+        let (left, right) = (dial(&h, left), dial(&h, right));
+        for end in [left, right] {
+            let (reader, _writer, _guard) = end.join().unwrap().unwrap();
+            assert_eq!(second_group_version(&reader).unwrap(), !old_a && !old_b);
+        }
+    }
+    // A pair never gets there.
+    let left = dial(&h, ApprovedPair::new(a.clone(), b.public_key()).unwrap());
+    let right = dial(&h, ApprovedPair::new(b.clone(), a.public_key()).unwrap());
+    for end in [left, right] {
+        let (reader, _writer, _guard) = end.join().unwrap().unwrap();
+        assert!(!second_group_version(&reader).unwrap());
+    }
+}
+/// The relay sees the names in the first message and can change them.
+#[test]
+fn a_relay_cannot_lower_the_version() {
+    let (a, b) = devices();
+    for lowered in [false, true] {
+        let (mut client, mut server) = (
+            connection(&member(&a, &b, false)),
+            connection(&member(&b, &a, false)),
+        );
+        let mut first = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut first).unwrap();
+        }
+        let at = first
+            .windows(GROUP_SECOND.len())
+            .position(|name| name == GROUP_SECOND)
+            .unwrap();
+        if lowered {
+            first[at..][..GROUP_FIRST.len()].copy_from_slice(GROUP_FIRST);
+        }
+        server.read_tls(&mut first.as_slice()).unwrap();
+        server.process_new_packets().unwrap();
+        let (at_client, at_server, _) = run(&mut client, &mut server);
+        assert_eq!(at_client.is_ok() && at_server.is_ok(), !lowered);
     }
 }

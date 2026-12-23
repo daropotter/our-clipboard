@@ -18,15 +18,20 @@ use rustls::{
     },
     sign::{CertifiedKey, Signer, SigningKey, public_key_to_spki},
 };
-/// Visible to the relay. Both ends require it, so another protocol or an
-/// incompatible later version never shares a session with this one.
-const ALPN: &[u8] = b"our-clipboard-pair/1";
+/// Visible to the relay. Both ends require one which they have in common, so another protocol or
+/// an incompatible later version never shares a session with this one.
+const ALPN: &[&[u8]] = &[b"our-clipboard-pair/1"];
 const ROOM_DOMAIN: &[u8] = b"our-clipboard/approved-pair-room/v1\0";
-/// The same for two members of a group. The separate name keeps the two modes apart.
-const GROUP_ALPN: &[u8] = b"our-clipboard-group/1";
+/// The same for two members of a group. The separate names keep the two modes apart. The second
+/// version has other frames after the same membership exchange. It is not offered yet. TLS covers the offer and the choice with the handshake
+/// signatures of both device keys, so a relay can prevent a connection but not lower its version.
+const GROUP_ALPN: &[&[u8]] = &[GROUP_FIRST];
+const GROUP_FIRST: &[u8] = b"our-clipboard-group/1";
+#[cfg(any(test, feature = "clipboard"))]
+const GROUP_SECOND: &[u8] = b"our-clipboard-group/2";
 const GROUP_ROOM_DOMAIN: &[u8] = b"our-clipboard/group-member-room/v1\0";
 /// The same for turning an approved pair into a group. It carries membership and never text.
-pub(super) const UPGRADE_ALPN: &[u8] = b"our-clipboard-pair-upgrade/1";
+pub(super) const UPGRADE_ALPN: &[&[u8]] = &[b"our-clipboard-pair-upgrade/1"];
 const UPGRADE_ROOM_DOMAIN: &[u8] = b"our-clipboard/pair-upgrade-room/v1\0";
 
 pub(super) fn spki(public: &[u8; 32]) -> SubjectPublicKeyInfoDer<'static> {
@@ -257,14 +262,16 @@ pub(super) enum Config {
     Server(Arc<ServerConfig>),
 }
 impl Config {
-    /// TLS 1.3 only, one ALPN protocol, raw keys in both directions, peer judged by `rule`.
+    /// TLS 1.3 only, one of these ALPN protocols with the preferred one first, raw keys in both
+    /// directions, peer judged by `rule`.
     pub(super) fn raw_key(
         own: CertifiedKey,
         rule: impl KeyRule,
         side: Side,
-        protocol: &[u8],
+        protocols: &[&[u8]],
     ) -> R<Self> {
         let own = Arc::new(own);
+        let protocols: Vec<_> = protocols.iter().map(|name| name.to_vec()).collect();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = Arc::new(RawKeyVerifier {
             rule,
@@ -281,7 +288,7 @@ impl Config {
                     .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(
                         own,
                     )));
-                config.alpn_protocols = vec![protocol.to_vec()];
+                config.alpn_protocols = protocols;
                 config.resumption = Resumption::disabled();
                 config.enable_sni = false;
                 Self::Client(Arc::new(config))
@@ -292,7 +299,7 @@ impl Config {
                     .map_err(|_| RelayError::Configuration)?
                     .with_client_cert_verifier(verifier)
                     .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(own)));
-                config.alpn_protocols = vec![protocol.to_vec()];
+                config.alpn_protocols = protocols;
                 config.session_storage = Arc::new(NoServerSessionStorage {});
                 config.send_tls13_tickets = 0;
                 Self::Server(Arc::new(config))
@@ -313,7 +320,7 @@ pub struct ApprovedPair {
     pub(super) room: Room,
     side: Side,
     config: Config,
-    pub(super) protocol: &'static [u8],
+    pub(super) protocols: &'static [&'static [u8]],
 }
 impl ApprovedPair {
     pub fn new(identity: Arc<DeviceIdentity>, peer: [u8; 32]) -> R<Self> {
@@ -343,13 +350,13 @@ impl ApprovedPair {
         peer: [u8; 32],
         room: Room,
         side: Side,
-        protocol: &'static [u8],
+        protocols: &'static [&'static [u8]],
     ) -> R<Self> {
         Ok(Self {
             room,
             side,
-            config: Config::raw_key(own, PinnedKey(spki(&peer)), side, protocol)?,
-            protocol,
+            config: Config::raw_key(own, PinnedKey(spki(&peer)), side, protocols)?,
+            protocols,
         })
     }
     pub fn side(&self) -> Side {
@@ -381,10 +388,17 @@ pub(crate) fn connect_pair_controlled(
         (url, token, outer),
         pair.room,
         pair.handshake()?,
-        Some(pair.protocol),
+        pair.protocols,
         control,
         patience,
     )
+}
+/// Whether the two members agreed on the second version of the group protocol.
+#[cfg(feature = "clipboard")]
+pub(crate) fn second_group_version(connection: &RelayReader) -> R<bool> {
+    let stream = connection.0.stream.lock();
+    let stream = stream.map_err(|_| RelayError::Transport)?;
+    Ok(stream.protocol() == Some(GROUP_SECOND))
 }
 #[cfg(test)]
 pub(super) mod tests;

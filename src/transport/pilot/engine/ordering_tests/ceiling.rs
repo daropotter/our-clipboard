@@ -420,7 +420,8 @@ fn a_copy_made_right_after_the_clock_was_lowered_is_not_sent_to_a_peer_met_befor
             ttl: TTL,
             watermark: clock,
         };
-        let (link, _) = Link::open_member(input, output, hello, end, None, None).unwrap();
+        let (link, _) =
+            Link::open_member(input, output, hello, end, Version::First, None, None).unwrap();
         let _theirs = theirs.join().unwrap();
         let (now, key) = (wire::now().unwrap(), members::key(3));
         steps.session.adopt(key, link, now).unwrap();
