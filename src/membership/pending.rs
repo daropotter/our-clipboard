@@ -49,7 +49,8 @@ impl PendingJoin {
             body,
         })
     }
-    /// The device which can complete the join; its key was verified with the pairing code.
+    /// The device which can complete the join. Its key was verified with the pairing code, or this
+    /// device's user had approved it before.
     pub fn approver(&self) -> [u8; 32] {
         self.approver
     }

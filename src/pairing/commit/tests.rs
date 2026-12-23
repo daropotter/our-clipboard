@@ -1,4 +1,4 @@
-use super::super::pake::Confirmed;
+use super::super::{pake::Confirmed, session::Paired};
 use super::*;
 use crate::{
     freshness::STATE_TEST_LOCK,
@@ -323,8 +323,19 @@ fn both_users_approve_one_exact_list_and_both_stores_have_it() {
     );
 }
 
+type Connect = fn(&Device, &Device, Script) -> Seen;
 /// The states two devices may be in after any interruption, and how they leave them.
 fn settle(a: &Device, b: &Device, before: &(RevisionId, Vec<Member>), context: &str) {
+    settle_by((pair, resume), a, b, before, context);
+}
+/// The same with other ways to add the new device and to finish its pending join.
+fn settle_by(
+    (add, finish): (Connect, Connect),
+    a: &Device,
+    b: &Device,
+    before: &(RevisionId, Vec<Member>),
+    context: &str,
+) {
     let at_a = a.state().unwrap();
     let a_has_b = at_a.1.iter().any(|member| member.key == b.key());
     assert_eq!(a_has_b, at_a != *before, "{context}");
@@ -337,7 +348,7 @@ fn settle(a: &Device, b: &Device, before: &(RevisionId, Vec<Member>), context: &
         LocalGroup::Pending(pending) => {
             // Never anything else than what the member has, if it has anything.
             assert!(!a_has_b || pending.id() == at_a.0, "{context}");
-            let seen = resume(a, b, Script::default());
+            let seen = finish(a, b, Script::default());
             if a_has_b {
                 assert!(joined(&seen), "{context}");
                 assert!(seen.changes.is_empty(), "approved before");
@@ -350,7 +361,7 @@ fn settle(a: &Device, b: &Device, before: &(RevisionId, Vec<Member>), context: &
     assert_eq!(b.state().is_some(), a_has_b, "{context}");
     if !a_has_b {
         assert!(b.pending().is_none(), "{context}");
-        assert!(joined(&pair(a, b, Script::default())), "{context}");
+        assert!(joined(&add(a, b, Script::default())), "{context}");
     }
     assert_eq!(a.state(), b.state(), "{context}");
 }
@@ -848,4 +859,271 @@ fn an_unknown_device_asking_for_a_join_gets_and_causes_nothing() {
         text,
         super::super::session::Failure::NothingToFinish.message()
     );
+}
+
+/// The same change without a code, between two devices which had approved each other.
+#[cfg(feature = "os-keyring")]
+mod upgrade {
+    use super::*;
+    use crate::{
+        membership::upgrade::{agree, hello, prepare},
+        pairing::{
+            cli::{Met, commit, plan, settings},
+            hello::Plan,
+            session::Failure,
+        },
+    };
+
+    fn plan_of(device: &Device, peer: [u8; 32], manage: Option<&str>) -> Result<Plan, Failure> {
+        let mut options = vec!["--relay", "-"];
+        options.extend(
+            manage
+                .iter()
+                .flat_map(|manage| ["--manage-members", manage]),
+        );
+        let options: Vec<_> = options.into_iter().map(String::from).collect();
+        let options = settings(None, &options, true).unwrap();
+        prepare(plan(&device.local(), device.key(), &options).unwrap(), peer)
+    }
+    /// What both devices conclude from the first messages.
+    fn greet(a: (&Device, &Plan), b: (&Device, &Plan)) -> [Result<Met, Failure>; 2] {
+        let [of_a, of_b] = [a.1, b.1].map(|plan| hello(plan).unwrap());
+        [agree(a.1, b.0.key(), &of_b), agree(b.1, a.0.key(), &of_a)]
+    }
+    fn refusals(a: &Device, b: &Device) -> [Failure; 2] {
+        let plans = [plan_of(a, b.key(), None), plan_of(b, a.key(), None)];
+        let [at_a, at_b] = plans.map(Result::unwrap);
+        greet((a, &at_a), (b, &at_b)).map(|met| met.unwrap_err())
+    }
+    fn upgrade_as(a: &Device, b: &Device, manage: Option<&str>, script: Script) -> Seen {
+        let at_a = plan_of(a, b.key(), manage).unwrap();
+        let at_b = plan_of(b, a.key(), None).unwrap();
+        let [met_a, met_b] = greet((a, &at_a), (b, &at_b)).map(Result::unwrap);
+        let Plan::Add(offer) = at_a else {
+            panic!("no member")
+        };
+        let (mut of_a, mut of_b) = (a.local(), b.local());
+        let now = Instant::now();
+        let (at_a, at_b) = ((&a.identity, a.path()), (&b.identity, b.path()));
+        connect(
+            commit(at_a, &mut of_a, Some(offer), met_a, now).unwrap(),
+            commit(at_b, &mut of_b, None, met_b, now).unwrap(),
+            script,
+        )
+    }
+    /// Runs the command on both devices, whatever state they are in.
+    fn upgrade(a: &Device, b: &Device, script: Script) -> Seen {
+        upgrade_as(a, b, None, script)
+    }
+
+    #[test]
+    fn both_users_approve_one_exact_list_which_names_no_pairing() {
+        let _serial = serial();
+        let (a, b) = (Device::founder(1), Device::new(2));
+        let seen = upgrade(&a, &b, Script::default());
+        assert!(joined(&seen));
+        let [(M, at_a), (N, at_b)] = seen.changes.as_slice() else {
+            panic!("both users are asked once")
+        };
+        assert_eq!(at_a, at_b);
+        assert_eq!(at_a.body.pairing_request, [0; 16]);
+        assert_eq!(at_a.body.pairing_binding, [0; 32]);
+        assert_eq!(a.state(), b.state());
+        let members = a.state().unwrap().1;
+        assert_eq!(members, at_a.body.members);
+        assert_eq!(members.len(), 2);
+        // Once more: there is nothing left to do, and nothing changes.
+        assert_eq!(refusals(&a, &b), [Failure::AlreadyMember; 2]);
+    }
+    #[test]
+    fn devices_in_other_states_are_refused_before_any_change() {
+        let _serial = serial();
+        let (a, b) = (Device::founder(1), Device::new(2));
+        let (other, fresh) = (Device::founder(3), Device::new(4));
+        assert_eq!(refusals(&a, &other), [Failure::TwoGroups; 2]);
+        assert_eq!(refusals(&b, &fresh), [Failure::NoGroup; 2]);
+        // Always a group of two: a third device needs a pairing.
+        assert!(joined(&upgrade(&a, &b, Script::default())));
+        for member in [&a, &b] {
+            let refused = plan_of(member, fresh.key(), None).unwrap_err();
+            assert_eq!(refused, Failure::GroupFull);
+        }
+        // A member which has lost its group is not added a second time. It learns of that from the
+        // other device's answer.
+        let lost = Device::new(2);
+        let plans = [plan_of(&a, b.key(), None), plan_of(&lost, a.key(), None)];
+        let [at_a, at_lost] = plans.map(Result::unwrap);
+        let [refused, _] = greet((&a, &at_a), (&lost, &at_lost));
+        assert_eq!(refused.unwrap_err(), Failure::AlreadyMember);
+    }
+    #[test]
+    fn a_pending_join_is_finished_only_with_the_device_it_was_approved_for() {
+        let _serial = serial();
+        let (a, b, other) = (Device::founder(1), Device::new(2), Device::founder(3));
+        let lost = Script {
+            kill: Some((N, 4)),
+            ..Script::default()
+        };
+        upgrade(&a, &b, lost);
+        let pending = b.pending().unwrap();
+        let refused = plan_of(&b, other.key(), None).unwrap_err();
+        assert_eq!(refused, Failure::OtherJoinPending);
+        assert_eq!(b.pending().unwrap().id(), pending.id());
+        // Either command finishes it.
+        assert!(joined(&resume(&a, &b, Script::default())));
+        let (a, b) = (Device::founder(1), Device::new(2));
+        let lost = Script {
+            kill: Some((N, 4)),
+            ..Script::default()
+        };
+        pair(&a, &b, lost);
+        let seen = upgrade(&a, &b, Script::default());
+        assert!(joined(&seen) && seen.changes.is_empty());
+        assert_eq!(a.state(), b.state());
+    }
+    #[test]
+    fn a_crash_or_a_lost_connection_anywhere_ends_in_one_state() {
+        let _serial = serial();
+        let way: (Connect, Connect) = (upgrade, upgrade);
+        let mut points = 0;
+        for point in 0.. {
+            let (a, b) = (Device::founder(1), Device::new(2));
+            let before = a.state().unwrap();
+            CRASH.set(Some(point));
+            let seen = upgrade(&a, &b, Script::default());
+            if CRASH.take().is_some() {
+                assert!(joined(&seen));
+                break;
+            }
+            points += 1;
+            assert!(!joined(&seen));
+            settle_by(way, &a, &b, &before, &format!("crash point {point}"));
+        }
+        assert_eq!(points, 7);
+        for arrived in 0..=6 {
+            for who in [Some(M), Some(N), None] {
+                let (a, b) = (Device::founder(1), Device::new(2));
+                let before = a.state().unwrap();
+                let script = Script {
+                    kill: who.map(|who| (who, arrived)),
+                    cut: who.is_none().then_some(arrived),
+                    ..Script::default()
+                };
+                upgrade(&a, &b, script);
+                settle_by(way, &a, &b, &before, &format!("{who:?} after {arrived}"));
+            }
+        }
+    }
+    #[test]
+    fn a_no_on_either_side_changes_nothing_anywhere() {
+        let _serial = serial();
+        let (a, b) = (Device::founder(1), Device::new(2));
+        let before = a.state();
+        for who in [M, N] {
+            let script = Script {
+                answer: Some((who, || Event::Refuse)),
+                ..Script::default()
+            };
+            let results = upgrade(&a, &b, script).results;
+            assert_eq!(results[who as usize], Some(Err(F::Refused)));
+            let told = Some(Err(F::Stopped(Stop::Refused)));
+            assert_eq!(results[1 - who as usize], told);
+            assert!(a.state() == before && matches!(b.local(), LocalGroup::None));
+        }
+    }
+    /// Replayed inside a connection of the two approved devices; nobody else gets that far.
+    #[test]
+    fn messages_of_an_earlier_upgrade_cause_no_other_change() {
+        let _serial = serial();
+        let (a, b) = (Device::founder(1), Device::new(2));
+        let before = a.state().unwrap();
+        // An upgrade in which the new device should manage members, and which was not completed.
+        let mut earlier = Vec::new();
+        let record = |_, message: &[u8]| {
+            earlier.push(message.to_vec());
+            vec![message.to_vec()]
+        };
+        let script = Script {
+            alter: Some(Box::new(record)),
+            answer: Some((N, || Event::Refuse)),
+            ..Script::default()
+        };
+        upgrade(&a, &b, script);
+        assert_eq!(a.state().unwrap(), before);
+        // Now it should not. The old proposal is not the announced one, and is not even shown.
+        let old = |end, message: &[u8]| {
+            let found = earlier.iter().find(|old| end == M && old[0] == message[0]);
+            vec![found.map_or(message.to_vec(), Clone::clone)]
+        };
+        let script = Script {
+            alter: Some(Box::new(old)),
+            ..Script::default()
+        };
+        let seen = upgrade_as(&a, &b, Some("no"), script);
+        assert_eq!(seen.results[N as usize], Some(Err(F::ProposalMismatch)));
+        assert!(seen.changes.iter().all(|(end, _)| *end == M));
+        assert_eq!(a.state().unwrap(), before);
+        assert!(matches!(b.local(), LocalGroup::None));
+
+        // An old first message after the upgrade meets a device which is a member already.
+        let old = hello(&plan_of(&a, b.key(), None).unwrap()).unwrap();
+        assert!(joined(&upgrade(&a, &b, Script::default())));
+        let now = plan_of(&b, a.key(), None).unwrap();
+        assert_eq!(
+            agree(&now, a.key(), &old).unwrap_err(),
+            Failure::AlreadyMember
+        );
+    }
+    #[test]
+    fn a_pairing_and_an_upgrade_never_confirm_each_other() {
+        let _serial = serial();
+        let (a, b) = (Device::founder(1), Device::new(2));
+        let mut store = a.store();
+        let offer = JoinOffer::new(&store, a.key(), MANAGES_MEMBERS).unwrap();
+        let without_code = |paired: Paired| Grounds::approved(paired.peer_key(), paired.agreed);
+        for upgrading in [M, N] {
+            let (at_a, at_b) = proofs(&a, &b, &offer);
+            let (at_a, at_b) = match upgrading {
+                M => (without_code(at_a), at_b.into()),
+                N => (at_a.into(), without_code(at_b)),
+            };
+            let now = Instant::now();
+            let seen = connect(
+                Commit::add(&mut store, &a.identity, offer.clone(), at_a, now),
+                Commit::join(b.path(), &b.identity, at_b, now),
+                Script::default(),
+            );
+            assert_eq!(seen.results[N as usize], Some(Err(F::ProposalMismatch)));
+            assert!(matches!(b.local(), LocalGroup::None));
+        }
+    }
+    #[test]
+    fn only_whole_first_messages_of_this_version_count() {
+        let _serial = serial();
+        let (a, b) = (Device::founder(1), Device::new(2));
+        let plan = plan_of(&b, a.key(), None).unwrap();
+        let good = hello(&plan_of(&a, b.key(), None).unwrap()).unwrap();
+        let read = |bytes: &[u8]| agree(&plan, a.key(), bytes).map(|_| ());
+        assert_eq!(read(&good), Ok(()));
+        for end in 0..good.len() {
+            assert_eq!(read(&good[..end]), Err(Failure::InvalidMessage), "{end}");
+        }
+        assert_eq!(
+            read(&[&good[..], &[0]].concat()),
+            Err(Failure::InvalidMessage)
+        );
+        let changed = |at: usize, value: u8| {
+            let mut bytes = good.clone();
+            bytes[at] = value;
+            read(&bytes)
+        };
+        // The magic of a pairing hello, a later version, an unknown operation.
+        assert_eq!(changed(3, b'H'), Err(Failure::InvalidMessage));
+        assert_eq!(changed(4, 2), Err(Failure::Unsupported));
+        assert_eq!(changed(5, 9), Err(Failure::Unsupported));
+        for reason in [Stop::Refused, Stop::Cancelled, Stop::InvalidData] {
+            let stopped = Err(Failure::Stopped(reason));
+            assert_eq!(read(&encode_stop(reason)), stopped);
+        }
+    }
 }

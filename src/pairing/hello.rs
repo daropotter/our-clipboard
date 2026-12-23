@@ -22,9 +22,11 @@ use crate::membership::{
 
 pub(super) const PROTOCOL_VERSION: u16 = 2;
 pub(super) const MAGIC: &[u8; 4] = b"OCEH";
-pub(super) const NONCE_BYTES: usize = 32;
+pub(crate) const NONCE_BYTES: usize = 32;
+/// Before the operation.
+const PREFIX_BYTES: usize = 4 + 2 + 1;
 /// Before the fields of the operation.
-pub(super) const HEADER_BYTES: usize = 4 + 2 + 1 + 1 + NONCE_BYTES;
+pub(super) const HEADER_BYTES: usize = PREFIX_BYTES + 1 + NONCE_BYTES;
 const NONCE_START: usize = HEADER_BYTES - NONCE_BYTES;
 
 /// What this device brings to the pairing.
@@ -57,7 +59,7 @@ pub enum Partner {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Operation {
+pub(crate) enum Operation {
     Add {
         group: GroupId,
         change: [u8; 32],
@@ -74,8 +76,8 @@ pub(super) enum Operation {
 }
 
 /// What two compatible hellos lead to.
-pub(super) enum Course {
-    /// Ask both users, then compare the code.
+pub(crate) enum Course {
+    /// A new join: ask both users, then compare the code. Approved devices need neither.
     Code(Partner),
     /// Deliver a join which was approved before.
     Finish(GroupId, RevisionId),
@@ -88,6 +90,14 @@ fn put_text(bytes: &mut Vec<u8>, text: &str) {
 
 /// The own hello, with a new nonce.
 pub(super) fn build(role: Role, plan: &Plan) -> Result<Vec<u8>, Failure> {
+    let mut bytes = MAGIC.to_vec();
+    bytes.extend(PROTOCOL_VERSION.to_be_bytes());
+    bytes.push(role.byte());
+    bytes.extend(encode_operation(plan)?);
+    Ok(bytes)
+}
+/// What this device wants: the operation, a new nonce and the fields.
+pub(crate) fn encode_operation(plan: &Plan) -> Result<Vec<u8>, Failure> {
     let mut nonce = [0; NONCE_BYTES];
     getrandom::fill(&mut nonce).map_err(|_| Failure::RandomUnavailable)?;
     // 1 was a check of the code without any change.
@@ -96,9 +106,7 @@ pub(super) fn build(role: Role, plan: &Plan) -> Result<Vec<u8>, Failure> {
         Plan::Join { .. } => 3,
         Plan::Finish { .. } => 4,
     };
-    let mut bytes = MAGIC.to_vec();
-    bytes.extend(PROTOCOL_VERSION.to_be_bytes());
-    bytes.extend([role.byte(), operation]);
+    let mut bytes = vec![operation];
     bytes.extend(nonce);
     match plan {
         Plan::Add(offer) => {
@@ -142,15 +150,23 @@ fn text(bytes: &mut &[u8], limit: usize) -> Option<String> {
 
 /// The role byte and the operation of a hello whose version is ours.
 pub(super) fn parse(hello: &[u8]) -> Result<(u8, Operation), Failure> {
-    let (header, mut fields) = hello
-        .split_at_checked(HEADER_BYTES)
+    let (prefix, operation) = hello
+        .split_at_checked(PREFIX_BYTES)
         .ok_or(Failure::InvalidMessage)?;
-    let (role, operation) = (header[6], header[7]);
+    let role = prefix[6];
     if !(1..=2).contains(&role) {
         return Err(Failure::InvalidMessage);
     }
+    decode_operation(operation).map(|(operation, _)| (role, operation))
+}
+/// The reverse of [`encode_operation`], with the nonce.
+pub(crate) fn decode_operation(bytes: &[u8]) -> Result<(Operation, [u8; NONCE_BYTES]), Failure> {
+    let (operation, rest) = bytes.split_first().ok_or(Failure::InvalidMessage)?;
+    let (nonce, mut fields) = rest
+        .split_first_chunk::<NONCE_BYTES>()
+        .ok_or(Failure::InvalidMessage)?;
     let fields = &mut fields;
-    let operation = match operation {
+    let operation = match *operation {
         2 => (|| {
             Some(Operation::Add {
                 group: GroupId(id(fields)?),
@@ -170,12 +186,12 @@ pub(super) fn parse(hello: &[u8]) -> Result<(u8, Operation), Failure> {
     };
     operation
         .filter(|_| fields.is_empty())
-        .map(|operation| (role, operation))
+        .map(|operation| (operation, *nonce))
         .ok_or(Failure::InvalidMessage)
 }
 
 /// Whether the two devices want the same thing. `peer_key` is proven, but not verified.
-pub(super) fn course(
+pub(crate) fn course(
     plan: &Plan,
     peer: &Operation,
     peer_key: &[u8; 32],

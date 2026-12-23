@@ -1,4 +1,5 @@
-//! Explicit local approval commands; no network/clipboard/group enrollment.
+//! Explicit local approval commands; no network or clipboard. Only `upgrade`, which only reads an
+//! approval, connects to the approved device; see [`crate::membership::upgrade`].
 use crate::{
     freshness::PeerState,
     identity::{self, DeviceId},
@@ -10,7 +11,7 @@ use std::{
     io::{BufRead, Read},
     path::Path,
 };
-const HELP: &str = "Usage: our-clipboard peer trust --name NAME --offer FILE --room HEX --side a|b [--profile PROFILE]\n       our-clipboard peer show --name NAME [--profile PROFILE]\n\nTrust requires an existing system-store identity, a valid signed peer offer and independent full device-fingerprint confirmation. Side is the offer issuer's role. Saves a new immutable local peer approval; existing names are never replaced. No network connection, clipboard access, group membership or invitation authority.";
+const HELP: &str = "Usage: our-clipboard peer trust --name NAME --offer FILE --room HEX --side a|b [--profile PROFILE]\n       our-clipboard peer show --name NAME [--profile PROFILE]\n       our-clipboard peer upgrade --name NAME --relay URL ...   (EXPERIMENTAL; see peer upgrade --help)\n\nTrust requires an existing system-store identity, a valid signed peer offer and independent full device-fingerprint confirmation. Side is the offer issuer's role. Saves a new immutable local peer approval; existing names are never replaced. No network connection, clipboard access, group membership or invitation authority. Upgrade makes a group of the approved pair, once both users approve its member list.";
 struct Options {
     trust: bool,
     profile: String,
@@ -23,7 +24,7 @@ fn options(args: &[String]) -> Result<Options, &'static str> {
     let trust = match args.first().map(String::as_str) {
         Some("trust") => true,
         Some("show") => false,
-        _ => return Err("Use peer trust or peer show; see peer --help."),
+        _ => return Err("Use peer trust, peer show or peer upgrade; see peer --help."),
     };
     let mut o = Options {
         trust,
@@ -98,6 +99,11 @@ fn confirm(input: &mut impl BufRead, expected: &str) -> Result<(), &'static str>
 pub fn run(args: &[String]) -> Result<String, &'static str> {
     if matches!(args,[arg] if arg=="--help" || arg=="-h") {
         return Ok(HELP.into());
+    }
+    if let [action, rest @ ..] = args
+        && action == "upgrade"
+    {
+        return crate::membership::upgrade::run(rest);
     }
     let o = options(args)?;
     let owner = identity::open_existing(&o.profile).map_err(|e| e.message())?;

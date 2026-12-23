@@ -72,7 +72,7 @@ fn help() -> String {
         text.push_str("\n  pilot --config FILE --replace-clipboard  Run trusted launch settings\n  pilot config-check --file FILE           Validate settings without starting a pilot\n  pilot preflight --file FILE              Check local credentials/trust without transport or clipboard");
     }
     if cfg!(feature = "os-keyring") {
-        text.push_str("\n\nIdentity (system credential store):\n  identity init [--profile name]\n  identity show [--profile name]\n  peer --help    Explicit local peer trust/show commands");
+        text.push_str("\n\nIdentity (system credential store):\n  identity init [--profile name]\n  identity show [--profile name]\n  peer --help    Explicit local peer trust/show commands; EXPERIMENTAL upgrade to a group");
         text.push_str(
             "\n  group --help   EXPERIMENTAL group of devices: create, show\n  pair --help    EXPERIMENTAL adding of a device to a group with a six-digit code",
         );

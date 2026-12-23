@@ -1,7 +1,7 @@
 use super::{
     super::{
         pair::{
-            ApprovedPair, connect_pair,
+            ApprovedPair, UPGRADE_ALPN as UPGRADE, connect_pair,
             tests::{certified, device, devices, run, started},
         },
         tests::Harness,
@@ -466,6 +466,35 @@ fn a_number_never_leads_to_a_pair_room() {
     assert!(approved.join().unwrap());
 }
 
+/// What a user sees.
+#[cfg(feature = "os-keyring")]
+#[derive(Clone, Default)]
+struct Screen(Arc<Mutex<Vec<u8>>>);
+#[cfg(feature = "os-keyring")]
+impl Screen {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+    fn wait_for(&self, text: &str, times: usize) -> String {
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.text().matches(text).count() < times {
+            assert!(Instant::now() < until, "no {text:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.text()
+    }
+}
+#[cfg(feature = "os-keyring")]
+impl Write for Screen {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Everything the commands do with an open channel: two users, the relay and real time.
 #[cfg(feature = "os-keyring")]
 #[test]
@@ -487,31 +516,6 @@ fn a_device_joins_a_group_over_the_relay_and_the_code_is_shown_once() {
     };
     use std::sync::mpsc;
     use zeroize::Zeroizing;
-
-    #[derive(Clone, Default)]
-    struct Screen(Arc<Mutex<Vec<u8>>>);
-    impl Screen {
-        fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-        }
-        fn wait_for(&self, text: &str, times: usize) -> String {
-            let until = Instant::now() + Duration::from_secs(20);
-            while self.text().matches(text).count() < times {
-                assert!(Instant::now() < until, "no {text:?}");
-                thread::sleep(Duration::from_millis(5));
-            }
-            self.text()
-        }
-    }
-    impl Write for Screen {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
 
     let _serial = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let h = Harness::new();
@@ -612,5 +616,203 @@ fn a_device_joins_a_group_over_the_relay_and_the_code_is_shown_once() {
         for digits in [&code, &wrong] {
             assert!(!seen.windows(6).any(|w| w == digits.as_bytes()));
         }
+    }
+}
+
+fn dial_approved(
+    h: &Harness,
+    identity: &Arc<DeviceIdentity>,
+    peer: &DeviceIdentity,
+    cancel: &Arc<AtomicBool>,
+) -> JoinHandle<Opened> {
+    let (url, token, outer) = (h.url.clone(), h.token.clone(), h.outer.clone());
+    let (identity, cancel, peer) = (identity.clone(), cancel.clone(), peer.public_key());
+    thread::spawn(move || {
+        let relay = EnrollmentRelay {
+            url: &url,
+            token: &token,
+            outer,
+        };
+        connect_approved(identity, peer, relay, cancel)
+    })
+}
+#[test]
+fn approved_devices_meet_without_a_number_and_beside_their_own_session() {
+    let h = Harness::new();
+    let (a, b) = devices();
+    let pair = ApprovedPair::new(b.clone(), a.public_key()).unwrap();
+    let (url, token, outer) = (h.url.clone(), h.token.clone(), h.outer.clone());
+    let session = thread::spawn(move || connect_pair(&pair, &url, &token, outer).is_ok());
+    let cancel = Arc::default();
+    let left = dial_approved(&h, &a, &b, &cancel);
+    let right = dial_approved(&h, &b, &a, &cancel);
+    let (mut left, mut right) = (opened(left), opened(right));
+    assert!(left.side() == Side::A && right.side() == Side::B);
+    assert_eq!(left.unverified_peer_key(), b.public_key());
+    assert_eq!(right.unverified_peer_key(), a.public_key());
+    exchange(&mut left, &mut right);
+    let pair = ApprovedPair::new(a, b.public_key()).unwrap();
+    assert!(connect_pair(&pair, &h.url, &h.token, h.outer.clone()).is_ok());
+    assert!(session.join().unwrap());
+}
+#[test]
+fn an_approval_on_one_side_only_leads_nowhere() {
+    let h = Harness::new();
+    let (a, b, other) = (device(), device(), device());
+    let cancel: Arc<AtomicBool> = Arc::default();
+    // `b` has approved somebody else.
+    let left = dial_approved(&h, &a, &b, &cancel);
+    let right = dial_approved(&h, &b, &other, &cancel);
+    thread::sleep(Duration::from_millis(700));
+    assert!(!left.is_finished() && !right.is_finished());
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(error(left), EnrollError::Cancelled);
+    assert_eq!(error(right), EnrollError::Cancelled);
+}
+/// Even if a relay brings the wrong ends together.
+#[test]
+fn an_upgrade_accepts_only_the_approved_key_and_its_own_protocol() {
+    let (a, b) = devices();
+    let to = |own: &Arc<DeviceIdentity>, peer: &DeviceIdentity| {
+        ApprovedPair::for_upgrade(own.clone(), peer.public_key()).unwrap()
+    };
+    let meet = |x: Handshake, y: Handshake| {
+        let (at_x, at_y, _) = run(&mut started(x), &mut started(y));
+        (at_x.is_ok(), at_y.is_ok())
+    };
+    let good = meet(
+        to(&a, &b).handshake().unwrap(),
+        to(&b, &a).handshake().unwrap(),
+    );
+    assert_eq!(good, (true, true));
+    // An end which accepts everybody, but holds another key than the approved one.
+    let stranger = device();
+    for side in [Side::A, Side::B] {
+        let (own, peer) = if side == Side::A { (&b, &a) } else { (&a, &b) };
+        for (key, protocol) in [(&stranger, UPGRADE), (peer, ALPN)] {
+            let rule = AnyOtherDevice {
+                own: key.public_key(),
+            };
+            let open = Config::raw_key(certified(key), rule, side, protocol).unwrap();
+            let honest = to(own, peer).handshake().unwrap();
+            let (_, at_honest) = meet(open.handshake().unwrap(), honest);
+            assert!(!at_honest);
+        }
+        let pair = ApprovedPair::new(peer.clone(), own.public_key()).unwrap();
+        let ends = meet(
+            pair.handshake().unwrap(),
+            to(own, peer).handshake().unwrap(),
+        );
+        assert_eq!(ends, (false, false));
+        assert!(pair.room != to(own, peer).room);
+    }
+}
+#[test]
+fn an_attempt_which_still_holds_the_place_is_outlasted() {
+    let h = Harness::new();
+    let (a, b) = devices();
+    let (stale, cancel): (Arc<AtomicBool>, Arc<AtomicBool>) = Default::default();
+    let earlier = dial_approved(&h, &a, &b, &stale);
+    thread::sleep(Duration::from_millis(400));
+    let left = dial_approved(&h, &a, &b, &cancel);
+    thread::sleep(Duration::from_millis(400));
+    assert!(!left.is_finished());
+    stale.store(true, Ordering::Relaxed);
+    assert_eq!(error(earlier), EnrollError::Cancelled);
+    let right = dial_approved(&h, &b, &a, &cancel);
+    exchange(&mut opened(left), &mut opened(right));
+}
+#[test]
+fn waiting_for_an_unreachable_relay_can_be_cancelled() {
+    let (a, b) = devices();
+    let mut h = Harness::new();
+    // A port which nobody listens on.
+    let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    h.url = format!(
+        "wss://localhost:{}/our-clipboard/v1",
+        free.local_addr().unwrap().port()
+    );
+    drop(free);
+    let cancel: Arc<AtomicBool> = Arc::default();
+    let waiting = dial_approved(&h, &a, &b, &cancel);
+    thread::sleep(Duration::from_millis(300));
+    assert!(!waiting.is_finished());
+    cancel.store(true, Ordering::Relaxed);
+    let start = Instant::now();
+    assert_eq!(error(waiting), EnrollError::Cancelled);
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+/// `peer upgrade` on both computers, from the open channel on: two users and no code.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn an_approved_pair_becomes_a_group_over_the_relay() {
+    use crate::{
+        freshness::STATE_TEST_LOCK,
+        membership::{
+            change::{JoinOffer, MANAGES_MEMBERS, found},
+            pending::LocalGroup,
+            store::MembershipStore,
+            upgrade::upgrade,
+        },
+        pairing::{cli::Terminal, commit::Outcome, hello::Plan},
+    };
+    use std::sync::mpsc;
+    use zeroize::Zeroizing;
+
+    let _serial = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = Harness::new();
+    let (member, new) = (device(), device());
+    let user = |founder: bool, own: &Arc<DeviceIdentity>, peer: &Arc<DeviceIdentity>| {
+        let channel = dial_approved(&h, own, peer, &Arc::default());
+        let (notes, identity, peer) = (Screen::default(), own.clone(), peer.public_key());
+        let (keys, lines) = mpsc::channel();
+        let screen = Screen::default();
+        let mut terminal = Terminal::new(screen.clone(), notes.clone(), lines);
+        let dialogue = thread::spawn(move || {
+            let profile = tempfile::tempdir().unwrap();
+            crate::private::restrict(profile.path()).unwrap();
+            let (path, own) = (profile.path(), identity.public_key());
+            let local = if founder {
+                let genesis = found(&identity, "Home", "desk").unwrap();
+                let group = genesis.body().group_id().unwrap();
+                let store = MembershipStore::initialize(path, own, group, &[genesis]).unwrap();
+                let offer = JoinOffer::new(&store, own, MANAGES_MEMBERS).unwrap();
+                (LocalGroup::Member(store), Plan::Add(offer))
+            } else {
+                let label = "laptop".into();
+                (LocalGroup::None, Plan::Join { label })
+            };
+            let mut channel = opened(channel);
+            let device = (&*identity, path);
+            let outcome = upgrade(&mut channel, device, peer, local, &mut terminal);
+            let LocalGroup::Member(store) = LocalGroup::open(path, own).unwrap() else {
+                panic!("not a member: {outcome:?}")
+            };
+            (outcome.unwrap().unwrap(), store.head().unwrap())
+        });
+        (screen, notes, keys, dialogue)
+    };
+    let users = [user(true, &member, &new), user(false, &new, &member)];
+    for (_, notes, keys, _) in &users {
+        // The first and only question.
+        let text = notes.wait_for("yes or no", 1);
+        for device in [&member, &new] {
+            assert!(text.contains(&device.id().fingerprint()));
+        }
+        assert!(text.contains("Members: 2") && !text.contains("code"));
+        let line = Zeroizing::new(b"yes\n".to_vec());
+        keys.send(Some(line)).unwrap();
+    }
+    let ends = users.map(|(screen, _, _keys, dialogue)| {
+        let end = dialogue.join().unwrap();
+        assert_eq!(screen.text(), "");
+        end
+    });
+    assert_eq!(ends[0].0, Outcome::Added { confirmed: true });
+    assert_eq!(ends[1].0, Outcome::Joined);
+    assert_eq!(ends[0].1, ends[1].1, "the same head");
+    let relayed = h.capture.lock().unwrap();
+    for hidden in [&b"laptop"[..], b"desk", &member.public_key()] {
+        assert!(!relayed.windows(hidden.len()).any(|w| w == hidden));
     }
 }

@@ -15,6 +15,7 @@ import select
 import secrets
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -92,7 +93,8 @@ def relay_url():
     return f"wss://127.0.0.1:{PORT}/our-clipboard/v1"
 
 
-def launch_file(name, side, *, peer="remote", saved=False, group=False):
+def launch_file(name, side, *, peer="remote", saved=False, group=None):
+    """`group`: the prefix of the profiles of two group members."""
     settings = root / f"{name}.json"
     data = {
         "version": 1, "approved_pair": True, "identity_profile": "pilot-" + side, "peer_name": peer,
@@ -102,7 +104,7 @@ def launch_file(name, side, *, peer="remote", saved=False, group=False):
     if group:
         for field in ("approved_pair", "peer_name"):
             del data[field]
-        data.update(group=True, identity_profile="group-" + side, idle_file=f"{name}.idle",
+        data.update(group=True, identity_profile=f"{group}-{side}", idle_file=f"{name}.idle",
                     experimental_wayland=WAYLAND and side == "a")
     if not saved:
         data.update(relay=relay_url(), relay_ca="relay.pem")
@@ -113,7 +115,7 @@ def launch_file(name, side, *, peer="remote", saved=False, group=False):
 
 class Client:
     """One `client run` under strace; `name` keeps its files apart."""
-    def __init__(self, name, side, env, *, peer="remote", saved=False, group=False):
+    def __init__(self, name, side, env, *, peer="remote", saved=False, group=None):
         """`saved`: no relay in the launch file and no consent flag."""
         self.name, self.side = name, side
         settings = launch_file(name, side, peer=peer, saved=saved, group=group)
@@ -394,13 +396,13 @@ def scenario(env, relay):
 
 
 class Terminal:
-    """One `pair` command and its user. The screen may show the code, so it is never reported."""
+    """One command and its user. The screen of `pair` may show the code, so it is never reported."""
     def __init__(self, name, args, env):
         self.log_path = root / f"{name}.log"
         self.leader, follower = pty.openpty()
         self.shown = ""
         with open(self.log_path, "wb") as log:
-            self.process = subprocess.Popen([binary, "pair", *args], env=env, stdin=follower, stdout=follower,
+            self.process = subprocess.Popen([binary, *args], env=env, stdin=follower, stdout=follower,
                                             stderr=log, start_new_session=True)
         children.append(self.process)
         os.close(follower)
@@ -423,12 +425,12 @@ class Terminal:
         wait_for(lambda: self.log_path.read_text().count(question) >= times, f"question '{question}' x{times}", 20)
         os.write(self.leader, text.encode() + b"\n")
 
-    def finish(self):
+    def finish(self, code=0):
         def ended():
             self.read()
             return self.process.poll() is not None
-        wait_for(ended, "end of pairing", 20)
-        assert self.process.returncode == 0, f"{current_step}: pairing exit {self.process.returncode}"
+        wait_for(ended, "end of the command", 20)
+        assert self.process.returncode == code, f"{current_step}: command exit {self.process.returncode}"
         os.close(self.leader)
 
 
@@ -442,7 +444,7 @@ def group_scenario(env):
         return result.stdout + result.stderr
 
     def refused(name, side):
-        settings = str(launch_file(name, side, group=True))
+        settings = str(launch_file(name, side, group="group"))
         result = subprocess.run([binary, "client", "run", "--config", settings, "--replace-clipboard"],
                                 env=display_env(DISPLAYS[side], env), capture_output=True, text=True, timeout=30)
         assert result.returncode == 2, f"{current_step}: exit {result.returncode}"
@@ -460,9 +462,9 @@ def group_scenario(env):
 
     step("group-pairing")
     at_relay = ["--relay", relay_url(), "--relay-ca", str(root / "relay.pem")]
-    start = Terminal("pair-start", ["start", *at_relay, "--profile", "group-a"], env)
+    start = Terminal("pair-start", ["pair", "start", *at_relay, "--profile", "group-a"], env)
     number = start.screen(r"Connection number: (\w{4}-\w{4})\r?\n", "connection number")
-    join = Terminal("pair-join", ["join", number, *at_relay, "--profile", "group-b", "--label", "laptop"], env)
+    join = Terminal("pair-join", ["pair", "join", number, *at_relay, "--profile", "group-b", "--label", "laptop"], env)
     for user in (start, join):
         user.answer("yes or no", "yes")
     join.answer("Type the six-digit code", start.screen(r"Pairing code: (\d{6})\r?\n", "pairing code"))
@@ -477,8 +479,8 @@ def group_scenario(env):
     seed("a", "seed-request")
     seed("b", "seed-response")
     wait_for(lambda: inspect("a", "inspect-request") and inspect("b", "inspect-response"), "startup clipboards")
-    a = Client("group-a", "a", env, group=True)
-    b = Client("group-b", "b", env, group=True)
+    a = Client("group-a", "a", env, group="group")
+    b = Client("group-b", "b", env, group="group")
     for client in (a, b):
         client.wait_state("ready", 60)
         assert client.log("GROUP MEMBER VERIFIED:") == 1, f"{current_step}: {client.name} met no member"
@@ -528,7 +530,7 @@ def group_scenario(env):
     selected = a.log("New local copy selected.")
     seed("a", "seed-request")
     a.wait_log("New local copy selected.", selected + 1)
-    b = Client("group-b-restarted", "b", env, group=True)
+    b = Client("group-b-restarted", "b", env, group="group")
     a.wait_log("PEER SESSION REPLACED:", 1, 60)
     a.wait_log("RECONNECTED:", 2, 60)
     b.wait_state("ready", 60)
@@ -548,6 +550,104 @@ def group_scenario(env):
         assert "X11-unix" not in a.trace.read_text(), "the Wayland member connected to X11"
     print("Group scenario passed: pairing, copies both ways, Idle, relay restart, member restart and Pause"
           + (" between Sway and X11." if WAYLAND else "."))
+
+
+def upgrade_scenario(env):
+    """The approved pair becomes a group: one order of copies, and untouched approvals."""
+    config = Path(env["OUR_CLIPBOARD_CONFIG_DIR"])
+    sides = ("a", "b")
+    list_question = "Approve EXACTLY this member list?"
+
+    def cli(*args):
+        result = subprocess.run([binary, *args], env=env, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, f"{current_step}: {' '.join(args[:2])} exit {result.returncode}: {result.stderr}"
+        return result.stdout
+
+    def trust():
+        """The approvals, and the records of which counters belong to them."""
+        files = [path for side in sides for path in (config / f"pilot-{side}/peers").iterdir()]
+        assert sum(path.suffix == ".pin" for path in files) == 3, "unexpected approvals"
+        return {path: path.read_bytes() for path in files}
+
+    def databases(side):
+        return set((config / f"pilot-{side}/state").glob("*/admission.sqlite3"))
+
+    def counters(path):
+        connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        try:
+            row = connection.execute("SELECT sequence, clock FROM local").fetchone()
+        finally:
+            connection.close()
+        return tuple(int.from_bytes(number, "big") for number in row)
+
+    def show(side):
+        return cli("group", "show", "--profile", "pilot-" + side)
+
+    def upgrade(name, side, *options):
+        return Terminal(name, ["peer", "upgrade", "--name", "remote", "--profile", "pilot-" + side, "--relay",
+                               relay_url(), "--relay-ca", str(root / "relay.pem"), *options], env)
+
+    approvals = trust()
+    pair = {side: databases(side).pop() for side in sides}
+    before = {side: counters(pair[side]) for side in sides}
+    assert all(clock > 0 for _, clock in before.values()), "the pair has copied nothing"
+
+    step("upgrade-interrupted")
+    cli("group", "create", "--name", "Home", "--label", "desk", "--profile", "pilot-a")
+    founded = show("a")
+    a, b = upgrade("upgrade-a-lost", "a"), upgrade("upgrade-b-lost", "b", "--label", "laptop")
+    for user in (a, b):
+        wait_for(lambda: list_question in user.log_path.read_text(), "the member list", 30)
+    b.process.kill()
+    b.finish(-signal.SIGKILL)
+    a.finish(2)
+    assert show("a") == founded and "Head:" not in show("b"), "an interrupted upgrade changed a group"
+
+    step("upgrade")
+    a, b = upgrade("upgrade-a", "a"), upgrade("upgrade-b", "b", "--label", "laptop")
+    for user in (a, b):
+        user.answer(list_question, "yes")
+    for user in (a, b):
+        user.finish()
+        assert "code" not in user.shown.lower(), "an upgrade needs no code"
+    heads = [re.search(r"Head: ([0-9a-f]{64})", show(side))[1] for side in sides]
+    assert heads[0] == heads[1], "members disagree after the upgrade"
+    assert trust() == approvals, "the upgrade changed an approval"
+    assert {side: counters(pair[side]) for side in sides} == before, "the upgrade changed the pair's counters"
+
+    step("upgrade-group-continues-the-clock")
+    seed("a", "seed-response")
+    seed("b", "seed-request")
+    wait_for(lambda: inspect("a", "inspect-response") and inspect("b", "inspect-request"), "startup clipboards")
+    a, b = (Client("upgraded-" + side, side, env, group="pilot") for side in sides)
+    for client in (a, b):
+        client.wait_state("ready", 60)
+        assert client.log("GROUP MEMBER VERIFIED:") == 1, f"{current_step}: {client.name} met no member"
+        assert client.log("SAVED PEER VERIFIED") == 0, f"{current_step}: {client.name} used an approval"
+    group = {side: (databases(side) - {pair[side]}).pop() for side in sides}
+    started = {side: counters(group[side]) for side in sides}
+    # Meeting has raised both members to the higher of their clocks, and nothing was copied yet.
+    latest = max(clock for _, clock in before.values())
+    assert set(started.values()) == {(0, latest)}, f"group starts at {started}, the pair stopped at {before}"
+    copies_both_ways(a, b)
+    for client in (a, b):
+        client.pause()
+    for side in sides:
+        sequence, clock = counters(group[side])
+        assert sequence >= 1 and clock > latest, "copies order before the pair's"
+        assert counters(pair[side]) == before[side], "the group changed the pair's counters"
+    assert trust().items() >= approvals.items(), "the group changed an approval"
+
+    step("upgrade-pair-still-works")
+    a, b = (Client("pair-again-" + side, side, env) for side in sides)
+    for client in (a, b):
+        client.wait_state("ready", 60)
+        assert client.log("SAVED PEER VERIFIED") == 1, f"{current_step}: {client.name} used no approval"
+    for client in (a, b):
+        client.pause()
+    assert trust().items() >= approvals.items(), "the pair changed an approval"
+    print("Upgrade scenario passed: interruption, one group without a code, continued clock, copies both ways, "
+          "unchanged approvals and a pair which still works.")
 
 
 class Saved:
@@ -778,6 +878,7 @@ with tempfile.TemporaryDirectory() as directory:
             step("approve-peers")
             approve(env)
             scenario(env, relay)
+            upgrade_scenario(env)
         group_scenario(env)
         if GROUP_ONLY:
             raise SystemExit(0)
