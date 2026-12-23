@@ -115,6 +115,17 @@ pub fn relay(directory: &Path, token: &str) -> (Process, u16) {
     std::fs::write(&cert_path, certificate.pem()).unwrap();
     std::fs::write(&key_path, key.serialize_pem()).unwrap();
     private::protect(&key_path);
+    #[cfg(windows)]
+    eprintln!(
+        "DIAG icacls {}",
+        String::from_utf8_lossy(
+            &Command::new("icacls")
+                .arg(&key_path)
+                .output()
+                .unwrap()
+                .stdout
+        )
+    );
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()

@@ -5,8 +5,10 @@ use super::stored::Relay;
 use crate::identity::{DeviceIdentity, IdentityError, SecretStore, lock_directory};
 use crate::transport::outbound::{self, AccessToken};
 use ring::digest;
+#[cfg(unix)]
+use std::fs::File;
 use std::{
-    fs::{self, File},
+    fs,
     io::{ErrorKind, Read, Write},
     path::Path,
     sync::Arc,
