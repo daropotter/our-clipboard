@@ -9,6 +9,7 @@ pub(crate) mod host;
 mod link;
 mod preflight;
 mod probe;
+mod source;
 mod status;
 use super::outbound::{
     self, AccessToken, ApprovedPair, PublicOffer, RelayIdentity, Room, Side, SignedRelayOffer,

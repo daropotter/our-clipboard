@@ -1,0 +1,374 @@
+//! A member as the source of events, apart from the link which leads to it: what is remembered about
+//! it for how long, and what an event does which arrives on the link of somebody else.
+use super::flood::event_at;
+use super::several::*;
+use super::*;
+use crate::transport::pilot::group::tests::append;
+
+/// Everything which this device remembers about a member as a source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Remembered {
+    session: SessionId,
+    ttl: u32,
+    estimate: bool,
+    held: bool,
+    reports: usize,
+    knows: u64,
+    copied: u64,
+    others: u64,
+    behind: bool,
+    /// Its text waits here for the end of Idle.
+    buffered: bool,
+}
+impl Steps<'_, '_> {
+    fn source(&mut self, seed: u8) -> &mut Source {
+        let at = self.at(seed);
+        &mut self.session.peers.channels[at].source
+    }
+    fn remembered(&mut self, seed: u8) -> Remembered {
+        let device = DeviceId::from_public_key(&members::key(seed));
+        let buffered = self.session.protocol.pending_source() == Some(device);
+        let source = self.source(seed);
+        let (peer, ttl) = source.known.unwrap();
+        Remembered {
+            session: peer.session,
+            ttl,
+            estimate: source.estimate.is_some(),
+            held: source.held.is_some(),
+            reports: source.reports.len(),
+            knows: source.knows,
+            copied: source.copied,
+            others: source.others,
+            behind: source.behind,
+            buffered,
+        }
+    }
+    /// One event of device 3 is buffered and another one is held.
+    fn fill(&mut self, c: &mut Peer) -> Remembered {
+        self.session.set_idle(true).unwrap();
+        let event = self.text_of_third(c, "buffered");
+        self.offer(&event);
+        let at = self.at(3);
+        self.session.receive(at).unwrap();
+        let source = self.source(3);
+        (source.others, source.behind) = (7, true);
+        let clock = event.context().lamport;
+        self.hold(event_at(c, clock + 1, "held"));
+        let filled = self.remembered(3);
+        let expected = Remembered {
+            session: c.protocol.own().session,
+            ttl: TTL,
+            estimate: true,
+            held: true,
+            reports: 1,
+            knows: clock,
+            copied: clock,
+            others: 7,
+            behind: true,
+            buffered: true,
+        };
+        assert_eq!(filled, expected);
+        filled
+    }
+    fn link_is_open(&self, seed: u8) -> bool {
+        let link = &self.session.peers.channels[self.at(seed)].link;
+        link.as_ref().is_some_and(|link| link.failure().is_none())
+    }
+    /// What the session does with what this link has brought.
+    fn receives_from(&mut self, seed: u8) -> Result<()> {
+        let at = self.at(seed);
+        let result = self.session.receive(at);
+        let now = wire::now().unwrap();
+        self.session.contain(at, now, result).unwrap();
+        result
+    }
+}
+
+#[test]
+fn a_source_is_remembered_beyond_its_link_and_no_longer_than_its_session_head_or_membership() {
+    let _alone = alone();
+    let more = next(&members_up_to(3), |head| {
+        members::join(head, members::OWNER, 4, false)
+    });
+    let Mode::Group(more) = more else {
+        unreachable!()
+    };
+    type Then<'a> = &'a dyn Fn(&mut Steps, &Peer, Remembered) -> Remembered;
+    let cases: [(&str, Then); 6] = [
+        ("the link is lost", &|steps, _, before| {
+            let (at, now) = (steps.at(3), wire::now().unwrap());
+            steps.session.disconnected(at, now).unwrap();
+            Remembered {
+                held: false,
+                ..before
+            }
+        }),
+        ("the link is replaced", &|steps, c, before| {
+            // The new hello says it.
+            let knows = steps.session.protocol.watermark();
+            assert!(knows > before.knows);
+            steps.meet_third_again(c.protocol.own());
+            Remembered {
+                held: false,
+                knows,
+                ..before
+            }
+        }),
+        ("the source restarts", &|steps, _, before| {
+            let restarted = process(3).public();
+            let knows = steps.session.protocol.watermark();
+            steps.meet_third_again(restarted);
+            Remembered {
+                session: restarted.session,
+                estimate: false,
+                held: false,
+                reports: 0,
+                knows,
+                buffered: false,
+                ..before
+            }
+        }),
+        ("the link brought invalid data", &|steps, _, before| {
+            steps.offer_frame(Kind::Ready, vec![0]);
+            assert_eq!(steps.receives_from(3), Err(Error::Frame));
+            Remembered {
+                held: false,
+                buffered: false,
+                ..before
+            }
+        }),
+        ("the head moves", &|steps, _, before| {
+            append(&steps.member, &more[more.len() - 1..]);
+            steps.session.follow(wire::now().unwrap()).unwrap();
+            Remembered {
+                estimate: false,
+                held: false,
+                reports: 0,
+                buffered: false,
+                ..before
+            }
+        }),
+        ("the own clock is lowered", &|steps, _, before| {
+            let wall = steps.session.own.wall.clone();
+            let highest = wall.ceiling();
+            steps.session.protocol.observe_watermark(highest).unwrap();
+            wall.set(0);
+            let now = wire::now().unwrap();
+            steps.session.check_own_clock(now).unwrap();
+            Remembered {
+                held: false,
+                copied: 0,
+                others: 0,
+                buffered: false,
+                ..before
+            }
+        }),
+    ];
+    for (what, then) in cases {
+        Steps::run_as(Version::Second, |steps, c| {
+            let before = steps.fill(c);
+            let expected = then(steps, c, before);
+            assert_eq!(steps.remembered(3), expected, "{what}");
+        });
+    }
+}
+
+/// The link of a source which was removed goes with everything else, and none of it comes back.
+#[test]
+fn a_source_which_was_removed_is_a_new_one_when_it_returns() {
+    let _alone = alone();
+    Steps::run_as(Version::Second, |steps, c| {
+        steps.fill(c);
+        let other = steps.remembered(2);
+        steps.remove_third();
+        let now = wire::now().unwrap();
+        steps.session.follow(now).unwrap();
+        assert!(steps.session.peers.at(&members::key(3)).is_none());
+        assert!(steps.session.protocol.pending_source().is_none());
+        // Only the head has moved for the other one.
+        let expected = Remembered {
+            estimate: false,
+            ..other
+        };
+        assert_eq!(steps.remembered(2), expected);
+        let peers = &mut steps.session.peers;
+        let roster = peers.roster.as_mut().unwrap();
+        roster.standing.peers.insert(members::key(3));
+        roster.fill(&mut peers.channels, now);
+        let source = steps.source(3);
+        assert!(source.known.is_none() && source.estimate.is_none() && source.held.is_none());
+        assert!(source.reports.is_empty() && !source.behind);
+        assert_eq!([source.knows, source.copied, source.others], [0; 3]);
+    });
+}
+
+/// Nobody passes on events yet. One which is not of the peer is invalid data of that peer, however
+/// good its signature is, and nothing happens to the member which it names.
+#[test]
+fn an_event_on_the_link_of_another_member_closes_that_link_and_does_not_touch_its_source() {
+    let _alone = alone();
+    type Foreign<'a> = &'a dyn Fn(&mut Steps, &mut Peer, &mut Peer) -> SignedTextEvent;
+    let next = |steps: &Steps| steps.session.protocol.watermark() + 1;
+    let cases: [(&str, Foreign); 6] = [
+        ("of another member", &|steps, b, _| {
+            event_at(b, next(steps), "of device 2")
+        }),
+        ("of this device", &|steps, _, _| {
+            steps.local_copy("of device 1");
+            pass(300);
+            let out = steps.session.outgoing.as_mut().unwrap();
+            // Sent before. Otherwise the event would make this device show it to everybody.
+            out.published = true;
+            SignedTextEvent::from_wire(&out.event.to_wire()).unwrap()
+        }),
+        ("of a stranger", &|steps, b, _| {
+            let context = event_at(b, next(steps), "-").context();
+            SignedTextEvent::sign(context, "of device 9", &process(9).identity).unwrap()
+        }),
+        ("in the name of another member", &|steps, b, c| {
+            // The signature is of device 3, and the source is not.
+            let of_second = event_at(b, next(steps), "the same text").to_wire();
+            let of_third = event_at(c, next(steps), "the same text").to_wire();
+            let signature = of_third.len() - 64;
+            let forged = [&of_second[..signature], &of_third[signature..]].concat();
+            SignedTextEvent::from_wire(&forged).unwrap()
+        }),
+        ("with a clock for later", &|steps, b, _| {
+            event_at(b, steps.session.own.wall.ceiling() + (1 << 20), "soon")
+        }),
+        ("with an absurd clock", &|_, b, _| {
+            event_at(b, u64::MAX / 2, "never")
+        }),
+    ];
+    let refuses =
+        |steps: &mut Steps, b: &mut Peer, c: &mut Peer, idle, (what, foreign): &(&str, Foreign)| {
+            steps.session.set_idle(idle).unwrap();
+            let event = foreign(steps, b, c);
+            let clocks = |steps: &Steps| {
+                let protocol = &steps.session.protocol;
+                (protocol.watermark(), protocol.winner_clock())
+            };
+            let before = (clocks(steps), steps.remembered(2));
+            let at = steps.at(3);
+            // Before text may pass there, it is ignored unless its clock says too much.
+            if !what.contains("clock") {
+                steps.session.peers.channels[at].peer_ready = false;
+                steps.offer(&event);
+                assert_eq!(steps.receives_from(3), Ok(()), "{what}");
+                assert!(steps.link_is_open(3));
+                steps.session.peers.channels[at].peer_ready = true;
+            }
+            steps.offer(&event);
+            assert_eq!(steps.receives_from(3), Err(Error::Frame), "{what}");
+            assert!(!steps.link_is_open(3) && steps.link_is_open(2));
+            assert_eq!((clocks(steps), steps.remembered(2)), before, "{what}");
+            assert!(steps.applied.try_recv().is_err());
+            assert!(!steps.session.peers.channels[at].announced_beyond);
+        };
+    // The member itself is heard as before.
+    let hears = |steps: &mut Steps, b: &mut Peer| {
+        steps.session.set_idle(false).unwrap();
+        let event = event_at(b, next(steps), "from device 2");
+        wire::send(&mut b.output, Kind::Event, &event.to_wire()).unwrap();
+        steps.judges_second(|steps| steps.applied.try_recv().is_ok());
+    };
+    Steps::run_ends(members_up_to(3), Version::First, |steps, b, c| {
+        refuses(steps, b, c, false, &cases[0]);
+        hears(steps, b);
+    });
+    Steps::run_ends(members_up_to(3), Version::Second, |steps, b, c| {
+        for case in &cases {
+            for idle in [false, true] {
+                // Nothing is copied while Idle.
+                if idle && case.0 == "of this device" {
+                    continue;
+                }
+                refuses(steps, b, c, idle, case);
+                steps.meet_third_again(c.protocol.own());
+            }
+        }
+        hears(steps, b);
+    });
+}
+/// A pair has only this peer, so its session ends.
+#[test]
+fn an_event_of_another_device_ends_a_pair() {
+    let (ours, theirs) = pipes();
+    let mut a = Device::start(&Mode::Pair, 1, 2, Some(ours), None);
+    let mut b = Peer::meet(&Mode::Pair, 2, theirs, || {});
+    b.synchronize();
+    a.wait("ready", 1);
+    let context = b.copy("the context of a valid one").context();
+    let foreign = SignedTextEvent::sign(context, "foreign", &process(3).identity).unwrap();
+    b.send(&foreign);
+    let thread = a.thread.take().unwrap();
+    assert_eq!(thread.join().unwrap(), Err(Error::Frame));
+}
+
+/// The session never does this yet, see [`Arrival::direct`]. An event of device 2 which arrived on
+/// the link of device 3.
+impl Steps<'_, '_> {
+    fn passed_on(&self) -> Arrival {
+        Arrival {
+            link: self.session.peers.channels[self.at(3)].id,
+            source: DeviceId::from_public_key(&members::key(2)),
+        }
+    }
+}
+#[test]
+fn an_event_is_judged_by_its_source_whatever_link_it_arrives_on() {
+    let _alone = alone();
+    let sent = Steps::run_ends(members_up_to(3), Version::Second, |steps, b, _| {
+        let clock = steps.session.protocol.watermark() + 1;
+        let event = Arc::new(event_at(b, clock, "from device 2"));
+        let third = steps.remembered(3);
+        steps.session.event(steps.passed_on(), &event).unwrap();
+        assert_eq!(steps.applied.try_recv().as_deref(), Ok("from device 2"));
+        let second = steps.remembered(2);
+        assert_eq!(
+            (second.knows, second.copied, second.others),
+            (clock, clock, 0)
+        );
+        assert_eq!(second.reports, 1);
+        // It has heard of a copy which is not its own.
+        let expected = Remembered {
+            others: clock,
+            ..third
+        };
+        assert_eq!(steps.remembered(3), expected);
+        // Without a clock sample of the source its age is not known, however good that of the link is.
+        steps.source(2).estimate = None;
+        let event = Arc::new(event_at(b, clock + 1, "of unknown age"));
+        steps.session.event(steps.passed_on(), &event).unwrap();
+        assert!(steps.applied.try_recv().is_err());
+        assert_eq!(steps.session.protocol.winner_clock(), clock);
+        assert!(steps.link_is_open(2) && steps.link_is_open(3));
+        // Its receipt goes to the source.
+        steps.while_other(|| while b.read().unwrap().0 != Kind::Receipt {});
+    });
+    assert!(sent[1].iter().all(|(kind, _)| *kind != Kind::Receipt));
+}
+/// It ends with the link which has brought it, as one from the source itself does.
+#[test]
+fn a_held_event_is_judged_only_while_the_link_it_arrived_on_is_open() {
+    let _alone = alone();
+    for open in [true, false] {
+        Steps::run_ends(members_up_to(3), Version::Second, |steps, b, _| {
+            let clock = steps.session.protocol.watermark() + 1;
+            let event = Arc::new(event_at(b, clock, "held"));
+            let arrival = steps.passed_on();
+            let at = steps.at(2);
+            steps.session.hold(at, arrival, &event).unwrap();
+            assert!(steps.remembered(2).held && !steps.remembered(3).held);
+            pass(APPLY_RETRY_INTERVAL_MS);
+            if !open {
+                steps.link(3).disconnected();
+            }
+            // That of its source says nothing about it.
+            steps.session.peers.channels[at].wrote = true;
+            steps.session.maintain(wire::now().unwrap()).unwrap();
+            assert_eq!(steps.applied.try_recv().is_ok(), open);
+            assert!(!steps.remembered(2).held && steps.link_is_open(2));
+        });
+    }
+}

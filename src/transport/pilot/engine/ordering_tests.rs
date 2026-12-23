@@ -1,5 +1,6 @@
 //! Which copy wins after a restart, an outage or Idle: the real session loop over
 //! a loopback relay or memory pipes, with a clipboard that only exists in the test.
+use super::super::source::Source;
 use super::super::{group::Member, outbound::tests::Harness};
 use super::*;
 use crate::{
@@ -27,6 +28,7 @@ mod flood;
 mod gated;
 mod receipts;
 mod several;
+mod sources;
 
 const WAIT: Duration = Duration::from_secs(20);
 /// Long enough that a busy test machine still delivers within it.

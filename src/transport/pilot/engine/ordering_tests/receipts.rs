@@ -228,7 +228,7 @@ impl Steps<'_, '_> {
     }
     /// Device 3 connects again in this session, the same one or that of a restart, and this device takes it over as usual. Returns
     /// what device 3 reads. The probes are left out: the link counts as ready.
-    fn meet_third_again(&mut self, theirs: PublicPeer) -> Box<dyn Read + Send> {
+    pub(super) fn meet_third_again(&mut self, theirs: PublicPeer) -> Box<dyn Read + Send> {
         // It copied something before that, not at this very moment.
         pass(1);
         let ((input, output), (their_input, mut their_output)) = pipes();
@@ -301,7 +301,7 @@ impl Steps<'_, '_> {
         self.pass_until(|steps| {
             let at = steps.at(3);
             let mut waiting = false;
-            let reports = &mut steps.session.peers.channels[at].reports;
+            let reports = &mut steps.session.peers.channels[at].source.reports;
             let refuse = |_| {
                 waiting = true;
                 Ok::<_, ()>(false)
@@ -543,6 +543,7 @@ fn a_member_whose_link_is_closed_stays_counted() {
         let mut second = steps.context_for(&process(2));
         (second.event, second.envelope_hash) = (earlier.event, earlier.envelope_hash);
         second.receiver_session = steps.session.peers.channels[steps.at(2)]
+            .source
             .known
             .unwrap()
             .0
@@ -599,7 +600,7 @@ fn a_new_session_is_not_sent_what_was_copied_before_it_was_met() {
         let restarted = process(3).public();
         let mut input = steps.meet_third_again(restarted);
         let at = steps.at(3);
-        let known = steps.session.peers.channels[at].known.unwrap().0;
+        let known = steps.session.peers.channels[at].source.known.unwrap().0;
         assert!(known.session == restarted.session && steps.told().is_none());
         let created = {
             let out = steps.session.outgoing.as_ref().unwrap();
@@ -700,7 +701,12 @@ fn a_member_removed_on_another_branch_does_not_count_any_more() {
         for context in contexts {
             let context = ReceiptContext {
                 receiver: second.id(),
-                receiver_session: steps.session.peers.channels[at].known.unwrap().0.session,
+                receiver_session: steps.session.peers.channels[at]
+                    .source
+                    .known
+                    .unwrap()
+                    .0
+                    .session,
                 ..context
             };
             let receipt = SignedReceipt::sign(context, Answer::first(applied), &second).unwrap();
@@ -891,7 +897,7 @@ fn a_membership_change_ends_what_is_outstanding() {
                 .sign_receipt(context, answer)
                 .unwrap();
             let at = steps.at(seed);
-            let reports = &mut steps.session.peers.channels[at].reports;
+            let reports = &mut steps.session.peers.channels[at].source.reports;
             reports.record(&receipt, u64::MAX);
             assert_eq!(reports.len(), 1);
         }
@@ -910,9 +916,14 @@ fn a_membership_change_ends_what_is_outstanding() {
         assert!(steps.session.ledger.is_empty() && steps.session.outgoing.is_none());
         assert!(steps.session.peers.at(&members::key(3)).is_none());
         let at = steps.at(2);
-        assert!(steps.session.peers.channels[at].reports.is_empty());
+        assert!(steps.session.peers.channels[at].source.reports.is_empty());
         // Device 2 signs under the old head what it could not send before.
-        let session = steps.session.peers.channels[at].known.unwrap().0.session;
+        let session = steps.session.peers.channels[at]
+            .source
+            .known
+            .unwrap()
+            .0
+            .session;
         for context in [earlier, current] {
             let second = process(2).identity;
             let context = ReceiptContext {
