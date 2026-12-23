@@ -218,6 +218,11 @@ fn open_clipboard(o: &Config) -> Result<Box<dyn NativeSession>> {
     if let Some(fake) = ordering_tests::fake_clipboard() {
         return Ok(fake);
     }
+    // Not even a test which fails halfway touches the clipboard of the computer it runs on.
+    if cfg!(test) {
+        eprintln!("[{}] This test has no clipboard.", o.role);
+        return Err(Error::Worker);
+    }
     let session = ClipboardSession::for_pilot().map_err(|message| {
         eprintln!("[{}] {message}", o.role);
         Error::Worker
