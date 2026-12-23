@@ -3,6 +3,7 @@
 use super::flood::event_at;
 use super::several::*;
 use super::*;
+use crate::events::EventContext;
 use crate::transport::pilot::group::tests::append;
 
 /// Everything which this device remembers about a member as a source.
@@ -371,4 +372,261 @@ fn a_held_event_is_judged_only_while_the_link_it_arrived_on_is_open() {
             assert!(!steps.remembered(2).held && steps.link_is_open(2));
         });
     }
+}
+
+/// The same event does different things to a link, depending on whether that is the link of its
+/// source.
+#[test]
+fn a_flaw_of_the_source_costs_only_its_own_link() {
+    let _alone = alone();
+    let sign = |context, seed| SignedTextEvent::sign(context, "flawed", &process(seed).identity);
+    type Change = fn(&mut EventContext);
+    // Each follows a valid event.
+    let cases: [(&str, Change); 8] = [
+        ("the same number", |c| c.lamport += 1),
+        ("the same place in the order", |c| c.sequence += 1),
+        ("a lower clock", |c| {
+            c.sequence += 1;
+            c.lamport -= 1;
+        }),
+        ("the same in every respect but the text", |_| {}),
+        ("another session", |c| {
+            c.session = SessionId([9; 16]);
+            c.sequence += 1;
+            c.lamport += 1;
+        }),
+        ("an unknown head", |c| {
+            c.membership = [9; 32];
+            c.sequence += 1;
+            c.lamport += 1;
+        }),
+        ("a clock beyond the date", |c| {
+            c.sequence += 1;
+            c.lamport = u64::MAX / 2;
+        }),
+        ("a statement of such a clock", |c| {
+            c.created_boot_ms = 0;
+            c.lamport = u64::MAX / 2;
+        }),
+    ];
+    Steps::run_ends(members_up_to(3), Version::Second, |steps, b, c| {
+        for (what, change) in cases {
+            for idle in [false, true] {
+                steps.session.set_idle(idle).unwrap();
+                // From device 2, passed on by device 3.
+                let valid = event_at(b, steps.session.protocol.watermark() + 1, "valid");
+                steps
+                    .session
+                    .event(steps.passed_on(), &Arc::new(valid))
+                    .unwrap();
+                let valid = steps.session.protocol.winner_clock();
+                assert_eq!(steps.applied.try_iter().count(), usize::from(!idle));
+                let mut context = event_at(b, valid, "valid").context();
+                change(&mut context);
+                let flawed = Arc::new(sign(context, 2).unwrap());
+                let before = [2, 3].map(|seed| steps.remembered(seed));
+                let clock = steps.session.protocol.watermark();
+                let result = steps.session.event(steps.passed_on(), &flawed);
+                assert_eq!(result, Ok(()), "{what}");
+                assert!(steps.link_is_open(2) && steps.link_is_open(3), "{what}");
+                assert_eq!([2, 3].map(|seed| steps.remembered(seed)), before, "{what}");
+                assert_eq!(steps.session.protocol.winner_clock(), valid);
+                assert_eq!(steps.session.protocol.watermark(), clock);
+                assert!(steps.applied.try_recv().is_err());
+                assert!(!says_beyond(steps));
+            }
+        }
+        // What device 3 does itself.
+        steps.session.set_idle(false).unwrap();
+        for (what, change) in &cases[..7] {
+            let clock = steps.session.protocol.watermark() + 1;
+            let valid = event_at(c, clock, "valid");
+            steps.offer(&valid);
+            assert_eq!(steps.receives_from(3), Ok(()));
+            let mut context = valid.context();
+            change(&mut context);
+            steps.offer(&sign(context, 3).unwrap());
+            assert_eq!(steps.receives_from(3), Err(Error::Frame), "{what}");
+            assert!(steps.link_is_open(2) && !steps.link_is_open(3), "{what}");
+            steps.meet_third_again(c.protocol.own());
+        }
+    });
+}
+/// It is taken over when it is due, and it is not said that device 3 has set it.
+#[test]
+fn a_clock_for_later_is_not_announced_as_that_of_another_link() {
+    let _alone = alone();
+    Steps::run_ends(members_up_to(3), Version::Second, |steps, b, _| {
+        let wall = steps.session.own.wall.clone();
+        let soon = wall.ceiling() + (60_000 << 16);
+        let event = Arc::new(event_at(b, soon, "soon"));
+        let arrival = steps.passed_on();
+        steps.session.event(arrival, &event).unwrap();
+        let clocks = |steps: &Steps| {
+            let protocol = &steps.session.protocol;
+            (protocol.watermark(), protocol.winner_clock())
+        };
+        assert_eq!(clocks(steps), (0, 0));
+        assert!(steps.applied.try_recv().is_err());
+        assert!(steps.link_is_open(2) && steps.link_is_open(3));
+        let at = steps.at(3);
+        assert!(!steps.session.peers.channels[at].announced_beyond);
+        assert!(!says_beyond(steps));
+        wall.set(wall.unix_ms() + 60_000);
+        let now = wire::now().unwrap();
+        steps.session.greet(at, now).unwrap();
+        assert_eq!(clocks(steps), (soon, 0));
+        // The same from the peer itself is said.
+        let event = event_at(b, wall.ceiling() + (60_000 << 16), "soon");
+        let direct = Arrival::direct(&steps.session.peers.channels[steps.at(2)]);
+        steps.session.event(direct, &Arc::new(event)).unwrap();
+        assert!(says_beyond(steps));
+    });
+}
+fn says_beyond(steps: &Steps) -> bool {
+    let records = records(&steps.status);
+    records
+        .iter()
+        .any(|r| r["event"] == "peer_clock_beyond_date")
+}
+/// Whoever passes on an event has checked its signature and its group, or should have.
+#[test]
+fn an_event_which_nobody_may_pass_on_closes_the_link_and_not_that_of_its_source() {
+    let _alone = alone();
+    type Forged = fn(EventContext) -> SignedTextEvent;
+    let cases: [(&str, Forged); 4] = [
+        ("of an unknown head as well", |context| {
+            let membership = [9; 32];
+            let context = EventContext {
+                membership,
+                ..context
+            };
+            SignedTextEvent::sign(context, "forged", &process(3).identity).unwrap()
+        }),
+        ("signed by the other end", |context| {
+            let sign = |seed| SignedTextEvent::sign(context, "forged", &process(seed).identity);
+            let [of_second, of_third] = [2, 3].map(|seed| sign(seed).unwrap().to_wire());
+            let signature = of_third.len() - 64;
+            let forged = [&of_second[..signature], &of_third[signature..]].concat();
+            SignedTextEvent::from_wire(&forged).unwrap()
+        }),
+        ("of somebody else", |context| {
+            SignedTextEvent::sign(context, "forged", &process(3).identity).unwrap()
+        }),
+        ("of another group", |context| {
+            let group = [9; 32];
+            let context = EventContext { group, ..context };
+            SignedTextEvent::sign(context, "forged", &process(2).identity).unwrap()
+        }),
+    ];
+    Steps::run_ends(members_up_to(3), Version::Second, |steps, b, c| {
+        for (what, forged) in cases {
+            for (known, clock) in [(true, 1), (true, u64::MAX / 2), (false, 1)] {
+                let session = steps.source(2).known;
+                if !known {
+                    steps.source(2).known = None;
+                }
+                let context = event_at(b, clock, "-").context();
+                let event = Arc::new(forged(context));
+                let (at, now) = (steps.at(3), wire::now().unwrap());
+                let result = steps.session.event(steps.passed_on(), &event);
+                assert_eq!(result, Err(Error::Frame), "{what}");
+                steps.session.contain(at, now, result).unwrap();
+                assert!(steps.link_is_open(2) && !steps.link_is_open(3), "{what}");
+                steps.source(2).known = session;
+                steps.meet_third_again(c.protocol.own());
+            }
+        }
+        assert_eq!(steps.session.protocol.winner_clock(), 0);
+        assert_eq!(steps.remembered(2).copied, 0);
+    });
+}
+#[test]
+fn an_event_of_a_source_which_is_not_trusted_or_was_not_met_is_dropped() {
+    let _alone = alone();
+    Steps::run_ends(members_up_to(3), Version::Second, |steps, b, _| {
+        let context = event_at(b, 1, "-").context();
+        let sign = |seed| SignedTextEvent::sign(context, "text", &process(seed).identity).unwrap();
+        let stranger = Arrival {
+            source: DeviceId::from_public_key(&members::key(9)),
+            ..steps.passed_on()
+        };
+        let dropped = |steps: &mut Steps, arrival, event| {
+            assert_eq!(steps.session.event(arrival, &Arc::new(event)), Ok(()));
+            assert!(steps.link_is_open(2) && steps.link_is_open(3));
+            assert!(steps.applied.try_recv().is_err());
+            assert_eq!(steps.session.protocol.watermark(), 0);
+        };
+        dropped(steps, stranger, sign(9));
+        // Not met in this session.
+        let known = steps.source(2).known.take();
+        dropped(steps, steps.passed_on(), sign(2));
+        steps.source(2).known = known;
+        // Its channel can still be there.
+        let roster = steps.session.peers.roster.as_mut().unwrap();
+        assert!(roster.standing.peers.remove(&members::key(2)));
+        dropped(steps, steps.passed_on(), sign(2));
+        let roster = steps.session.peers.roster.as_mut().unwrap();
+        roster.standing.peers.insert(members::key(2));
+        steps
+            .session
+            .event(steps.passed_on(), &Arc::new(sign(2)))
+            .unwrap();
+        assert_eq!(steps.applied.try_recv().as_deref(), Ok("text"));
+    });
+}
+/// The receipt cannot be sent, because the source has sent something malformed.
+#[test]
+fn a_broken_link_of_the_source_is_not_the_fault_of_the_link_which_brought_the_event() {
+    let _alone = alone();
+    for version in [Version::First, Version::Second] {
+        Steps::run_ends(members_up_to(3), version, |steps, b, _| {
+            let clock = steps.session.protocol.watermark() + 1;
+            let event = Arc::new(event_at(b, clock, "from device 2"));
+            b.output.write_all(&[0; 10]).unwrap();
+            let until = Instant::now() + WAIT;
+            while steps.link(2).failure() != Some(Error::Frame) {
+                assert!(Instant::now() < until, "not read");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(steps.session.event(steps.passed_on(), &event), Ok(()));
+            assert_eq!(steps.applied.try_recv().as_deref(), Ok("from device 2"));
+            let second = steps.at(2);
+            assert!(steps.session.peers.channels[second].link.is_none());
+            assert!(steps.link_is_open(3));
+            assert!(steps.session.peers.channels[steps.at(3)].ready());
+        });
+    }
+}
+/// It is not judged again and again until its TTL has passed.
+#[test]
+fn a_held_event_which_turns_out_to_be_flawed_is_dropped_at_once() {
+    let _alone = alone();
+    Steps::run_ends(members_up_to(3), Version::Second, |steps, b, _| {
+        let clock = steps.session.protocol.watermark() + 1;
+        let (held, other) = (event_at(b, clock, "held"), event_at(b, clock, "other"));
+        let (arrival, at) = (steps.passed_on(), steps.at(2));
+        steps.session.hold(at, arrival, &Arc::new(held)).unwrap();
+        // Of the same number, and judged first. It has the same clock, which ends what is held.
+        let slot = steps.source(2).held.take();
+        steps.session.event(arrival, &Arc::new(other)).unwrap();
+        assert_eq!(steps.applied.try_recv().as_deref(), Ok("other"));
+        steps.source(2).held = slot;
+        pass(APPLY_RETRY_INTERVAL_MS);
+        steps.session.maintain(wire::now().unwrap()).unwrap();
+        assert!(!steps.remembered(2).held);
+        assert!(steps.link_is_open(2) && steps.link_is_open(3));
+        assert!(steps.applied.try_recv().is_err());
+        // One which should never have been passed on is still the fault of that link.
+        let forged = SignedTextEvent::sign(
+            event_at(b, clock + 1, "-").context(),
+            "forged",
+            &process(3).identity,
+        );
+        let forged = Arc::new(forged.unwrap());
+        steps.session.hold(at, arrival, &forged).unwrap();
+        pass(APPLY_RETRY_INTERVAL_MS);
+        steps.session.maintain(wire::now().unwrap()).unwrap();
+        assert!(steps.link_is_open(2) && !steps.link_is_open(3));
+    });
 }

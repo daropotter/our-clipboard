@@ -8,7 +8,10 @@ use crate::receipts::{
 };
 use crate::session::NativeSession;
 use crate::{
-    events::{EventContext, SessionBinding, SessionId, SignedTextEvent, TEXT_EVENT_WIRE_OVERHEAD},
+    events::{
+        EventContext, EventError, SessionBinding, SessionId, SignedTextEvent,
+        TEXT_EVENT_WIRE_OVERHEAD,
+    },
     freshness::{
         ADMISSION_CAPACITY, AdmissionError, BootClock, ClockBinding, ClockError, ClockEstimate,
         ClockPolicy, ClockProbe, ClockReply, ClockRequest, DeliveryDecision, DeliveryError,
@@ -269,6 +272,57 @@ pub(super) enum Retried {
     Dropped(DeliveryOutcome),
     /// None if the write failed; the event is then kept.
     Tried(Box<SignedTextEvent>, Option<DeliveryDecision>),
+}
+/// What makes an event invalid here, as opposed to one which is only skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Flaw {
+    /// The device which it names as its source has not signed it, or it is of another group. Everybody
+    /// can tell, and nobody accepts such an event.
+    Forged,
+    /// Its source is not trusted here. Another member may not know that yet.
+    UntrustedSource,
+    /// It names a membership head, or a session of its source, which is not the one known here.
+    NotCurrent,
+    /// Its source has also signed something else which cannot be true together with it: two events
+    /// with the same number or the same place in the order, or a later one with a lower clock. Only
+    /// who has seen both can tell.
+    Contradiction,
+    /// Its clock is beyond what the date of this computer allows. That of another one may allow it.
+    BeyondDate,
+}
+impl Flaw {
+    /// Whether the device which has sent the event to this one is at fault. A source always is, for
+    /// what it has signed itself. Another member is only if it had to refuse the event as well. Else
+    /// a source could make two honest members close their connection.
+    pub fn blames_sender(self, is_source: bool) -> bool {
+        is_source || self == Self::Forged
+    }
+}
+/// Why an event was not even considered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refused {
+    Flaw(Flaw),
+    /// Not because of the event.
+    Failed(Error),
+}
+impl From<Flaw> for Refused {
+    fn from(flaw: Flaw) -> Self {
+        Self::Flaw(flaw)
+    }
+}
+impl From<Error> for Refused {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+/// For whoever got the event from its source.
+impl From<Refused> for Error {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Flaw(_) => Self::Frame,
+            Refused::Failed(error) => error,
+        }
+    }
 }
 pub(super) struct Protocol {
     signing: SigningPeer,
@@ -558,12 +612,25 @@ impl Protocol {
     }
     /// Whether the current session of this peer has signed the event.
     pub fn is_from(&self, event: &SignedTextEvent, peer: &PublicPeer) -> bool {
+        self.flaw(event, &peer.key, Some(peer.session)).is_none()
+    }
+    /// What keeps this from being an event of the device with this key, whose current session is
+    /// known from its hello, if it was met. None if nothing does.
+    pub fn flaw(
+        &self,
+        event: &SignedTextEvent,
+        key: &[u8; 32],
+        session: Option<SessionId>,
+    ) -> Option<Flaw> {
         let context = event.context();
-        let current = self.incoming_binding(peer);
-        context.group == current.group
-            && context.membership == current.membership
-            && context.session == current.source_session
-            && event.verify_with_trusted_key(&peer.key).is_ok()
+        if context.group != self.settings.group || event.verify_with_trusted_key(key).is_err() {
+            Some(Flaw::Forged)
+        } else if context.membership != self.settings.membership || session != Some(context.session)
+        {
+            Some(Flaw::NotCurrent)
+        } else {
+            None
+        }
     }
     /// States a clock, as a hello does, on a connection which is in use. It is an event
     /// which every receiver so far refuses by its age and still takes the clock from, see
@@ -666,9 +733,9 @@ impl Protocol {
         event: &SignedTextEvent,
         peer: &PublicPeer,
         estimate: &ClockEstimate,
-    ) -> Result<Option<DeliveryDecision>> {
+    ) -> std::result::Result<Option<DeliveryDecision>, Refused> {
         if !self.delivery.is_idle() {
-            return Err(Error::Setup);
+            return Err(Error::Setup.into());
         }
         // Deferred admission never calls this actuator. No native clipboard handle is needed.
         let result = self
@@ -676,7 +743,7 @@ impl Protocol {
             .receive(event, &peer.key, estimate, &SessionClock, |_| Err(()));
         unknown_age_is_skipped(result)
             .map(Some)
-            .map_err(receive_error)
+            .map_err(|error| self.refused(event, error))
     }
     pub fn receive_live(
         &mut self,
@@ -684,7 +751,7 @@ impl Protocol {
         peer: &PublicPeer,
         estimate: &ClockEstimate,
         session: &mut dyn NativeSession,
-    ) -> Result<Option<DeliveryDecision>> {
+    ) -> std::result::Result<Option<DeliveryDecision>, Refused> {
         let result = self
             .delivery
             .receive(event, &peer.key, estimate, &SessionClock, |text| {
@@ -693,8 +760,39 @@ impl Protocol {
         match unknown_age_is_skipped(result) {
             Ok(d) => Ok(Some(d)),
             Err(BufferError::Delivery(DeliveryError::ApplyFailed)) => Ok(None),
-            Err(error) => Err(receive_error(error)),
+            Err(error) => Err(self.refused(event, error)),
         }
+    }
+    /// Tells what is wrong with the event from what is wrong here. Each flaw is an
+    /// [`Error::Frame`] of [`receive_error`].
+    fn refused(&self, event: &SignedTextEvent, error: BufferError) -> Refused {
+        let flaw = match error {
+            BufferError::Verification(_) => Flaw::Forged,
+            BufferError::Delivery(DeliveryError::State(StateError::Admission(reason))) => {
+                match reason {
+                    AdmissionError::ConflictingOrder
+                    | AdmissionError::Replay(
+                        EventError::ConflictingEvent | EventError::ClockNotAdvanced,
+                    ) => Flaw::Contradiction,
+                    AdmissionError::Clock(ClockError::WrongContext)
+                    | AdmissionError::Replay(
+                        EventError::UnknownSession
+                        | EventError::RetiredSession
+                        | EventError::MembershipMismatch,
+                    ) => {
+                        if event.context().group == self.settings.group {
+                            Flaw::NotCurrent
+                        } else {
+                            Flaw::Forged
+                        }
+                    }
+                    AdmissionError::LogicalClockExhausted => Flaw::BeyondDate,
+                    _ => return receive_error(error).into(),
+                }
+            }
+            error => return receive_error(error).into(),
+        };
+        flaw.into()
     }
     pub fn start_probe(&self, peer: &PublicPeer) -> Result<ClockProbe> {
         ClockProbe::start(self.incoming_binding(peer), now()?).map_err(|_| Error::Frame)

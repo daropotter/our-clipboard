@@ -1,7 +1,7 @@
 //! One application session: hello, admission, buffering, application receipts,
 //! Idle/Pause and reconnect, with one peer or with every other member of a group. The runner supplies the streams, settings and status
 //! output; nothing here parses arguments or establishes the first connection.
-use super::super::peer_protocol::{Protocol, Retried, Settings, Version};
+use super::super::peer_protocol::{Flaw, Protocol, Refused, Retried, Settings, Version};
 use super::channel::{Channel, Outcome, Own};
 use super::gate::SessionGate;
 use super::group::Roster;
@@ -407,9 +407,11 @@ impl Peers {
     fn link(&self, id: link::LinkId) -> Option<usize> {
         self.channels.iter().position(|c| c.id == id)
     }
-    /// Where the source of an event is now.
+    /// Where the source of an event is now, if it is trusted at the head which is followed.
     fn source(&self, device: DeviceId) -> Option<usize> {
-        self.channels.iter().position(|c| c.device == device)
+        let trusted = |key| (self.roster.as_ref()).is_none_or(|r| r.standing.peers.contains(key));
+        let mut channels = self.channels.iter();
+        channels.position(|c| c.device == device && trusted(&c.key))
     }
     /// Whether this link was agreed on at the head which is followed now, with a device which is
     /// trusted there. A pair has no membership.
@@ -1272,34 +1274,61 @@ impl<'a> Session<'a> {
         let event = held.event.clone();
         self.event(arrival, &event)
     }
-    /// Judge an event by the key, session and clock of its source. `at` is the link it arrived on,
-    /// `from` its source: a refusal as invalid concerns the first, everything else the second.
+    /// An error is the fault of the link which the event arrived on, and closes it. See
+    /// [`Flaw::blames_sender`]: if only the source is at fault, the event is dropped.
     fn event(&mut self, arrival: Arrival, event: &Arc<SignedTextEvent>) -> Result<()> {
-        let (Some(at), Some(from)) = (
-            self.peers.link(arrival.link),
-            self.peers.source(arrival.source),
-        ) else {
-            return Err(Error::Setup);
+        let at = self.peers.link(arrival.link).ok_or(Error::Setup)?;
+        let channel = &self.peers.channels[at];
+        let direct = arrival == Arrival::direct(channel);
+        let flaw = match self.judge(at, direct, arrival, event) {
+            Ok(()) => return Ok(()),
+            Err(Refused::Flaw(flaw)) if !flaw.blames_sender(direct) => flaw,
+            Err(refused) => return Err(refused.into()),
         };
-        let Some((peer, _)) = self.peers.channels[from].source.known else {
-            return Err(Error::Setup);
-        };
-        let peer = &peer;
+        eprintln!(
+            "[{}] Event of another member dropped: {flaw:?}. The link goes on.",
+            self.peers.channels[at].name
+        );
+        if let Some(from) = self.peers.source(arrival.source) {
+            let held = &mut self.peers.channels[from].source.held;
+            held.take_if(|held| Arc::ptr_eq(&held.event, event));
+        }
+        Ok(())
+    }
+    /// Judge an event by the key, session and clock of its source. `at` is the link it arrived on,
+    /// and `direct` says that it is that of the source.
+    fn judge(
+        &mut self,
+        at: usize,
+        direct: bool,
+        arrival: Arrival,
+        event: &Arc<SignedTextEvent>,
+    ) -> std::result::Result<(), Refused> {
         let name = self.peers.channels[at].name.clone();
         if self.protocol.is_former(event) {
             eprintln!("[{name}] Peer event skipped: signed under an earlier membership.");
             return Ok(());
         }
+        let from = (self.peers.source(arrival.source)).ok_or(Flaw::UntrustedSource)?;
+        let channel = &self.peers.channels[from];
+        let (key, known) = (channel.key, channel.source.known);
+        let Some((peer, _)) = &known else {
+            let flaw = self.protocol.flaw(event, &key, None);
+            return Err(flaw.unwrap_or(Flaw::NotCurrent).into());
+        };
+        let flaw = |protocol: &Protocol| protocol.flaw(event, &key, Some(peer.session));
         let lamport = event.context().lamport;
         let reach = self.own.wall.reach(lamport);
         if reach != Reach::Allowed {
-            if !self.protocol.is_from(event, peer) {
-                return Err(Error::Frame);
+            if let Some(flaw) = flaw(&self.protocol) {
+                return Err(flaw.into());
             }
             if reach == Reach::Beyond {
-                self.peers.beyond_date(at, self.status)?;
-                if !Protocol::is_clock_statement(event) {
-                    return Err(Error::Frame);
+                if direct {
+                    self.peers.beyond_date(at, self.status)?;
+                }
+                if !direct || !Protocol::is_clock_statement(event) {
+                    return Err(Flaw::BeyondDate.into());
                 }
                 // Its hello says the same. That is refused as well, but not as invalid data.
                 if let Some(link) = &self.peers.channels[at].link {
@@ -1309,17 +1338,22 @@ impl<'a> Session<'a> {
             }
             // The peer repeats the event, and its clock is taken over when it is due.
             eprintln!("[{name}] Peer event skipped: its logical clock is not allowed yet.");
-            return self.hear(at, lamport);
+            if direct {
+                return Ok(self.hear(at, lamport)?);
+            }
+            // The peer has taken this clock over as well, but it is not the one who has set it.
+            let clock = self.peers.channels[at].hear(lamport, &self.own.wall);
+            return Ok(clock.map_or(Ok(()), |clock| self.protocol.observe_watermark(clock))?);
         }
         if Protocol::is_clock_statement(event) {
-            if !self.protocol.is_from(event, peer) {
-                return Err(Error::Frame);
+            if let Some(flaw) = flaw(&self.protocol) {
+                return Err(flaw.into());
             }
             self.stated = self.stated.max(lamport);
             return Ok(());
         }
         if !self.peers.channels[at].ready() {
-            return self.protocol.observe_event_clock(event, peer);
+            return Ok(self.protocol.observe_event_clock(event, peer)?);
         }
         // The event is about to be ordered against a local copy which no peer may have seen.
         // Show it now, so that it cannot be retracted after outranking the event. Its regular
@@ -1328,10 +1362,10 @@ impl<'a> Session<'a> {
         let unseen = |out: &Outgoing| !out.published && out.event.context().lamport >= lamport;
         if self.outgoing.as_ref().is_some_and(unseen) {
             // Not possible just now. The peer repeats the event.
-            return self.protocol.observe_event_clock(event, peer);
+            return Ok(self.protocol.observe_event_clock(event, peer)?);
         }
         let Some(estimate) = &self.peers.channels[from].source.estimate else {
-            return self.protocol.observe_event_clock(event, peer);
+            return Ok(self.protocol.observe_event_clock(event, peer)?);
         };
         let result = if self.idle {
             self.protocol.receive_idle(event, peer, estimate)
@@ -1340,14 +1374,14 @@ impl<'a> Session<'a> {
                 .receive_live(event, peer, estimate, session.as_mut())
         } else {
             // Startup needs a ready transport; the peer repeats it.
-            return self.protocol.observe_event_clock(event, peer);
+            return Ok(self.protocol.observe_event_clock(event, peer)?);
         };
         let result = result.inspect_err(|_e| {
             eprintln!("[{name}] Receive admission failed.");
         })?;
         if result == Some(DeliveryDecision::Skipped(Freshness::TooYoung)) {
             self.hold(from, arrival, event)?;
-            return self.protocol.observe_event_clock(event, peer);
+            return Ok(self.protocol.observe_event_clock(event, peer)?);
         }
         if self.protocol.is_winner(event) {
             for (i, channel) in self.peers.channels.iter_mut().enumerate() {
@@ -1369,7 +1403,8 @@ impl<'a> Session<'a> {
         if let Some(outcome) = DeliveryOutcome::of(result) {
             if self.peers.channels[from].version == Version::Second {
                 let context = self.protocol.receipt_context(event);
-                self.acknowledge(from, context, outcome)?;
+                let told = self.acknowledge(from, context, outcome);
+                self.answered(at, from, told)?;
             } else if outcome == DeliveryOutcome::Skipped(SkipReason::Older) {
                 self.notice_behind(from, true);
             }
@@ -1380,7 +1415,8 @@ impl<'a> Session<'a> {
             ) => {
                 if self.peers.channels[from].version == Version::First {
                     let receipt = self.protocol.receipt_bytes(event, peer, d)?;
-                    self.peers.channels[from].queue(Kind::Applied, receipt)?;
+                    let told = self.peers.channels[from].queue(Kind::Applied, receipt);
+                    self.answered(at, from, told.map(|_| ()))?;
                 }
                 if matches!(d, DeliveryDecision::Applied { .. }) {
                     self.status.event(StatusEvent::LocalApplied)?;
@@ -1402,7 +1438,15 @@ impl<'a> Session<'a> {
                 );
             }
         }
-        self.protocol.observe_event_clock(event, peer)
+        Ok(self.protocol.observe_event_clock(event, peer)?)
+    }
+    /// The source was told something on its own link. If that one is broken, it is not the fault of
+    /// the link `at` which the event arrived on.
+    fn answered(&mut self, at: usize, from: usize, told: Result<()>) -> Result<()> {
+        if at == from {
+            return told;
+        }
+        self.contain(from, wire::now()?, told)
     }
     /// Send a local copy which has not left yet to every ready peer, before its regular time.
     fn show_local_copy(&mut self) -> Result<()> {
@@ -1542,7 +1586,8 @@ impl<'a> Session<'a> {
         })
     }
     /// Apply a buffered event once that is possible, or drop it once it is too old. Its age can
-    /// only be judged with the clock of the device it came from.
+    /// only be judged with the clock of the device it came from. It was valid when it arrived, so
+    /// whatever is found wrong now does not concern another link than that of its source.
     fn pending(&mut self, now: u64) -> Result<()> {
         if now < self.next_retry {
             return Ok(());
@@ -1927,7 +1972,8 @@ mod tests {
         // Late or duplicated frames of the retired session are refused.
         let current = estimate(&a, &b);
         assert_eq!(
-            a.receive_idle(&old, &restarted_public, &current),
+            a.receive_idle(&old, &restarted_public, &current)
+                .map_err(Error::from),
             Err(Error::Frame)
         );
         a.set_idle(false).unwrap();
@@ -1938,7 +1984,8 @@ mod tests {
         let behind = publish(&mut b);
         pass(100);
         assert_eq!(
-            a.receive_idle(&behind, &restarted_public, &current),
+            a.receive_idle(&behind, &restarted_public, &current)
+                .map_err(Error::from),
             Err(Error::Frame)
         );
         // Its sequence restarts: 2 is new again once the clock has caught up.

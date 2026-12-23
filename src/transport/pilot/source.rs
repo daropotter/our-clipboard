@@ -27,6 +27,11 @@
 //! | `wrote` | one commit for each link and round |
 //! | what was announced about it | it names the link |
 //!
+//! If an event is invalid, [`Flaw::blames_sender`](wire::Flaw::blames_sender) says whether that is the
+//! fault of the link. It is for everything which its peer had to refuse as well, like a malformed
+//! frame or a wrong signature. What only the source has done, like signing two events with the same
+//! number, costs a link to anybody else nothing: the event is dropped.
+//!
 //! Every trusted member has one channel, and with it one source. Both end when the member is removed.
 //! The replay and Lamport watermarks of each source, which outlive all this, are in the admission
 //! state on disk.
@@ -40,7 +45,7 @@ use crate::{
 /// Where an event came from. The two mean different things, even while they name the same member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Arrival {
-    /// The link it was read from.
+    /// The link it was read from. A connection which replaces that one has the same number.
     pub link: LinkId,
     /// The member whose key, session and clock it is judged with.
     pub source: DeviceId,
