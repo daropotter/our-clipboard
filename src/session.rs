@@ -60,7 +60,8 @@ trait Native {
 }
 
 #[derive(Clone, Copy)]
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+// Each system constructs only its own kinds.
+#[cfg_attr(not(test), allow(dead_code))]
 enum WriteError {
     /// Nothing was touched; another program has the clipboard open.
     Busy,

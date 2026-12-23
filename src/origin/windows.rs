@@ -10,9 +10,6 @@ impl TaggedClipboard {
             format: clipboard_win::register_format(FORMAT).ok_or(FAILED)?.get(),
         })
     }
-    pub fn apply(&mut self, text: &str, marker: &[u8; 32]) -> Result<(), &'static str> {
-        self.apply_unless_changed(text, marker, || Ok(false))
-    }
     /// Write, unless `changed` reports a change and the current value is not ours.
     /// It is asked with the clipboard open, so no other program can copy in between.
     pub(crate) fn apply_unless_changed(
