@@ -74,6 +74,10 @@ impl AccessToken {
         }
         Ok(Arc::new(Self(Zeroizing::new(bytes.to_vec()))))
     }
+    #[cfg(all(test, feature = "clipboard"))]
+    pub(crate) fn from_bytes_for_test(bytes: &[u8]) -> Arc<Self> {
+        Self::from_bytes(bytes).expect("test token")
+    }
     fn header(&self) -> Vec<u8> {
         let mut b = b"Bearer ".to_vec();
         b.extend(self.0.as_slice());
@@ -163,6 +167,8 @@ struct Network {
     poll: bool,
     cancel: Option<Arc<AtomicBool>>,
     setup_finished: Option<Arc<AtomicBool>>,
+    /// Told once the room join has been sent.
+    joined: Option<Arc<AtomicBool>>,
 }
 impl Network {
     fn new(socket: TcpStream) -> io::Result<Self> {
@@ -174,6 +180,7 @@ impl Network {
             poll: false,
             cancel: None,
             setup_finished: None,
+            joined: None,
         })
     }
     fn paired(&mut self) {
@@ -298,6 +305,13 @@ fn peer_setup_error(error: io::Error) -> RelayError {
         | io::ErrorKind::NotConnected => RelayError::Transport,
         _ => RelayError::PeerAuthentication,
     }
+}
+/// How a long-running client attempts to meet its peer.
+pub(crate) struct Patience {
+    /// Bound of one TCP connect, during which cancellation is not noticed.
+    pub tcp_wait: Duration,
+    /// Set once this attempt is inside the relay room, waiting for the peer.
+    pub joined: Arc<AtomicBool>,
 }
 /// Bounded, cancellable setup for a continuing pilot; not a retry/auth policy.
 pub(crate) struct SetupControl {
@@ -626,6 +640,16 @@ fn open_wss_within(
         {
             RelayError::Capacity
         }
+        // A proxy without its backend, or a relay which closed during the upgrade,
+        // says nothing about the access credential.
+        tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))
+            if response.status().is_server_error() =>
+        {
+            RelayError::Transport
+        }
+        tungstenite::HandshakeError::Failure(tungstenite::Error::Protocol(
+            tungstenite::error::ProtocolError::HandshakeIncomplete,
+        )) => RelayError::Transport,
         _ => RelayError::Authentication,
     })?;
     Ok((
@@ -696,13 +720,29 @@ fn server_connection(config: Arc<ServerConfig>) -> R<ServerConnection> {
 }
 /// `protocol` is the ALPN value the peer must have agreed to, if the mode has one.
 fn connect_inner(
-    (url, token, outer): (&str, &AccessToken, Arc<ClientConfig>),
+    relay: (&str, &AccessToken, Arc<ClientConfig>),
     room: Room,
     handshake: Handshake,
     protocol: Option<&[u8]>,
     control: Option<&SetupControl>,
 ) -> R<RelayParts> {
-    let opened = open_wss_controlled(url, token, outer, control)?;
+    connect_patiently(relay, room, handshake, protocol, control, None)
+}
+fn connect_patiently(
+    (url, token, outer): (&str, &AccessToken, Arc<ClientConfig>),
+    room: Room,
+    handshake: Handshake,
+    protocol: Option<&[u8]>,
+    control: Option<&SetupControl>,
+    patience: Option<&Patience>,
+) -> R<RelayParts> {
+    let mut opened = match patience {
+        Some(p) => open_wss_within(url, token, outer, control, p.tcp_wait),
+        None => open_wss_controlled(url, token, outer, control),
+    }?;
+    if let (Some(p), MaybeTlsStream::Rustls(s)) = (patience, opened.0.ws.get_mut()) {
+        s.sock.joined = Some(p.joined.clone());
+    }
     let (mut secure, guard) = establish(opened, room, handshake, protocol, control)?;
     let network = secure.network()?;
     network.paired();
@@ -752,6 +792,9 @@ fn establish(
         })?;
     match stream.ws.get_mut() {
         MaybeTlsStream::Rustls(s) => {
+            if let Some(joined) = &s.sock.joined {
+                joined.store(true, Ordering::Relaxed);
+            }
             s.sock.deadline = Some(control.map_or(Instant::now() + PAIR_TIMEOUT, |c| {
                 c.until.min(Instant::now() + PAIR_TIMEOUT)
             }))

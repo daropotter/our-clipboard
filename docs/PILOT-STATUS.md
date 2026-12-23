@@ -26,6 +26,9 @@ Each line is exactly one of these records:
 {"version":1,"event":"peer_application_confirmed"}
 ```
 
+The [foreground client](CLIENT.md) writes the same stream and may add
+`retry_in_ms` to a state record: the delay before its next attempt.
+
 State changes are deduplicated. The states are:
 
 - `starting`: options/platform checks passed and runtime setup is beginning.
@@ -37,6 +40,13 @@ State changes are deduplicated. The states are:
   is pending. This does not certify a live peer session.
 - `synchronizing`: the authenticated link exists, but new-session quiet time,
   clock calibration or the peer's ready frame is still pending.
+- `waiting_for_peer` (client only): inside the relay room; the approved peer has
+  not arrived.
+- `backoff` (client only): the relay or transport failed; `retry_in_ms` follows.
+- `relay_access_denied` (client only): the relay's TLS or the access credential
+  was refused; `retry_in_ms` follows.
+- `peer_rejected` (client only): the other end did not authenticate as the
+  approved peer or sent invalid protocol data; `retry_in_ms` follows.
 - `disconnected`: transport loss was detected. With reconnect enabled the same
   live session may retry; original TTL keeps running. Local copies may still be
   observed. No application confirmation is inferred from this state.

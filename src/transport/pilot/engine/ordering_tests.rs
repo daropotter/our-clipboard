@@ -94,7 +94,7 @@ impl Device {
         let path = |name: &str| directory.path().join(name);
         let config = Config {
             role: "test",
-            seconds: 60,
+            seconds: Some(60),
             ttl: TTL,
             drift: 1000,
             granularity: 1,
@@ -116,6 +116,8 @@ impl Device {
                 token: relay.token.clone(),
                 outer: relay.outer.clone(),
                 cancel: Arc::new(AtomicBool::new(false)),
+                window: RECONNECT_WINDOW,
+                tcp_wait: RECONNECT_TCP_WAIT,
             })
         });
         let enrollment = Enrollment {
@@ -224,7 +226,7 @@ impl Peer {
         .unwrap();
         let config = Config {
             role: "peer",
-            seconds: 0,
+            seconds: None,
             ttl: TTL,
             drift: 1000,
             granularity: 1,
