@@ -496,6 +496,11 @@ impl DeliveryTracker {
         }
         self.targets.retain(|(t, _)| t.device != device);
     }
+    /// The device is not a member any more: nothing which it said counts.
+    pub fn forget(&mut self, device: DeviceId) {
+        self.targets.retain(|(t, _)| t.device != device);
+        self.withdrawn.retain(|(withdrawn, _)| *withdrawn != device);
+    }
     pub fn observe(&mut self, receipt: &VerifiedReceipt) -> Result<ReceiptDecision, ReceiptError> {
         let c = receipt.context();
         if c.event != self.event || c.membership != self.membership || c.envelope_hash != self.hash
@@ -521,6 +526,13 @@ impl DeliveryTracker {
             expected: self.targets.len(),
             applied: self.targets.iter().filter(|(_, a)| is_applied(a)).count(),
         }
+    }
+    /// Whether every receiver which is still expected has applied the event. If none is left, one
+    /// which had applied it before it was withdrawn is enough.
+    pub fn confirmed(&self) -> bool {
+        let applied = |(_, outcome): &(_, DeliveryOutcome)| *outcome == DeliveryOutcome::Applied;
+        self.progress().complete()
+            || (self.targets.is_empty() && self.withdrawn.iter().any(applied))
     }
     /// The last word of the receiver; None if it is not expected or said nothing yet.
     pub fn outcome(&self, device: DeviceId) -> Option<DeliveryOutcome> {

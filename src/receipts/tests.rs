@@ -564,9 +564,19 @@ fn a_withdrawn_receiver_is_still_counted_with_what_it_said() {
     tracker.observe(&applied(&c)).unwrap();
     assert_eq!(tracker.outcomes(3), counts(2, 1));
     assert!(tracker.progress().complete());
+    // Unlike one which is no member any more.
+    tracker.forget(a.id());
+    assert_eq!(tracker.outcomes(2), counts(1, 1));
+    assert!(tracker.confirmed());
+    // The last one is withdrawn too; what it said is enough until it is forgotten.
+    tracker.withdraw(c.id());
+    assert!(!tracker.progress().complete() && tracker.confirmed());
     // If it is expected again, only its new session speaks for it.
-    tracker.expect(target(&a, SessionId([5; 16]))).unwrap();
-    assert_eq!(tracker.outcomes(3), counts(1, 2));
+    tracker.expect(target(&c, SessionId([5; 16]))).unwrap();
+    assert_eq!(tracker.outcomes(3), counts(0, 3));
+    assert!(!tracker.confirmed());
+    tracker.forget(c.id());
+    assert!(!tracker.confirmed());
 }
 #[test]
 fn only_an_outcome_which_a_repetition_can_change_is_not_settled() {
