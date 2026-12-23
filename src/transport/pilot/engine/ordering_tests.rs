@@ -17,6 +17,7 @@ use std::{
     sync::mpsc::{Receiver, Sender, channel},
 };
 
+mod gated;
 mod several;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -33,8 +34,10 @@ pub(super) fn sample_lifetime_ms() -> Option<u64> {
 }
 /// The clipboard installed for the session on this thread, if a test did so.
 pub(super) fn fake_clipboard() -> Option<Box<dyn NativeSession>> {
-    FAKE.with_borrow_mut(Option::take)
-        .map(|fake| Box::new(fake) as Box<dyn NativeSession>)
+    FAKE.with_borrow_mut(Option::take).map(|fake| {
+        fake.opened.store(true, Ordering::Relaxed);
+        Box::new(fake) as Box<dyn NativeSession>
+    })
 }
 struct Fake {
     copies: Receiver<&'static str>,
@@ -44,6 +47,7 @@ struct Fake {
     /// What the clipboard holds: the latest of its copies and applied texts.
     content: Arc<Mutex<String>>,
     unreported: bool,
+    opened: Arc<AtomicBool>,
 }
 impl NativeSession for Fake {
     fn rebaseline_observer(&mut self) -> std::result::Result<(), &'static str> {
@@ -151,6 +155,18 @@ struct How {
     sample_lifetime_ms: Option<u64>,
     /// A group member which this device cannot reach.
     cut_off: Option<u8>,
+    gate: Gate,
+}
+/// The system session gate of the device.
+#[derive(Clone, Copy, Default)]
+enum Gate {
+    #[default]
+    Off,
+    /// What the gate observes, chosen by the test.
+    Injected(&'static Mutex<crate::session_watch::State>),
+    /// The monitor of this system, in front of its real clipboard.
+    #[cfg(windows)]
+    System,
 }
 struct Retry(Policy, std::collections::BTreeMap<LinkId, StatusState>);
 impl Supervision for Retry {
@@ -181,6 +197,8 @@ struct Device {
     taken: Receiver<()>,
     applied: Receiver<String>,
     content: Arc<Mutex<String>>,
+    /// Whether the session has opened its clipboard.
+    opened: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
 impl Device {
@@ -214,10 +232,7 @@ impl Device {
             experimental_wayland: false,
             idle_file: Some(path("idle").to_str().unwrap().into()),
             pause_file: Some(path("pause").to_str().unwrap().into()),
-            #[cfg(target_os = "linux")]
-            logind_idle: false,
-            #[cfg(target_os = "macos")]
-            macos_session_idle: false,
+            session_idle: !matches!(how.gate, Gate::Off),
         };
         let status = File::create(path("status")).unwrap();
         let signing = process(seed);
@@ -246,14 +261,25 @@ impl Device {
         let (applied_tx, applied) = channel();
         let content = Arc::new(Mutex::new(String::new()));
         let held = content.clone();
+        let opened = Arc::new(AtomicBool::new(false));
+        let fake = Fake {
+            copies: copied,
+            taken: taken_tx,
+            applied: applied_tx,
+            content: held,
+            unreported: false,
+            opened: opened.clone(),
+        };
         let thread = thread::spawn(move || {
-            FAKE.set(Some(Fake {
-                copies: copied,
-                taken: taken_tx,
-                applied: applied_tx,
-                content: held,
-                unreported: false,
-            }));
+            match how.gate {
+                Gate::Off => FAKE.set(Some(fake)),
+                Gate::Injected(state) => {
+                    super::super::gate::injected::set(state);
+                    FAKE.set(Some(fake));
+                }
+                #[cfg(windows)]
+                Gate::System => {}
+            }
             SAMPLE_LIFETIME_MS.set(how.sample_lifetime_ms);
             let mut status = Reporter::new(Some(status));
             if let Some(member) = member {
@@ -298,6 +324,7 @@ impl Device {
             taken,
             applied,
             content,
+            opened,
             thread: Some(thread),
         }
     }
@@ -398,10 +425,7 @@ fn by_hand() -> Config {
         experimental_wayland: false,
         idle_file: None,
         pause_file: None,
-        #[cfg(target_os = "linux")]
-        logind_idle: false,
-        #[cfg(target_os = "macos")]
-        macos_session_idle: false,
+        session_idle: false,
     }
 }
 fn introduction(own: &SigningPeer) -> Introduction {

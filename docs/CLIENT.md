@@ -5,8 +5,8 @@
 the same session, age, quiet-period, Idle/Pause and receipt rules as the relay
 pilot, with [approved-pair](OUTBOUND-PILOT.md#approved-pair-sessions-without-offers)
 authentication: no offers, room, side or duration. It only connects out and
-never listens. It is experimental, needs Linux (X11, or native Wayland by
-opt-in) or macOS, and is refused on Windows.
+never listens. It is experimental and runs on Linux (X11, or native Wayland by
+opt-in), macOS and, with the limits of [Windows](#windows), Windows.
 
 ## Prepare
 
@@ -45,9 +45,19 @@ is refused; `reconnect` is implied. The same settings can be typed instead:
 `client run --replace-clipboard --relay URL --identity-profile PROFILE
 --peer-name NAME --max-drift-ppm N --clock-granularity-ms N`, with the pilot's
 optional `--ttl-ms`, `--relay-ca`, `--idle-file`, `--pause-file`,
-`--logind-idle`, `--macos-session-idle`, `--experimental-wayland` and
-`--status-json`. `pilot preflight`, `pilot pause` and `pilot controls` work with
+`--logind-idle`, `--macos-session-idle`, `--windows-session-idle`,
+`--experimental-wayland` and `--status-json`. `pilot preflight`, `pilot pause` and `pilot controls` work with
 the same launch file.
+
+## Windows
+
+`client run` requires `--windows-session-idle` (launch file:
+`"windows_session_idle": true`) and refuses to start without it. See the
+[session gate](WINDOWS-PILOT.md#session-gate): it has not been seen reacting to a
+real lock, and the client has not run on desktop Windows. `client relay` is not
+available, so give the relay with `--relay` or the launch file and the token in
+`OUR_CLIPBOARD_RELAY_TOKEN`; `client consent` works. A clipboard which another
+program holds open can still end the client.
 
 ## Saved relay and consent
 

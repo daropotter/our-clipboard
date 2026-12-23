@@ -40,6 +40,8 @@ struct Launch {
     logind_idle: bool,
     #[serde(default)]
     macos_session_idle: bool,
+    #[serde(default)]
+    windows_session_idle: bool,
 }
 fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
@@ -196,6 +198,7 @@ pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str
         ("--experimental-wayland", data.experimental_wayland),
         ("--logind-idle", data.logind_idle),
         ("--macos-session-idle", data.macos_session_idle),
+        ("--windows-session-idle", data.windows_session_idle),
     ] {
         if enabled {
             args.push(key.to_string());
@@ -274,6 +277,17 @@ mod tests {
                 .iter()
                 .any(|s| s == "--experimental-wayland")
         );
+        for (key, option) in [
+            ("logind_idle", "--logind-idle"),
+            ("macos_session_idle", "--macos-session-idle"),
+            ("windows_session_idle", "--windows-session-idle"),
+        ] {
+            let mut gated = sample();
+            gated[key] = true.into();
+            save(&path, gated.to_string()).unwrap();
+            assert!(load(&path).unwrap().iter().any(|s| s == option));
+            assert!(!args.iter().any(|s| s == option));
+        }
         save(&path, sample().to_string()).unwrap();
         let own = &args[args.iter().position(|s| s == "--offer").unwrap() + 1];
         assert_eq!(

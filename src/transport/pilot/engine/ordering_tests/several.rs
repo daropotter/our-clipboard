@@ -22,6 +22,7 @@ const PATIENT: How = How {
     policy: Policy::Patient,
     sample_lifetime_ms: None,
     cut_off: None,
+    gate: Gate::Off,
 };
 fn start(mode: &Mode, seed: u8, relay: &Harness) -> Device {
     start_with(mode, seed, relay, How::default())
@@ -560,6 +561,7 @@ impl Steps<'_, '_> {
             applied: applied_tx,
             content: Default::default(),
             unreported: false,
+            opened: Default::default(),
         }));
         let until = Instant::now() + WAIT;
         while !session.peers.channels.iter().all(Channel::ready) {

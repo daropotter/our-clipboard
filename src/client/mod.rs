@@ -24,7 +24,7 @@ const PEER_WAIT: Duration = Duration::from_secs(110);
 /// Bound of one TCP connect; a Pause marker is not noticed during it.
 const TCP_WAIT: Duration = Duration::from_secs(5);
 
-const HELP: &str = "Usage: our-clipboard client run --config FILE [--replace-clipboard]\n       our-clipboard client run [--replace-clipboard] [--relay wss://HOST/our-clipboard/v1] --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N [--ttl-ms 30000] [--relay-ca FILE] [--idle-file FILE] [--pause-file FILE] [--logind-idle] [--macos-session-idle] [--experimental-wayland] [--status-json]\n       our-clipboard client run --group ... (EXPERIMENTAL; the same options without --peer-name)\n       our-clipboard client relay set|show|forget [--profile PROFILE] ...\n       our-clipboard client consent grant|show|revoke [--profile PROFILE]\n\nRuns one approved pair in the foreground until interrupted. Requires an initialized identity profile and a saved peer approval on both computers; there are no offers and no duration. The relay token is OUR_CLIPBOARD_RELAY_TOKEN, or the one saved by client relay set. --replace-clipboard is required unless remembered by client consent grant. The first connection and lost transport are retried; a refused relay credential or peer is retried slowly. --config takes a pilot launch file with \"approved_pair\": true and without \"seconds\"; its \"relay\" may be left out when one is saved. A Pause marker ends the client. --group, or \"group\": true instead of \"approved_pair\" and \"peer_name\" in a launch file, connects to the other member of the profile's group (see our-clipboard pair --help) instead of an approved peer; both computers must use it, and the devices first agree on the group's membership. It is experimental until an external security review. See docs/CLIENT.md.";
+const HELP: &str = "Usage: our-clipboard client run --config FILE [--replace-clipboard]\n       our-clipboard client run [--replace-clipboard] [--relay wss://HOST/our-clipboard/v1] --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N [--ttl-ms 30000] [--relay-ca FILE] [--idle-file FILE] [--pause-file FILE] [--logind-idle] [--macos-session-idle] [--windows-session-idle] [--experimental-wayland] [--status-json]\n       our-clipboard client run --group ... (EXPERIMENTAL; the same options without --peer-name)\n       our-clipboard client relay set|show|forget [--profile PROFILE] ...\n       our-clipboard client consent grant|show|revoke [--profile PROFILE]\n\nRuns one approved pair in the foreground until interrupted. Requires an initialized identity profile and a saved peer approval on both computers; there are no offers and no duration. The relay token is OUR_CLIPBOARD_RELAY_TOKEN, or the one saved by client relay set. --replace-clipboard is required unless remembered by client consent grant. On Windows --windows-session-idle is required and client relay is not available. The first connection and lost transport are retried; a refused relay credential or peer is retried slowly. --config takes a pilot launch file with \"approved_pair\": true and without \"seconds\"; its \"relay\" may be left out when one is saved. A Pause marker ends the client. --group, or \"group\": true instead of \"approved_pair\" and \"peer_name\" in a launch file, connects to the other member of the profile's group (see our-clipboard pair --help) instead of an approved peer; both computers must use it, and the devices first agree on the group's membership. It is experimental until an external security review. See docs/CLIENT.md.";
 
 pub fn run(args: &[String]) -> Result<String, &'static str> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -36,10 +36,6 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
         _ => return Err("Usage: our-clipboard client run ...; see our-clipboard client --help."),
     };
     let (options, remembered) = session_options(options, &stored::Profile)?;
-    // The persistent client requires lock detection, which Windows does not have yet.
-    if cfg!(windows) {
-        return Err(WINDOWS);
-    }
     let Some(mut host) = Host::open(&options, PEER_WAIT, TCP_WAIT, remembered)? else {
         return Ok(paused_message(&options));
     };
@@ -62,7 +58,7 @@ pub fn run(args: &[String]) -> Result<String, &'static str> {
     }
     Ok(String::new())
 }
-const WINDOWS: &str = "The client is not supported on Windows yet: screen lock and session changes are not detected there, and a client that keeps running needs that. See docs/WINDOWS-PILOT.md.";
+const WINDOWS_RELAY: &str = "`client relay` is not supported on Windows yet: hidden token entry and the token file check are not implemented there. Set OUR_CLIPBOARD_RELAY_TOKEN and give --relay or a launch file instead. See docs/WINDOWS-PILOT.md.";
 /// Stdout carries only status records when they were requested.
 fn paused_message(options: &[String]) -> String {
     if options.iter().any(|o| o == "--status-json") {
