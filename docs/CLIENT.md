@@ -126,6 +126,11 @@ our-clipboard client run --group --replace-clipboard \
 - One group session at a time can use a profile, and no approved-pair or
   signed-offer session beside it. `group` and `pair` report the membership as in
   use while it runs.
+- If the two devices were an [approved pair](PEER-TRUST.md) before, the group's
+  logical clock continues from the pair's, so new copies never count as older
+  than the pair's last ones. The approval and the pair's own counters are only
+  read. If those counters are lost or damaged, the group session does not start:
+  repair or [reset](PEER-TRUST.md#admission-state-of-a-named-peer) them first.
 - A group has no TTL of its own. The limit is 30 seconds, and `--ttl-ms` makes it
   shorter on this device.
 - The group must have exactly two devices. `pilot` and `pilot preflight` do not
