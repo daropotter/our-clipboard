@@ -1,0 +1,238 @@
+//! What a long-running runner needs from the pilot: saved trust and relay
+//! settings, cancellable first-contact attempts and the same session engine.
+//! No protocol type leaves this module.
+use super::link::{Attempt, Link};
+pub(crate) use super::link::{Failure, Supervision};
+pub(crate) use super::status::State;
+use super::*;
+
+/// Options from a launch file, without clipboard consent.
+pub(crate) fn launch_options(path: &Path) -> std::result::Result<Vec<String>, &'static str> {
+    config::load(path)
+}
+/// The first authenticated link to the approved peer.
+pub(crate) struct Contact(Link);
+/// A first-contact attempt on its own thread.
+pub(crate) struct Dialing(Attempt);
+impl Dialing {
+    pub fn joined(&self) -> bool {
+        self.0.joined.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn outcome(&self) -> Option<std::result::Result<Contact, Failure>> {
+        match self.0.result.try_recv() {
+            Ok(outcome) => Some(outcome.map(Contact)),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(Failure::Transport)),
+            Err(mpsc::TryRecvError::Empty) => None,
+        }
+    }
+}
+
+/// An approved-pair run which has not met its peer yet. Dropping it cancels
+/// outstanding network setup.
+pub(crate) struct Host {
+    session: engine::Config,
+    enrollment: Enrollment,
+    relay: Arc<Reconnector>,
+    _cancel: link::Cancel,
+    status: Reporter,
+    pause_file: Option<String>,
+}
+impl Host {
+    /// `args` are pilot options for an approved pair, consent included.
+    /// Returns None when a Pause marker prevents the run.
+    pub fn open(
+        args: &[String],
+        window: Duration,
+        tcp_wait: Duration,
+    ) -> std::result::Result<Option<Self>, &'static str> {
+        let mut o = options(args)?;
+        if !o.approved_pair {
+            return Err("The client needs an approved pair.");
+        }
+        platform_options(&o)?;
+        if paused(o.pause_file.as_deref())? {
+            if o.status_json {
+                Reporter::new(Some(protocol_stdout()?))
+                    .state(StatusState::Paused)
+                    .map_err(|_| OUTPUT)?;
+            }
+            return Ok(None);
+        }
+        backend_options(&o)?;
+        let output = protocol_stdout()?;
+        let mut status = Reporter::new(o.status_json.then_some(output));
+        status.state(StatusState::Starting).map_err(|_| OUTPUT)?;
+        let loaded = (|| {
+            let token = AccessToken::from_env().map_err(|e| e.message())?;
+            let outer = outbound::relay_roots(o.relay_ca.as_deref().map(Path::new))
+                .map_err(|e| e.message())?;
+            let (tls, enrollment) = approved_pair(&mut o)?;
+            let enrollment = enrollment.ok_or("The client needs an approved pair.")?;
+            Ok::<_, &'static str>((token, outer, tls, enrollment))
+        })();
+        let (token, outer, tls, enrollment) = match loaded {
+            Ok(loaded) => loaded,
+            Err(message) => {
+                status.finish(false).map_err(|_| OUTPUT)?;
+                return Err(message);
+            }
+        };
+        let relay = Arc::new(Reconnector {
+            tls,
+            url: o.relay.clone().unwrap_or_default(),
+            token,
+            outer,
+            cancel: Arc::new(AtomicBool::new(false)),
+            window,
+            tcp_wait,
+        });
+        let mut session = session_config(&o);
+        session.seconds = None;
+        Ok(Some(Self {
+            session,
+            _cancel: relay.cancel_on_drop(),
+            relay,
+            enrollment,
+            status,
+            pause_file: o.pause_file,
+        }))
+    }
+    pub fn role(&self) -> &'static str {
+        self.session.role
+    }
+    pub fn paused(&self) -> std::result::Result<bool, &'static str> {
+        paused(self.pause_file.as_deref())
+    }
+    pub fn report(
+        &mut self,
+        state: State,
+        retry_in_ms: Option<u64>,
+    ) -> std::result::Result<(), &'static str> {
+        self.status.retrying(state, retry_in_ms).map_err(|_| OUTPUT)
+    }
+    /// Terminal status record after a failure or Pause.
+    pub fn finish(&mut self, success: bool) -> std::result::Result<(), &'static str> {
+        self.status.finish(success).map_err(|_| OUTPUT)
+    }
+    pub fn dial(&self) -> Dialing {
+        let window = self.relay.window;
+        Dialing(
+            self.relay.spawn(
+                self.enrollment.signing.public(),
+                self.session.ttl,
+                Arc::new(std::sync::atomic::AtomicU64::new(
+                    self.enrollment
+                        .durable
+                        .as_ref()
+                        .map_or(0, PeerState::watermark),
+                )),
+                self.enrollment.peer,
+                None,
+                window,
+            ),
+        )
+    }
+    /// Run the session until Pause or a failure which the policy does not retry.
+    pub fn run(
+        mut self,
+        contact: Contact,
+        supervision: &mut dyn Supervision,
+    ) -> std::result::Result<(), &'static str> {
+        eprintln!("SAVED PEER VERIFIED: inner TLS was authenticated by the approved device key.");
+        let result = engine::run_linked(
+            contact.0,
+            self.enrollment.signing,
+            self.enrollment.durable,
+            &self.session,
+            Some(self.relay),
+            supervision,
+            &mut self.status,
+        );
+        self.status.finish(result.is_ok()).map_err(|_| OUTPUT)?;
+        result.map_err(client_error)
+    }
+}
+/// A host with a test identity and no credential store. The Idle marker must
+/// exist, so that no native clipboard is ever opened.
+#[cfg(test)]
+pub(crate) struct TestHost<'a> {
+    pub url: &'a str,
+    pub token: &'a str,
+    pub relay_ca: &'a Path,
+    pub seed: u8,
+    pub peer_seed: u8,
+    pub window: Duration,
+    pub idle_file: &'a Path,
+    pub pause_file: &'a Path,
+    pub status: &'a Path,
+}
+#[cfg(test)]
+impl TestHost<'_> {
+    pub fn open(self) -> Host {
+        use crate::identity::DeviceIdentity;
+        assert!(self.idle_file.exists(), "the test would open a clipboard");
+        let signing =
+            SigningPeer::with_identity(DeviceIdentity::from_test_seed(self.seed)).unwrap();
+        let key = DeviceIdentity::from_test_seed(self.peer_seed).public_key();
+        let pair = ApprovedPair::new(signing.identity.clone(), key).unwrap();
+        let pause = self.pause_file.to_str().unwrap().to_owned();
+        let session = engine::Config {
+            role: if pair.side() == Side::A { "a" } else { "b" },
+            seconds: None,
+            ttl: 1000,
+            drift: 1000,
+            granularity: 1,
+            reconnect: true,
+            experimental_wayland: false,
+            idle_file: Some(self.idle_file.to_str().unwrap().into()),
+            pause_file: Some(pause.clone()),
+            #[cfg(target_os = "linux")]
+            logind_idle: false,
+            #[cfg(target_os = "macos")]
+            macos_session_idle: false,
+        };
+        let relay = Arc::new(Reconnector {
+            tls: PeerTls::Approved(pair),
+            url: self.url.into(),
+            token: AccessToken::from_bytes_for_test(self.token.as_bytes()),
+            outer: outbound::relay_roots(Some(self.relay_ca)).unwrap(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            window: self.window,
+            tcp_wait: Duration::from_secs(5),
+        });
+        Host {
+            session,
+            _cancel: relay.cancel_on_drop(),
+            relay,
+            enrollment: Enrollment {
+                signing,
+                peer: ExpectedPeer { key, session: None },
+                durable: None,
+            },
+            status: Reporter::new(Some(File::create(self.status).unwrap())),
+            pause_file: Some(pause),
+        }
+    }
+}
+const OUTPUT: &str = "Client status output failed.";
+fn paused(path: Option<&str>) -> std::result::Result<bool, &'static str> {
+    idle_requested(path).map_err(|_| "Pause marker unavailable; client stopped.")
+}
+// Enum variants only, never backend messages, text or keys.
+fn client_error(error: Error) -> &'static str {
+    match error {
+        Error::Setup => {
+            "Client stopped (Setup): check clipboard backend, local state and clock assumptions."
+        }
+        Error::Io => {
+            "Client stopped (Io): clipboard or status operation failed; check desktop access."
+        }
+        Error::Authentication => {
+            "Client stopped (Authentication): peer identity or signed session verification failed."
+        }
+        Error::Frame => {
+            "Client stopped (Frame): invalid protocol frame, receipt or clock calibration."
+        }
+        Error::Worker => "Client stopped (Worker): a protocol or clipboard worker failed.",
+    }
+}

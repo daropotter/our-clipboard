@@ -27,6 +27,7 @@ A clipboard that another program holds open can still end the session.
 | `--identity-profile`, `--peer-name`, `--approved-pair` | The profile directory, peer approvals and admission counters rely on Unix owner and mode checks. No Windows ACL check exists yet. |
 | `pilot --config` | A launch file always selects an identity profile, and its ownership is not verified on Windows. |
 | `--ssh`, `--stdio` | SSH mode supports Linux and macOS only. |
+| `client run` | Needs an identity profile and a saved approval. |
 | `--logind-idle`, `--macos-session-idle` | Other systems' session gates. There is no Windows gate and no substitute. |
 
 The commands that never start a pilot keep working: `pilot config-check`
