@@ -125,16 +125,24 @@ our-clipboard client run --group --replace-clipboard \
   event and an unconfirmed copy are dropped; copy the text again. All connections
   are made again, so the other members learn of it too. A device added by one
   member connects to all of them without a question; a removed one loses its
-  connections.
+  connections. Once the newer membership is stored, no text is applied or sent under
+  the old one, even while those connections are still being closed.
 - If the two memberships exclude each other, or one device is not a member, no
   text passes between these two. The status is `membership_conflict` or
   `membership_refused`, and the client says why. There is no command to resolve a
   conflict yet.
 - A member is trusted. One which runs modified software can still disturb the group:
   it can add more devices than are supported, after which every session refuses to
-  run, or push the logical clock ahead. A clock more than 2^32 ahead of this
-  device's is refused (`peer_rejected`), but repeated steps below that can make
-  members refuse each other. There is no command to undo either yet.
+  run, or push the logical clock ahead. There is no command to undo either yet.
+- A clock more than 2^32 ahead of this device's is refused (`peer_rejected`), but a
+  jump up to that limit is taken over. So one valid copy or connection of a malicious
+  member, made to one device only, can separate that device from another honest one:
+  its clock is now too far ahead for the other, which refuses its connections and
+  copies. Neither a restart nor removing the malicious member heals this, because
+  each device keeps its clock on disk. The two meet again only when the clock of the
+  device which is behind is within 2^32 of the other's. It takes over a higher clock
+  from any member which it still accepts, and each own copy adds one. That can be
+  enough after a single jump, which ends just beyond the limit, but not after several.
 - Over its whole life a group has room for the clock state of 64 devices. A later one
   is refused by this device while the others go on.
 - An absent, refused or faulty member does not stop the others. It is retried on its
@@ -144,6 +152,11 @@ our-clipboard client run --group --replace-clipboard \
   valid gets it too, if this run has met its session before.
 - If several members copy at the same time, all of them end with the same text: the
   one which is latest in the common order.
+- If two members cannot reach each other, neither knows how far the order has moved
+  through the other's copies. A copy of one can then lose on a third device against an
+  older copy of the other. The third device notices this and connects again, which
+  tells the member the current order. Copies made after that win; one made before the
+  connection is back can still lose.
 - One group session at a time can use a profile, and no approved-pair or
   signed-offer session beside it. `group` and `pair` report the membership as in
   use while it runs.
@@ -185,7 +198,8 @@ The protocol has not been reviewed by anyone outside the project.
 
 Delays double after each failure, and up to a quarter is taken off at random.
 A successful connection resets them. The constants are in
-`src/client/backoff.rs`.
+`src/client/backoff.rs`. If connections to a group member keep ending before text can
+pass, the next ones also wait longer, from 250 ms up to 4 s.
 
 A clipboard, local state or protocol failure inside an established session
 still ends the client with `failed` and exit code 2; nothing restarts it.

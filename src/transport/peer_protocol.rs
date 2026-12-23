@@ -28,6 +28,8 @@ const HELLO_VERSION: u8 = 1;
 const HELLO_FLAGS: u8 = 0;
 /// flags, TTL, public key, session and Lamport watermark after magic/version.
 const HELLO_BODY_BYTES: usize = 1 + 4 + 32 + 16 + 8;
+/// How many replaced sessions are remembered for each peer.
+const MAX_RETIRED_SESSIONS: usize = 64;
 const GROUP: [u8; 32] = [1; 32];
 const MEMBERSHIP: [u8; 32] = [2; 32];
 const FRAME_MAGIC: &[u8; 5] = b"OCdf\x01";
@@ -214,7 +216,7 @@ pub(super) struct Protocol {
     signing: SigningPeer,
     /// The current session of every peer met in this run, the first one first. A pair has one.
     peers: Vec<PublicPeer>,
-    /// Replaced peer sessions; none of them can become current again.
+    /// The latest replaced sessions of each peer; none of them can become current again.
     retired: Vec<([u8; 32], SessionId)>,
     /// Earlier membership heads of this session's group; always empty for a pair.
     former: Vec<[u8; 32]>,
@@ -321,6 +323,14 @@ impl Protocol {
             return Ok(false);
         }
         self.activate(peer)?;
+        // A device which returns to an even older session gains nothing over starting a new one.
+        // Either way its events must be fresh and ordered after all which it has sent before.
+        let same = |(key, _): &([u8; 32], SessionId)| *key == peer.key;
+        if self.retired.iter().filter(|known| same(known)).count() >= MAX_RETIRED_SESSIONS
+            && let Some(oldest) = self.retired.iter().position(same)
+        {
+            self.retired.remove(oldest);
+        }
         self.retired.push((peer.key, old));
         self.peers[at] = peer;
         Ok(true)

@@ -12,7 +12,10 @@ use crate::{
         store::MembershipStore,
     },
 };
-use std::{collections::BTreeSet, sync::TryLockError};
+use std::{
+    collections::BTreeSet,
+    sync::{MutexGuard, TryLockError},
+};
 
 const TOO_MANY: &str = "This group has more than five devices, which sessions do not support.";
 
@@ -40,6 +43,14 @@ pub(super) struct Standing {
     /// Whom this device may connect to. Empty if it may connect to nobody, for example because it
     /// is no longer a member itself.
     pub peers: BTreeSet<[u8; 32]>,
+}
+impl Standing {
+    /// Revisions are only ever added, so their number tells whether there are new ones.
+    fn is_of(&self, store: &MembershipStore) -> Result<bool> {
+        let head = store.head().map_err(|_| Error::Worker)?.0;
+        let revisions = store.revisions().map_err(|_| Error::Worker)?.len();
+        Ok((head, revisions) == (self.head, self.revisions))
+    }
 }
 // Only a profile in the system credential store has a group.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
@@ -91,19 +102,28 @@ impl Member {
         self.read(&*self.store.lock().map_err(|_| Error::Worker)?)
     }
     /// The new standing, if a connection has changed it since `known`. Cheap enough to be asked
-    /// all the time, and never waits: a change which is just being stored is seen the next time.
+    /// all the time, and never waits, so None does not mean that nothing has changed: whoever is
+    /// about to pass text on has to ask [`Self::unmoved`].
     pub fn moved(&self, known: &Standing) -> Result<Option<Standing>> {
         let store = match self.store.try_lock() {
             Ok(store) => store,
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Poisoned(_)) => return Err(Error::Worker),
         };
-        let head = store.head().map_err(|_| Error::Worker)?.0;
-        let revisions = store.revisions().map_err(|_| Error::Worker)?.len();
-        if (head, revisions) == (known.head, known.revisions) {
+        if known.is_of(&store)? {
             return Ok(None);
         }
         self.read(&store).map(Some)
+    }
+    /// The locked store, if it still says exactly `known`. No connection can store a change before
+    /// the guard is dropped. Never waits: None if the store has changed or is just being used.
+    pub fn unmoved(&self, known: &Standing) -> Result<Option<MutexGuard<'_, MembershipStore>>> {
+        let store = match self.store.try_lock() {
+            Ok(store) => store,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => return Err(Error::Worker),
+        };
+        Ok(known.is_of(&store)?.then_some(store))
     }
     /// One end of a new connection to `peer`, if it is still a trusted member at the current head.
     pub fn pair(&self, peer: &[u8; 32]) -> std::result::Result<ApprovedPair, Failure> {
@@ -234,7 +254,7 @@ fn refused(error: ExchangeError) -> Failure {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::membership::{
         Revision,
@@ -259,7 +279,7 @@ mod tests {
         let member = Member::new(identity, store);
         (directory, member)
     }
-    fn append(member: &Member, revisions: &[Revision]) {
+    pub fn append(member: &Member, revisions: &[Revision]) {
         member.store.lock().unwrap().append(revisions).unwrap();
     }
 
@@ -282,9 +302,11 @@ mod tests {
         roster.fill(&mut channels, 0);
         assert!(roster.outdated(&channels).is_empty());
 
+        assert!(member.unmoved(&roster.standing).unwrap().is_some());
         let head = history(3).pop().unwrap();
         let removed = members::remove(&head, 2, 3);
         append(&member, std::slice::from_ref(&removed));
+        assert!(member.unmoved(&roster.standing).unwrap().is_none());
         roster.standing = member.moved(&roster.standing).unwrap().unwrap();
         assert_eq!(member.moved(&roster.standing), Ok(None));
         assert_eq!(roster.standing.head, removed.body().id().unwrap().0);
@@ -303,6 +325,7 @@ mod tests {
         let before = member.standing().unwrap();
         assert!(before.peers.contains(&key(3)));
         append(&member, &[members::remove(&head, 2, 3)]);
+        assert!(member.unmoved(&before).unwrap().is_none());
         let after = member.moved(&before).unwrap().unwrap();
         assert_eq!(after.head, before.head);
         assert_eq!(after.peers, BTreeSet::from([key(2), key(4)]));

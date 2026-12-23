@@ -624,8 +624,16 @@ impl<'a> Session<'a> {
         Ok(true)
     }
     fn disconnected(&mut self, at: usize, now: u64) -> Result<()> {
+        let group = self.peers.roster.is_some();
         let channel = &mut self.peers.channels[at];
+        // Meeting a member costs both devices more than failing to reach it.
+        channel.unready_drops = if group && !channel.ready() {
+            channel.unready_drops.saturating_add(1)
+        } else {
+            0
+        };
         channel.reset(now);
+        channel.next_attempt = now + link::delay_ms(channel.unready_drops.saturating_sub(1), 0);
         self.supervision.connected(channel.id);
         let name = channel.name.clone();
         if !self.peers.connected() {
@@ -806,8 +814,26 @@ impl<'a> Session<'a> {
         );
         Ok(())
     }
-    /// Reader/writer queues each hold one bounded frame; backpressure never blocks the event loop.
+    /// Everything which applies or sends text goes through here. Connections move the membership
+    /// from their own threads, at any time after the session last followed it. So the store is
+    /// held meanwhile: a change is either stored before, and then nothing passes until the session
+    /// has followed it, or it waits until this text has passed. A store which is being used just
+    /// now may be changing. The text then stays where it is until the next round.
+    fn at_head(&mut self, pass: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let Some(roster) = &self.peers.roster else {
+            return pass(self);
+        };
+        let member = roster.member.clone();
+        let Some(_held) = member.unmoved(&roster.standing)? else {
+            return Ok(());
+        };
+        pass(self)
+    }
     fn receive(&mut self, at: usize) -> Result<()> {
+        self.at_head(|session| session.frames(at))
+    }
+    /// Reader/writer queues each hold one bounded frame; backpressure never blocks the event loop.
+    fn frames(&mut self, at: usize) -> Result<()> {
         let budget = (MAX_FRAMES_PER_TICK / self.peers.channels.len()).max(1);
         for _ in 0..budget {
             let Some(link) = &self.peers.channels[at].link else {
@@ -953,10 +979,11 @@ impl<'a> Session<'a> {
                     "[{name}] Peer event skipped by age/order/session checks: {d:?}; its Lamport {lamport}, own clock {}.",
                     self.protocol.watermark()
                 );
-                // One behind is what copies made at the same time look like. Those meet by
-                // themselves, and so does a peer which is only one copy behind.
+                // Its next copy would again not be ordered after the winner. Copies made at the
+                // same time can look the same. The peer then learns the order from the winner's
+                // source as well, and connecting again was only not needed.
                 if d == DeliveryDecision::OlderCandidate {
-                    self.catch_up(at, lamport.saturating_add(1));
+                    self.catch_up(at, lamport);
                 }
             }
         }
@@ -1048,9 +1075,12 @@ impl<'a> Session<'a> {
         });
         Ok(())
     }
+    fn maintain(&mut self, now: u64) -> Result<()> {
+        self.at_head(|session| session.pending(now))
+    }
     /// Apply a buffered event once that is possible, or drop it once it is too old. Its age can
     /// only be judged with the clock of the device it came from.
-    fn maintain(&mut self, now: u64) -> Result<()> {
+    fn pending(&mut self, now: u64) -> Result<()> {
         if now < self.next_retry {
             return Ok(());
         }
@@ -1095,8 +1125,11 @@ impl<'a> Session<'a> {
         });
         self.contain(at, now, result)
     }
-    /// Send the current publication to every member which is ready and has not confirmed it.
     fn send(&mut self, now: u64) -> Result<()> {
+        self.at_head(|session| session.publish(now))
+    }
+    /// Send the current publication to every member which is ready and has not confirmed it.
+    fn publish(&mut self, now: u64) -> Result<()> {
         let ttl = u64::from(self.o.ttl);
         if self
             .outgoing
@@ -1399,6 +1432,23 @@ mod tests {
             delivered(&mut b, &a, &backlog),
             DeliveryDecision::Skipped(Freshness::BeforeSession)
         );
+    }
+
+    #[test]
+    fn only_a_limited_number_of_retired_sessions_is_remembered_for_each_peer() {
+        let (a, first, other) = (process(1), process(2).public(), process(3).public());
+        let mut a = Protocol::new(a, first).unwrap();
+        a.admit_member(other).unwrap();
+        a.replace_peer_session(process(3).public()).unwrap();
+        let second = process(2).public();
+        a.replace_peer_session(second).unwrap();
+        for _ in 0..64 {
+            a.replace_peer_session(process(2).public()).unwrap();
+        }
+        assert_eq!(a.replace_peer_session(second), Err(Error::Authentication));
+        // Another device's list is its own.
+        assert_eq!(a.replace_peer_session(other), Err(Error::Authentication));
+        assert_eq!(a.replace_peer_session(first), Ok(true));
     }
 
     #[test]
