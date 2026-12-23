@@ -117,7 +117,7 @@ impl Device {
     /// Its next copy is ordered after this clock.
     pub(super) fn has_heard_of(&self, clock: u64) {
         self.until(&format!("the clock {clock}"), |device| {
-            device.clock.load(Ordering::Relaxed) >= clock
+            device.logical_clock.load(Ordering::Relaxed) >= clock
         });
     }
     pub(super) fn holds(&self, text: &str) {
@@ -182,7 +182,7 @@ fn concurrent_copies_of_three_members_converge_on_one_text() {
     for (order, apart_ms, texts) in rounds {
         for at in order {
             devices[at].copy(texts[at]);
-            thread::sleep(Duration::from_millis(apart_ms));
+            pass(apart_ms);
         }
         let agreed = || {
             let first = devices[0].content();
@@ -195,7 +195,7 @@ fn concurrent_copies_of_three_members_converge_on_one_text() {
             thread::sleep(Duration::from_millis(5));
         }
         // Repeated and late events change nothing any more.
-        thread::sleep(Duration::from_millis(u64::from(TTL)));
+        pass(u64::from(TTL));
         let held: Vec<_> = devices.iter().map(Device::content).collect();
         assert!(agreed().is_some(), "{apart_ms} ms apart: {held:?}");
     }
@@ -233,7 +233,7 @@ fn an_absent_member_neither_blocks_the_others_nor_receives_old_text() {
     a.wait_ready_links(2);
     b.wait_ready_links(2);
     assert_eq!(a.count("peer_session_replaced"), 1);
-    thread::sleep(Duration::from_millis(u64::from(TTL)));
+    pass(u64::from(TTL));
     assert_eq!(c.content(), "", "received text from before its session");
     // Its clock comes from the hello, so its first copy wins at once.
     c.copy("c is back");
@@ -288,7 +288,7 @@ fn a_removed_member_loses_its_links_while_the_others_go_on() {
     removed.copy("from the removed member");
     a.copy("among members");
     b.holds("among members");
-    thread::sleep(Duration::from_millis(u64::from(TTL)));
+    pass(u64::from(TTL));
     assert_eq!(a.content(), "among members");
     assert_eq!(b.content(), "among members");
     assert_eq!(removed.content(), "from the removed member");
@@ -339,15 +339,7 @@ pub(super) fn by_hand_as(
     mode: &Mode,
     relay: &Harness,
 ) -> (Peer, impl Sized + use<>) {
-    let (input, output, guard) = outbound::connect_pair(
-        &mode.end(&process(seed), peer),
-        &relay.url,
-        &relay.token,
-        relay.outer.clone(),
-    )
-    .unwrap();
-    let streams: Streams = (Box::new(input), Box::new(output));
-    (Peer::meet(mode, seed, streams, || {}), guard)
+    Peer::dial(&mode.end(&process(seed), peer), mode, seed, relay)
 }
 
 /// Each of these ends the session of a pair.
@@ -393,7 +385,7 @@ fn invalid_data_from_one_member_closes_only_its_link() {
         c.synchronize();
         a.wait_ready_links(2);
         // Older than the uncertainty of a clock sample.
-        thread::sleep(Duration::from_millis(300));
+        pass(300);
         send(&mut c);
         a.wait_link("peer_rejected");
         assert_eq!(a.content(), "");
@@ -593,7 +585,9 @@ impl Steps<'_, '_> {
         for seed in [2, 3] {
             let ((input, output), theirs) = pipes();
             let mode = mode.clone();
+            let clock = scenario::clock();
             ends.push(thread::spawn(move || {
+                clock.enter();
                 let mut peer = Peer::meet(&mode, seed, theirs, || {});
                 peer.version = version;
                 peer.synchronize();
@@ -664,7 +658,10 @@ impl Steps<'_, '_> {
             status: records,
             kept: Vec::new(),
         };
+        // Between two steps passes no time but that which the test lets pass.
+        let time = scenario::by_hand();
         test(&mut steps, &mut b, &mut c);
+        drop(time);
         drop(steps);
         // Closes the links, after what was queued on them.
         drop(session);
@@ -693,7 +690,7 @@ impl Steps<'_, '_> {
         let clock = self.session.protocol.watermark();
         c.protocol.observe_watermark(clock).unwrap();
         let event = c.copy(text);
-        thread::sleep(Duration::from_millis(300));
+        pass(300);
         event
     }
     /// As if device 3 had sent the event when it was too young, and it can be judged now.

@@ -71,6 +71,8 @@ impl DurableAdmission {
         receiver: ReceiverSession,
         capacity: usize,
     ) -> Result<Self, StateError> {
+        #[cfg(all(test, feature = "clipboard"))]
+        let _time_stands_still = scenario::writing();
         if capacity == 0 || capacity > MAX_SOURCES {
             return Err(StateError::InvalidState);
         }
@@ -128,6 +130,8 @@ impl DurableAdmission {
         receiver: ReceiverSession,
         capacity: usize,
     ) -> Result<Self, StateError> {
+        #[cfg(all(test, feature = "clipboard"))]
+        let _time_stands_still = scenario::writing();
         let connection = connect(&existing_database(directory)?)?;
         let binding = receiver.binding;
         let saved = load(&connection, receiver, capacity)?;
@@ -335,6 +339,8 @@ impl DurableAdmission {
         sequence: u64,
         capacity: usize,
     ) -> Result<(), StateError> {
+        #[cfg(all(test, feature = "clipboard"))]
+        let _time_stands_still = scenario::writing();
         save(&mut self.connection, state, sequence, capacity)
     }
 }

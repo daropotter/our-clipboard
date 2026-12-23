@@ -13,7 +13,7 @@ use crate::{
         ADMISSION_CAPACITY, AdmissionError, BootClock, ClockBinding, ClockError, ClockEstimate,
         ClockPolicy, ClockProbe, ClockReply, ClockRequest, DeliveryDecision, DeliveryError,
         DeliveryReceiver, DurableAdmission, Freshness, PeerState, PendingEvent, ReceiverBinding,
-        ReceiverSession, StateError, SystemBootClock,
+        ReceiverSession, SessionClock, StateError,
     },
     identity::{DeviceId, DeviceIdentity},
 };
@@ -651,7 +651,7 @@ impl Protocol {
     /// Returns what became of the event if it was dropped.
     pub fn maintain(&mut self, estimate: &ClockEstimate) -> Result<Option<DeliveryOutcome>> {
         let buffered = self.delivery.pending_source().is_some();
-        match self.delivery.maintain(estimate, &SystemBootClock) {
+        match self.delivery.maintain(estimate, &SessionClock) {
             Ok(dropped) => Ok(dropped
                 .and_then(|reason| DeliveryOutcome::of(Some(DeliveryDecision::Skipped(reason))))),
             // Its source can send it again, for a new sample to admit.
@@ -673,7 +673,7 @@ impl Protocol {
         // Deferred admission never calls this actuator. No native clipboard handle is needed.
         let result = self
             .delivery
-            .receive(event, &peer.key, estimate, &SystemBootClock, |_| Err(()));
+            .receive(event, &peer.key, estimate, &SessionClock, |_| Err(()));
         unknown_age_is_skipped(result)
             .map(Some)
             .map_err(receive_error)
@@ -687,7 +687,7 @@ impl Protocol {
     ) -> Result<Option<DeliveryDecision>> {
         let result = self
             .delivery
-            .receive(event, &peer.key, estimate, &SystemBootClock, |text| {
+            .receive(event, &peer.key, estimate, &SessionClock, |text| {
                 session.apply_received_text(text).map_err(|_| ())
             });
         match unknown_age_is_skipped(result) {
@@ -705,7 +705,7 @@ impl Protocol {
         reply: &ClockReply,
         peer: &PublicPeer,
     ) -> std::result::Result<ClockEstimate, ClockError> {
-        let now = SystemBootClock.now_ms()?;
+        let now = SessionClock.now_ms()?;
         probe.finish(reply, &peer.key, now, self.settings.policy)
     }
     pub fn clock_reply(&self, bytes: &[u8], peer: &PublicPeer) -> Result<Vec<u8>> {
@@ -890,14 +890,14 @@ impl Protocol {
         event
             .verify_with_trusted_key(&peer.key)
             .map_err(|_| Error::Authentication)?;
-        let decision =
-            self.delivery
-                .receive(event, &peer.key, estimate, &SystemBootClock, |text| {
-                    if fail {
-                        return Err(());
-                    }
-                    session.apply_received_text(text).map_err(|_| ())
-                });
+        let decision = self
+            .delivery
+            .receive(event, &peer.key, estimate, &SessionClock, |text| {
+                if fail {
+                    return Err(());
+                }
+                session.apply_received_text(text).map_err(|_| ())
+            });
         match decision {
             Err(BufferError::Delivery(DeliveryError::ApplyFailed)) if fail => Ok(None),
             Ok(d) => Ok(Some(d)),
@@ -961,7 +961,7 @@ pub(super) fn state_message(error: StateError) -> &'static str {
     }
 }
 pub(super) fn now() -> Result<u64> {
-    SystemBootClock.now_ms().map_err(|_| Error::Setup)
+    SessionClock.now_ms().map_err(|_| Error::Setup)
 }
 pub(super) fn read_event(stream: &mut impl Read) -> Result<SignedTextEvent> {
     SignedTextEvent::from_wire(&receive(stream, Kind::Event)?).map_err(|_| Error::Frame)
@@ -985,6 +985,7 @@ pub(super) fn expect_control_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::freshness::scenario::{self, pass};
     fn frame(kind: u8, length: usize) -> Vec<u8> {
         let length_field = u32::try_from(length).unwrap().to_be_bytes();
         [
@@ -1152,19 +1153,19 @@ mod tests {
     }
     #[test]
     fn fresh_copy_after_peer_copies_expired_offline_is_still_selected() {
+        let _time = scenario::by_hand();
         let a = SigningPeer::new().unwrap();
         let b = SigningPeer::new().unwrap();
         let (a_public, b_public) = (a.public(), b.public());
         let mut a = Protocol::new(a, b_public).unwrap();
         let mut b = Protocol::new(b, a_public).unwrap();
-        a.wait_ready().unwrap();
-        b.wait_ready().unwrap();
+        pass(u64::from(TTL) + QUIET_BOUNDARY_MARGIN_MS);
         // A selects three local copies which never reach B and expire.
         for _ in 0..3 {
             let lost = a.sign("expired while disconnected").unwrap();
             a.record_local(&lost).unwrap();
         }
-        thread::sleep(Duration::from_millis(u64::from(TTL) + 100));
+        pass(u64::from(TTL) + 100);
         // The reconnect hello is all B learns about the lost copies.
         let mut wire = Vec::new();
         Hello {
@@ -1178,7 +1179,7 @@ mod tests {
             .unwrap();
         let fresh = b.sign("fresh copy").unwrap();
         b.record_local(&fresh).unwrap();
-        thread::sleep(Duration::from_millis(100));
+        pass(100);
         a.set_idle(true).unwrap();
         let estimate = estimate(&a, &b);
         assert_eq!(
@@ -1222,15 +1223,14 @@ mod tests {
         let watermarks = [sides[0].watermark(), sides[1].watermark()];
         sides[0].observe_watermark(watermarks[1]).unwrap();
         sides[1].observe_watermark(watermarks[0]).unwrap();
-        sides[0].wait_ready().unwrap();
-        sides[1].wait_ready().unwrap();
+        pass(u64::from(TTL) + QUIET_BOUNDARY_MARGIN_MS);
         let mut counters = [(0, 0); 2];
         for from in [0, 1] {
             let to = 1 - from;
             let event = sides[from].sign("fresh copy after restart").unwrap();
             sides[from].record_local(&event).unwrap();
             counters[from] = (event.context().sequence, event.context().lamport);
-            thread::sleep(Duration::from_millis(100));
+            pass(100);
             sides[to].set_idle(true).unwrap();
             let estimate = estimate(&sides[to], &sides[from]);
             let from_public = sides[from].own();
@@ -1275,6 +1275,7 @@ mod tests {
     }
     #[test]
     fn durable_restarts_keep_counting_and_a_reset_side_recovers_through_the_hello() {
+        let _time = scenario::by_hand();
         let _serial = crate::freshness::STATE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());

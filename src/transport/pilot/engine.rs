@@ -1678,7 +1678,13 @@ mod ordering_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{freshness::Freshness, identity::DeviceIdentity};
+    use crate::{
+        freshness::{
+            Freshness,
+            scenario::{self, pass},
+        },
+        identity::DeviceIdentity,
+    };
     use std::time::Instant;
 
     /// The same device in a new process: stable key, fresh application session.
@@ -1733,9 +1739,13 @@ mod tests {
         .unwrap()
         .0
     }
+    /// Sessions which exist by now accept what is copied after this.
+    fn pass_quiet_period() {
+        pass(u64::from(wire::TTL) + 100);
+    }
     fn delivered(to: &mut Protocol, from: &Protocol, event: &SignedTextEvent) -> DeliveryDecision {
         // Age the sample beyond clock granularity and probe uncertainty.
-        thread::sleep(Duration::from_millis(100));
+        pass(100);
         let estimate = estimate(to, from);
         to.receive_idle(event, &from.own(), &estimate)
             .unwrap()
@@ -1781,11 +1791,11 @@ mod tests {
             .unwrap();
             let settings = settings(own.public(), hello.peer, None, &shared).unwrap();
             let protocol = Protocol::with_settings(own, hello.peer, settings, None).unwrap();
-            let started = Instant::now();
             let mut replies = Vec::new();
-            // Only a calibrated session declares itself ready.
+            // Only a calibrated session declares itself ready. One which stops probing before
+            // that ends by itself, and reading fails.
             let ready = loop {
-                if started.elapsed() >= Duration::from_secs(4) {
+                if replies.len() == 4 {
                     break false;
                 }
                 match wire::read_any(&mut from_engine).unwrap() {
@@ -1824,17 +1834,17 @@ mod tests {
         for pair in replies.windows(2) {
             assert!(pair[1] - pair[0] >= LATE);
         }
-        assert!(replies.len() >= 3, "stopped probing: {}", replies.len());
+        assert_eq!(replies.len(), 4);
     }
 
     #[test]
     fn a_replaced_peer_session_leaves_nothing_to_apply_or_resend() {
+        let _time = scenario::by_hand();
         let (a, b) = (process(1), process(2));
         let (a_public, b_public) = (a.public(), b.public());
         let mut a = Protocol::new(a, b_public).unwrap();
         let mut b = Protocol::new(b, a_public).unwrap();
-        a.wait_ready().unwrap();
-        b.wait_ready().unwrap();
+        pass_quiet_period();
         // A's copy is still unconfirmed and well within its TTL.
         let mut unconfirmed = outgoing(&mut a);
         // B's second event is waiting in A's Idle buffer.
@@ -1883,7 +1893,7 @@ mod tests {
         a.set_idle(true).unwrap();
         // The source's Lamport watermark still orders the new session.
         let behind = publish(&mut b);
-        thread::sleep(Duration::from_millis(100));
+        pass(100);
         assert_eq!(
             a.receive_idle(&behind, &restarted_public, &current),
             Err(Error::Frame)
@@ -1902,12 +1912,12 @@ mod tests {
     /// This version recognizes it before that. Earlier ones judge it by its age, as here.
     #[test]
     fn a_clock_statement_is_refused_by_age_and_only_raises_the_clock() {
+        let _time = scenario::by_hand();
         let (a, b) = (process(1), process(2));
         let (a_public, b_public) = (a.public(), b.public());
         let mut a = Protocol::new(a, b_public).unwrap();
         let mut b = Protocol::new(b, a_public).unwrap();
-        a.wait_ready().unwrap();
-        b.wait_ready().unwrap();
+        pass_quiet_period();
         a.set_idle(true).unwrap();
         for clock in [100, 200] {
             b.observe_watermark(clock).unwrap();
@@ -1931,16 +1941,17 @@ mod tests {
 
     #[test]
     fn a_restarted_peer_never_accepts_text_copied_before_its_session() {
+        let _time = scenario::by_hand();
         let (a, b) = (process(1), process(2));
         let (a_public, b_public) = (a.public(), b.public());
         let mut a = Protocol::new(a, b_public).unwrap();
-        a.wait_ready().unwrap();
+        pass_quiet_period();
         let backlog = publish(&mut a);
         let restarted = process(2);
         let restarted_public = restarted.public();
         let mut b = Protocol::new(restarted, a_public).unwrap();
         a.replace_peer_session(restarted_public).unwrap();
-        b.wait_ready().unwrap();
+        pass_quiet_period();
         b.set_idle(true).unwrap();
         assert_eq!(
             delivered(&mut b, &a, &backlog),

@@ -19,7 +19,7 @@ fn event_at(peer: &Peer, clock: u64, text: &str) -> SignedTextEvent {
     let own = peer.protocol.own().key;
     let seed = (1..=3).find(|seed| members::key(*seed) == own).unwrap();
     let event = SignedTextEvent::sign(context, text, &process(seed).identity).unwrap();
-    thread::sleep(Duration::from_millis(300));
+    pass(300);
     event
 }
 impl Peer {
@@ -45,13 +45,11 @@ impl Peer {
         }
         (self.input, self.output) = (input, output);
     }
-    /// Read events as an older device would, until the clock is this far.
-    fn learn(&mut self, clock: u64) {
-        while self.protocol.watermark() < clock {
-            let event = self.event();
-            let session = self.session;
-            self.protocol.observe_event_clock(&event, &session).unwrap();
-        }
+    /// Read until an event has at least this clock.
+    fn event_from(&mut self, clock: u64) -> SignedTextEvent {
+        std::iter::repeat_with(|| self.event())
+            .find(|event| event.context().lamport >= clock)
+            .unwrap()
     }
     /// Read until this text comes.
     fn is_sent(&mut self, text: &str) {
@@ -90,8 +88,12 @@ impl Steps<'_, '_> {
         let ((input, output), theirs) = pipes();
         let (version, key) = (b.version, members::key(2));
         let end = (self.member.clone(), key);
+        let clock = scenario::clock();
         let link = thread::scope(|scope| {
-            scope.spawn(|| b.meet_again(mode, 2, theirs));
+            scope.spawn(|| {
+                clock.enter();
+                b.meet_again(mode, 2, theirs);
+            });
             Link::open_member(input, output, hello, end, version, None, None)
         });
         let link = link.unwrap().0;
@@ -100,8 +102,12 @@ impl Steps<'_, '_> {
     /// Rounds of the session until `other` is done at the other end.
     fn while_other(&mut self, other: impl FnOnce() + Send) {
         let until = Instant::now() + WAIT;
+        let clock = scenario::clock();
         thread::scope(|scope| {
-            let other = scope.spawn(other);
+            let other = scope.spawn(|| {
+                clock.enter();
+                other();
+            });
             while !other.is_finished() {
                 if Instant::now() >= until {
                     // Ends what the other end waits for.
@@ -114,6 +120,7 @@ impl Steps<'_, '_> {
             }
         });
     }
+    /// It takes a millisecond, for the test as well.
     fn round(&mut self) {
         let now = wire::now().unwrap();
         for at in 0..self.session.peers.channels.len() {
@@ -125,6 +132,7 @@ impl Steps<'_, '_> {
         self.session.maintain(now).unwrap();
         self.session.send(now).unwrap();
         thread::sleep(Duration::from_millis(1));
+        pass(1);
     }
     fn until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
         let until = Instant::now() + WAIT;
@@ -141,6 +149,7 @@ impl Steps<'_, '_> {
             self.session.receive(at).unwrap();
             self.session.maintain(wire::now().unwrap()).unwrap();
             thread::sleep(Duration::from_millis(1));
+            pass(1);
         }
     }
     fn is_linked(&mut self) -> bool {
@@ -153,7 +162,14 @@ impl Steps<'_, '_> {
     /// Device 2 is told the clock of the copy which wins here.
     fn tells(&mut self, b: &mut Peer) {
         let clock = self.session.protocol.winner_clock();
-        self.while_other(|| b.learn(clock));
+        let mut told = None;
+        self.while_other(|| told = Some(b.event_from(clock)));
+        // As an older device does it. This is written to its disk, for which no time passes here.
+        let session = b.session;
+        b.protocol
+            .observe_event_clock(&told.unwrap(), &session)
+            .unwrap();
+        assert!(b.protocol.watermark() >= clock);
     }
     /// Device 2 copies like the real one, after all which it has heard of, and sends that once.
     fn copy_of_second(&mut self, b: &mut Peer, text: &str) {
@@ -594,7 +610,9 @@ impl Flood {
             created_boot_ms: 0,
             ttl_ms: 10_000,
         };
+        let (reader, writer) = (scenario::clock(), scenario::clock());
         thread::spawn(move || {
+            reader.enter();
             while let Ok((kind, bytes)) = wire::read_any(&mut input) {
                 if kind == Kind::Request {
                     let reply = protocol.clock_reply(&bytes, &session).unwrap();
@@ -604,6 +622,7 @@ impl Flood {
             }
         });
         let thread = thread::spawn(move || {
+            writer.enter();
             let identity = process(3).identity;
             let reaches = |event: u64| {
                 let until = Instant::now() + WAIT;
@@ -691,7 +710,7 @@ fn two_members_stay_connected_while_a_third_one_floods_one_of_them() {
         c.synchronize();
         a.wait_ready_links(2);
         b.wait_ready_links(1);
-        let mut flood = Flood::start(c, a.clock.clone());
+        let mut flood = Flood::start(c, a.logical_clock.clone());
         flood.wait(2);
         for (from_b, from_a) in [("b1", "a1"), ("b2", "a2"), ("b3", "a3"), ("b4", "a4")] {
             // Against the flood it can win or lose, but it is judged.
