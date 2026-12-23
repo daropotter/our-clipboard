@@ -49,6 +49,9 @@ jobs:
       - name: Windows session facts and window-station clipboard isolation
         if: runner.os == 'Windows'
         run: cargo test --locked --test windows_session -- --ignored --nocapture --test-threads=1
+      - name: Windows lock-state observer on the runner session
+        if: runner.os == 'Windows'
+        run: cargo test --locked --lib windows_session::native -- --ignored --nocapture
   linux-clipboard:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

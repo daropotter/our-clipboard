@@ -1,7 +1,7 @@
 //! Opt-in X11 session gate. Unknown/stale logind observations never enable clipboard work.
 use crate::freshness::{BootClock, SystemBootClock};
 pub(crate) use crate::session_watch::State;
-use crate::session_watch::{Observed, Reason};
+use crate::session_watch::{Observed, Reason, SAMPLE_MS, Snapshot};
 use std::{
     collections::HashMap,
     sync::{
@@ -18,65 +18,6 @@ use zbus::{
 const MANAGER: &str = "org.freedesktop.login1.Manager";
 const SESSION: &str = "org.freedesktop.login1.Session";
 const PATH: &str = "/org/freedesktop/login1";
-const SAMPLE_MS: u64 = 75;
-const MAX_AGE_MS: u64 = 300;
-const ACTIVE_CONFIRM_MS: u64 = SAMPLE_MS;
-#[derive(Default)]
-struct Snapshot {
-    sample: Option<(State, u64)>,
-    active_since: Option<u64>,
-    /// Diagnostic only: why there is no sample. Never affects gating.
-    failure: Option<Reason>,
-}
-impl Snapshot {
-    fn record(&mut self, observation: Option<(State, u64)>, now: u64) {
-        // The old cache must still be fresh when the new query completes. A
-        // slow query cannot bridge a stale interval using its earlier start time.
-        if self
-            .sample
-            .is_none_or(|(_, at)| now < at || now - at > MAX_AGE_MS)
-        {
-            self.active_since = None;
-        }
-        let Some((observed, at)) = observation.filter(|(_, at)| {
-            now >= *at
-                && now - *at <= MAX_AGE_MS
-                && self.sample.is_none_or(|(_, previous)| *at >= previous)
-        }) else {
-            *self = Self::default();
-            return;
-        };
-        let reported = if observed == State::Active {
-            let since = *self.active_since.get_or_insert(at);
-            if at.saturating_sub(since) >= ACTIVE_CONFIRM_MS {
-                State::Active
-            } else {
-                State::Unknown
-            }
-        } else {
-            self.active_since = None;
-            observed
-        };
-        self.sample = Some((reported, at));
-    }
-    fn state(&self, now: u64) -> State {
-        match self.sample {
-            Some((state, at)) if now >= at && now - at <= MAX_AGE_MS => state,
-            _ => State::Unknown,
-        }
-    }
-    fn observed(&self, now: u64) -> Observed {
-        match (self.state(now), self.sample) {
-            // A fresh Unknown sample only comes from Active awaiting confirmation.
-            (State::Unknown, Some((_, at))) if now >= at && now - at <= MAX_AGE_MS => {
-                Observed::unknown(Reason::Confirming)
-            }
-            (State::Unknown, Some(_)) => Observed::unknown(Reason::Stale),
-            (State::Unknown, None) => Observed::unknown(self.failure.unwrap_or(Reason::Starting)),
-            (state, _) => Observed::known(state),
-        }
-    }
-}
 fn state(
     properties: &HashMap<String, OwnedValue>,
     manager: &HashMap<String, OwnedValue>,

@@ -58,6 +58,75 @@ impl Observed {
     }
 }
 
+/// Sampling of the polled gates (logind, Windows): interval, cache lifetime and
+/// the time between the two samples that confirm Active.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) const SAMPLE_MS: u64 = 75;
+#[cfg(any(target_os = "linux", windows, test))]
+const MAX_AGE_MS: u64 = 300;
+#[cfg(any(target_os = "linux", windows, test))]
+const ACTIVE_CONFIRM_MS: u64 = SAMPLE_MS;
+
+/// Confirmed, expiring cache of one gate. Idle is immediate; Active is not.
+#[cfg(any(target_os = "linux", windows, test))]
+#[derive(Default)]
+pub(crate) struct Snapshot {
+    pub(crate) sample: Option<(State, u64)>,
+    active_since: Option<u64>,
+    /// Diagnostic only: why there is no sample. Never affects gating.
+    pub(crate) failure: Option<Reason>,
+}
+#[cfg(any(target_os = "linux", windows, test))]
+impl Snapshot {
+    pub(crate) fn record(&mut self, observation: Option<(State, u64)>, now: u64) {
+        // The old cache must still be fresh when the new query completes. A
+        // slow query cannot bridge a stale interval using its earlier start time.
+        if self
+            .sample
+            .is_none_or(|(_, at)| now < at || now - at > MAX_AGE_MS)
+        {
+            self.active_since = None;
+        }
+        let Some((observed, at)) = observation.filter(|(_, at)| {
+            now >= *at
+                && now - *at <= MAX_AGE_MS
+                && self.sample.is_none_or(|(_, previous)| *at >= previous)
+        }) else {
+            *self = Self::default();
+            return;
+        };
+        let reported = if observed == State::Active {
+            let since = *self.active_since.get_or_insert(at);
+            if at.saturating_sub(since) >= ACTIVE_CONFIRM_MS {
+                State::Active
+            } else {
+                State::Unknown
+            }
+        } else {
+            self.active_since = None;
+            observed
+        };
+        self.sample = Some((reported, at));
+    }
+    pub(crate) fn state(&self, now: u64) -> State {
+        match self.sample {
+            Some((state, at)) if now >= at && now - at <= MAX_AGE_MS => state,
+            _ => State::Unknown,
+        }
+    }
+    pub(crate) fn observed(&self, now: u64) -> Observed {
+        match (self.state(now), self.sample) {
+            // A fresh Unknown sample only comes from Active awaiting confirmation.
+            (State::Unknown, Some((_, at))) if now >= at && now - at <= MAX_AGE_MS => {
+                Observed::unknown(Reason::Confirming)
+            }
+            (State::Unknown, Some(_)) => Observed::unknown(Reason::Stale),
+            (State::Unknown, None) => Observed::unknown(self.failure.unwrap_or(Reason::Starting)),
+            (state, _) => Observed::known(state),
+        }
+    }
+}
+
 pub(crate) const MAX_SECONDS: u64 = 3600;
 const POLL_MS: u64 = 25;
 /// Same startup budget as the point-in-time `doctor --session`.
@@ -231,30 +300,36 @@ fn utc(unix_ms: u64) -> String {
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) struct System<F: FnMut() -> Observed> {
+    #[cfg(not(windows))]
     started: std::time::Instant,
     observe: F,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl<F: FnMut() -> Observed> System<F> {
     pub(crate) fn new(observe: F) -> Self {
         Self {
+            #[cfg(not(windows))]
             started: std::time::Instant::now(),
             observe,
         }
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl<F: FnMut() -> Observed> Environment for System<F> {
     fn now(&mut self) -> Option<Moment> {
         use crate::freshness::{BootClock, SystemBootClock};
         Some(Moment {
             boot_ms: SystemBootClock.now_ms().ok()?,
             // std's Instant excludes suspend on both Linux and macOS.
+            #[cfg(not(windows))]
             running_ms: u64::try_from(self.started.elapsed().as_millis()).ok()?,
+            // On Windows it includes sleep; the unbiased interrupt time does not.
+            #[cfg(windows)]
+            running_ms: crate::windows_session::awake_ms()?,
             wall_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()

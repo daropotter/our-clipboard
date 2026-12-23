@@ -63,7 +63,7 @@ fn help() -> String {
     let mut text = HELP.to_owned();
     if cfg!(all(
         feature = "clipboard",
-        any(target_os = "macos", target_os = "linux")
+        any(target_os = "macos", target_os = "linux", windows)
     )) {
         text.push_str("\n  doctor --session  Read local session state without clipboard access");
         text.push_str("\n  doctor --session --watch --duration SECONDS [--json]\n              Print session state transitions for 1-3600 seconds");
@@ -132,7 +132,12 @@ fn run(args: &[String]) -> Result<String, &'static str> {
         ["doctor", "--session"] => our_clipboard::transport::macos_session_probe(),
         #[cfg(all(feature = "clipboard", target_os = "linux"))]
         ["doctor", "--session"] => our_clipboard::transport::logind_session_probe(),
-        #[cfg(all(feature = "clipboard", any(target_os = "macos", target_os = "linux")))]
+        #[cfg(all(feature = "clipboard", windows))]
+        ["doctor", "--session"] => our_clipboard::transport::windows_session_probe(),
+        #[cfg(all(
+            feature = "clipboard",
+            any(target_os = "macos", target_os = "linux", windows)
+        ))]
         ["doctor", "--session", "--watch", rest @ ..] => our_clipboard::transport::session_watch(
             &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         ),
