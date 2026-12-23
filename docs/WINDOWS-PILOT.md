@@ -58,7 +58,23 @@ pilot](OUTBOUND-PILOT.md): fresh unsigned or device-signed offers, saved peers,
 `--windows-session-idle`, `--idle-file`, `--pause-file`, `--seconds` and `--ttl-ms`.
 
 The clipboard adapter is used by the same session code as on the other systems.
-A clipboard that another program holds open can still end the session.
+
+## A clipboard held by another program
+
+Windows lets one program at a time open the clipboard. While another one has it
+open (`OpenClipboard` fails with `ERROR_ACCESS_DENIED`; no other error is treated
+this way):
+
+- A local copy is read on a later poll, as whatever the clipboard holds then.
+- A received text is not written. The session tries again every 250 ms while the
+  text is still within its TTL, and never writes over a local copy that it has
+  noticed and not yet read.
+- After five seconds of uninterrupted contention the session stops.
+
+Each attempt waits only briefly, so pause and Idle are still handled. Any other
+failure to read or write the clipboard or its origin marker stops the session.
+The peer offer file is likewise waited for, at most five seconds, while another
+program keeps it to itself (a sharing or lock violation).
 
 ## Private files
 
@@ -122,7 +138,9 @@ clipboard**. The `native-clipboard (windows-2025)` job runs a real pilot with
 with the real gate and clipboard which exchanges text with a test clipboard in
 both directions. Tests with injected observations check on every system that
 `Idle` and `Unknown` never open the clipboard, and buffering, expiry and resume.
-The `native-identity (windows-2025)` job also runs two `client run` processes
+The same job has a helper really hold the runner clipboard open, for 0.5 s around
+a local copy and a received write, and for longer than the limit. The
+`native-identity (windows-2025)` job also runs two `client run` processes
 with the gate and Idle markers, and checks the refusal without the gate.
 The hosted runner is always unlocked, so **no lock or unlock has been observed**.
 `tests/cli.rs` checks the refusals and the session diagnostics.
@@ -140,7 +158,6 @@ that rewrites access lists, is untested.
 | Step | Content |
 | --- | --- |
 | W3 | Two pilots with two real clipboards, in two window stations. |
-| W6 | Bounded retry when another program holds the clipboard. |
 | Physical testing | Lock, sleep, user switching, RDP and real applications on Windows 11 x64. |
 
 ## Hosted runner facts as of 2026-12-22, commit 656824a
