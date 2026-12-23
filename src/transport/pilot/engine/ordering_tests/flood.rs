@@ -23,10 +23,10 @@ fn event_at(peer: &Peer, clock: u64, text: &str) -> SignedTextEvent {
     event
 }
 impl Peer {
-    /// The same session on a new connection to device 1.
-    fn meet_again(&mut self, seed: u8, (mut input, mut output): Streams) {
+    /// The same session on a new connection to device 1, with this membership.
+    fn meet_again(&mut self, mode: &Mode, seed: u8, (mut input, mut output): Streams) {
         let directory = tempfile::tempdir().unwrap();
-        let store = members_up_to(3).store(seed, directory.path()).unwrap();
+        let store = mode.store(seed, directory.path()).unwrap();
         let own = self.protocol.own();
         let introduction = Introduction {
             key: own.key,
@@ -36,8 +36,13 @@ impl Peer {
         };
         let (store, key) = (Mutex::new(store), members::key(1));
         let met = exchange::meet(&store, &key, introduction, &mut input, &mut output);
-        let watermark = met.unwrap().0.from.watermark;
+        let (hello, head) = met.unwrap();
+        let watermark = hello.from.watermark;
         self.protocol.observe_watermark(watermark).unwrap();
+        if head.0 != self.protocol.membership() {
+            self.protocol.rebind_membership(head.0).unwrap();
+            self.protocol.admit_member(self.session).unwrap();
+        }
         (self.input, self.output) = (input, output);
     }
     /// Read events as an older device would, until the clock is this far.
@@ -70,9 +75,9 @@ impl Steps<'_, '_> {
         self.session.receive(at).unwrap();
         assert_eq!(self.session.protocol.winner_clock(), clock);
     }
-    /// Device 2 returns. `meanwhile` runs when the exchange, and with it the hello of this device,
-    /// is over, and before the session takes the connection.
-    fn meet_again(&mut self, b: &mut Peer, meanwhile: impl FnOnce(&mut Self)) {
+    /// Device 2 returns with this membership. `meanwhile` runs once the clock for the hello of this
+    /// device was read, and before the session takes the connection.
+    fn meet_again(&mut self, mode: &Mode, b: &mut Peer, meanwhile: impl FnOnce(&mut Self)) {
         let (at, now) = (self.at(2), wire::now().unwrap());
         self.session.disconnected(at, now).unwrap();
         self.session.publish_clock();
@@ -81,14 +86,14 @@ impl Steps<'_, '_> {
             ttl: TTL,
             watermark: self.session.own.watermark.load(Ordering::Relaxed),
         };
+        meanwhile(self);
         let ((input, output), theirs) = pipes();
         let (version, key) = (b.version, members::key(2));
         let end = (self.member.clone(), key);
         let link = thread::scope(|scope| {
-            scope.spawn(|| b.meet_again(2, theirs));
+            scope.spawn(|| b.meet_again(mode, 2, theirs));
             Link::open_member(input, output, hello, end, version, None, None)
         });
-        meanwhile(self);
         let link = link.unwrap().0;
         self.session.adopt(key, link, wire::now().unwrap()).unwrap();
     }
@@ -98,7 +103,13 @@ impl Steps<'_, '_> {
         thread::scope(|scope| {
             let other = scope.spawn(other);
             while !other.is_finished() {
-                assert!(Instant::now() < until, "nothing happens");
+                if Instant::now() >= until {
+                    // Ends what the other end waits for.
+                    for channel in &mut self.session.peers.channels {
+                        channel.link = None;
+                    }
+                    panic!("nothing happens");
+                }
                 self.round();
             }
         });
@@ -109,6 +120,7 @@ impl Steps<'_, '_> {
             self.session.receive(at).unwrap();
             self.session.greet(at, now).unwrap();
         }
+        self.session.take_stated().unwrap();
         self.session.next_retry = 0;
         self.session.maintain(now).unwrap();
         self.session.send(now).unwrap();
@@ -119,6 +131,16 @@ impl Steps<'_, '_> {
         while !done(self) {
             assert!(Instant::now() < until, "{what}");
             self.round();
+        }
+    }
+    /// Receives from device 2 and sends nothing.
+    fn judges_second(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
+        let (at, until) = (self.at(2), Instant::now() + WAIT);
+        while !done(self) {
+            assert!(Instant::now() < until, "not received");
+            self.session.receive(at).unwrap();
+            self.session.maintain(wire::now().unwrap()).unwrap();
+            thread::sleep(Duration::from_millis(1));
         }
     }
     fn is_linked(&mut self) -> bool {
@@ -156,7 +178,7 @@ fn a_clock_raised_during_each_exchange_does_not_keep_two_other_members_apart() {
     for version in [Version::First, Version::Second] {
         Steps::run_ends(version, |steps, b, c| {
             for _ in 0..3 {
-                steps.meet_again(b, |steps| steps.raise(c));
+                steps.meet_again(&members_up_to(3), b, |steps| steps.raise(c));
                 assert!(steps.is_linked(), "the new link was closed at once");
                 steps.while_other(|| b.synchronize());
                 steps.until("never ready", |steps| steps.second().ready());
@@ -220,11 +242,7 @@ fn a_member_is_told_the_clock_even_if_it_says_nothing_more() {
             steps.second().peer_ready = true;
             steps.second().last_sent = Some(u64::MAX);
             steps.copy_of_second(b, "behind");
-            let at = steps.at(2);
-            steps.until("not noticed", |steps| {
-                steps.session.receive(at).unwrap();
-                steps.second().behind
-            });
+            steps.judges_second(|steps| steps.second().behind);
             steps.session.set_idle(true).unwrap();
             assert!(steps.session.outgoing.is_none());
             steps.tells(b);
@@ -264,10 +282,7 @@ fn the_clock_is_stated_only_to_who_needs_it_and_not_too_often() {
         // As far as this device knows, it may have heard of that from device 3.
         at(steps, 10_000, false);
         steps.copy_of_second(b, "behind");
-        let second = steps.at(2);
-        while !steps.second().behind {
-            steps.session.receive(second).unwrap();
-        }
+        steps.judges_second(|steps| steps.second().behind);
         at(steps, 10_000, true);
         at(steps, 20_000, false);
         steps.raise(c);
@@ -285,9 +300,7 @@ fn the_clock_is_stated_only_to_who_needs_it_and_not_too_often() {
             .observe_watermark(steps.session.protocol.watermark())
             .unwrap();
         steps.copy_of_second(b, "up to date");
-        while steps.applied.try_recv().as_deref() != Ok("up to date") {
-            steps.session.receive(second).unwrap();
-        }
+        steps.judges_second(|steps| steps.applied.try_recv().as_deref() == Ok("up to date"));
         at(steps, 30_000, false);
     });
     assert_eq!(sent.map(|frames| statements(&frames)), [3, 0]);
@@ -305,7 +318,8 @@ fn a_stated_clock_is_taken_over_as_from_a_hello_and_is_never_text() {
             let statement = c.protocol.clock_statement().unwrap();
             assert_eq!(statement.context().lamport, clock);
             steps.offer(&statement);
-            steps.session.receive(at)
+            steps.session.receive(at)?;
+            steps.session.take_stated()
         };
         for (clock, idle) in [(50, false), (60, true)] {
             steps.session.set_idle(idle).unwrap();
@@ -340,9 +354,85 @@ fn a_stated_clock_is_taken_over_as_from_a_hello_and_is_never_text() {
     });
     assert!(to_c.iter().all(|(kind, _)| *kind != Kind::Receipt));
 }
-/// There, nobody else moves the clock. The wire stays as it was.
+/// Device 2 returns with the removal of device 3, which raised the clock once more after the hello.
+/// Its last copy still wins, and there is nobody left who could tell the clock.
 #[test]
-fn two_devices_alone_never_state_the_clock_outside_of_a_hello() {
+fn the_only_member_left_is_told_the_clock_of_a_removed_one() {
+    let _alone = alone();
+    let less = next(&members_up_to(3), |head| members::remove(head, 2, 3));
+    for version in [Version::First, Version::Second] {
+        Steps::run_ends(version, |steps, b, c| {
+            steps.meet_again(&less, b, |steps| steps.raise(c));
+            assert_eq!(steps.session.peers.channels.len(), 1);
+            steps.while_other(|| b.synchronize());
+            steps.until("never ready", |steps| steps.second().ready());
+            steps.tells(b);
+            steps.copy_of_second(b, "from device 2");
+            steps.applies("from device 2");
+        });
+    }
+}
+/// The source of a buffered copy is told so and does not repeat it, nor is it asked to when another
+/// copy takes its place.
+#[test]
+fn a_member_whose_buffered_copy_was_replaced_is_told_the_clock() {
+    let _alone = alone();
+    Steps::run_ends(Version::Second, |steps, b, c| {
+        steps.session.set_idle(true).unwrap();
+        steps.copy_of_second(b, "buffered");
+        steps.judges_second(|steps| steps.session.protocol.pending_source().is_some());
+        assert!(!steps.second().behind);
+        steps.raise(c);
+        steps.tells(b);
+        assert!(steps.second().behind);
+    });
+}
+/// It could lower its clock again after its hello has left. Then its copies say so.
+#[test]
+fn what_a_member_stated_in_its_hello_does_not_count_against_a_copy_which_is_behind() {
+    let _alone = alone();
+    Steps::run_ends(Version::Second, |steps, b, c| {
+        steps.raise(c);
+        steps.second().heard = u64::MAX / 4;
+        steps.copy_of_second(b, "behind");
+        steps.until("not noticed", |steps| steps.second().behind);
+        steps.tells(b);
+    });
+}
+/// Each of them can take a disk commit, which clock replies to others have to wait for.
+#[test]
+fn a_round_takes_one_event_of_each_member_and_writes_stated_clocks_once() {
+    let _alone = alone();
+    Steps::run_as(Version::Second, |steps, c| {
+        let clock = steps.session.protocol.watermark();
+        let (sender, incoming) = std::sync::mpsc::sync_channel(8);
+        for more in 1..=4 {
+            let event = event_at(c, clock + 10 * more, "flood");
+            sender.send(Ok((Kind::Event, event.to_wire()))).unwrap();
+        }
+        steps.link(3).incoming = incoming;
+        let at = steps.at(3);
+        steps.session.receive(at).unwrap();
+        assert_eq!(steps.session.protocol.winner_clock(), clock + 10);
+        assert_eq!(steps.link(3).incoming.try_iter().count(), 3);
+        // Whoever states them.
+        let clock = steps.session.protocol.watermark();
+        for more in [20, 30, 10] {
+            c.protocol.observe_watermark(clock + more).unwrap();
+            let mut context = c.protocol.clock_statement().unwrap().context();
+            context.lamport = clock + more;
+            let statement = SignedTextEvent::sign(context, "-", &process(3).identity).unwrap();
+            sender.send(Ok((Kind::Event, statement.to_wire()))).unwrap();
+            steps.session.receive(at).unwrap();
+            assert_eq!(steps.session.protocol.watermark(), clock);
+        }
+        steps.session.take_stated().unwrap();
+        assert_eq!(steps.session.protocol.watermark(), clock + 30);
+    });
+}
+/// Nobody else has moved the clock there. The wire stays as it was.
+#[test]
+fn two_devices_which_were_always_alone_never_state_the_clock_outside_of_a_hello() {
     for mode in [Mode::Pair, group()] {
         let (ours, theirs) = pipes();
         let a = Device::start(&mode, 1, 2, Some(ours), None);
@@ -361,11 +451,14 @@ fn two_devices_alone_never_state_the_clock_outside_of_a_hello() {
     }
 }
 
-/// Device 3, raising the clock of a running device 1 as fast as that takes it.
+/// Device 3, raising the clock of a running device 1 as fast as that takes it: some events are
+/// always on their way.
 struct Flood {
     stop: Arc<AtomicBool>,
     raised: Arc<AtomicU64>,
-    thread: thread::JoinHandle<()>,
+    /// Keeps the connection.
+    _output: Arc<Mutex<Box<dyn Write + Send>>>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 impl Flood {
     fn start(peer: Peer, clock: Arc<AtomicU64>) -> Self {
@@ -382,7 +475,7 @@ impl Flood {
             ..
         } = peer;
         let output = Arc::new(Mutex::new(output));
-        let answers = output.clone();
+        let (answers, kept) = (output.clone(), output.clone());
         let context = crate::events::EventContext {
             group: members::group().0,
             membership: protocol.membership(),
@@ -391,7 +484,7 @@ impl Flood {
             lamport: 0,
             created_unix_ms: 1,
             created_boot_ms: 0,
-            ttl_ms: TTL,
+            ttl_ms: 10_000,
         };
         thread::spawn(move || {
             while let Ok((kind, bytes)) = wire::read_any(&mut input) {
@@ -404,8 +497,16 @@ impl Flood {
         });
         let thread = thread::spawn(move || {
             let identity = process(3).identity;
+            let reaches = |event: u64| {
+                let until = Instant::now() + WAIT;
+                while clock.load(Ordering::Relaxed) < event && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            };
+            let mut last = 0;
             while !ended.load(Ordering::Relaxed) {
-                let next = clock.load(Ordering::Relaxed) + 10;
+                let next = last.max(clock.load(Ordering::Relaxed)) + 10;
+                last = next;
                 let context = crate::events::EventContext {
                     sequence: next,
                     lamport: next,
@@ -414,20 +515,17 @@ impl Flood {
                 };
                 let event = SignedTextEvent::sign(context, "flood", &identity).unwrap();
                 wire::send(&mut *output.lock().unwrap(), Kind::Event, &event.to_wire()).unwrap();
-                while clock.load(Ordering::Relaxed) < next && !ended.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(1));
-                }
+                reaches(next.saturating_sub(40));
                 count.fetch_add(1, Ordering::Relaxed);
             }
-            // Keeps the connection.
-            while Arc::strong_count(&ended) > 1 {
-                thread::sleep(Duration::from_millis(5));
-            }
+            // None is left on its way.
+            reaches(last);
         });
         Self {
             stop,
             raised,
-            thread,
+            _output: kept,
+            thread: Some(thread),
         }
     }
     fn wait(&self, more: u64) {
@@ -437,10 +535,9 @@ impl Flood {
             thread::sleep(Duration::from_millis(5));
         }
     }
-    fn stop(self) {
+    fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        drop(self.stop);
-        self.thread.join().unwrap();
+        self.thread.take().unwrap().join().unwrap();
     }
 }
 impl Device {
@@ -484,7 +581,7 @@ fn two_members_stay_connected_while_a_third_one_floods_one_of_them() {
         c.synchronize();
         a.wait_ready_links(2);
         b.wait_ready_links(1);
-        let flood = Flood::start(c, a.clock.clone());
+        let mut flood = Flood::start(c, a.clock.clone());
         flood.wait(2);
         for (from_b, from_a) in [("b1", "a1"), ("b2", "a2"), ("b3", "a3"), ("b4", "a4")] {
             // Against the flood it can win or lose, but it is judged.

@@ -196,14 +196,13 @@ pair to a group are unchanged.
 Every connection starts with the logical clock of both devices, and every copy carries that of its
 source. A member which cannot reach the source of the latest copies hears of neither. The device
 which finds one of its copies too old for that reason, or a new connection already outdated, tells
-it the clock as well. The connection stays open, so a member which raises the clock all the time
-cannot keep two others apart by it.
+it the clock as well. The connection stays open, however often another member raises the clock.
 
 What it sends is a signed event of the ordinary format which claims to have been created when the
 computer was started, with a TTL of one millisecond. Its text is only `-`. All versions which know
 groups refuse such an event by its age, so it is never applied, and take over its clock, which has
 always been the rule for a copy which comes too late. Earlier versions can write a line about a
-skipped event for it. An approved pair and a group of two never need it.
+skipped event for it. An approved pair never needs it.
 
 ### The logical clock and the date
 
@@ -252,8 +251,9 @@ separates it from another one. What remains: as long as such a member stays conn
 raising one device to the very ceiling, text from that device reaches another one late by the
 difference between their dates, and not at all if that is longer than the TTL; for that time text
 of the other one can lose as well. A member which raises one device several times a second can
-also keep its own text ahead of what others copy, and so on the clipboard of that device; the
-connections of the device stay. All this ends with its removal. Computers which set their time over
+also keep its own text ahead of what others copy, and so on the clipboard of that device. The
+connections of the device stay, unless its disk is so slow that a single write takes about as long as
+a clock reply may take, one second. All this ends with its removal. Computers which set their time over
 the network differ by far less.
 
 The same ceiling holds for an approved pair. There a value beyond it ends the session like other

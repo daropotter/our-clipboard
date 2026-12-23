@@ -18,7 +18,7 @@ use crate::{
     identity::DeviceId,
     receipts::{
         DeliveryLedger, DeliveryOutcome, DeliveryTracker, ReceiptContext, ReceiptDecision,
-        VerifiedReceipt,
+        SkipReason, VerifiedReceipt,
     },
     session::{ClipboardSession, NativeSession},
 };
@@ -488,6 +488,8 @@ struct Session<'a> {
     /// Group only: earlier copies, for receipts which are still on their way.
     ledger: DeliveryLedger,
     copies: u64,
+    /// The highest clock which a member has told in this round. See [`Self::take_stated`].
+    stated: u64,
     clipboard: Option<Box<dyn NativeSession>>,
     idle: bool,
     next_retry: u64,
@@ -533,6 +535,7 @@ impl<'a> Session<'a> {
             outgoing: None,
             ledger: DeliveryLedger::default(),
             copies: 0,
+            stated: 0,
             clipboard: None,
             idle: false,
             next_retry: now,
@@ -579,6 +582,7 @@ impl<'a> Session<'a> {
                 let result = self.greet(at, now);
                 self.contain(at, now, result)?;
             }
+            self.take_stated()?;
             let ready = self.peers.channels.iter().any(Channel::ready);
             if !self.idle && self.clipboard.is_none() && ready {
                 self.clipboard = Some(open_clipboard(o)?);
@@ -875,17 +879,20 @@ impl<'a> Session<'a> {
         } else {
             verified(&name);
         }
-        self.notice_behind(at);
+        if stated < self.protocol.winner_clock() {
+            self.notice_behind(at);
+        }
         Ok(())
     }
     /// Copies travel only over the link of their source. A member whose link to that source is
     /// down does not see how far the clock has moved, and its next copies would lose against an
     /// older one here. Copies made at the same time can look the same; to tell the peer is then
-    /// only not needed. A pair has no other source.
+    /// only not needed. A pair has no other source. In a group that source may have been removed
+    /// since, but its copy still wins.
     fn notice_behind(&mut self, at: usize) {
-        let several = self.peers.channels.len() > 1;
+        let group = self.peers.roster.is_some();
         let channel = &mut self.peers.channels[at];
-        if several && !channel.behind && channel.knows < self.protocol.winner_clock() {
+        if group && !channel.behind && channel.knows < self.protocol.winner_clock() {
             eprintln!(
                 "[{}] CLOCK: this member does not know the latest order; telling it from now on.",
                 channel.name
@@ -895,8 +902,14 @@ impl<'a> Session<'a> {
     }
     /// Tell those members the clock while they are connected, without text. The connection is never
     /// closed for that: how fast the clock moves is up to any other member, which could otherwise
-    /// keep the two apart.
+    /// keep the two apart. An own copy which is about to leave says it as well.
     fn state_clock(&mut self, now: u64) -> Result<()> {
+        let winner = self.protocol.winner_clock();
+        let leaving = self.outgoing.as_ref().and_then(|out| {
+            let context = out.event.context();
+            (context.lamport >= winner && now < out.send_after + CLOCK_STATEMENT_INTERVAL_MS)
+                .then_some(context.created_boot_ms)
+        });
         for at in 0..self.peers.channels.len() {
             let channel = &self.peers.channels[at];
             let lately = channel
@@ -905,7 +918,8 @@ impl<'a> Session<'a> {
             if !channel.behind
                 || lately
                 || !channel.ready()
-                || channel.knows >= self.protocol.winner_clock()
+                || channel.knows >= winner
+                || leaving.is_some_and(|created| created >= channel.since)
             {
                 continue;
             }
@@ -921,6 +935,15 @@ impl<'a> Session<'a> {
             }
         }
         Ok(())
+    }
+    /// Take over what others have told about the clock, before the next local copy. Together, since
+    /// each new value is written to the disk.
+    fn take_stated(&mut self) -> Result<()> {
+        let stated = std::mem::take(&mut self.stated);
+        if stated <= self.protocol.watermark() {
+            return Ok(());
+        }
+        self.protocol.observe_watermark(stated)
     }
     fn set_idle(&mut self, requested: bool) -> Result<()> {
         if requested == self.idle {
@@ -964,6 +987,8 @@ impl<'a> Session<'a> {
         self.at_head(|session| session.frames(at))
     }
     /// Reader/writer queues each hold one bounded frame; backpressure never blocks the event loop.
+    /// No more than one event for each round and link: a member which sends them all the time may
+    /// not hold up the clock replies of the others until those are too late to be used.
     fn frames(&mut self, at: usize) -> Result<()> {
         let budget = (MAX_FRAMES_PER_TICK / self.peers.channels.len()).max(1);
         for _ in 0..budget {
@@ -971,7 +996,13 @@ impl<'a> Session<'a> {
                 break;
             };
             match link.incoming.try_recv() {
-                Ok(Ok((kind, bytes))) => self.frame(at, kind, &bytes)?,
+                Ok(Ok((kind, bytes))) => {
+                    self.frame(at, kind, &bytes)?;
+                    // Each can take a disk commit, which others would have to wait for.
+                    if kind == Kind::Event {
+                        break;
+                    }
+                }
                 Ok(Err(error @ (Error::Frame | Error::Authentication))) => return Err(error),
                 Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
                     link.disconnected();
@@ -1113,6 +1144,10 @@ impl<'a> Session<'a> {
         context: ReceiptContext,
         outcome: DeliveryOutcome,
     ) -> Result<()> {
+        // Its next copy may not be ordered after the winner either.
+        if outcome == DeliveryOutcome::Skipped(SkipReason::Older) {
+            self.notice_behind(at);
+        }
         let channel = &mut self.peers.channels[at];
         let Some((_, ttl)) = channel.known.filter(|_| channel.version == Version::Second) else {
             return Ok(());
@@ -1227,7 +1262,8 @@ impl<'a> Session<'a> {
             if !self.protocol.is_from(event, peer) {
                 return Err(Error::Frame);
             }
-            return self.protocol.observe_watermark(lamport);
+            self.stated = self.stated.max(lamport);
+            return Ok(());
         }
         if !self.peers.channels[at].ready() {
             return self.protocol.observe_event_clock(event, peer);
@@ -1269,11 +1305,13 @@ impl<'a> Session<'a> {
         {
             *held = None;
         }
-        if self.peers.channels[at].version == Version::Second
-            && let Some(outcome) = DeliveryOutcome::of(result)
-        {
-            let context = self.protocol.receipt_context(event);
-            self.acknowledge(at, context, outcome)?;
+        if let Some(outcome) = DeliveryOutcome::of(result) {
+            if self.peers.channels[at].version == Version::Second {
+                let context = self.protocol.receipt_context(event);
+                self.acknowledge(at, context, outcome)?;
+            } else if outcome == DeliveryOutcome::Skipped(SkipReason::Older) {
+                self.notice_behind(at);
+            }
         }
         match result {
             Some(
@@ -1301,10 +1339,6 @@ impl<'a> Session<'a> {
                     "[{name}] Peer event skipped by age/order/session checks: {d:?}; its Lamport {lamport}, own clock {}.",
                     self.protocol.watermark()
                 );
-                // Its next copy may again not be ordered after the winner.
-                if d == DeliveryDecision::OlderCandidate {
-                    self.notice_behind(at);
-                }
             }
         }
         self.protocol.observe_event_clock(event, peer)
@@ -1843,8 +1877,7 @@ mod tests {
         assert_eq!(a.pending_session(), Some(restarted_public.session));
     }
 
-    /// Every version so far decides like this once the event is authenticated, whatever else it
-    /// makes of it.
+    /// This version recognizes it before that. Earlier ones judge it by its age, as here.
     #[test]
     fn a_clock_statement_is_refused_by_age_and_only_raises_the_clock() {
         let (a, b) = (process(1), process(2));

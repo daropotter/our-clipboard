@@ -562,8 +562,8 @@ impl Protocol {
     }
     /// Says how far the clock is, as a hello does, on a connection which is in use. It is an event
     /// which every receiver so far refuses by its age and still takes the clock from, see
-    /// [`Self::observe_event_clock`]. So no version treats it as invalid, and none applies it: it
-    /// claims to be as old as the computer has been running, with the shortest TTL there is.
+    /// [`Self::observe_event_clock`]. So no version applies it, and none treats it as invalid unless
+    /// it would also refuse a hello with this clock: it claims to be as old as the computer has been running, with the shortest TTL there is.
     /// It has no place in the order. Its sequence means nothing, since no receiver gets as far as
     /// looking at it, and nothing is reserved or stored for it, so that this is possible while Idle.
     pub fn clock_statement(&self) -> Result<SignedTextEvent> {
