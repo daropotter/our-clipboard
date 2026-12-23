@@ -67,8 +67,15 @@ pub(super) struct Channel {
     pub peer_ready: bool,
     /// When the current publication was last sent to the peer.
     pub last_sent: Option<u64>,
-    /// The peer has seen this Lamport clock of ours, so its next copy is ordered after it.
+    /// The peer was told this Lamport clock of ours.
     pub told: u64,
+    /// The peer's clock is at least here, so its next copy is ordered after this. What it was told
+    /// counts as well as what it has said itself.
+    pub knows: u64,
+    /// The peer was found not to know the order, which goes on without it. It is told from then on.
+    pub behind: bool,
+    /// When it was last told outside of a hello.
+    pub last_statement: Option<u64>,
     /// The peer's clock of its last hello.
     pub heard: u64,
     /// Its clock, while that is only [`Reach::Soon`]: the first value which has to wait, and the
@@ -123,6 +130,9 @@ impl Channel {
             peer_ready: false,
             last_sent: None,
             told: 0,
+            knows: 0,
+            behind: false,
+            last_statement: None,
             heard: 0,
             ahead: None,
             lowered: false,
@@ -155,8 +165,13 @@ impl Channel {
         if !self.queue(Kind::Event, event.to_wire())? {
             return Ok(false);
         }
-        self.told = self.told.max(context.lamport);
+        self.tell(context.lamport);
         Ok(true)
+    }
+    /// The peer is told this clock, which it takes over.
+    pub fn tell(&mut self, clock: u64) {
+        self.told = self.told.max(clock);
+        self.knows = self.knows.max(clock);
     }
     /// Send the receipts which the peer has not been sent on this connection.
     pub fn send_receipts(&mut self) -> Result<()> {
@@ -206,6 +221,7 @@ impl Channel {
         self.known = Some((link.peer, link.ttl));
         self.told = link.told;
         self.heard = link.watermark;
+        self.knows = link.told.max(link.watermark);
         self.announced_beyond = false;
         self.last_verified_clock = now;
         self.version = link.version;

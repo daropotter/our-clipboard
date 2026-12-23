@@ -161,9 +161,9 @@ our-clipboard client run --group --replace-clipboard \
   one which is latest in the common order.
 - If two members cannot reach each other, neither knows how far the order has moved
   through the other's copies. A copy of one can then lose on a third device against an
-  older copy of the other. The third device notices this and connects again, which
-  tells the member the current order. Copies made after that win; one made before the
-  connection is back can still lose.
+  older copy of the other. The third device notices this and from then on
+  [tells the member the order](#how-a-member-learns-the-order), at most once a second and
+  over the connection which it has. Copies made after that win.
 - One group session at a time can use a profile, and no approved-pair or
   signed-offer session beside it. `group` and `pair` report the membership as in
   use while it runs.
@@ -190,6 +190,20 @@ has its own, so older and newer versions can be mixed, and the devices can be up
 The names of the versions are part of the TLS handshake, which the device keys sign. A relay can
 read them, but if it changes them, there is no connection. An approved pair and the upgrade of a
 pair to a group are unchanged.
+
+### How a member learns the order
+
+Every connection starts with the logical clock of both devices, and every copy carries that of its
+source. A member which cannot reach the source of the latest copies hears of neither. The device
+which finds one of its copies too old for that reason, or a new connection already outdated, tells
+it the clock as well. The connection stays open, so a member which raises the clock all the time
+cannot keep two others apart by it.
+
+What it sends is a signed event of the ordinary format which claims to have been created when the
+computer was started, with a TTL of one millisecond. Its text is only `-`. All versions which know
+groups refuse such an event by its age, so it is never applied, and take over its clock, which has
+always been the rule for a copy which comes too late. Earlier versions can write a line about a
+skipped event for it. An approved pair and a group of two never need it.
 
 ### The logical clock and the date
 
@@ -226,6 +240,9 @@ does. "The others" have the right date:
 | 1 minute | It takes over a raised clock up to one minute later. Until then text of the others waits, and is lost if its TTL ends first; text copied here can lose against an older one and is then not applied there. A new connection becomes ready only after that time, and text copied here before is not sent on it. | The same happens on the other computers in their connection with this one. |
 | 1 day or 10 years | It refuses the others and says so. Once the date is right it accepts them. | It can be raised beyond what the others accept. They then refuse it and say so, and it shows `own_clock_far_ahead`. Once the date is right it lowers its clock and is accepted. |
 
+A device refuses a clock which it is told on a running connection like one which a new connection
+starts with: it closes the connection, and the next one is refused.
+
 In each case only the connections of the computer with the wrong date are affected; the others go
 on with each other.
 
@@ -234,8 +251,10 @@ devices with the same time accept that, so one valid copy made to one device onl
 separates it from another one. What remains: as long as such a member stays connected and keeps
 raising one device to the very ceiling, text from that device reaches another one late by the
 difference between their dates, and not at all if that is longer than the TTL; for that time text
-of the other one can lose as well. This ends with
-its removal. Computers which set their time over the network differ by far less.
+of the other one can lose as well. A member which raises one device several times a second can
+also keep its own text ahead of what others copy, and so on the clipboard of that device; the
+connections of the device stay. All this ends with its removal. Computers which set their time over
+the network differ by far less.
 
 The same ceiling holds for an approved pair. There a value beyond it ends the session like other
 invalid data; the client retries a connection which was refused for it.

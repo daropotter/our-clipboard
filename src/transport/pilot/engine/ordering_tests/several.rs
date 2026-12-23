@@ -111,6 +111,12 @@ impl Device {
             })
             .collect()
     }
+    pub(super) fn hears_the_clock_of(&self, other: &Self) {
+        let clock = |device: &Self| device.clock.load(Ordering::Relaxed);
+        self.until("the clock of the other device", |device| {
+            clock(device) >= clock(other)
+        });
+    }
     pub(super) fn holds(&self, text: &str) {
         self.until(text, |device| device.content() == text);
     }
@@ -464,14 +470,11 @@ fn a_member_which_missed_copies_of_another_one_is_brought_up_to_date() {
         c.holds(text);
     }
     b.copy("behind");
-    c.until("a refreshed link", |c| {
-        c.links().values().any(|s| s != "ready")
-    });
-    c.wait_ready_links(2);
+    b.hears_the_clock_of(&c);
     assert_eq!(c.content(), "a5");
-    b.wait_ready_links(1);
     b.copy("up to date");
     c.holds("up to date");
+    assert_eq!([b.lost_links(), c.lost_links()], [0, 0]);
     assert_eq!(
         a.content(),
         "a5",
@@ -505,14 +508,11 @@ fn a_member_which_missed_one_copy_loses_at_most_its_first_one() {
         c.holds(text);
     }
     behind.copy("behind by one");
-    c.until("a refreshed link", |c| {
-        c.links().values().any(|s| s != "ready")
-    });
-    c.wait_ready_links(2);
-    behind.wait_ready_links(1);
+    behind.hears_the_clock_of(&c);
     assert_eq!(c.content(), "missed 2");
     behind.copy("a later copy");
     c.holds("a later copy");
+    assert_eq!([behind.lost_links(), c.lost_links()], [0, 0]);
     stop_all([behind, ahead, c]);
 }
 
@@ -545,6 +545,13 @@ impl Steps<'_, '_> {
     pub(super) fn run_as(
         version: Version,
         test: impl FnOnce(&mut Steps, &mut Peer),
+    ) -> [Vec<(Kind, Vec<u8>)>; 2] {
+        Self::run_ends(version, |steps, _, c| test(steps, c))
+    }
+    /// The same with both ends, of device 2 and of device 3.
+    pub(super) fn run_ends(
+        version: Version,
+        test: impl FnOnce(&mut Steps, &mut Peer, &mut Peer),
     ) -> [Vec<(Kind, Vec<u8>)>; 2] {
         let mode = members_up_to(3);
         let directory = tempfile::tempdir().unwrap();
@@ -625,7 +632,7 @@ impl Steps<'_, '_> {
             applied,
             offered: Vec::new(),
         };
-        test(&mut steps, &mut c);
+        test(&mut steps, &mut b, &mut c);
         drop(steps);
         // Closes the links, after what was queued on them.
         drop(session);

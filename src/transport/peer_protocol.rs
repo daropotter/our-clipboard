@@ -526,7 +526,7 @@ impl Protocol {
             .forget_beyond(ceiling)
             .map_err(|_| Error::Worker)
     }
-    /// Current Lamport clock, advertised in the next hello.
+    /// Current Lamport clock, advertised in the next hello or clock statement.
     pub fn watermark(&self) -> u64 {
         self.delivery.clock()
     }
@@ -562,6 +562,34 @@ impl Protocol {
             && context.membership == current.membership
             && context.session == current.source_session
             && event.verify_with_trusted_key(&peer.key).is_ok()
+    }
+    /// Says how far the clock is, as a hello does, on a connection which is in use. It is an event
+    /// which every receiver so far refuses by its age and still takes the clock from, see
+    /// [`Self::observe_event_clock`]. So no version treats it as invalid, and none applies it: it
+    /// claims to be as old as the computer has been running, with the shortest TTL there is.
+    /// It has no place in the order. Its sequence means nothing, since no receiver gets as far as
+    /// looking at it, and nothing is reserved or stored for it, so that this is possible while Idle.
+    pub fn clock_statement(&self) -> Result<SignedTextEvent> {
+        SignedTextEvent::sign(
+            EventContext {
+                group: self.settings.group,
+                membership: self.settings.membership,
+                session: self.signing.public.session,
+                sequence: 1,
+                lamport: self.watermark(),
+                created_unix_ms: 0,
+                created_boot_ms: 0,
+                ttl_ms: 1,
+            },
+            // An event cannot be empty.
+            "-",
+            &self.signing.identity,
+        )
+        .map_err(|_| Error::Frame)
+    }
+    /// No session copies text at the moment its computer starts.
+    pub fn is_clock_statement(event: &SignedTextEvent) -> bool {
+        event.context().created_boot_ms == 0
     }
     /// The last recorded local event was dropped before it was ever sent.
     pub fn retract_unpublished(&mut self) -> Result<()> {

@@ -20,6 +20,7 @@ use std::{
 };
 
 mod ceiling;
+mod flood;
 mod gated;
 mod receipts;
 mod several;
@@ -249,6 +250,8 @@ struct Device {
     opened: Arc<AtomicBool>,
     /// The date and time of this computer.
     wall: WallClock,
+    /// The logical clock of a group session, as its next hello would state it.
+    clock: Arc<AtomicU64>,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
 impl Device {
@@ -318,6 +321,8 @@ impl Device {
         let content = Arc::new(Mutex::new(String::new()));
         let held = content.clone();
         let opened = Arc::new(AtomicBool::new(false));
+        let clock = Arc::new(AtomicU64::new(0));
+        let shown = clock.clone();
         let fake = Fake {
             copies: copied,
             taken: taken_tx,
@@ -342,7 +347,7 @@ impl Device {
                 let streams = streams.map(|streams| (peer, streams)).into_iter().collect();
                 let roster = Roster::new(member, relay).unwrap();
                 let own = (enrollment.signing, enrollment.durable);
-                return Self::run_member(roster, streams, &config, own, how, &mut status);
+                return Self::run_member(roster, streams, &config, own, how, shown, &mut status);
             }
             let reconnect = relay.map(|relay| {
                 Arc::new(Reconnector {
@@ -382,6 +387,7 @@ impl Device {
             content,
             opened,
             wall,
+            clock,
             thread: Some(thread),
         }
     }
@@ -393,10 +399,13 @@ impl Device {
         config: &Config,
         (signing, durable): (SigningPeer, Option<PeerState>),
         how: How,
+        shown: Arc<AtomicU64>,
         status: &mut Reporter,
     ) -> Result<()> {
         let member = roster.member.clone();
-        let own = Own::new(&signing, durable.as_ref(), config, wire::now()?);
+        let mut own = Own::new(&signing, durable.as_ref(), config, wire::now()?);
+        shown.store(own.watermark.load(Ordering::Relaxed), Ordering::Relaxed);
+        own.watermark = shown;
         let mut channels = Vec::new();
         roster.fill(&mut channels, wire::now()?);
         for (peer, (input, output)) in streams {
