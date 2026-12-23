@@ -987,9 +987,11 @@ impl<'a> Session<'a> {
         self.at_head(|session| session.frames(at))
     }
     /// Reader/writer queues each hold one bounded frame; backpressure never blocks the event loop.
-    /// No more than one event for each round and link: a member which sends them all the time may
-    /// not hold up the clock replies of the others until those are too late to be used.
+    /// No more than one event which moves the clock for each round and link, since that is written to
+    /// the disk: a member which sends them all the time may not hold up the clock replies of the
+    /// others until those are too late to be used. Repeated events cost nothing and do not count.
     fn frames(&mut self, at: usize) -> Result<()> {
+        self.peers.channels[at].wrote = false;
         let budget = (MAX_FRAMES_PER_TICK / self.peers.channels.len()).max(1);
         for _ in 0..budget {
             let Some(link) = &self.peers.channels[at].link else {
@@ -997,9 +999,10 @@ impl<'a> Session<'a> {
             };
             match link.incoming.try_recv() {
                 Ok(Ok((kind, bytes))) => {
+                    let clock = self.protocol.watermark();
                     self.frame(at, kind, &bytes)?;
-                    // Each can take a disk commit, which others would have to wait for.
-                    if kind == Kind::Event {
+                    if self.protocol.watermark() != clock {
+                        self.peers.channels[at].wrote = true;
                         break;
                     }
                 }
@@ -1224,7 +1227,7 @@ impl<'a> Session<'a> {
             channel.held = None;
             return Ok(());
         }
-        if now < held.next_check {
+        if now < held.next_check || channel.wrote {
             return Ok(());
         }
         held.next_check = now + APPLY_RETRY_INTERVAL_MS;

@@ -392,16 +392,22 @@ fn a_member_whose_buffered_copy_was_replaced_is_told_the_clock() {
 fn what_a_member_stated_in_its_hello_does_not_count_against_a_copy_which_is_behind() {
     let _alone = alone();
     Steps::run_ends(Version::Second, |steps, b, c| {
-        steps.raise(c);
-        steps.second().heard = u64::MAX / 4;
-        steps.copy_of_second(b, "behind");
-        steps.until("not noticed", |steps| steps.second().behind);
-        steps.tells(b);
+        b.protocol.observe_watermark(1000).unwrap();
+        steps.meet_again(&members_up_to(3), b, |steps| steps.raise(c));
+        let winner = steps.session.protocol.winner_clock();
+        assert!(steps.second().told < winner && winner < 1000);
+        assert!(!steps.second().behind);
+        steps.while_other(|| b.synchronize());
+        steps.until("never ready", |steps| steps.second().ready());
+        let event = event_at(b, winner - 1, "behind");
+        wire::send(&mut b.output, Kind::Event, &event.to_wire()).unwrap();
+        steps.until("not told", |steps| steps.second().last_statement.is_some());
+        assert!(steps.is_linked());
     });
 }
 /// Each of them can take a disk commit, which clock replies to others have to wait for.
 #[test]
-fn a_round_takes_one_event_of_each_member_and_writes_stated_clocks_once() {
+fn a_round_writes_one_event_of_each_member_and_all_stated_clocks_at_once() {
     let _alone = alone();
     Steps::run_as(Version::Second, |steps, c| {
         let clock = steps.session.protocol.watermark();
@@ -415,7 +421,26 @@ fn a_round_takes_one_event_of_each_member_and_writes_stated_clocks_once() {
         steps.session.receive(at).unwrap();
         assert_eq!(steps.session.protocol.winner_clock(), clock + 10);
         assert_eq!(steps.link(3).incoming.try_iter().count(), 3);
-        // Whoever states them.
+        // The same one again costs nothing.
+        let event = event_at(c, clock + 20, "flood");
+        for _ in 0..3 {
+            sender.send(Ok((Kind::Event, event.to_wire()))).unwrap();
+        }
+        steps.session.receive(at).unwrap();
+        assert!(steps.session.peers.channels[at].wrote);
+        assert_eq!(steps.session.protocol.winner_clock(), clock + 20);
+        steps.session.receive(at).unwrap();
+        assert!(!steps.session.peers.channels[at].wrote);
+        assert_eq!(steps.link(3).incoming.try_iter().count(), 0);
+        // One which was held is not judged in a round which has written already.
+        steps.hold(event_at(c, clock + 30, "held"));
+        steps.session.peers.channels[at].wrote = true;
+        steps.session.judge_held(at).unwrap();
+        assert_eq!(steps.session.protocol.winner_clock(), clock + 20);
+        steps.session.receive(at).unwrap();
+        steps.session.judge_held(at).unwrap();
+        assert_eq!(steps.session.protocol.winner_clock(), clock + 30);
+        // Several statements are one write.
         let clock = steps.session.protocol.watermark();
         for more in [20, 30, 10] {
             c.protocol.observe_watermark(clock + more).unwrap();
@@ -458,7 +483,7 @@ struct Flood {
     raised: Arc<AtomicU64>,
     /// Keeps the connection.
     _output: Arc<Mutex<Box<dyn Write + Send>>>,
-    thread: Option<thread::JoinHandle<()>>,
+    thread: Option<thread::JoinHandle<u64>>,
 }
 impl Flood {
     fn start(peer: Peer, clock: Arc<AtomicU64>) -> Self {
@@ -520,6 +545,7 @@ impl Flood {
             }
             // None is left on its way.
             reaches(last);
+            last
         });
         Self {
             stop,
@@ -535,9 +561,10 @@ impl Flood {
             thread::sleep(Duration::from_millis(5));
         }
     }
-    fn stop(&mut self) {
+    /// Returns the clock of the last event.
+    fn stop(&mut self) -> u64 {
         self.stop.store(true, Ordering::Relaxed);
-        self.thread.take().unwrap().join().unwrap();
+        self.thread.take().unwrap().join().unwrap()
     }
 }
 impl Device {
@@ -591,8 +618,10 @@ fn two_members_stay_connected_while_a_third_one_floods_one_of_them() {
             b.holds(from_a);
         }
         assert_eq!([a.lost_links(), b.lost_links()], [0, 0]);
-        flood.stop();
-        b.hears_the_clock_of(&a);
+        let last = flood.stop();
+        b.until("the last clock", |b| {
+            b.clock.load(Ordering::Relaxed) >= last
+        });
         b.copy("after the flood");
         a.holds("after the flood");
         assert_eq!([b.lost_links(), a.count("peer_session_replaced")], [0, 0]);

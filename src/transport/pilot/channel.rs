@@ -90,6 +90,8 @@ pub(super) struct Channel {
     pub announced_own_lead: bool,
     /// Its latest event, if that is too young to be judged. At most one.
     pub held: Option<Held>,
+    /// An event of the peer has moved the clock in this round, which is a disk commit.
+    pub wrote: bool,
     /// Whether it was said that the TTL is too short for this link.
     pub announced_short_ttl: bool,
     /// Of the latest connection. It belongs to the peer's software, so it is constant for its session.
@@ -139,6 +141,7 @@ impl Channel {
             announced_beyond: false,
             announced_own_lead: false,
             held: None,
+            wrote: false,
             announced_short_ttl: false,
             version: wire::Version::First,
             reports: ReceiptOutbox::default(),

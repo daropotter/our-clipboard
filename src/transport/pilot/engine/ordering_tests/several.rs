@@ -675,7 +675,7 @@ impl Steps<'_, '_> {
         event
     }
     /// As if device 3 had sent the event when it was too young, and it can be judged now.
-    fn hold(&mut self, event: SignedTextEvent) {
+    pub(super) fn hold(&mut self, event: SignedTextEvent) {
         let at = self.at(3);
         let peer = self.session.peers.channels[at].known.unwrap().0;
         let protocol = &mut self.session.protocol;

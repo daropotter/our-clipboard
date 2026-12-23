@@ -252,8 +252,8 @@ raising one device to the very ceiling, text from that device reaches another on
 difference between their dates, and not at all if that is longer than the TTL; for that time text
 of the other one can lose as well. A member which raises one device several times a second can
 also keep its own text ahead of what others copy, and so on the clipboard of that device. The
-connections of the device stay, unless its disk is so slow that a single write takes about as long as
-a clock reply may take, one second. All this ends with its removal. Computers which set their time over
+connections of the device stay, unless its disk is so slow that a single write takes a large part of
+the second which a clock reply may take. All this ends with its removal. Computers which set their time over
 the network differ by far less.
 
 The same ceiling holds for an approved pair. There a value beyond it ends the session like other
