@@ -95,6 +95,14 @@ impl BufferedDelivery {
             .observe_watermark(watermark)
             .map_err(|e| BufferError::Delivery(DeliveryError::State(e)))
     }
+    /// See [`DurableAdmission::retract_unpublished`]. Allowed while Idle, which is
+    /// one reason to drop an unsent event.
+    pub fn retract_unpublished(&mut self) -> Result<(), BufferError> {
+        self.healthy()?;
+        self.delivery
+            .retract_unpublished()
+            .map_err(|e| BufferError::Delivery(DeliveryError::State(e)))
+    }
     pub fn clock(&self) -> u64 {
         self.delivery.clock()
     }

@@ -53,6 +53,8 @@ pub struct DurableAdmission {
     sequence: u64,
     capacity: usize,
     poisoned: bool,
+    /// The last recorded local event and the winner before it. Memory only.
+    local: Option<(admission::Winner, Option<admission::Winner>)>,
 }
 impl DurableAdmission {
     pub fn initialize(
@@ -102,6 +104,7 @@ impl DurableAdmission {
             sequence: 0,
             capacity,
             poisoned: false,
+            local: None,
         };
         store.save(&store.state.clone(), 0, capacity)?;
         // Persist the new database directory entry as well as SQLite's EXTRA-sync transaction.
@@ -138,6 +141,7 @@ impl DurableAdmission {
             sequence: saved.sequence,
             capacity,
             poisoned: false,
+            local: None,
         };
         store.save(&store.state.clone(), store.sequence, capacity)?;
         Ok(store)
@@ -218,11 +222,33 @@ impl DurableAdmission {
             };
         }
         let mut next = self.state.clone();
-        next.winner = Some(admission::Winner {
+        let winner = admission::Winner {
             order: event.order_key(),
             hash: event.envelope_hash(),
-        });
-        self.commit(next, self.sequence)
+        };
+        let previous = next.winner.replace(winner.clone());
+        self.commit(next, self.sequence)?;
+        self.local = Some((winner, previous));
+        Ok(())
+    }
+    /// Give up the last recorded local event, which no peer has ever received:
+    /// the winner before it is the newest value anyone shares. The caller vouches
+    /// that it was not sent. The logical clock and the reserved sequence are kept,
+    /// and peer events are compared exactly as before. Returns false, changing
+    /// nothing, once another event has won.
+    pub fn retract_unpublished(&mut self) -> Result<bool, StateError> {
+        self.healthy()?;
+        let Some((event, previous)) = self.local.take() else {
+            return Ok(false);
+        };
+        let current = self.state.winner.as_ref();
+        if current.is_none_or(|w| w.order != event.order || w.hash != event.hash) {
+            return Ok(false);
+        }
+        let mut next = self.state.clone();
+        next.winner = previous;
+        self.commit(next, self.sequence)?;
+        Ok(true)
     }
     pub fn activate_authenticated_source(
         &mut self,

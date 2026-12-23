@@ -4,6 +4,25 @@ use std::time::{Duration, Instant};
 
 const STALLED: &str = crate::text::TextError::ReadTimedOut.message();
 
+/// What a synchronizing session needs from the native clipboard. Tests replace it,
+/// so that ordering can be checked without touching a real clipboard.
+pub(crate) trait NativeSession {
+    fn rebaseline_observer(&mut self) -> Result<(), &'static str>;
+    fn apply_received_text(&mut self, text: &str) -> Result<(), &'static str>;
+    fn next_local_text(&mut self, timeout: Duration) -> Result<Option<String>, &'static str>;
+}
+impl NativeSession for ClipboardSession {
+    fn rebaseline_observer(&mut self) -> Result<(), &'static str> {
+        ClipboardSession::rebaseline_observer(self)
+    }
+    fn apply_received_text(&mut self, text: &str) -> Result<(), &'static str> {
+        ClipboardSession::apply_received_text(self, text)
+    }
+    fn next_local_text(&mut self, timeout: Duration) -> Result<Option<String>, &'static str> {
+        ClipboardSession::next_local_text(self, timeout)
+    }
+}
+
 /// Intentionally has no Debug implementation: it owns clipboard resources and a marker.
 pub struct ClipboardSession {
     clipboard: TextClipboard,

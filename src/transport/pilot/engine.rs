@@ -10,7 +10,7 @@ use crate::{
     events::SignedTextEvent,
     freshness::{ClockEstimate, ClockPolicy, DeliveryDecision, pair_group},
     receipts::DeliveryTracker,
-    session::ClipboardSession,
+    session::{ClipboardSession, NativeSession},
 };
 use std::{
     path::Path,
@@ -66,7 +66,7 @@ fn resume_peer(
     let replaced = protocol.replace_peer_session(link.peer)?;
     if replaced {
         *estimate = None;
-        *outgoing = None;
+        discard(protocol, outgoing)?;
     }
     protocol.observe_watermark(link.watermark)?;
     Ok(replaced)
@@ -76,6 +76,16 @@ struct Outgoing {
     tracker: DeliveryTracker,
     send_after: u64,
     last_sent: Option<u64>,
+    /// Handed to a transport, so the peer can learn its place in the order.
+    published: bool,
+}
+/// Drop the current publication. One which never left takes no place in the order:
+/// the peer cannot know about it, and its next copy would be ranked as older.
+fn discard(protocol: &mut Protocol, outgoing: &mut Option<Outgoing>) -> Result<()> {
+    if outgoing.take().is_some_and(|out| !out.published) {
+        protocol.retract_unpublished()?;
+    }
+    Ok(())
 }
 /// Signed mode: the identity, the peer its offer or approval bound and, for a named peer,
 /// the durable admission state.
@@ -83,6 +93,14 @@ pub(super) struct Enrollment {
     pub signing: SigningPeer,
     pub peer: ExpectedPeer,
     pub durable: Option<PeerState>,
+}
+/// How long an accepted clock sample may be used.
+fn sample_lifetime_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(short) = ordering_tests::sample_lifetime_ms() {
+        return short;
+    }
+    wire::CLOCK_SAMPLE_LIFETIME_MS
 }
 fn settings(own: PublicPeer, peer: PublicPeer, o: &Config) -> Result<Settings> {
     if own.key == peer.key {
@@ -101,7 +119,7 @@ fn settings(own: PublicPeer, peer: PublicPeer, o: &Config) -> Result<Settings> {
         ttl: o.ttl,
         policy: ClockPolicy::new(
             wire::CLOCK_MAX_RTT_MS,
-            wire::CLOCK_SAMPLE_LIFETIME_MS,
+            sample_lifetime_ms(),
             Some(o.drift),
             Some(o.granularity),
         )
@@ -130,6 +148,20 @@ pub(super) fn idle_requested(path: Option<&str>) -> Result<bool> {
             }
         }
     }
+}
+fn open_clipboard(o: &Config) -> Result<Box<dyn NativeSession>> {
+    #[cfg(test)]
+    if let Some(fake) = ordering_tests::fake_clipboard() {
+        return Ok(fake);
+    }
+    Ok(Box::new(if o.experimental_wayland {
+        ClipboardSession::new_data_control().map_err(|_| {
+            eprintln!("[{}] Native Wayland data-control session unavailable; no GNOME or XWayland pilot fallback.", o.role);
+            Error::Worker
+        })?
+    } else {
+        ClipboardSession::new().map_err(|_| Error::Worker)?
+    }))
 }
 fn report(
     status: &mut Reporter,
@@ -214,7 +246,7 @@ pub(super) fn run_linked(
     let mut estimate: Option<ClockEstimate> = None;
     let mut peer_ready = false;
     let mut sent_ready = false;
-    let mut clipboard: Option<ClipboardSession> = None;
+    let mut clipboard: Option<Box<dyn NativeSession>> = None;
     let mut outgoing: Option<Outgoing> = None;
     let mut next_retry = started;
     let mut idle = false;
@@ -367,7 +399,7 @@ pub(super) fn run_linked(
             idle = requested;
             // Never publish a retained local copy after a pause; already queued frames
             // cannot be recalled. Fresh native changes are required after resuming.
-            outgoing = None;
+            discard(&mut protocol, &mut outgoing)?;
             if idle {
                 eprintln!(
                     "[{role}] IDLE: local observation, new sends and clipboard writes paused."
@@ -431,11 +463,21 @@ pub(super) fn run_linked(
                             && sent_ready
                             && peer_ready
                         {
+                            // The event is about to be ordered against a local copy which
+                            // the peer may not have seen. Show it now, so that it cannot be
+                            // retracted after outranking the event. Its regular send follows.
+                            if let Some(out) = &mut outgoing
+                                && !out.published
+                            {
+                                out.published = queue(&link, Kind::Event, out.event.to_wire())?;
+                            }
                             let result = if idle {
                                 protocol.receive_idle(&event, estimate)
                             } else if let Some(session) = &mut clipboard {
-                                protocol.receive_live(&event, estimate, session)
+                                protocol.receive_live(&event, estimate, session.as_mut())
                             } else {
+                                // Startup needs a ready transport; the peer repeats it.
+                                protocol.observe_event_clock(&event)?;
                                 continue;
                             };
                             match result.inspect_err(|_e| {
@@ -464,11 +506,15 @@ pub(super) fn run_linked(
                                         "[{role}] Peer event buffered while Idle; no application receipt sent."
                                     );
                                 }
-                                Some(_) => eprintln!(
-                                    "[{role}] Peer event skipped by age/order/session checks."
+                                // Neither remaining decision carries a hash.
+                                Some(d) => eprintln!(
+                                    "[{role}] Peer event skipped by age/order/session checks: {d:?}; its Lamport {}, own clock {}.",
+                                    event.context().lamport,
+                                    protocol.watermark()
                                 ),
                             }
                         }
+                        protocol.observe_event_clock(&event)?;
                     }
                     Kind::Applied => {
                         if let Some(out) = &mut outgoing
@@ -512,14 +558,7 @@ pub(super) fn run_linked(
             announced_resume = true;
         }
         if !idle && clipboard.is_none() && transport_ready {
-            clipboard = Some(if o.experimental_wayland {
-                ClipboardSession::new_data_control().map_err(|_| {
-                    eprintln!("[{role}] Native Wayland data-control session unavailable; no GNOME or XWayland pilot fallback.");
-                    Error::Worker
-                })?
-            } else {
-                ClipboardSession::new().map_err(|_| Error::Worker)?
-            });
+            clipboard = Some(open_clipboard(o)?);
             if o.experimental_wayland {
                 eprintln!("[{role}] Experimental native Wayland data-control session initialized.");
             }
@@ -547,6 +586,7 @@ pub(super) fn run_linked(
             {
                 status.event(StatusEvent::LocalCopySelected)?;
                 eprintln!("[{role}] New local copy selected.");
+                discard(&mut protocol, &mut outgoing)?;
                 let event = protocol.sign(&text)?;
                 protocol.record_local(&event).inspect_err(|_e| {
                     eprintln!("[{role}] Local order commit failed.");
@@ -563,13 +603,15 @@ pub(super) fn run_linked(
                     tracker,
                     send_after,
                     last_sent: None,
+                    published: false,
                 });
             }
             if now >= next_retry {
                 if transport_ready
                     && let Some(estimate) = &estimate
-                    && let Some((event, decision)) =
-                        protocol.retry(estimate, session).inspect_err(|_e| {
+                    && let Some((event, decision)) = protocol
+                        .retry(estimate, session.as_mut())
+                        .inspect_err(|_e| {
                             eprintln!("[{role}] Pending-event maintenance failed.");
                         })?
                     && matches!(
@@ -588,18 +630,14 @@ pub(super) fn run_linked(
                     eprintln!("[{role}] Applied pending peer event.");
                 }
                 if !transport_ready && let Some(estimate) = &estimate {
-                    protocol.maintain_disconnected(estimate)?;
+                    protocol.maintain(estimate)?;
                 }
                 next_retry = now + APPLY_RETRY_INTERVAL_MS;
             }
         } else {
             if idle && now >= next_retry {
                 if let Some(estimate) = &estimate {
-                    if o.reconnect && !transport_ready {
-                        protocol.maintain_disconnected(estimate)?;
-                    } else {
-                        protocol.maintain_idle(estimate)?;
-                    }
+                    protocol.maintain(estimate)?;
                 }
                 next_retry = now + APPLY_RETRY_INTERVAL_MS;
             }
@@ -612,7 +650,7 @@ pub(super) fn run_linked(
         if outgoing.as_ref().is_some_and(|out| {
             now.saturating_sub(out.event.context().created_boot_ms) >= u64::from(o.ttl)
         }) {
-            outgoing = None;
+            discard(&mut protocol, &mut outgoing)?;
             status.event(StatusEvent::LocalEventExpired)?;
             eprintln!("[{role}] Latest local event expired without a confirmed peer application.");
         }
@@ -625,11 +663,14 @@ pub(super) fn run_linked(
             && queue(&link, Kind::Event, out.event.to_wire())?
         {
             out.last_sent = Some(now);
+            out.published = true;
         }
     }
     eprintln!("[{role}] Pilot duration ended; temporary session buffers discarded.");
     Ok(())
 }
+#[cfg(test)]
+mod ordering_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +700,7 @@ mod tests {
             tracker,
             send_after: 0,
             last_sent: None,
+            published: true,
         })
     }
     /// A replacement transport on which the peer only said hello.
@@ -827,7 +869,7 @@ mod tests {
         let current = estimate(&a, &b);
         assert_eq!(a.receive_idle(&old, &current), Err(Error::Frame));
         a.set_idle(false).unwrap();
-        a.maintain_idle(&current).unwrap();
+        a.maintain(&current).unwrap();
         assert_eq!(a.pending_session(), None);
         a.set_idle(true).unwrap();
         // The source's Lamport watermark still orders the new session.

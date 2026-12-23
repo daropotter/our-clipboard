@@ -250,7 +250,8 @@ On replacement the running side, which keeps its own session and quiet boundary:
 
 The restarted side behaves like any new session: nothing buffered is restored and
 it starts with its own quiet period. It may announce a different TTL. A copy made
-on the running side during that quiet period is not applied there.
+on the running side during that quiet period is not applied there, and does not
+hold back a later copy made on the restarted side.
 
 The first connection is still not retried. The running side waits at the relay
 for about ten seconds per attempt, and an abandoned attempt stays there for up to
@@ -289,10 +290,17 @@ magic and version, capability flags (none defined yet), session TTL, application
 public key, session and the sender's Lamport clock. Unknown versions or flags and
 malformed input end the connection. Each side raises its own clock to the peer's
 value, never lowers it (for a named peer it starts from the stored clock and the
-raised value is saved), so a copy made after the hello is ordered after copies
-the peer selected but could not deliver before they expired. A copy made while
-still disconnected is concurrent with those and may be ordered before them. The
-hello is not wire compatible with earlier revisions: update both computers.
+raised value is saved). The hello is not wire compatible with revisions before
+it was introduced: update both computers.
+
+A local copy takes its place in the order, a Lamport value, when it is made. If it
+is dropped before it was ever sent, because it expired, Idle began, a newer copy
+replaced it or the peer restarted, it gives that place up: it no longer outranks
+the peer's next copy. The clock itself never goes back. An event
+which the receiver refuses by age still raises the receiver's clock, so its next
+copy is ordered after that event. Copies made on both sides at nearly the same
+time are concurrent: the same one of them wins on both computers. This changes no
+message format, but both computers need it for the guarantee in both directions.
 
 Clock estimates are not assumed fresh after reconnect. Native writes/pending
 retries wait for refreshed readiness; maintenance during disconnection retains

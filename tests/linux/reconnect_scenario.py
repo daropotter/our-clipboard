@@ -113,8 +113,8 @@ def run(root, clients, *, mode, stop_relay, restart_relay, seed, inspect, status
     seed(":91", "seed-response")
     wait_for(lambda: inspect(":92", "inspect-response"), 5, name="new-copy-after-expiry")
     wait_for(lambda: count("a", "Peer confirmed application.") == 3, name="new-copy-receipt")
-    # A moves its Lamport clock three copies ahead while nothing reaches B. B must
-    # learn that from the reconnect hello, or A would rank B's next copy as older.
+    # A selects three copies while nothing reaches B, and they expire. They must
+    # not outrank B's next copy, which A would then skip as older.
     stop_relay()
     disconnected(3)
     expired = count("a", "Latest local event expired")

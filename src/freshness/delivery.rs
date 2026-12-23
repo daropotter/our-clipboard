@@ -20,12 +20,15 @@ pub enum DeliveryDecision {
 pub struct DeliveryReceiver {
     state: DurableAdmission,
     applied: Option<[u8; 32]>,
+    /// What `applied` was before the last local event.
+    replaced: Option<[u8; 32]>,
 }
 impl DeliveryReceiver {
     pub fn new(state: DurableAdmission) -> Self {
         Self {
             state,
             applied: None,
+            replaced: None,
         }
     }
     pub fn activate_authenticated_source(
@@ -45,7 +48,15 @@ impl DeliveryReceiver {
     }
     pub fn record_local_event(&mut self, event: &VerifiedTextEvent<'_>) -> Result<(), StateError> {
         self.state.record_local_event(event)?;
-        self.applied = None;
+        self.replaced = self.applied.take();
+        Ok(())
+    }
+    /// See [`DurableAdmission::retract_unpublished`]. The earlier application is
+    /// remembered again, so a repeated event is acknowledged and not written twice.
+    pub fn retract_unpublished(&mut self) -> Result<(), StateError> {
+        if self.state.retract_unpublished()? {
+            self.applied = self.replaced.take();
+        }
         Ok(())
     }
     /// Authenticate/verify first. Callers must send returned receipts only over authenticated channels.
