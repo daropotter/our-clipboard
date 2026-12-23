@@ -40,7 +40,7 @@ pub(crate) struct Host {
 }
 const TOKEN_VARIABLE: &str = "OUR_CLIPBOARD_RELAY_TOKEN";
 impl Host {
-    /// `args` are pilot options for an approved pair, consent included;
+    /// `args` are pilot options for an approved pair or a group, consent included;
     /// `remembered_consent` means that consent is the saved one, still unverified.
     /// Returns None when a Pause marker prevents the run.
     pub fn open(
@@ -50,8 +50,8 @@ impl Host {
         remembered_consent: bool,
     ) -> std::result::Result<Option<Self>, &'static str> {
         let mut o = options(args)?;
-        if !o.approved_pair {
-            return Err("The client needs an approved pair.");
+        if !o.approved_pair && !o.group {
+            return Err("The client needs an approved pair or a group.");
         }
         platform_options(&o)?;
         if paused(o.pause_file.as_deref())? {
@@ -81,8 +81,12 @@ impl Host {
             };
             let outer = outbound::relay_roots(o.relay_ca.as_deref().map(Path::new))
                 .map_err(|e| e.message())?;
-            let (tls, enrollment) = approved_pair(&mut o)?;
-            let enrollment = enrollment.ok_or("The client needs an approved pair.")?;
+            let (tls, enrollment) = if o.group {
+                group_member(&mut o)?
+            } else {
+                approved_pair(&mut o)?
+            };
+            let enrollment = enrollment.ok_or("The client needs an approved pair or a group.")?;
             let owner = enrollment.signing.public().key;
             if remembered_consent {
                 crate::client::verify_consent(&profile, &owner)?;
@@ -174,7 +178,14 @@ impl Host {
         contact: Contact,
         supervision: &mut dyn Supervision,
     ) -> std::result::Result<(), &'static str> {
-        eprintln!("SAVED PEER VERIFIED: inner TLS was authenticated by the approved device key.");
+        eprintln!(
+            "{}",
+            if matches!(self.relay.tls, PeerTls::Group(_)) {
+                "GROUP MEMBER VERIFIED: inner TLS was authenticated by a current member's device key, and both devices have the same group membership."
+            } else {
+                "SAVED PEER VERIFIED: inner TLS was authenticated by the approved device key."
+            }
+        );
         let result = engine::run_linked(
             contact.0,
             self.enrollment.signing,
@@ -201,6 +212,8 @@ pub(crate) struct TestHost<'a> {
     pub idle_file: &'a Path,
     pub pause_file: &'a Path,
     pub status: &'a Path,
+    /// The device's group, instead of an approval of `peer_seed`.
+    pub store: Option<crate::membership::store::MembershipStore>,
 }
 #[cfg(test)]
 impl TestHost<'_> {
@@ -210,10 +223,22 @@ impl TestHost<'_> {
         let signing =
             SigningPeer::with_identity(DeviceIdentity::from_test_seed(self.seed)).unwrap();
         let key = DeviceIdentity::from_test_seed(self.peer_seed).public_key();
-        let pair = ApprovedPair::new(signing.identity.clone(), key).unwrap();
+        let identity = signing.identity.clone();
+        let (side, tls) = match self.store {
+            Some(store) => {
+                let member = group::Member::new(identity, store).unwrap();
+                assert_eq!(member.peer(), key);
+                let side = member.pair().unwrap().side();
+                (side, PeerTls::Group(Arc::new(member)))
+            }
+            None => {
+                let pair = ApprovedPair::new(identity, key).unwrap();
+                (pair.side(), PeerTls::Approved(pair))
+            }
+        };
         let pause = self.pause_file.to_str().unwrap().to_owned();
         let session = engine::Config {
-            role: if pair.side() == Side::A { "a" } else { "b" },
+            role: if side == Side::A { "a" } else { "b" },
             seconds: None,
             ttl: 1000,
             drift: 1000,
@@ -228,7 +253,7 @@ impl TestHost<'_> {
             macos_session_idle: false,
         };
         let relay = Arc::new(Reconnector {
-            tls: PeerTls::Approved(pair),
+            tls,
             url: self.url.into(),
             token: AccessToken::from_bytes_for_test(self.token.as_bytes()),
             outer: outbound::relay_roots(Some(self.relay_ca)).unwrap(),
@@ -244,6 +269,7 @@ impl TestHost<'_> {
                 signing,
                 peer: ExpectedPeer { key, session: None },
                 durable: None,
+                runtime: None,
             },
             status: Reporter::new(Some(File::create(self.status).unwrap())),
             pause_file: Some(pause),

@@ -76,6 +76,8 @@ fn a_refused_credential_or_peer_is_never_retried_in_a_tight_loop() {
         Failure::AccessDenied,
         Failure::PeerRejected,
         Failure::Protocol,
+        Failure::MembershipConflict,
+        Failure::MembershipRefused,
     ] {
         // No jitter, then pseudo-random values across the whole range.
         for jitter in [0, 1, 7_500, 56_250, u32::MAX] {

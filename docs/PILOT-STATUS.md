@@ -47,6 +47,11 @@ State changes are deduplicated. The states are:
   was refused; `retry_in_ms` follows.
 - `peer_rejected` (client only): the other end did not authenticate as the
   approved peer or sent invalid protocol data; `retry_in_ms` follows.
+- `membership_conflict` (client with `--group` only): the two devices hold group
+  memberships which exclude each other. No text is shared; `retry_in_ms` follows.
+- `membership_refused` (client with `--group` only): one of the devices is not a
+  member, or did not accept the other one's membership state. No text is shared;
+  `retry_in_ms` follows.
 - `disconnected`: transport loss was detected. With reconnect enabled the same
   live session may retry; original TTL keeps running. Local copies may still be
   observed. No application confirmation is inferred from this state.
@@ -83,6 +88,9 @@ Events are independent of readiness transitions:
   reconnected with a new application session, normally after a restart. The old
   session is retired and any unconfirmed local copy is discarded without a
   `local_event_expired` record. Readiness is checked again.
+- `membership_updated` (client with `--group` only): a running session moved to
+  a newer membership state of its group. An unconfirmed local copy and a buffered
+  peer event are discarded without a record. Readiness is checked again.
 
 The schema carries no text, text length/hash, event/device/session IDs, names,
 paths, URLs, fingerprints, credentials or backend error strings. It is operational

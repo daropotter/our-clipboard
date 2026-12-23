@@ -43,7 +43,7 @@ mod tests;
 const HELLO_MAGIC: &[u8; 5] = b"OChl\x02";
 /// No capability is defined yet; an unknown bit is refused.
 const HELLO_FLAGS: u8 = 0;
-const HELLO_BYTES: usize = 5 + 1 + 4 + 32 + 32 + 8 + 32 + 16 + 8;
+pub(crate) const HELLO_BYTES: usize = 5 + 1 + 4 + 32 + 32 + 8 + 32 + 16 + 8;
 pub const MAX_TTL_MS: u32 = 30_000;
 
 const MAGIC: &[u8; 5] = b"OCmx\x01";

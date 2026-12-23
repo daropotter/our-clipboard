@@ -2,6 +2,7 @@
 mod config;
 mod controls;
 mod engine;
+mod group;
 pub(crate) mod host;
 mod link;
 mod preflight;
@@ -30,6 +31,7 @@ use std::{
 // A continuing pilot retries, so it prefers prompt cancellation to a slow connect.
 const RECONNECT_WINDOW: Duration = Duration::from_secs(10);
 const RECONNECT_TCP_WAIT: Duration = Duration::from_millis(200);
+const CLIENT_ONLY: &str = "Group sessions are experimental and run only with `our-clipboard client run`; see docs/CLIENT.md.";
 const NOT_ANOTHER_DEVICE: &str = "An approved pair requires two different device keys.";
 struct Options {
     stdio: bool,
@@ -52,6 +54,8 @@ struct Options {
     peer_name: Option<String>,
     /// Inner TLS uses the two approved device keys; no offers, room or side.
     approved_pair: bool,
+    /// The peer is the other member of the profile's group. Accepted from the client only.
+    group: bool,
     seconds: u64,
     ttl: u32,
     drift: u32,
@@ -78,6 +82,7 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
         identity_profile: None,
         peer_name: None,
         approved_pair: false,
+        group: false,
         seconds: 300,
         ttl: 30_000,
         drift: 0,
@@ -108,6 +113,10 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
         }
         if name == "--approved-pair" {
             o.approved_pair = true;
+            continue;
+        }
+        if name == "--group" {
+            o.group = true;
             continue;
         }
         if name == "--reconnect" {
@@ -225,7 +234,22 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
         if o.stdio || o.host.is_some() || o.program.is_some() {
             return Err("Do not mix relay and SSH/stdio options.");
         }
-        if o.approved_pair {
+        if o.group {
+            if o.approved_pair
+                || o.peer_name.is_some()
+                || o.room.is_some()
+                || o.side.is_some()
+                || o.offer.is_some()
+                || o.peer_offer.is_some()
+            {
+                return Err(
+                    "A group session takes its peer from the group; remove approved-pair, peer name, room, side and offer options.",
+                );
+            }
+            if o.identity_profile.is_none() {
+                return Err("--group requires --identity-profile.");
+            }
+        } else if o.approved_pair {
             if o.room.is_some() || o.side.is_some() || o.offer.is_some() || o.peer_offer.is_some() {
                 return Err(
                     "An approved-pair session derives room and side and uses no offers; remove those options.",
@@ -250,7 +274,7 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
         if let Some(name) = &o.peer_name {
             crate::identity::validate_peer_name(name).map_err(|e| e.message())?;
         }
-        if !o.approved_pair && o.offer == o.peer_offer {
+        if !o.approved_pair && !o.group && o.offer == o.peer_offer {
             return Err("Own and peer public offer paths must differ.");
         }
     } else {
@@ -273,6 +297,7 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
             || o.identity_profile.is_some()
             || o.peer_name.is_some()
             || o.approved_pair
+            || o.group
         {
             return Err("Relay options require --relay.");
         }
@@ -466,6 +491,68 @@ fn named_peer(
         Err("Named peers require the os-keyring feature; no automatic enrollment fallback.")
     }
 }
+/// Refuses to run beside a session of the other kind on the same profile: both would write the
+/// same clipboard, each with an order of its own.
+fn runtime_lock(profile: &str, group: bool) -> std::result::Result<File, &'static str> {
+    #[cfg(feature = "os-keyring")]
+    {
+        use crate::freshness::StateError;
+        let directory = crate::identity::profile_directory(profile).map_err(|e| e.message())?;
+        crate::freshness::lock_runtime(&directory, group).map_err(|error| match error {
+            StateError::Busy if group => "Another clipboard session already uses this profile.",
+            StateError::Busy => "A group session already uses this profile.",
+            _ => "The identity profile's session lock is unusable; nothing was started.",
+        })
+    }
+    #[cfg(not(feature = "os-keyring"))]
+    {
+        let _ = (profile, group);
+        Err("--identity-profile requires the os-keyring feature; no ephemeral fallback.")
+    }
+}
+/// The other member of the profile's group, from the membership this device holds. Nothing is
+/// asked, and there is no fallback to an approval.
+fn group_member(
+    o: &mut Options,
+) -> std::result::Result<(PeerTls, Option<Enrollment>), &'static str> {
+    #[cfg(feature = "os-keyring")]
+    {
+        let profile = o.identity_profile.as_deref().unwrap();
+        let signing = persistent_signing(profile)?;
+        let own = signing.public().key;
+        let directory = crate::identity::profile_directory(profile).map_err(|e| e.message())?;
+        let runtime = runtime_lock(profile, true)?;
+        let store = crate::membership::store::MembershipStore::open(&directory, own)
+            .map_err(|e| e.message())?;
+        let member = group::Member::new(signing.identity.clone(), store)?;
+        let group = member.group();
+        let durable =
+            PeerState::acquire_group(&directory, own, group.0).map_err(wire::state_message)?;
+        let pair = member
+            .pair()
+            .map_err(|_| "Could not set up the connection to the other group member.")?;
+        o.side = Some(pair.side());
+        let key = member.peer();
+        eprintln!(
+            "EXPERIMENTAL group session; own device: {}\nGroup: {}\nGroup member to meet: {}",
+            signing.identity.id().fingerprint(),
+            group.fingerprint(),
+            crate::identity::DeviceId::from_public_key(&key).fingerprint()
+        );
+        let enrollment = Enrollment {
+            signing,
+            peer: ExpectedPeer { key, session: None },
+            durable: Some(durable),
+            runtime: Some(runtime),
+        };
+        Ok((PeerTls::Group(Arc::new(member)), Some(enrollment)))
+    }
+    #[cfg(not(feature = "os-keyring"))]
+    {
+        let _ = o;
+        Err("Group sessions require the os-keyring feature.")
+    }
+}
 /// Named peers keep counters and watermarks across restarts. Fails before an
 /// offer is published if the state is lost, unusable or already in use.
 fn durable_state(
@@ -531,6 +618,7 @@ fn approved_pair(
         o.peer_name.as_deref().unwrap(),
     );
     let signing = persistent_signing(profile)?;
+    let runtime = runtime_lock(profile, false)?;
     let key = named_peer(profile, name, &signing.identity)?;
     let pair = ApprovedPair::new(signing.identity.clone(), key).map_err(|_| NOT_ANOTHER_DEVICE)?;
     let durable = durable_state(profile, signing.public().key, key)?;
@@ -544,6 +632,7 @@ fn approved_pair(
         signing,
         peer: ExpectedPeer { key, session: None },
         durable: Some(durable),
+        runtime: Some(runtime),
     };
     Ok((PeerTls::Approved(pair), Some(enrollment)))
 }
@@ -555,6 +644,7 @@ fn exchange_offers(
     let offer = identity.public_offer();
     let (peer, enrollment) = if let Some(profile) = &o.identity_profile {
         let signing = persistent_signing(profile)?;
+        let runtime = runtime_lock(profile, false)?;
         let pinned = o
             .peer_name
             .as_deref()
@@ -625,6 +715,7 @@ fn exchange_offers(
             signing,
             peer: expected,
             durable,
+            runtime: Some(runtime),
         };
         (peer.into_transport_offer(), Some(enrollment))
     } else {
@@ -768,6 +859,9 @@ pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
     }
     let expanded = config::expand(args)?;
     let mut o = options(expanded.as_deref().unwrap_or(args))?;
+    if o.group {
+        return Err(CLIENT_ONLY);
+    }
     platform_options(&o)?;
     if idle_requested(o.pause_file.as_deref())
         .map_err(|_| "Pause marker unavailable; pilot not started.")?
@@ -951,6 +1045,24 @@ mod relay_tests {
             incomplete.drain(at..at + values);
             assert!(options(&incomplete).is_err(), "accepted without {option}");
         }
+        // A group names no peer, and is refused by the pilot itself.
+        let mut grouped = pair.clone();
+        grouped.retain(|s| s != "--approved-pair" && s != "--peer-name" && s != "remote");
+        grouped.push("--group".into());
+        assert!(options(&grouped).is_ok_and(|o| o.group && !o.approved_pair));
+        assert_eq!(run(&grouped).unwrap_err(), CLIENT_ONLY);
+        for extra in [
+            &["--approved-pair"][..],
+            &["--peer-name", "remote"],
+            &["--side", "a"],
+            &["--offer", "own.offer"],
+        ] {
+            let mut mixed = grouped.clone();
+            mixed.extend(extra.iter().map(|s| s.to_string()));
+            assert!(options(&mixed).is_err(), "accepted {extra:?}");
+        }
+        grouped.retain(|s| s != "--identity-profile" && s != "workstation");
+        assert!(options(&grouped).is_err());
         let mut missing_identity = base.clone();
         missing_identity.extend(["--peer-name".into(), "remote".into()]);
         assert!(options(&missing_identity).is_err());

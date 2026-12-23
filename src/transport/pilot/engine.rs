@@ -71,6 +71,25 @@ fn resume_peer(
     protocol.observe_watermark(link.watermark)?;
     Ok(replaced)
 }
+/// Move the session to the membership head which a replacement transport agreed on, before
+/// anything is read from it. Text which was signed or buffered under the old head is dropped.
+fn rebind(
+    protocol: &mut Protocol,
+    link: &Link,
+    estimate: &mut Option<ClockEstimate>,
+    outgoing: &mut Option<Outgoing>,
+) -> Result<bool> {
+    let Some(context) = link.context else {
+        return Ok(false);
+    };
+    if context.membership == protocol.membership() {
+        return Ok(false);
+    }
+    *estimate = None;
+    discard(protocol, outgoing)?;
+    protocol.rebind_membership(context.membership)?;
+    Ok(true)
+}
 struct Outgoing {
     event: SignedTextEvent,
     tracker: DeliveryTracker,
@@ -87,12 +106,15 @@ fn discard(protocol: &mut Protocol, outgoing: &mut Option<Outgoing>) -> Result<(
     }
     Ok(())
 }
-/// Signed mode: the identity, the peer its offer or approval bound and, for a named peer,
-/// the durable admission state.
+/// Signed mode: the identity, the peer its offer, approval or group bound and, for a named peer
+/// or a group, the durable admission state.
 pub(super) struct Enrollment {
     pub signing: SigningPeer,
     pub peer: ExpectedPeer,
     pub durable: Option<PeerState>,
+    /// Held for the whole run, so that a group and an approved pair never share a profile's
+    /// clipboard.
+    pub runtime: Option<File>,
 }
 /// How long an accepted clock sample may be used.
 fn sample_lifetime_ms() -> u64 {
@@ -102,20 +124,31 @@ fn sample_lifetime_ms() -> u64 {
     }
     wire::CLOCK_SAMPLE_LIFETIME_MS
 }
-fn settings(own: PublicPeer, peer: PublicPeer, o: &Config) -> Result<Settings> {
+/// What events, receipts and clock probes are bound to. A pair has no membership revisions, so
+/// its context is fixed and follows from the two keys.
+fn settings(
+    own: PublicPeer,
+    peer: PublicPeer,
+    context: Option<link::Context>,
+    o: &Config,
+) -> Result<Settings> {
     if own.key == peer.key {
         return Err(Error::Authentication);
     }
-    let membership = ring::digest::digest(
+    let pair_membership = ring::digest::digest(
         &ring::digest::SHA256,
         b"our-clipboard/ssh-pilot-two-active-peers/v1\0",
     )
     .as_ref()
     .try_into()
     .map_err(|_| Error::Setup)?;
-    Ok(Settings {
+    let context = context.unwrap_or(link::Context {
         group: pair_group(own.key, peer.key),
-        membership,
+        membership: pair_membership,
+    });
+    Ok(Settings {
+        group: context.group,
+        membership: context.membership,
         ttl: o.ttl,
         policy: ClockPolicy::new(
             wire::CLOCK_MAX_RTT_MS,
@@ -188,9 +221,9 @@ pub(super) fn session(
     enrollment: Option<Enrollment>,
     status: &mut Reporter,
 ) -> Result<()> {
-    let (signing, expected, durable) = match enrollment {
-        Some(e) => (e.signing, Some(e.peer), e.durable),
-        None => (SigningPeer::new()?, None, None),
+    let (signing, expected, durable, _runtime) = match enrollment {
+        Some(e) => (e.signing, Some(e.peer), e.durable, e.runtime),
+        None => (SigningPeer::new()?, None, None, None),
     };
     let own = signing.public();
     // Nothing was published under this session yet; only durable state has a clock.
@@ -223,7 +256,8 @@ pub(super) fn run_linked(
     let role = o.role;
     let own = signing.public();
     let (mut peer, mut peer_ttl) = (initial.peer, initial.ttl);
-    let mut protocol = Protocol::with_settings(signing, peer, settings(own, peer, o)?, durable)?;
+    let settings = settings(own, peer, initial.context, o)?;
+    let mut protocol = Protocol::with_settings(signing, peer, settings, durable)?;
     protocol.observe_watermark(initial.watermark)?;
     let mut link = Some(initial);
     // Shared with reconnect attempts, which send their hello from another thread.
@@ -312,6 +346,12 @@ pub(super) fn run_linked(
                 match outcome {
                     Some(Ok(next)) => {
                         status.state(StatusState::Synchronizing)?;
+                        if rebind(&mut protocol, &next, &mut estimate, &mut outgoing)? {
+                            status.event(StatusEvent::MembershipUpdated)?;
+                            eprintln!(
+                                "[{role}] GROUP MEMBERSHIP UPDATED: the session continues; unconfirmed text is not resent."
+                            );
+                        }
                         let replaced =
                             resume_peer(&mut protocol, &next, &mut estimate, &mut outgoing)?;
                         (peer, peer_ttl) = (next.peer, next.ttl);
@@ -338,6 +378,11 @@ pub(super) fn run_linked(
                     }
                     Some(Err(failure)) => {
                         attempt = None;
+                        if failure.of_membership() {
+                            // The peer may be removed or on another branch.
+                            discard(&mut protocol, &mut outgoing)?;
+                            protocol.drop_pending();
+                        }
                         let jitter = getrandom::u32().map_err(|_| Error::Setup)?;
                         let delay = supervision
                             .failed(failure, joined, jitter)
@@ -459,6 +504,12 @@ pub(super) fn run_linked(
                     }
                     Kind::Event => {
                         let event = SignedTextEvent::from_wire(&bytes).map_err(|_| Error::Frame)?;
+                        if protocol.is_former(&event) {
+                            eprintln!(
+                                "[{role}] Peer event skipped: signed under an earlier membership."
+                            );
+                            continue;
+                        }
                         if let Some(estimate) = &estimate
                             && sent_ready
                             && peer_ready
@@ -771,7 +822,7 @@ mod tests {
             }
             .send(&mut to_engine)
             .unwrap();
-            let settings = settings(own.public(), hello.peer, &shared).unwrap();
+            let settings = settings(own.public(), hello.peer, None, &shared).unwrap();
             let protocol = Protocol::with_settings(own, hello.peer, settings, None).unwrap();
             let started = Instant::now();
             let mut replies = Vec::new();

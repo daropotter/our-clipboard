@@ -11,6 +11,9 @@ mod delivery;
 pub use buffer::{BufferError, BufferedDelivery};
 mod durable;
 pub use delivery::{DeliveryDecision, DeliveryError, DeliveryReceiver};
+#[cfg(feature = "clipboard")]
+#[cfg_attr(not(feature = "os-keyring"), allow(unused_imports))]
+pub(crate) use durable::lock_runtime;
 pub use durable::{DurableAdmission, StateError, probe as durable_probe};
 pub(crate) use durable::{connect, lock_file, private_directory};
 mod peer_state;

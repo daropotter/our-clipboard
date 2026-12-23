@@ -95,6 +95,23 @@ impl Admission {
             .activate_authenticated_session(binding)
             .map_err(AdmissionError::Replay)
     }
+    /// The group's membership has moved on; `sources` are the peers of the new one. Keeps the
+    /// receiver session with its quiet boundary, the clock and the winner.
+    pub fn rebind_membership(
+        &mut self,
+        membership: [u8; 32],
+        sources: &[SessionBinding],
+    ) -> Result<(), AdmissionError> {
+        let group = self.receiver.binding.group;
+        if sources
+            .iter()
+            .any(|s| s.group != group || s.membership != membership)
+        {
+            return Err(AdmissionError::Replay(EventError::MembershipMismatch));
+        }
+        self.receiver.binding.membership = membership;
+        self.replay.rebind(sources).map_err(AdmissionError::Replay)
+    }
     pub fn clock(&self) -> u64 {
         self.clock.current()
     }

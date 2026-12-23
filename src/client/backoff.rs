@@ -8,7 +8,7 @@ pub(super) const TRANSIENT_FIRST_MS: u64 = 250;
 /// Longest delay after a transport failure. Kept well below the time the peer
 /// waits in the room, so two clients in backoff still meet.
 pub(super) const TRANSIENT_CAP_MS: u64 = 15_000;
-/// First delay after a refusal: relay credential or TLS, peer key, protocol.
+/// First delay after a refusal: relay credential or TLS, peer key, protocol, membership.
 /// Repeating quickly cannot help and would hammer the relay.
 pub(super) const REFUSED_FIRST_MS: u64 = 30_000;
 /// Longest delay after a refusal, so a corrected relay is noticed.
@@ -78,6 +78,14 @@ impl Supervision for Backoff {
             Failure::Protocol => (
                 State::PeerRejected,
                 "invalid protocol data; check that both sides run the same revision",
+            ),
+            Failure::MembershipConflict => (
+                State::MembershipConflict,
+                "the devices' group memberships conflict; no text is shared",
+            ),
+            Failure::MembershipRefused => (
+                State::MembershipRefused,
+                "group membership was not agreed; no text is shared",
             ),
             Failure::Local => return None,
         };

@@ -114,3 +114,89 @@ fn failed_write_retries_identical_envelope_and_capacity_precedes_mutation() {
     );
     assert_eq!(b.delivery.reserve_publication(), Ok((1, 1)));
 }
+/// The peer stays a member at a new head: only what belongs to the old one is lost.
+#[test]
+fn rebinding_drops_the_buffered_event_and_keeps_session_order_and_boundary() {
+    let _l = STATE_TEST_LOCK.lock().unwrap();
+    let (dir, mut f, mut b) = setup();
+    let clock = Clock(Cell::new(50_001));
+    let old = f.event(1, 5, 60_000, 1);
+    let key = f.source.public_key();
+    b.set_idle(true).unwrap();
+    b.receive(&old, &key, &f.estimate(), &clock, |_| panic!())
+        .unwrap();
+    assert!(b.pending_source().is_some());
+
+    let stale = f.binding.membership;
+    f.binding.membership = [7; 32];
+    let source = SessionBinding {
+        group: f.binding.group,
+        membership: f.binding.membership,
+        source: f.source.id(),
+        session: f.binding.source_session,
+    };
+    // Sources of another state or group change nothing.
+    for wrong in [
+        SessionBinding {
+            membership: stale,
+            ..source
+        },
+        SessionBinding {
+            group: [9; 32],
+            ..source
+        },
+    ] {
+        assert!(b.delivery.rebind_membership([7; 32], &[wrong]).is_err());
+    }
+    let before = b.clock();
+    b.rebind_membership([7; 32], &[source]).unwrap();
+    assert_eq!(b.pending_source(), None);
+    assert!(b.is_idle());
+    assert_eq!(b.clock(), before);
+    b.set_idle(false).unwrap();
+    let apply = |_: &str| Ok(());
+    // The old event does not come back, under either clock sample.
+    assert!(b.receive(&old, &key, &f.estimate(), &clock, apply).is_err());
+    // The same peer session continues: its used sequence and clock stay used.
+    let repeated = f.event(1, 6, 60_000, 1);
+    let sequence = b.receive(&repeated, &key, &f.estimate(), &clock, apply);
+    assert!(!matches!(sequence, Ok(DeliveryDecision::Applied { .. })));
+    let behind = f.event(2, 5, 60_000, 1);
+    assert!(
+        b.receive(&behind, &key, &f.estimate(), &clock, apply)
+            .is_err()
+    );
+    let next = f.event(2, 6, 60_000, 1);
+    assert!(matches!(
+        b.receive(&next, &key, &f.estimate(), &clock, apply),
+        Ok(DeliveryDecision::Applied { .. })
+    ));
+    // A device which is not at the new head any more has no active session.
+    b.rebind_membership([8; 32], &[]).unwrap();
+    f.binding.membership = [8; 32];
+    let removed = f.event(3, 9, 60_000, 1);
+    assert!(
+        b.receive(&removed, &key, &f.estimate(), &clock, apply)
+            .is_err()
+    );
+    // All of it was committed, and is accepted when the state is opened again.
+    let clock = b.clock();
+    drop(b);
+    f.binding.receiver_session = SessionId([6; 16]);
+    let reopened = DurableAdmission::open(dir.path(), f.receiver(0), 2).unwrap();
+    assert_eq!(reopened.clock(), clock);
+}
+#[test]
+fn a_failed_rebind_leaves_no_usable_state() {
+    let _l = STATE_TEST_LOCK.lock().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    crate::private::restrict(directory.path()).unwrap();
+    let f = Fixture::new();
+    let mut state = DurableAdmission::initialize(directory.path(), f.receiver(0), 2).unwrap();
+    state.fail_writes_for_test();
+    assert_eq!(
+        state.rebind_membership([7; 32], &[]),
+        Err(StateError::Storage)
+    );
+    assert_eq!(state.reserve_publication(), Err(StateError::Poisoned));
+}

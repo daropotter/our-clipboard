@@ -2,9 +2,15 @@
 //! test keys and both sides hold an Idle marker, so no credential store or
 //! clipboard is touched.
 use super::{backoff::Backoff, contact};
-use crate::transport::{
-    outbound::{self, AccessToken},
-    pilot::host::TestHost,
+use crate::{
+    membership::{
+        Revision,
+        store::{MembershipStore, tests as members},
+    },
+    transport::{
+        outbound::{self, AccessToken},
+        pilot::host::TestHost,
+    },
 };
 use std::{
     net::{Ipv4Addr, TcpListener, TcpStream},
@@ -65,6 +71,21 @@ struct Client {
 }
 impl Client {
     fn start(relay: &Relay, name: &str, seed: u8, peer_seed: u8, token: &str) -> Self {
+        Self::open(relay, name, seed, peer_seed, token, None)
+    }
+    /// Device 1 or 2 with `store` as its group.
+    fn member(relay: &Relay, name: &str, seed: u8, store: MembershipStore) -> Self {
+        let peer = if seed == 1 { 2 } else { 1 };
+        Self::open(relay, name, seed, peer, &relay.token, Some(store))
+    }
+    fn open(
+        relay: &Relay,
+        name: &str,
+        seed: u8,
+        peer_seed: u8,
+        token: &str,
+        store: Option<MembershipStore>,
+    ) -> Self {
         let idle = relay.path("idle");
         std::fs::write(&idle, []).unwrap();
         let pause = relay.path(&format!("{name}.pause"));
@@ -79,6 +100,7 @@ impl Client {
             idle_file: &idle,
             pause_file: &pause,
             status: &status,
+            store,
         }
         .open();
         let thread = thread::spawn(move || {
@@ -132,18 +154,31 @@ fn read(path: &Path) -> String {
 
 #[test]
 fn a_late_peer_is_met_and_its_restart_keeps_the_survivor_running() {
+    late_peer_and_restart(|relay, name, seed| {
+        Client::start(relay, name, seed, 3 - seed, &relay.token)
+    });
+}
+#[test]
+fn a_late_group_member_is_met_and_its_restart_keeps_the_survivor_running() {
+    let _serial = members::serial();
+    let profiles = [1, 2].map(|seed| Profile::new(seed, &history(&[])));
+    late_peer_and_restart(|relay, name, seed| {
+        Client::member(relay, name, seed, profiles[usize::from(seed) - 1].open())
+    });
+}
+fn late_peer_and_restart(start: impl Fn(&Relay, &str, u8) -> Client) {
     let relay = Relay::start();
-    let a = Client::start(&relay, "a", 1, 2, &relay.token);
+    let a = start(&relay, "a", 1);
     a.wait("waiting alone", "state", "waiting_for_peer", 1);
     thread::sleep(Duration::from_secs(1));
-    let b = Client::start(&relay, "b", 2, 1, &relay.token);
+    let b = start(&relay, "b", 2);
     a.wait("first contact", "state", "synchronizing", 1);
     b.wait("first contact", "state", "synchronizing", 1);
     b.pause("stop b");
     a.wait("b gone", "state", "disconnected", 1);
     a.wait("waiting for b again", "state", "waiting_for_peer", 2);
     fs_remove(&relay.path("b.pause"));
-    let b = Client::start(&relay, "b", 2, 1, &relay.token);
+    let b = start(&relay, "b", 2);
     a.wait("replacement", "event", "peer_session_replaced", 1);
     a.wait("resynchronizing", "state", "synchronizing", 2);
     b.wait("second contact", "state", "synchronizing", 1);
@@ -173,6 +208,104 @@ fn a_wrong_pin_never_meets_the_peer() {
     let relay = Relay::start();
     // A pins a key which is not B's; B pins A's correctly.
     let a = Client::start(&relay, "a", 1, 3, &relay.token);
+    let b = Client::start(&relay, "b", 2, 1, &relay.token);
+    a.wait("a alone", "state", "waiting_for_peer", 1);
+    b.wait("b alone", "state", "waiting_for_peer", 1);
+    thread::sleep(Duration::from_secs(3));
+    for client in [&a, &b] {
+        assert_eq!(client.count("state", "synchronizing"), 0);
+    }
+    a.pause("stop a");
+    b.pause("stop b");
+}
+
+/// A group profile of one device, which survives a restart of its client.
+struct Profile(u8, tempfile::TempDir);
+impl Profile {
+    fn new(seed: u8, history: &[Revision]) -> Self {
+        let directory = members::profile();
+        let key = members::key(seed);
+        MembershipStore::initialize(directory.path(), key, members::group(), history).unwrap();
+        Self(seed, directory)
+    }
+    fn open(&self) -> MembershipStore {
+        MembershipStore::open(self.1.path(), members::key(self.0)).unwrap()
+    }
+}
+/// The founder and device 2, then whatever `more` adds one after another.
+fn history(more: &[&dyn Fn(&Revision) -> Revision]) -> Vec<Revision> {
+    let first = members::genesis();
+    let mut history = vec![members::join(&first, members::OWNER, 2, true)];
+    history.insert(0, first);
+    for next in more {
+        history.push(next(history.last().unwrap()));
+    }
+    history
+}
+
+/// The survivor learns of the newer membership while its session is running.
+#[test]
+fn a_member_which_is_behind_is_updated_within_its_session() {
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let old = history(&[]);
+    let new = history(&[&|head| members::join(head, 1, 3, false), &|head| {
+        members::remove(head, 2, 3)
+    }]);
+    let (first, second) = (Profile::new(1, &old), Profile::new(2, &old));
+    let a = Client::member(&relay, "a", 1, first.open());
+    let b = Client::member(&relay, "b", 2, second.open());
+    a.wait("first contact", "state", "synchronizing", 1);
+    b.pause("stop b");
+    a.wait("b gone", "state", "disconnected", 1);
+    fs_remove(&relay.path("b.pause"));
+    second.open().append(&new).unwrap();
+    let head = second.open().head().unwrap();
+    assert_ne!(first_head(&old), head);
+    let b = Client::member(&relay, "b", 2, second.open());
+    a.wait("update", "event", "membership_updated", 1);
+    a.wait("replacement", "event", "peer_session_replaced", 1);
+    b.wait("second contact", "state", "synchronizing", 1);
+    b.pause("stop b again");
+    a.pause("stop a");
+    assert_eq!(first.open().head().unwrap(), head);
+}
+fn first_head(history: &[Revision]) -> crate::membership::RevisionId {
+    history.last().unwrap().body().id().unwrap()
+}
+
+#[test]
+fn a_fork_is_reported_on_both_devices_and_starts_no_session() {
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let left = history(&[&|head| members::join(head, 1, 3, false), &|head| {
+        members::remove(head, 1, 3)
+    }]);
+    let right = history(&[&|head| members::join(head, 2, 4, false), &|head| {
+        members::remove(head, 2, 4)
+    }]);
+    let (first, second) = (Profile::new(1, &left), Profile::new(2, &right));
+    let a = Client::member(&relay, "a", 1, first.open());
+    let b = Client::member(&relay, "b", 2, second.open());
+    for client in [&a, &b] {
+        client.wait("conflict", "state", "membership_conflict", 1);
+        assert_eq!(client.count("state", "synchronizing"), 0);
+        let delay = client.records().last().unwrap()["retry_in_ms"].as_u64();
+        assert!((22_500..=30_000).contains(&delay.unwrap()));
+    }
+    a.pause("stop a");
+    b.pause("stop b");
+    assert_eq!(first.open().head().unwrap(), first_head(&left));
+    assert_eq!(second.open().head().unwrap(), first_head(&right));
+}
+
+/// The same two keys, once as a group and once as an approved pair.
+#[test]
+fn a_group_client_never_meets_an_approved_pair() {
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let profile = Profile::new(1, &history(&[]));
+    let a = Client::member(&relay, "a", 1, profile.open());
     let b = Client::start(&relay, "b", 2, 1, &relay.token);
     a.wait("a alone", "state", "waiting_for_peer", 1);
     b.wait("b alone", "state", "waiting_for_peer", 1);

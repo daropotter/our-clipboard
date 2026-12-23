@@ -1,4 +1,5 @@
-//! `client run`: one approved pair in the foreground until it is interrupted.
+//! `client run`: one approved pair, or a group of two devices, in the foreground until it is
+//! interrupted.
 //! The process only connects out. Every start is a new application session.
 mod backoff;
 mod commands;
@@ -22,7 +23,7 @@ const PEER_WAIT: Duration = Duration::from_secs(110);
 /// Bound of one TCP connect; a Pause marker is not noticed during it.
 const TCP_WAIT: Duration = Duration::from_secs(5);
 
-const HELP: &str = "Usage: our-clipboard client run --config FILE [--replace-clipboard]\n       our-clipboard client run [--replace-clipboard] [--relay wss://HOST/our-clipboard/v1] --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N [--ttl-ms 30000] [--relay-ca FILE] [--idle-file FILE] [--pause-file FILE] [--logind-idle] [--macos-session-idle] [--experimental-wayland] [--status-json]\n       our-clipboard client relay set|show|forget [--profile PROFILE] ...\n       our-clipboard client consent grant|show|revoke [--profile PROFILE]\n\nRuns one approved pair in the foreground until interrupted. Requires an initialized identity profile and a saved peer approval on both computers; there are no offers and no duration. The relay token is OUR_CLIPBOARD_RELAY_TOKEN, or the one saved by client relay set. --replace-clipboard is required unless remembered by client consent grant. The first connection and lost transport are retried; a refused relay credential or peer is retried slowly. --config takes a pilot launch file with \"approved_pair\": true and without \"seconds\"; its \"relay\" may be left out when one is saved. A Pause marker ends the client. See docs/CLIENT.md.";
+const HELP: &str = "Usage: our-clipboard client run --config FILE [--replace-clipboard]\n       our-clipboard client run [--replace-clipboard] [--relay wss://HOST/our-clipboard/v1] --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N [--ttl-ms 30000] [--relay-ca FILE] [--idle-file FILE] [--pause-file FILE] [--logind-idle] [--macos-session-idle] [--experimental-wayland] [--status-json]\n       our-clipboard client run --group ... (EXPERIMENTAL; the same options without --peer-name)\n       our-clipboard client relay set|show|forget [--profile PROFILE] ...\n       our-clipboard client consent grant|show|revoke [--profile PROFILE]\n\nRuns one approved pair in the foreground until interrupted. Requires an initialized identity profile and a saved peer approval on both computers; there are no offers and no duration. The relay token is OUR_CLIPBOARD_RELAY_TOKEN, or the one saved by client relay set. --replace-clipboard is required unless remembered by client consent grant. The first connection and lost transport are retried; a refused relay credential or peer is retried slowly. --config takes a pilot launch file with \"approved_pair\": true and without \"seconds\"; its \"relay\" may be left out when one is saved. A Pause marker ends the client. --group, or \"group\": true instead of \"approved_pair\" and \"peer_name\" in a launch file, connects to the other member of the profile's group (see our-clipboard pair --help) instead of an approved peer; both computers must use it, and the devices first agree on the group's membership. It is experimental until an external security review. See docs/CLIENT.md.";
 
 pub fn run(args: &[String]) -> Result<String, &'static str> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -75,7 +76,7 @@ fn value<'a>(options: &'a [String], name: &str) -> Option<&'a str> {
     let at = options.iter().position(|o| o == name)?;
     options.get(at + 1).map(String::as_str)
 }
-/// The equivalent approved-pair pilot options, and whether their consent is the
+/// The equivalent pilot options for an approved pair or a group, and whether their consent is the
 /// remembered one. Modes, offers and durations are not client settings, whether
 /// typed or read from a launch file.
 fn session_options(args: &[&str], saved: &dyn Saved) -> Result<(Vec<String>, bool), &'static str> {
@@ -92,8 +93,11 @@ fn session_options(args: &[&str], saved: &dyn Saved) -> Result<(Vec<String>, boo
     let mut options = match file {
         Some(file) => {
             let mut options = crate::transport::pilot::host::launch_options(Path::new(file))?;
-            if !options.iter().any(|o| o == "--approved-pair") {
-                return Err("Client launch files need \"approved_pair\": true.");
+            if !options
+                .iter()
+                .any(|o| o == "--approved-pair" || o == "--group")
+            {
+                return Err("Client launch files need \"approved_pair\": true or \"group\": true.");
             }
             if options.iter().any(|o| o == "--seconds") {
                 return Err("The client has no duration; remove \"seconds\" from the launch file.");
@@ -136,7 +140,9 @@ fn session_options(args: &[&str], saved: &dyn Saved) -> Result<(Vec<String>, boo
                 remembered = true;
                 options.push("--replace-clipboard".into());
             }
-            options.push("--approved-pair".into());
+            if !args.contains(&"--group") {
+                options.push("--approved-pair".into());
+            }
             options
         }
     };
@@ -249,6 +255,26 @@ mod tests {
             assert!(session_options(&args).is_err(), "accepted {extra}");
         }
         assert!(session_options(&["--replace-clipboard"]).is_err());
+    }
+    #[test]
+    fn a_group_replaces_the_approved_pair() {
+        let mut args = DIRECT[..DIRECT.len() - 2].to_vec();
+        args.push("--group");
+        let options = session_options(&args).unwrap();
+        assert!(options.ends_with(&["--group".into(), "--reconnect".into()]));
+        assert!(!options.iter().any(|o| o == "--approved-pair"));
+        args.push("--approved-pair");
+        assert!(session_options(&args).is_err());
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("client.json");
+        let file = serde_json::json!({"version":1,"relay":"wss://relay.invalid/our-clipboard/v1","group":true,"identity_profile":"workstation","max_drift_ppm":1000,"clock_granularity_ms":1});
+        std::fs::write(&path, file.to_string()).unwrap();
+        crate::private::restrict(&path).unwrap();
+        let args = ["--config", path.to_str().unwrap(), "--replace-clipboard"];
+        let options = session_options(&args).unwrap();
+        assert!(options.iter().any(|o| o == "--group"));
+        assert!(!options.iter().any(|o| o == "--approved-pair"));
     }
     #[test]
     fn launch_files_need_an_approved_pair_without_a_duration_and_explicit_consent() {

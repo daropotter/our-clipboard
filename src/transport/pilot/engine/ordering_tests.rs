@@ -1,8 +1,16 @@
 //! Which copy wins after a restart, an outage or Idle: the real session loop over
 //! a loopback relay or memory pipes, with a clipboard that only exists in the test.
-use super::super::outbound::tests::Harness;
+use super::super::{group::Member, outbound::tests::Harness};
 use super::*;
-use crate::identity::DeviceIdentity;
+use crate::{
+    identity::DeviceIdentity,
+    membership::{
+        Revision,
+        exchange::{self, Introduction},
+        store::{MembershipStore, tests as members},
+    },
+};
+use link::{Context, Failure};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -62,9 +70,58 @@ impl NativeSession for Fake {
 fn process(seed: u8) -> SigningPeer {
     SigningPeer::with_identity(DeviceIdentity::from_test_seed(seed)).unwrap()
 }
-fn approved(own: &SigningPeer, peer: u8) -> ApprovedPair {
-    let key = DeviceIdentity::from_test_seed(peer).public_key();
-    ApprovedPair::new(own.identity.clone(), key).unwrap()
+
+/// What connects the two devices.
+#[derive(Clone)]
+enum Mode {
+    Pair,
+    /// The membership history of the device's own group store.
+    Group(Vec<Revision>),
+}
+/// Devices 1 and 2 as the members of one group.
+fn group() -> Mode {
+    let first = members::genesis();
+    let second = members::join(&first, members::OWNER, 2, true);
+    Mode::Group(vec![first, second])
+}
+/// Every scenario has to hold for an approved pair and for the members of a group.
+macro_rules! in_pair_and_group {
+    ($($scenario:ident)*) => {
+        mod pair {
+            $(#[test] fn $scenario() { super::$scenario(super::Mode::Pair) })*
+        }
+        mod group {
+            $(#[test] fn $scenario() { super::$scenario(super::group()) })*
+        }
+    };
+}
+in_pair_and_group! {
+    a_restarted_peer_wins_over_copies_made_after_the_hello_it_received
+    a_restarted_peer_wins_over_copies_made_in_its_quiet_period
+    a_copy_dropped_by_idle_does_not_outrank_a_later_peer_copy
+    a_local_copy_is_ordered_after_a_peer_event_refused_by_age
+    an_expired_clock_sample_skips_peer_text_without_ending_the_session
+    simultaneous_copies_converge_on_one_text
+}
+impl Mode {
+    /// Always a new store, as if the device had been given this history before it started.
+    fn store(&self, seed: u8, directory: &Path) -> Option<MembershipStore> {
+        let Self::Group(history) = self else {
+            return None;
+        };
+        crate::private::restrict(directory).unwrap();
+        let key = members::key(seed);
+        Some(MembershipStore::initialize(directory, key, members::group(), history).unwrap())
+    }
+    /// The connection of `own` to `peer`, for tests which make it themselves.
+    fn end(&self, own: &SigningPeer, peer: u8) -> ApprovedPair {
+        let (identity, key) = (own.identity.clone(), members::key(peer));
+        match self {
+            Self::Pair => ApprovedPair::new(identity, key),
+            Self::Group(_) => ApprovedPair::in_group(identity, members::group(), key),
+        }
+        .unwrap()
+    }
 }
 type Streams = (Box<dyn Read + Send>, Box<dyn Write + Send>);
 /// Two connected ends in memory. Dropping one end disconnects the other.
@@ -88,11 +145,18 @@ struct Device {
 }
 impl Device {
     /// Runs over `streams`, or meets the peer at the relay; reconnects there.
-    fn start(seed: u8, peer: u8, streams: Option<Streams>, relay: Option<&Harness>) -> Self {
-        Self::with_sample_lifetime(None, seed, peer, streams, relay)
+    fn start(
+        mode: &Mode,
+        seed: u8,
+        peer: u8,
+        streams: Option<Streams>,
+        relay: Option<&Harness>,
+    ) -> Self {
+        Self::with_sample_lifetime(None, mode, seed, peer, streams, relay)
     }
     fn with_sample_lifetime(
         lifetime_ms: Option<u64>,
+        mode: &Mode,
         seed: u8,
         peer: u8,
         streams: Option<Streams>,
@@ -117,9 +181,16 @@ impl Device {
         };
         let status = File::create(path("status")).unwrap();
         let signing = process(seed);
+        let member = mode
+            .store(seed, directory.path())
+            .map(|store| Arc::new(Member::new(signing.identity.clone(), store).unwrap()));
+        let tls = || match &member {
+            Some(member) => PeerTls::Group(member.clone()),
+            None => PeerTls::Approved(mode.end(&signing, peer)),
+        };
         let reconnect = relay.map(|relay| {
             Arc::new(Reconnector {
-                tls: PeerTls::Approved(approved(&signing, peer)),
+                tls: tls(),
                 url: relay.url.clone(),
                 token: relay.token.clone(),
                 outer: relay.outer.clone(),
@@ -135,6 +206,7 @@ impl Device {
                 session: None,
             },
             durable: None,
+            runtime: None,
         };
         let (copies, copied) = channel();
         let (taken_tx, taken) = channel();
@@ -151,6 +223,17 @@ impl Device {
             }));
             SAMPLE_LIFETIME_MS.set(lifetime_ms);
             let _cancel = reconnect.as_ref().map(|r| r.cancel_on_drop());
+            let mut status = Reporter::new(Some(status));
+            if let Some(member) = member {
+                return Self::run_member(
+                    member,
+                    streams,
+                    &config,
+                    reconnect,
+                    enrollment,
+                    &mut status,
+                );
+            }
             let ((input, output), guard) = match streams {
                 Some(streams) => (streams, None),
                 None => {
@@ -163,7 +246,6 @@ impl Device {
                     (streams, Some(guard))
                 }
             };
-            let mut status = Reporter::new(Some(status));
             session(
                 input,
                 output,
@@ -182,6 +264,44 @@ impl Device {
             content,
             thread: Some(thread),
         }
+    }
+    /// Groups meet as the client does it, through a link which is set up first.
+    fn run_member(
+        member: Arc<Member>,
+        streams: Option<Streams>,
+        config: &Config,
+        reconnect: Option<Arc<Reconnector>>,
+        enrollment: Enrollment,
+        status: &mut Reporter,
+    ) -> Result<()> {
+        let own = enrollment.signing.public();
+        let link = match (streams, &reconnect) {
+            (Some((input, output)), _) => {
+                let hello = Hello {
+                    peer: own,
+                    ttl: config.ttl,
+                    watermark: 0,
+                };
+                Link::open_member(input, output, hello, member, None, None).map(|(link, _)| link)
+            }
+            (None, Some(relay)) => relay
+                .spawn(
+                    own,
+                    config.ttl,
+                    Arc::new(AtomicU64::new(0)),
+                    enrollment.peer,
+                    None,
+                    WAIT,
+                )
+                .result
+                .recv()
+                .unwrap(),
+            (None, None) => unreachable!("neither streams nor a relay"),
+        }
+        .map_err(Failure::error)?;
+        let mut retry = link::PilotRetry::default();
+        let signing = enrollment.signing;
+        run_linked(link, signing, None, config, reconnect, &mut retry, status)
     }
     fn path(&self, name: &str) -> PathBuf {
         self.directory.path().join(name)
@@ -216,6 +336,15 @@ impl Device {
     }
 }
 
+fn introduction(own: &SigningPeer) -> Introduction {
+    let own = own.public();
+    Introduction {
+        key: own.key,
+        session: own.session,
+        ttl_ms: TTL,
+        watermark: 0,
+    }
+}
 /// The other end driven by hand, to fix the order of messages.
 struct Peer {
     protocol: Protocol,
@@ -225,17 +354,55 @@ struct Peer {
 impl Peer {
     /// `before_hello` runs once the session's hello has arrived and before this
     /// end answers it, so the session cannot have adopted the transport yet.
-    fn meet(seed: u8, (mut input, mut output): Streams, before_hello: impl FnOnce()) -> Self {
-        let hello = Hello::receive(&mut input).unwrap();
-        before_hello();
+    fn meet(
+        mode: &Mode,
+        seed: u8,
+        (mut input, mut output): Streams,
+        before_hello: impl FnOnce(),
+    ) -> Self {
         let own = process(seed);
-        Hello {
-            peer: own.public(),
-            ttl: TTL,
-            watermark: 0,
-        }
-        .send(&mut output)
-        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let (hello, context) = match mode.store(seed, directory.path()) {
+            None => {
+                let hello = Hello::receive(&mut input).unwrap();
+                before_hello();
+                Hello {
+                    peer: own.public(),
+                    ttl: TTL,
+                    watermark: 0,
+                }
+                .send(&mut output)
+                .unwrap();
+                (hello, None)
+            }
+            Some(mut store) => {
+                let mut first = [0; exchange::HELLO_BYTES];
+                input.read_exact(&mut first).unwrap();
+                before_hello();
+                let peer = if seed == 1 { 2 } else { 1 };
+                let (hello, head) = exchange::meet(
+                    &mut store,
+                    &members::key(peer),
+                    introduction(&own),
+                    &mut first.chain(&mut input),
+                    &mut output,
+                )
+                .unwrap();
+                let context = Context {
+                    group: members::group().0,
+                    membership: head.0,
+                };
+                let hello = Hello {
+                    peer: PublicPeer {
+                        key: hello.from.key,
+                        session: hello.from.session,
+                    },
+                    ttl: hello.from.ttl_ms,
+                    watermark: hello.from.watermark,
+                };
+                (hello, Some(context))
+            }
+        };
         let config = Config {
             role: "peer",
             seconds: None,
@@ -251,7 +418,7 @@ impl Peer {
             #[cfg(target_os = "macos")]
             macos_session_idle: false,
         };
-        let settings = settings(own.public(), hello.peer, &config).unwrap();
+        let settings = settings(own.public(), hello.peer, context, &config).unwrap();
         let mut protocol = Protocol::with_settings(own, hello.peer, settings, None).unwrap();
         protocol.observe_watermark(hello.watermark).unwrap();
         Self {
@@ -262,6 +429,14 @@ impl Peer {
     }
     /// Answer the session until it says it is ready, then say so as well.
     fn synchronize(&mut self) {
+        self.await_ready();
+        self.synchronize_after_ready();
+    }
+    fn synchronize_after_ready(&mut self) {
+        self.protocol.wait_ready().unwrap();
+        wire::send(&mut self.output, Kind::Ready, &[1]).unwrap();
+    }
+    fn await_ready(&mut self) {
         loop {
             match wire::read_any(&mut self.input).unwrap() {
                 (Kind::Request, bytes) => {
@@ -272,8 +447,6 @@ impl Peer {
                 _ => panic!("unexpected frame"),
             }
         }
-        self.protocol.wait_ready().unwrap();
-        wire::send(&mut self.output, Kind::Ready, &[1]).unwrap();
     }
     fn send(&mut self, event: &SignedTextEvent) {
         // Repeated like the session does: the first may still be of uncertain age.
@@ -281,6 +454,19 @@ impl Peer {
             thread::sleep(Duration::from_millis(200));
             // A session which already ended reports its own error at the join.
             let _ = wire::send(&mut self.output, Kind::Event, &event.to_wire());
+        }
+    }
+    /// The next event which the session sends, answering its clock probes until then.
+    fn event(&mut self) -> SignedTextEvent {
+        loop {
+            match wire::read_any(&mut self.input).unwrap() {
+                (Kind::Event, bytes) => break SignedTextEvent::from_wire(&bytes).unwrap(),
+                (Kind::Request, bytes) => {
+                    let reply = self.protocol.clock_reply(&bytes).unwrap();
+                    wire::send(&mut self.output, Kind::Reply, &reply).unwrap();
+                }
+                _ => {}
+            }
         }
     }
     fn copy(&mut self, text: &str) -> SignedTextEvent {
@@ -292,25 +478,24 @@ impl Peer {
 
 /// The peer learns this clock from the hello alone. Copies selected after that
 /// hello, but before the restarted peer is accepted, are never sent to it.
-#[test]
-fn a_restarted_peer_wins_over_copies_made_after_the_hello_it_received() {
+fn a_restarted_peer_wins_over_copies_made_after_the_hello_it_received(mode: Mode) {
     let relay = Harness::new();
     let (ours, theirs) = pipes();
-    let a = Device::start(1, 2, Some(ours), Some(&relay));
-    let mut b = Peer::meet(2, theirs, || {});
+    let a = Device::start(&mode, 1, 2, Some(ours), Some(&relay));
+    let mut b = Peer::meet(&mode, 2, theirs, || {});
     b.synchronize();
     a.wait("ready", 1);
     drop(b);
     a.wait("disconnected", 1);
     let own = process(2);
     let (input, output, _guard) = outbound::connect_pair(
-        &approved(&own, 1),
+        &mode.end(&own, 1),
         &relay.url,
         &relay.token,
         relay.outer.clone(),
     )
     .unwrap();
-    let mut b = Peer::meet(2, (Box::new(input), Box::new(output)), || {
+    let mut b = Peer::meet(&mode, 2, (Box::new(input), Box::new(output)), || {
         a.copy("one lost copy");
         a.copy("another lost copy");
     });
@@ -325,18 +510,17 @@ fn a_restarted_peer_wins_over_copies_made_after_the_hello_it_received() {
 
 /// A copy made while the restarted peer is still in its quiet period is refused
 /// there as older than its session, but must not outrank what it copies later.
-#[test]
-fn a_restarted_peer_wins_over_copies_made_in_its_quiet_period() {
+fn a_restarted_peer_wins_over_copies_made_in_its_quiet_period(mode: Mode) {
     for (survivor, restarted) in [(1, 2), (2, 1)] {
         let relay = Harness::new();
         let (ours, theirs) = pipes();
-        let a = Device::start(survivor, restarted, Some(ours), Some(&relay));
-        let mut first = Peer::meet(restarted, theirs, || {});
+        let a = Device::start(&mode, survivor, restarted, Some(ours), Some(&relay));
+        let mut first = Peer::meet(&mode, restarted, theirs, || {});
         first.synchronize();
         a.wait("ready", 1);
         drop(first);
         a.wait("disconnected", 1);
-        let b = Device::start(restarted, survivor, None, Some(&relay));
+        let b = Device::start(&mode, restarted, survivor, None, Some(&relay));
         a.wait("peer_session_replaced", 1);
         a.copy("one early copy");
         a.copy("another early copy");
@@ -357,11 +541,10 @@ fn a_restarted_peer_wins_over_copies_made_in_its_quiet_period() {
 }
 
 /// Idle drops a selected copy before it is sent. The peer cannot know about it.
-#[test]
-fn a_copy_dropped_by_idle_does_not_outrank_a_later_peer_copy() {
+fn a_copy_dropped_by_idle_does_not_outrank_a_later_peer_copy(mode: Mode) {
     let (ours, theirs) = pipes();
-    let a = Device::start(1, 2, Some(ours), None);
-    let b = Device::start(2, 1, Some(theirs), None);
+    let a = Device::start(&mode, 1, 2, Some(ours), None);
+    let b = Device::start(&mode, 2, 1, Some(theirs), None);
     a.wait("ready", 1);
     b.wait("ready", 1);
     b.copy("first");
@@ -381,11 +564,10 @@ fn a_copy_dropped_by_idle_does_not_outrank_a_later_peer_copy() {
 }
 
 /// An event which is refused by age still shows how far its source's clock is.
-#[test]
-fn a_local_copy_is_ordered_after_a_peer_event_refused_by_age() {
+fn a_local_copy_is_ordered_after_a_peer_event_refused_by_age(mode: Mode) {
     let (ours, theirs) = pipes();
-    let a = Device::start(1, 2, Some(ours), None);
-    let mut b = Peer::meet(2, theirs, || {});
+    let a = Device::start(&mode, 1, 2, Some(ours), None);
+    let mut b = Peer::meet(&mode, 2, theirs, || {});
     b.synchronize();
     a.wait("ready", 1);
     b.copy("superseded");
@@ -403,13 +585,20 @@ fn a_local_copy_is_ordered_after_a_peer_event_refused_by_age() {
 
 /// Late or lost clock replies let the last sample expire on a working connection.
 /// Ages are then unknown: text is not applied, but the session must survive.
-#[test]
-fn an_expired_clock_sample_skips_peer_text_without_ending_the_session() {
+fn an_expired_clock_sample_skips_peer_text_without_ending_the_session(mode: Mode) {
     let ended = [true, false].map(|idle| {
         let (ours, theirs) = pipes();
-        // Outlives the quiet period; the next regular probe comes only after 5 s.
-        let a = Device::with_sample_lifetime(Some(u64::from(TTL) + 1000), 1, 2, Some(ours), None);
-        let mut b = Peer::meet(2, theirs, || {});
+        // Outlives the quiet period by enough for a slow machine to buffer the first event, but
+        // not that event. The peer answers no further probe.
+        let a = Device::with_sample_lifetime(
+            Some(u64::from(TTL) + 2500),
+            &mode,
+            1,
+            2,
+            Some(ours),
+            None,
+        );
+        let mut b = Peer::meet(&mode, 2, theirs, || {});
         b.synchronize();
         a.wait("ready", 1);
         if idle {
@@ -419,7 +608,7 @@ fn an_expired_clock_sample_skips_peer_text_without_ending_the_session() {
             b.send(&buffered);
             a.wait("peer_buffered_idle", 1);
         }
-        thread::sleep(Duration::from_millis(1500));
+        thread::sleep(Duration::from_millis(3000));
         let event = b.copy("arrives after the sample expired");
         b.send(&event);
         thread::sleep(Duration::from_millis(300));
@@ -431,11 +620,10 @@ fn an_expired_clock_sample_skips_peer_text_without_ending_the_session() {
 
 /// Copies made on both sides at once: one wins everywhere, whichever that is.
 /// Once the first has been delivered, the later one wins.
-#[test]
-fn simultaneous_copies_converge_on_one_text() {
+fn simultaneous_copies_converge_on_one_text(mode: Mode) {
     let (ours, theirs) = pipes();
-    let a = Device::start(1, 2, Some(ours), None);
-    let b = Device::start(2, 1, Some(theirs), None);
+    let a = Device::start(&mode, 1, 2, Some(ours), None);
+    let b = Device::start(&mode, 2, 1, Some(theirs), None);
     a.wait("ready", 1);
     b.wait("ready", 1);
     let content = |device: &Device| device.content.lock().unwrap().clone();
@@ -469,4 +657,156 @@ fn simultaneous_copies_converge_on_one_text() {
     assert!(std::iter::from_fn(|| a.receives()).any(|text| text == "second"));
     a.stop().unwrap();
     let _ = b.stop();
+}
+
+fn next(head: &Mode, more: impl Fn(&Revision) -> Revision) -> Mode {
+    let Mode::Group(history) = head else {
+        unreachable!("only a group has a history");
+    };
+    let mut history = history.clone();
+    history.push(more(history.last().unwrap()));
+    Mode::Group(history)
+}
+/// A later state with the same two members: a third device joined and was removed.
+fn later() -> Mode {
+    let joined = next(&group(), |head| members::join(head, 1, 3, false));
+    next(&joined, |head| members::remove(head, 2, 3))
+}
+
+/// Whichever side is behind, it stands at the later state before any text passes.
+#[test]
+fn a_member_which_is_behind_is_updated_and_then_synchronizes() {
+    for (at_a, at_b) in [(group(), later()), (later(), group())] {
+        let (ours, theirs) = pipes();
+        let a = Device::start(&at_a, 1, 2, Some(ours), None);
+        let b = Device::start(&at_b, 2, 1, Some(theirs), None);
+        a.wait("ready", 1);
+        b.wait("ready", 1);
+        a.copy("from a");
+        assert_eq!(b.receives().as_deref(), Some("from a"));
+        b.copy("from b");
+        assert!(std::iter::from_fn(|| a.receives()).any(|text| text == "from b"));
+        a.stop().unwrap();
+        let _ = b.stop();
+    }
+}
+
+#[test]
+fn members_on_two_branches_never_start_a_session() {
+    let left = next(&group(), |head| members::join(head, 1, 3, false));
+    let left = next(&left, |head| members::remove(head, 1, 3));
+    let (ours, theirs) = pipes();
+    let a = Device::start(&left, 1, 2, Some(ours), None);
+    let b = Device::start(&later(), 2, 1, Some(theirs), None);
+    for device in [a, b] {
+        // Fails if the session has already ended, which is just as good.
+        let _ = device.copies.send("must not leave");
+        let (applied, path) = (device.applied, device.directory);
+        let ended = device.thread.unwrap().join().unwrap();
+        assert_eq!(ended, Err(Error::Authentication));
+        assert!(applied.try_recv().is_err());
+        let status = std::fs::read_to_string(path.path().join("status")).unwrap();
+        assert_eq!(status, "", "a session was reported");
+    }
+}
+
+/// A peer which is ahead sends text instead of the revisions this device lacks.
+#[test]
+fn text_sent_before_the_update_ends_the_connection_unread() {
+    let ((ours, theirs), newer) = (pipes(), later());
+    let a = Device::start(&group(), 1, 2, Some(ours), None);
+    let (mut input, mut output) = theirs;
+    let own = process(2);
+    // What a peer at the later state would sign, from a connection of its own.
+    let directory = tempfile::tempdir().unwrap();
+    let store = newer.store(2, directory.path()).unwrap();
+    let context = Context {
+        group: members::group().0,
+        membership: store.head().unwrap().0,
+    };
+    let peer = process(1).public();
+    let settings = Settings {
+        group: context.group,
+        membership: context.membership,
+        ttl: TTL,
+        policy: ClockPolicy::new(100, 20_000, Some(1000), Some(1)).unwrap(),
+    };
+    let text = Protocol::with_settings(process(2), peer, settings, None)
+        .unwrap()
+        .sign("too early")
+        .unwrap();
+    let mut first = [0; exchange::HELLO_BYTES];
+    input.read_exact(&mut first).unwrap();
+    let mut hello = first;
+    hello[42..74].copy_from_slice(&context.membership);
+    hello[74..82].copy_from_slice(&3u64.to_be_bytes());
+    hello[82..114].copy_from_slice(&own.public().key);
+    hello[114..130].copy_from_slice(&own.public().session.0);
+    output.write_all(&hello).unwrap();
+    wire::send(&mut output, Kind::Event, &text.to_wire()).unwrap();
+    let ended = a.thread.unwrap().join().unwrap();
+    assert_eq!(ended, Err(Error::Frame));
+    assert!(a.applied.try_recv().is_err());
+}
+
+/// The peer returns, first with the same and then with a later membership state. The session goes
+/// on without a new quiet period, keeps its place in the order, and never sends or applies text
+/// from the earlier state.
+#[test]
+fn a_new_head_moves_the_running_session_and_keeps_its_order() {
+    let relay = Harness::new();
+    let (ours, theirs) = pipes();
+    let a = Device::start(&group(), 1, 2, Some(ours), Some(&relay));
+    let mut b = Peer::meet(&group(), 2, theirs, || {});
+    b.synchronize();
+    a.wait("ready", 1);
+    a.copy("sent before the change");
+    let sent = b.event();
+    std::fs::write(a.path("idle"), []).unwrap();
+    a.wait("idle", 1);
+    b.protocol
+        .observe_watermark(sent.context().lamport)
+        .unwrap();
+    let buffered = b.copy("buffered under the old head");
+    b.send(&buffered);
+    a.wait("peer_buffered_idle", 1);
+    // Idle ends only without a transport, so that the event cannot be applied before the change.
+    drop(b);
+    a.wait("disconnected", 1);
+    std::fs::rename(a.path("idle"), a.path("idle-ended")).unwrap();
+
+    let own = process(2);
+    let (input, output, _guard) = outbound::connect_pair(
+        &group().end(&own, 1),
+        &relay.url,
+        &relay.token,
+        relay.outer.clone(),
+    )
+    .unwrap();
+    let streams: Streams = (Box::new(input), Box::new(output));
+    let mut b = Peer::meet(&later(), 2, streams, || a.copy("copied under the old head"));
+    a.wait("membership_updated", 1);
+    let updated = Instant::now();
+    b.await_ready();
+    let waited = updated.elapsed();
+    let quiet_period = Duration::from_millis(TTL.into());
+    assert!(waited < quiet_period, "a new quiet period: {waited:?}");
+    b.synchronize_after_ready();
+    a.wait("ready", 2);
+    // Its first event under the new head is ordered after everything before it.
+    a.copy("copied under the new head");
+    let event = b.event();
+    assert_ne!(event.context().membership, sent.context().membership);
+    assert_eq!(event.context().session, sent.context().session);
+    assert!(event.context().sequence > sent.context().sequence);
+    assert!(event.context().lamport > buffered.context().lamport);
+    // An event under the old head is dropped, and the session goes on.
+    b.send(&buffered);
+    b.protocol
+        .observe_watermark(event.context().lamport)
+        .unwrap();
+    let fresh = b.copy("fresh");
+    b.send(&fresh);
+    assert_eq!(a.receives().as_deref(), Some("fresh"));
+    a.stop().unwrap();
 }
