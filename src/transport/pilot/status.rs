@@ -2,10 +2,8 @@
 use super::link::LinkId;
 use super::*;
 use crate::{
-use crate::{
     client::control::{Control, Notice},
     receipts::{DeliveryProgress, OutcomeCounts},
-};
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
