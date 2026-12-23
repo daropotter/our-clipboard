@@ -137,6 +137,19 @@ enum LinuxSession {
     Wayland,
 }
 
+/// Whether the environment selects a native Wayland session, never XWayland.
+#[cfg(target_os = "linux")]
+pub(crate) fn wayland_selected() -> bool {
+    matches!(
+        linux_session(
+            std::env::var_os("XDG_SESSION_TYPE").as_deref(),
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+            None,
+        ),
+        Ok(LinuxSession::Wayland)
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn linux_session(
     session: Option<&std::ffi::OsStr>,

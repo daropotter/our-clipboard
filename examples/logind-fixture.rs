@@ -1,6 +1,8 @@
 //! Test-only login1 service for private container D-Bus instances. Never run on a system bus.
 //!
 //! `logind-fixture STATE READY` re-reads a mutable state file for every property.
+//! Optional files next to it: `.pid`, the only process inside the session; `.type`, the
+//! session type (default `x11`); `.other`, the state of a second session on the seat.
 //! `logind-fixture --script SCRIPT READY` answers an exact sequence of property reads:
 //! `{"repeat_from": N, "calls": [{"read": "session", "state": "sleep", ...}]}`. After the
 //! last call the script continues at `repeat_from`. Optional call fields: `mix` (property
@@ -21,6 +23,17 @@ mod fixture {
         zvariant::{OwnedObjectPath, OwnedValue, Str, Value},
     };
     const SESSION: &str = "/org/freedesktop/login1/session/test";
+    const OTHER: &str = "/org/freedesktop/login1/session/other";
+    #[derive(Debug, zbus::DBusError)]
+    #[zbus(prefix = "org.freedesktop.login1")]
+    enum LoginError {
+        #[zbus(error)]
+        ZBus(zbus::Error),
+        NoSessionForPID(String),
+    }
+    fn session_type(state: &Path) -> String {
+        std::fs::read_to_string(state.with_extension("type")).unwrap_or_else(|_| "x11".into())
+    }
     #[derive(Clone)]
     struct State(PathBuf);
     impl State {
@@ -38,14 +51,29 @@ mod fixture {
     #[zbus::interface(name = "org.freedesktop.login1.Manager")]
     impl Manager {
         #[zbus(name = "GetSessionByPID")]
-        fn get_session_by_pid(&self, pid: u32) -> fdo::Result<OwnedObjectPath> {
-            if session_pid(&self.0.0) != Some(pid) {
-                return Err(fdo::Error::Failed("No session for this PID".into()));
-            }
-            if pid == 0 {
-                return Err(fdo::Error::InvalidArgs("Explicit PID required".into()));
+        fn get_session_by_pid(&self, pid: u32) -> Result<OwnedObjectPath, LoginError> {
+            // Zero would mean the caller; the client has to name a process.
+            if pid == 0 || session_pid(&self.0.0) != Some(pid) {
+                return Err(LoginError::NoSessionForPID(
+                    "No session for this PID".into(),
+                ));
             }
             Ok(SESSION.try_into().unwrap())
+        }
+        fn list_sessions(&self) -> Vec<(String, u32, String, String, OwnedObjectPath)> {
+            let uid = rustix::process::geteuid().as_raw();
+            let mut paths = vec![SESSION];
+            if self.0.0.with_extension("other").exists() {
+                paths.push(OTHER);
+            }
+            paths
+                .into_iter()
+                .map(|path| {
+                    let id = path.rsplit('/').next().unwrap().to_owned();
+                    let path = path.try_into().unwrap();
+                    (id, uid, "tester".to_owned(), "seat0".to_owned(), path)
+                })
+                .collect()
         }
         #[zbus(property)]
         fn preparing_for_sleep(&self) -> bool {
@@ -72,12 +100,20 @@ mod fixture {
             ))
         }
         #[zbus(property, name = "Type")]
-        fn kind(&self) -> &str {
-            if self.0.read() == "wayland" {
-                "wayland"
-            } else {
-                "x11"
+        fn kind(&self) -> String {
+            match self.0.read().as_str() {
+                state @ ("x11" | "wayland" | "tty") => state.into(),
+                _ => session_type(&self.0.0),
             }
+        }
+        #[zbus(property)]
+        fn state(&self) -> String {
+            match self.0.read().as_str() {
+                "closing" => "closing",
+                "inactive" => "online",
+                _ => "active",
+            }
+            .into()
         }
         #[zbus(property)]
         fn class(&self) -> &str {
@@ -137,7 +173,7 @@ mod fixture {
         fn state(&self, property: &str) -> &str {
             self.mix.get(property).unwrap_or(&self.state)
         }
-        fn properties(&self) -> zbus::Result<HashMap<&'static str, OwnedValue>> {
+        fn properties(&self, kind: &str) -> zbus::Result<HashMap<&'static str, OwnedValue>> {
             let is = |property: &str, state: &str| self.state(property) == state;
             let mut properties = match self.read {
                 Interface::Manager => {
@@ -151,7 +187,7 @@ mod fixture {
                             OwnedObjectPath::try_from("/org/freedesktop/login1/user/test")?,
                         )))?,
                     ),
-                    ("Type", Str::from("x11").into()),
+                    ("Type", Str::from(kind.to_owned()).into()),
                     ("Class", Str::from("user").into()),
                     ("Active", (!is("Active", "inactive")).into()),
                     ("Remote", is("Remote", "remote").into()),
@@ -225,7 +261,7 @@ mod fixture {
                     &header,
                     fdo::Error::Failed("Test read unavailable".into()),
                 )?,
-                None => connection.reply(&header, &call.properties()?)?,
+                None => connection.reply(&header, &call.properties(&session_type(path))?)?,
             }
         }
         Ok(())
@@ -239,9 +275,11 @@ mod fixture {
             return Err("Expected state and readiness paths".into());
         }
         let state = State(args[1].clone().into());
+        let other = State(state.0.with_extension("other"));
         let _connection = zbus::blocking::connection::Builder::system()?
             .serve_at("/org/freedesktop/login1", Manager(state.clone()))?
             .serve_at(SESSION, Session(state))?
+            .serve_at(OTHER, Session(other))?
             .name("org.freedesktop.login1")?
             .build()?;
         std::fs::write(&args[2], [])?;

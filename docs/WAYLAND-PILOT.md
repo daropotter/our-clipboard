@@ -41,10 +41,7 @@ session-environment selection, but still does not initialize a native backend or
 certify protocol/permission availability. An existing Pause marker retains its
 priority over environment/backend/credential access.
 
-Do not combine this mode with `--logind-idle` / `logind_idle`: that experimental
-observer's caller/display binding is currently X11-only. Use the explicit local
-Idle/Pause markers for supervised testing. Neither the Wayland flag nor the
-markers certify native screen-lock/suspend state. The GNOME Shell extension and
+The GNOME Shell extension and
 GNOME clipboard adapter tests elsewhere in the repository do not imply GNOME
 pilot support; this mode never falls back to that adapter.
 
@@ -55,6 +52,28 @@ Idle buffering, Pause and authenticated reconnect rules apply unchanged. The
 [Pause command](PILOT-CONFIG.md#local-pause-requests-and-marker-inspection) works
 without connecting to the compositor or the relay. Restart requires fresh offers
 and a new quiet period; a local control request is not process acknowledgement.
+
+## Session gate
+
+`--logind-idle` / `logind_idle` works as [on X11](OUTBOUND-PILOT.md): the clipboard is
+touched only while login1 positively reports this Wayland session as active, local,
+unlocked and awake. Everything else is Idle or Unknown and leaves it alone.
+Check it with `our-clipboard doctor --session` before relying on it.
+
+The gate can only see a lock which the desktop reports to login1 (`LockedHint`):
+
+- **KDE Plasma:** its screen locker reports it.
+- **Sway:** `swaylock` does **not**, and neither does `swayidle`. The gate then stays
+  Active behind the lock screen. Report it yourself around the locker, for example
+  `busctl call org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.login1.Session SetLockedHint b true`
+  before `swaylock` and `b false` once it exits successfully, or use an `idle_file` marker.
+  Suspend and switching to another session are seen without this.
+
+A session started from a text console can have the type `tty` and then stays Idle;
+`loginctl show-session` shows the type.
+
+These statements about Plasma and Sway come from their source code. CI uses a private
+synthetic login1 service with the real compositors, not a real lock screen.
 
 ## Validation scope
 

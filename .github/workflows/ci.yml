@@ -315,22 +315,33 @@ jobs:
             -v "$PWD/tests/identity/run-relay.sh:/run-signed-relay.sh:ro" \
             ${{ matrix.image }} bash /run-signed-relay.sh /pilot /helper
   logind-idle:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: logind-idle, dockerfile: tests/linux/Dockerfile, base: "ubuntu:24.04", image: our-clipboard-relay-tests, args: ""}
+          - {name: logind-idle (sway), dockerfile: tests/linux/Dockerfile, base: "ubuntu:26.04", image: our-clipboard-relay-tests, args: "--user tester -e OUR_CLIPBOARD_TEST_WAYLAND=1 -e OUR_CLIPBOARD_TEST_COMPOSITOR=sway -e OUR_CLIPBOARD_TEST_PROTOCOL=ext-data-control"}
+          - {name: logind-idle (kwin), dockerfile: tests/linux/Dockerfile.kwin, base: "debian:trixie-slim", image: our-clipboard-kwin-relay-tests, args: "--user tester -e OUR_CLIPBOARD_TEST_WAYLAND=1 -e OUR_CLIPBOARD_TEST_COMPOSITOR=kwin -e OUR_CLIPBOARD_TEST_PROTOCOL=wlr-data-control"}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --locked --bin our-clipboard --example synthetic-clipboard-sync --example logind-fixture
-      - run: docker build -t our-clipboard-tests -f tests/linux/Dockerfile .
-      - run: docker build -t our-clipboard-relay-tests -f tests/linux/Dockerfile.relay .
+      - run: docker build -t our-clipboard-tests -t our-clipboard-kwin-tests --build-arg BASE=${{ matrix.base }} -f ${{ matrix.dockerfile }} .
+      - if: matrix.image == 'our-clipboard-relay-tests'
+        run: docker build -t our-clipboard-relay-tests -f tests/linux/Dockerfile.relay .
+      - if: matrix.image == 'our-clipboard-kwin-relay-tests'
+        run: docker build -t our-clipboard-kwin-relay-tests -f tests/identity/Dockerfile.kwin-relay .
       - name: Private login1 sessions and native WSS Idle delivery
         run: |
-          docker run --rm --network none \
+          docker run --rm --network none ${{ matrix.args }} \
             -v "$PWD/target/debug/our-clipboard:/pilot:ro" \
             -v "$PWD/target/debug/examples/synthetic-clipboard-sync:/helper:ro" \
             -v "$PWD/target/debug/examples/logind-fixture:/logind-fixture:ro" \
             -v "$PWD/tests/linux/run-relay-pilot.py:/run-relay-pilot.py:ro" \
-            our-clipboard-relay-tests python3 /run-relay-pilot.py /pilot /helper /logind-fixture
+            ${{ matrix.image }} python3 /run-relay-pilot.py /pilot /helper /logind-fixture
   relay-container:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

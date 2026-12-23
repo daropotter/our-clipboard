@@ -8,6 +8,7 @@ import secrets
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,8 +34,8 @@ if approved_pair and not named_peers:
     raise SystemExit("Approved-pair fixture requires explicitly approved named peers")
 if signed_offers and external:
     raise SystemExit("Signed-offer fixtures require a private disposable keyring and relay")
-if wayland_mode and (external or logind_fixture or os.geteuid() == 0):
-    raise SystemExit("Wayland fixture requires a disposable non-root container without external relay/logind")
+if wayland_mode and (external or os.geteuid() == 0):
+    raise SystemExit("Wayland fixture requires a disposable non-root container without an external relay")
 if compositor not in {"sway", "kwin"} or (compositor != "sway" and not wayland_mode):
     raise SystemExit("Unsupported compositor fixture configuration")
 backend_env = {}
@@ -252,8 +253,21 @@ with tempfile.TemporaryDirectory() as directory:
             else:
                 (root / f"{side}.idle").unlink()
             wait_for(lambda: status(root / f"{side}.log").count("ACTIVE:") > before, name="leave-idle")
+        def display_pid(display):
+            """The process owning the display; a compositor may be started through a wrapper."""
+            native = backend_env.get(display)
+            if native is None:
+                return display_workers[display].pid
+            with socket.socket(socket.AF_UNIX) as stream:
+                stream.connect(str(Path(native["XDG_RUNTIME_DIR"]) / native["WAYLAND_DISPLAY"]))
+                return struct.unpack("3i", stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
         if logind_fixture:
             step("logind-diagnostics")
+            desktop, foreign_desktop = ("Wayland", "x11") if wayland_mode else ("X11", "wayland")
+            def session_environment():
+                probe_env = display_environment(":91", system_env["a"])
+                probe_env.pop("OUR_CLIPBOARD_RELAY_TOKEN", None)
+                return probe_env
             for side in ("a", "b"):
                 bus_path = root / f"{side}.bus"
                 address = "unix:path=" + str(bus_path)
@@ -261,19 +275,18 @@ with tempfile.TemporaryDirectory() as directory:
                 wait_for(bus_path.exists)
                 system_env[side] = dict(env, DBUS_SYSTEM_BUS_ADDRESS=address)
                 system_state(side, "locked" if side == "a" else "active")
-                (root / f"{side}.pid").write_text(str(display_workers[":91" if side == "a" else ":92"].pid))
+                (root / f"{side}.pid").write_text(str(display_pid(":91" if side == "a" else ":92")))
+                (root / f"{side}.type").write_text("wayland" if wayland_mode and side == "a" else "x11")
                 start_system(side)
-            # Exercise the public diagnostic against the same private login1/X11
+            # Exercise the public diagnostic against the same private login1/display
             # binding as the pilot, without relay credentials or clipboard writes.
             for state, expected in [("active", "Active"), ("locked", "Idle"),
                                     ("inactive", "Idle"), ("sleep", "Idle"),
                                     ("unknown", "Unknown"), ("foreign-user", "Unknown"),
                                     ("missing-user", "Unknown"), ("remote", "Idle"),
-                                    ("wayland", "Idle"), ("greeter", "Idle")]:
+                                    (foreign_desktop, "Idle"), ("tty", "Idle"), ("greeter", "Idle")]:
                 system_state("a", state)
-                probe_env = dict(system_env["a"], DISPLAY=":91", XDG_SESSION_TYPE="x11")
-                probe_env.pop("WAYLAND_DISPLAY", None)
-                probe_env.pop("OUR_CLIPBOARD_RELAY_TOKEN", None)
+                probe_env = session_environment()
                 probe = subprocess.run(
                     ["strace", "-f", "-e", "trace=network", "-o", str(root / "session.trace"),
                      binary, "doctor", "--session"],
@@ -284,19 +297,21 @@ with tempfile.TemporaryDirectory() as directory:
                 else:
                     assert probe.returncode == 0 and not probe.stderr, f"Session diagnostic failed for {state}"
                     assert probe.stdout.decode().strip() == (
-                        f"Linux/X11 session state: {expected}. No clipboard data accessed."), f"Wrong session state for {state}"
+                        f"Linux/{desktop} session state: {expected}. No clipboard data accessed."), f"Wrong session state for {state}"
                 trace = (root / "session.trace").read_text()
                 assert "listen(" not in trace, "Session diagnostic tried to listen"
                 assert "AF_INET" not in trace, "Session diagnostic tried Internet transport"
+                assert not wayland_mode or "X11-unix" not in trace, "Wayland session diagnostic connected to X11"
                 assert inspect(":91", "inspect-request"), "Session diagnostic changed clipboard"
             # Reachable X11 and an otherwise Active login1 session must not
-            # override either native Wayland environment selection signal.
+            # override either native Wayland environment selection signal, and in a
+            # Wayland session neither may stand in for a missing compositor.
             system_state("a", "active")
             for selection in ({"XDG_SESSION_TYPE": "wayland"},
                               {"XDG_SESSION_TYPE": "x11", "WAYLAND_DISPLAY": "wayland-private"}):
-                probe_env = dict(system_env["a"], DISPLAY=":91")
+                probe_env = session_environment()
                 probe_env.pop("WAYLAND_DISPLAY", None)
-                probe_env.pop("OUR_CLIPBOARD_RELAY_TOKEN", None)
+                probe_env["XDG_RUNTIME_DIR"] = str(root)  # Without any compositor.
                 probe_env.update(selection)
                 probe = subprocess.run(
                     ["strace", "-f", "-e", "trace=network", "-o", str(root / "session.trace"),
@@ -305,14 +320,45 @@ with tempfile.TemporaryDirectory() as directory:
                 assert probe.returncode == 2 and not probe.stdout
                 assert b"Unknown" in probe.stderr and b"Wayland" in probe.stderr
                 trace = (root / "session.trace").read_text()
-                assert "connect(" not in trace and "listen(" not in trace, "Wayland diagnostic accessed a service"
+                assert "X11-unix" not in trace and "listen(" not in trace, "Wayland diagnostic fell back to X11"
                 assert inspect(":91", "inspect-request"), "Rejected diagnostic changed clipboard"
-            print("Session diagnostic passed: caller binding, incomplete metadata, unsupported sessions and no Wayland fallback")
+            print(f"Session diagnostic passed ({desktop}): caller binding, incomplete metadata, unsupported sessions and no fallback")
+            if wayland_mode:
+                # Plasma runs KWin as a user service, outside any session. Only a single
+                # local Wayland session of the user may then stand in for it.
+                step("compositor-without-session")
+                bound = (root / "a.pid").read_text()
+                (root / "a.pid").write_text("1")
+                def session_probe():
+                    probe = subprocess.run([binary, "doctor", "--session"], env=session_environment(),
+                                           capture_output=True, timeout=5)
+                    output = (probe.stdout + probe.stderr).decode()
+                    return next(state for state in ("Unknown", "Active", "Idle") if state in output)
+                other = root / "a.other"
+                for own, second, expected in [
+                    ("active", None, "Active"), ("locked", None, "Idle"),
+                    # Not the session of a compositor, so there is still no choice.
+                    ("active", "tty", "Active"), ("active", "remote", "Active"),
+                    ("active", "closing", "Active"), ("locked", "tty", "Idle"),
+                    # Two candidates, or one which cannot be judged.
+                    ("active", "active", "Unknown"), ("active", "locked", "Unknown"),
+                    ("active", "inactive", "Unknown"), ("tty", "tty", "Unknown"),
+                ]:
+                    system_state("a", own)
+                    if second is None:
+                        other.unlink(missing_ok=True)
+                    else:
+                        other.write_text(second)
+                    observed = session_probe()
+                    assert observed == expected, f"Compositor without a session, {own}/{second}: {observed}"
+                    assert inspect(":91", "inspect-request"), "Session lookup changed clipboard"
+                other.unlink()
+                (root / "a.pid").write_text(bound)
+                system_state("a", "active")
+                print("Compositor without a session passed: one local Wayland session accepted, several or none refused")
             # One long-lived observer: transitions, then loss of the pinned owner
             # without rebinding to its replacement.
-            watch_env = dict(system_env["a"], DISPLAY=":91", XDG_SESSION_TYPE="x11")
-            watch_env.pop("WAYLAND_DISPLAY", None)
-            watch_env.pop("OUR_CLIPBOARD_RELAY_TOKEN", None)
+            watch_env = session_environment()
             def watch_lines(path):
                 # Drop the elapsed and wall-clock columns, which vary per run.
                 return [line.split(" ", 2)[2] for line in status(path).splitlines()]
@@ -384,7 +430,8 @@ with tempfile.TemporaryDirectory() as directory:
                  ["Active", "Unknown reason=binding_lost"]),
             ]
             script = root / "script.json"
-            (root / "script.pid").write_text(str(display_workers[":91"].pid))
+            (root / "script.pid").write_text((root / "a.pid").read_text())
+            (root / "script.type").write_text((root / "a.type").read_text())
             system_state("a", "active")
             for number, (name, prefix, tail, expected) in enumerate(scenarios):
                 system_workers["a"].terminate()
@@ -737,6 +784,18 @@ with tempfile.TemporaryDirectory() as directory:
         logs = status(root / "a.log") + status(root / "b.log")
         assert logs.count("Applied peer event.") == expected_apps, "Unexpected repeated application/echo"
         assert logs.count("Applied pending peer event.") == expected_pending, "Buffered value was not applied exactly once"
+        if wayland_mode and logind_fixture:
+            # Last, because it ends the compositor: the session was found through it.
+            system_state("a", "active")
+            lost_log = root / "compositor-lost.log"
+            watch = spawn([binary, "doctor", "--session", "--watch", "--duration", "10"],
+                          env=session_environment(), json_log=lost_log)
+            wait_for(lambda: watch_lines(lost_log) == ["state Active"], 5, name="compositor-bound")
+            os.kill(display_pid(":91"), signal.SIGKILL)
+            wait_for(lambda: watch_lines(lost_log) == ["state Active", "state Unknown reason=binding_lost"], 5,
+                     name="compositor-lost")
+            watch.terminate()
+            print("Compositor loss passed: Active ends although login1 still reports it")
         if signed_offers:
             for side in ("a", "b"):
                 result = subprocess.run([binary, "identity", "show", "--profile", "pilot-" + side],

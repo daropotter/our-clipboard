@@ -423,7 +423,7 @@ Sources for the implemented distinction:
 
 ## Optional Linux/X11 session observation
 
-On Linux/X11 relay pilots, append `--logind-idle` to observe the session containing
+On Linux relay pilots, X11 or [Wayland](WAYLAND-PILOT.md), append `--logind-idle` to observe the session containing
 this process through the system D-Bus `org.freedesktop.login1` service. It is
 opt-in and unsupported on macOS/Windows; there is no silent fallback there.
 Windows has its own `--windows-session-idle`; see [the Windows
@@ -432,17 +432,18 @@ No listener, root access, lock command, inhibitor or change to the desktop is
 installed. Without the flag, the existing supervised behavior stays unchanged.
 
 Before pairing, run `our-clipboard doctor --session` locally to inspect the same
-Linux/X11 monitor without relay credentials or clipboard data access. It prints
+Linux monitor without relay credentials or clipboard data access. It prints
 only Active/Idle, or exits with status 2 and Unknown. Active requires the same
 fresh-observation confirmation as the pilot. The diagnostic waits up to one
 second for a usable cached observation, then fails closed; this is a scheduling
-budget, not a real-time OS deadline. It may open a local X11 connection solely
-for the caller/display binding described below. Wayland sessions are rejected;
-there is no fallback to XWayland. This is a point-in-time observation, not a
+budget, not a real-time OS deadline. It may open a local X11 or Wayland connection
+solely for the caller/display binding described below; there is no fallback from
+Wayland to XWayland. This is a point-in-time observation, not a
 running-pilot acknowledgement, readiness check or physical lock certification.
-The private login1/X11 fixture checks foreign/missing user metadata, remote,
-Wayland and greeter sessions, and rejection of Wayland environment selection even
-with a reachable X11 server. These synthetic cases do not validate a real locker.
+The private login1 fixtures (X11, Sway, KWin) check foreign/missing user metadata,
+remote and greeter sessions, sessions of another type, and that a missing
+compositor is never replaced by a reachable X11 server. These synthetic cases do
+not validate a real locker.
 
 A worker first resolves `GetSessionByPID` with the actual pilot PID. Some desktop
 terminals run under the user manager and have no direct logind session. In that
@@ -450,9 +451,15 @@ case the worker opens the selected local X11 connection, obtains its server PID
 from kernel Unix-socket peer credentials, and resolves that PID instead. TCP X11
 cannot use this fallback. The returned session's `User` UID must match the pilot's
 effective UID; no environment-supplied session ID or guessed user Display is used.
+In a Wayland session the compositor's socket takes the place of the X11 connection,
+and its peer must be the same user. A compositor can itself run outside any session:
+Plasma starts KWin from the user manager. Then, and only when login1 answers
+`NoSessionForPID`, the session is taken if exactly one local `Type=wayland`,
+`Class=user` session of this user exists on a seat. None, several or an unreadable
+one leave the state Unknown.
 The display connection only establishes/verifies the binding and checks liveness;
 it never requests clipboard data. The unique login1 owner/session path are pinned
-and properties are read without caching. Only a local `Type=x11`, `Class=user`, `Active=true`,
+and properties are read without caching. Only a local `Type=x11` (`wayland` in a Wayland session), `Class=user`, `Active=true`,
 `LockedHint=false`, `Remote=false` session with manager `PreparingForSleep=false`
 can enable clipboard work. Missing/wrong-typed properties, unavailable login1,
 failed queries and an unsupported session remain Idle. No graphical clipboard backend is
@@ -496,7 +503,8 @@ pilot; it does not grant automatic clipboard access. Ordinary property-query
 failures on the same live owner can recover after fresh Active confirmation.
 
 **Deployment limitation:** `LockedHint` is cooperative desktop state, not an
-OS-enforced security barrier. Not every X11 locker updates it correctly. Querying
+OS-enforced security barrier. Not every X11 or Wayland locker updates it
+([swaylock does not](WAYLAND-PILOT.md#session-gate)). Querying
 state also has polling latency and cannot cancel an already running native call
 or queued network frame. Verify your actual desktop/locker updates the hint and
 active/sleep state before relying on this experimental gate. CI exercises a
