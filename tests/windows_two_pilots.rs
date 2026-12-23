@@ -469,9 +469,9 @@ fn totals(process: &Process, selected: usize, applied: usize, confirmed: usize) 
     );
 }
 
+/// The gate starts as Unknown until two samples agree.
 fn gate_was_active(process: &Process) {
-    let line = process.line("System session:");
-    assert!(line.contains("System session: Active"), "{line}");
+    process.line("System session: Active");
 }
 
 struct Credentials([String; 2]);
@@ -640,7 +640,7 @@ fn two_pilots_share_two_windows_clipboards() {
 
     // ---- Saved peers: the approved device keys and no offers.
     step("saved-peers: approve from the signed offers");
-    for i in 0..2 {
+    for (i, profile) in profiles.iter().enumerate() {
         let other = 1 - i;
         let side = ["a", "b"][other];
         let offer = format!("{side}.offer");
@@ -651,7 +651,7 @@ fn two_pilots_share_two_windows_clipboards() {
                 "peer",
                 "trust",
                 "--profile",
-                &profiles[i],
+                profile,
                 "--name",
                 "remote",
                 "--room",
@@ -681,7 +681,7 @@ fn two_pilots_share_two_windows_clipboards() {
     f.seed("b", "before-b");
     f.set("idle-a");
     let mut a = approved("pilot a", 0);
-    let mut b = approved("pilot b", 1);
+    let b = approved("pilot b", 1);
     a.line("SAVED PEER VERIFIED:");
     b.line("SAVED PEER VERIFIED:");
     a.reached("idle", 1);
