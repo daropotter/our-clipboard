@@ -106,10 +106,14 @@ impl Limits {
     }
     /// It was judged.
     pub fn take(&mut self, event: &SignedTextEvent, ttl: u32, large: Option<u64>, now: u64) {
-        self.events.take(Self::events(ttl), now);
+        self.take_unseen(ttl, now);
         if let Some(rate) = Self::large(event.text_bytes(), ttl, large) {
             self.large.take(rate, now);
         }
+    }
+    /// The source is told what became of an event which was never here. That costs a receipt as well.
+    pub fn take_unseen(&mut self, ttl: u32, now: u64) {
+        self.events.take(Self::events(ttl), now);
     }
     /// An event was put off. True if this goes on for so long that the user should hear of it, once
     /// until there was a long pause.

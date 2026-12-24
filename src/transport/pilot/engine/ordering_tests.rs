@@ -29,6 +29,7 @@ mod fetching;
 mod flood;
 mod gated;
 mod limits;
+mod offering;
 mod passing;
 mod pieces;
 mod receipts;
@@ -708,6 +709,7 @@ impl Peer {
                     wire::send(&mut self.output, Kind::Reply, &reply).unwrap();
                 }
                 (Kind::Ready, _) => break,
+                (Kind::Abilities, _) if self.version == Version::Second => {}
                 _ => panic!("unexpected frame"),
             }
         }

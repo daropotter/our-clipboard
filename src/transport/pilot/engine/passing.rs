@@ -42,12 +42,17 @@ impl Session<'_> {
     fn check_slot(&mut self) {
         let current = |slot: &Slot| {
             let offer = &slot.offer;
+            let wins = self.protocol.winner_hash() == Some(offer.hash);
+            if self.protocol.is_own(offer.source) {
+                // It is not sent any more after its TTL, see [`Self::publish`].
+                let out = self.outgoing.as_ref()?;
+                return (wins && out.event.context().sequence == offer.sequence).then_some(());
+            }
             let from = self.peers.source(offer.source)?;
             let source = &self.peers.channels[from].source;
             let (peer, _) = source.known?;
             let valid = self.protocol.freshness_of(offer, source.estimate.as_ref()?);
             let valid = matches!(valid, Ok(Freshness::Fresh | Freshness::TooYoung));
-            let wins = self.protocol.winner_hash() == Some(offer.hash);
             (valid && wins && peer.session == offer.session).then_some(())
         };
         if self.slot.as_ref().and_then(current).is_none() {
@@ -61,6 +66,7 @@ impl Session<'_> {
             channel.exchange.check_supply(now);
         }
         self.check_downloads(now);
+        self.settle_announced(now)?;
         let mut order: Vec<_> = (0..self.peers.channels.len()).collect();
         order.sort_by_key(|at| self.peers.channels[*at].exchange.turn());
         for at in order {
@@ -69,7 +75,7 @@ impl Session<'_> {
                 continue;
             }
             let result = self.answer_offer(at, now);
-            let result = result.and_then(|()| self.offer_slot(at, now));
+            let result = result.and_then(|()| self.offer_slot(at, false, now));
             self.contain(at, now, result)?;
         }
         self.give_room(now)
@@ -80,13 +86,26 @@ impl Session<'_> {
         channels.any(|channel| channel.exchange.is_sending())
             || self.downloads.iter().any(|d| d.supplier().is_some())
     }
-    /// Whether what is in the slot may go to this peer now. Asked again before each piece.
-    fn may_have_slot(&self, at: usize) -> bool {
-        let device = self.peers.channels[at].device;
-        self.passes_on() && (self.slot.as_ref()).is_some_and(|slot| slot.offer.source != device)
+    /// Whether what is in the slot may go to this peer now. Asked again before each piece. `early` is for
+    /// an own copy whose regular time has not come.
+    fn may_have_slot(&self, at: usize, early: bool, now: u64) -> bool {
+        let channel = &self.peers.channels[at];
+        let Some(slot) = &self.slot else {
+            return false;
+        };
+        if !self.protocol.is_own(slot.offer.source) {
+            return self.passes_on() && slot.offer.source != channel.device;
+        }
+        self.outgoing.as_ref().is_some_and(|out| {
+            let outcome = out.tracker.outcome(channel.device);
+            (early || out.published || now >= out.send_after)
+                && slot.offer.created_boot_ms >= channel.since
+                && !outcome.is_some_and(DeliveryOutcome::settled)
+        })
     }
-    fn offer_slot(&mut self, at: usize, now: u64) -> Result<()> {
-        let may = self.may_have_slot(at);
+    /// Offer to this peer what is in the slot, or send what it has asked for of it.
+    pub(super) fn offer_slot(&mut self, at: usize, early: bool, now: u64) -> Result<()> {
+        let may = self.may_have_slot(at, early, now);
         let slot = self.slot.as_ref().filter(|_| may);
         let channel = &mut self.peers.channels[at];
         channel.exchange.serve(slot);
@@ -118,8 +137,14 @@ impl Session<'_> {
         };
         if queued {
             channel.exchange.did(next, slot, now);
-            if next == Next::Send {
+            let own = self.protocol.is_own(slot.offer.source);
+            if next == Next::Send || own {
                 channel.tell(slot.offer.lamport);
+            }
+            if let Some(out) = self.outgoing.as_mut().filter(|_| own) {
+                // The peer knows its place in the order now, and says what becomes of it.
+                out.published = true;
+                expect(&mut out.tracker, channel)?;
             }
         }
         Ok(())
@@ -196,8 +221,84 @@ impl Session<'_> {
     pub(super) fn offered(&mut self, at: usize, bytes: &[u8]) -> Result<()> {
         let offer = Offer::from_wire(bytes)?;
         let now = wire::now()?;
-        self.peers.channels[at].exchange.offered(offer, now);
+        let is_source = self.peers.channels[at].device == offer.source;
+        if is_source {
+            self.announced(at, offer)?;
+        }
+        let exchange = &mut self.peers.channels[at].exchange;
+        exchange.offered(offer, is_source, now);
         Ok(())
+    }
+    /// The peer offers an event of its own, which is too long to be sent without a question. What that says
+    /// about its clock counts, as if it had sent the event: it is the source which says so.
+    fn announced(&mut self, at: usize, offer: Offer) -> Result<()> {
+        let known = self.peers.channels[at].source.known;
+        if known.map(|(peer, _)| peer.session) != Some(offer.session) {
+            return Err(Error::Frame);
+        }
+        let reach = self.own.wall.reach(offer.lamport);
+        if reach != Reach::Allowed {
+            self.peers.beyond_date(at, self.status)?;
+        }
+        if reach == Reach::Beyond {
+            return Err(Error::Frame);
+        }
+        let channel = &mut self.peers.channels[at];
+        channel.source.announces(offer);
+        if let Some(clock) = channel.hear(offer.lamport, &self.own.wall) {
+            self.stated = self.stated.max(clock);
+        }
+        Ok(())
+    }
+    /// Tell each source what became of a text which it has offered and which is not fetched. As soon as it
+    /// is, it is judged and answered like every other one.
+    fn settle_announced(&mut self, now: u64) -> Result<()> {
+        // See [`Self::send_receipts`].
+        if self.outgoing.as_ref().is_some_and(|out| !out.published) {
+            return Ok(());
+        }
+        for at in 0..self.peers.channels.len() {
+            for offer in std::mem::take(&mut self.peers.channels[at].source.announced) {
+                if self.protocol.has_seen(&offer) {
+                    continue;
+                }
+                let source = &self.peers.channels[at].source;
+                let held = source.held.as_ref();
+                let held = held.is_some_and(|held| held.context.envelope_hash == offer.hash);
+                let outcome = if held {
+                    None
+                } else if self.protocol.is_older(&offer) {
+                    Some(DeliveryOutcome::Skipped(SkipReason::Older))
+                } else {
+                    let age = source.estimate.as_ref();
+                    let age = age.and_then(|age| self.protocol.freshness_of(&offer, age).ok());
+                    let age = age.filter(|age| {
+                        // Everything else can still change.
+                        matches!(age, Freshness::Expired | Freshness::BeforeSession)
+                    });
+                    age.and_then(|age| DeliveryOutcome::of(Some(DeliveryDecision::Skipped(age))))
+                };
+                let source = &mut self.peers.channels[at].source;
+                let known = |outcome| source.reports.next(&offer.hash, outcome).is_none();
+                if outcome.is_some_and(known) {
+                    continue;
+                }
+                match outcome.filter(|_| source.limits.next_for(0, self.o.ttl, None) <= now) {
+                    None => source.announced.push(offer),
+                    Some(outcome) => {
+                        source.limits.take_unseen(self.o.ttl, now);
+                        let context = self.protocol.offered_receipt_context(&offer);
+                        let told = self.acknowledge(at, context, outcome);
+                        self.contain(at, now, told)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Whether this event of a member comes in pieces from that member itself, too.
+    pub(super) fn is_in_pieces(&self, from: usize, event: &SignedTextEvent) -> bool {
+        self.peers.channels[from].takes_in_pieces(event)
     }
     pub(super) fn offer_answered(&mut self, at: usize, bytes: &[u8]) -> Result<()> {
         let OfferAnswer { hash, wish } = OfferAnswer::from_wire(bytes)?;

@@ -34,8 +34,9 @@ const MAX_SENDS: u8 = 2;
 /// So after each one a clock reply has to leave before the next one.
 const LONG_BYTES: usize = 4 * 1024;
 
-/// The one event of another member which this device may pass on: it was admitted here, still wins, and
-/// is still valid by the clock of its source. Whoever uses it checks that again. As soon as that ends,
+/// The one event which this device may pass on: it is of another member, was admitted here, still wins, and
+/// is still valid by the clock of its source. Or it is the latest copy of this device, if that is too
+/// long to be sent without a question. Whoever uses it checks that again. As soon as that ends,
 /// this copy of the text is overwritten in memory. One which was handed to a connection before is
 /// overwritten when it was sent, or when that connection ends.
 pub(super) struct Slot {
@@ -122,13 +123,17 @@ pub(super) struct Exchange {
     ended: Option<u32>,
 }
 impl Exchange {
-    pub fn offered(&mut self, offer: Offer, now: u64) {
+    /// `is_source` says that the event is of the peer itself.
+    pub fn offered(&mut self, offer: Offer, is_source: bool, now: u64) {
         match &mut self.offered {
             // It has not got the answer, or lost the text and has it again.
             Some(known) if known.offer == offer => (known.declined, known.gone) = (false, false),
             known => {
-                // Else it could be the one who is asked for as long as it changes its offer.
-                self.unreliable |= known.as_ref().is_some_and(|o| o.asked.is_some());
+                // Else it could be the one who is asked for as long as it changes its offer. A source
+                // which has copied something newer can only harm its own text.
+                let newer = |o: &Offered| is_source && o.offer.lamport < offer.lamport;
+                let left = |o: &Offered| o.asked.is_some() && !newer(o);
+                self.unreliable |= known.as_ref().is_some_and(left);
                 *known = Some(Offered {
                     offer,
                     since: now,

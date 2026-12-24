@@ -3,7 +3,7 @@
 //! output; nothing here parses arguments or establishes the first connection.
 use super::super::chunks::{self, Fetch, Room};
 use super::super::peer_protocol::{Flaw, Protocol, Refused, Retried, Settings, Version};
-use super::channel::{Channel, Outcome, Own};
+use super::channel::{self, Channel, Outcome, Own};
 use super::download::Download;
 use super::gate::SessionGate;
 use super::group::Roster;
@@ -514,7 +514,8 @@ struct Session<'a> {
     supervision: &'a mut dyn Supervision,
     status: &'a mut Reporter,
     outgoing: Option<Outgoing>,
-    /// Group only: the event of another member which wins here, to be passed on.
+    /// Group only: the event which wins here, to be passed on. It is of another member, or an own one which
+    /// is too long for one frame.
     slot: Option<Slot>,
     /// Group only: long texts of others which come here in pieces. At most one for each connection.
     downloads: Vec<Download>,
@@ -1624,8 +1625,8 @@ impl<'a> Session<'a> {
         self.show_local_copy()?;
         let unseen = |out: &Outgoing| !out.published && out.event.context().lamport >= lamport;
         if self.outgoing.as_ref().is_some_and(unseen) {
-            if !direct {
-                // Only its source repeats an event as often as it takes.
+            if !direct || self.is_in_pieces(from, event) {
+                // Only its source repeats an event as often as it takes, and only one in a single frame.
                 self.stated = self.stated.max(lamport);
                 let next_check = now + APPLY_RETRY_INTERVAL_MS;
                 self.put_off(from, arrival, event, context, next_check)?;
@@ -1750,14 +1751,22 @@ impl<'a> Session<'a> {
         }
         self.contain(from, wire::now()?, told)
     }
-    /// Send a local copy which has not left yet to every ready peer, before its regular time.
+    /// Send a local copy which has not left yet to every ready peer, before its regular time. A long one is
+    /// only offered, which shows its place in the order as well.
     fn show_local_copy(&mut self) -> Result<()> {
-        let Some(out) = self.outgoing.as_mut().filter(|out| !out.published) else {
+        if self.outgoing.as_ref().is_none_or(|out| out.published) {
             return Ok(());
-        };
-        for channel in &mut self.peers.channels {
+        }
+        let now = wire::now()?;
+        for at in 0..self.peers.channels.len() {
+            let Some(out) = &mut self.outgoing else {
+                break;
+            };
+            let channel = &mut self.peers.channels[at];
             // A broken link is noticed where it is read.
-            if channel.publish(&out.event).unwrap_or(false) {
+            if channel.takes_in_pieces(&out.event) {
+                let _ = self.offer_slot(at, true, now);
+            } else if channel.publish(&out.event).unwrap_or(false) {
                 out.published = true;
                 // It may confirm before the regular send, and does so only once.
                 expect(&mut out.tracker, channel)?;
@@ -1789,10 +1798,17 @@ impl<'a> Session<'a> {
                 channel.probes.sent(probe, now);
             }
         }
+        // Before the peer hears that this end is ready, so that it knows from the start how to send a
+        // long text.
+        if !channel.said_abilities && channel.version == Version::Second {
+            let abilities = chunks::CHUNKS.to_be_bytes().to_vec();
+            channel.said_abilities = channel.queue(Kind::Abilities, abilities)?;
+        }
         // While the clock of its hello has to wait, own copies could be ordered before what the
         // peer has seen of this device.
         if !channel.sent_ready
             && channel.ahead.is_none()
+            && (channel.said_abilities || channel.version == Version::First)
             && channel.calibrated
             && let Some(estimate) = &channel.source.estimate
             && self.protocol.ready(estimate)?
@@ -1873,6 +1889,10 @@ impl<'a> Session<'a> {
             }
         }
         let send_after = event.context().created_boot_ms + send_holdback_ms(o);
+        let group = self.peers.roster.is_some();
+        if group && channel::is_long(&event) {
+            self.slot = Some(Slot::of(&event));
+        }
         self.outgoing = Some(Outgoing {
             event,
             tracker,
@@ -2015,6 +2035,10 @@ impl<'a> Session<'a> {
                 break;
             };
             let channel = &mut self.peers.channels[at];
+            if channel.takes_in_pieces(&out.event) {
+                // See [`Self::offer_slot`].
+                continue;
+            }
             let outcome = out.tracker.outcome(channel.device);
             if outcome.is_some_and(DeliveryOutcome::settled)
                 || channel
