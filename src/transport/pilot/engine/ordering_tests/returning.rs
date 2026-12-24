@@ -5,6 +5,7 @@ use super::passing::*;
 use super::receipts::{Counts, at_third, sign, sign_all};
 use super::several::*;
 use super::*;
+use crate::events::EventContext;
 use crate::receipts::{Answer, SkipReason};
 
 const APPLIED: DeliveryOutcome = DeliveryOutcome::Applied;
@@ -246,11 +247,18 @@ fn receipts_of_others_are_kept_only_where_they_can_be_of_use() {
             end(steps);
             assert_eq!(steps.waiting_receipts(4), 0, "{what}");
         }
-        // For a session which this device does not know, of who is no member, and about the own event.
+        // For a session or a head which this device does not know, of who is no member, and about the own
+        // event.
         let other = steps.made_by(process(4).public(), 4, 1, "text");
         let own = steps.made_by(signer, 2, 1, "text");
+        let context = EventContext {
+            membership: [9; 32],
+            ..event.context()
+        };
+        let old = SignedTextEvent::sign(context, "text", &process(4).identity).unwrap();
         for receipt in [
             applied_by(signer, 2, &other),
+            applied_by(signer, 2, &old),
             applied_by(process(9).public(), 9, &event),
             applied_by(signer, 2, &own),
         ] {
