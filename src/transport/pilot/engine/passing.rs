@@ -139,11 +139,11 @@ impl Session<'_> {
         };
         let channel = &self.peers.channels[from];
         let source = &channel.source;
-        let (Some(estimate), Some((peer, _))) = (&source.estimate, source.known) else {
+        // Also if it is of another session of its source, since a sample is bound to one.
+        let Some(estimate) = &source.estimate else {
             return Need::Unknown;
         };
         if channel.version != Version::Second
-            || peer.session != offer.session
             || offer.size as usize > wire::MAX_FORWARD_BYTES
             || self.own.wall.reach(offer.lamport) != Reach::Allowed
             || !(self.idle || self.clipboard.is_some())
