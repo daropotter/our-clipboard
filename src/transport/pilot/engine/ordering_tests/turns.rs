@@ -306,19 +306,29 @@ fn a_source_which_is_plainly_too_slow_takes_turns_like_everybody_else() {
 #[test]
 fn a_source_which_begins_late_or_slowly_is_never_given_up() {
     let _alone = alone();
-    for silent_ms in [1_500, 2_000, 2_500, 2_900, 3_200, 6_000] {
+    // With the last one it looks for some seconds as if there were no hope.
+    let cases = [
+        (1_500, 2_000),
+        (2_000, 2_000),
+        (2_500, 2_000),
+        (2_900, 2_000),
+        (3_200, 2_000),
+        (6_000, 2_000),
+        (0, 7_000),
+    ];
+    for (silent_ms, slow_ms) in cases {
         from_source(|steps, ends| {
             let event = long(ends.c, 1, SIZE);
             let late = |tick: u64| match tick * TICK_MS {
                 now if now < silent_ms => 0,
                 // And slowly at first.
-                now if now < silent_ms + 2_000 => 3_000,
+                now if now < silent_ms + slow_ms => 3_000,
                 _ => RATE,
             };
             let mut senders = [Sender::new(3, event.to_wire(), &late)];
             steps.gives(3, offer(&event)).unwrap();
             let took = run(steps, ends, &mut senders, 25_000, |_, _, _, _| {});
-            let most = silent_ms + 2_000 + NEEDS_MS + 300;
+            let most = silent_ms + slow_ms + NEEDS_MS + 300;
             assert!(
                 took.is_some_and(|took| took <= most),
                 "{silent_ms}: {took:?}"
