@@ -51,7 +51,7 @@ impl Steps<'_, '_> {
     /// Device `seed` sends this frame.
     pub(super) fn gives(&mut self, seed: u8, (kind, bytes): Frame) -> Result<()> {
         let (sender, incoming) = std::sync::mpsc::sync_channel(1);
-        sender.send(Ok((kind, bytes))).unwrap();
+        sender.send(Ok((kind, bytes.into()))).unwrap();
         self.link(seed).incoming = incoming;
         self.offered.push(sender);
         self.receives_from(seed)

@@ -1179,6 +1179,8 @@ impl<'a> Session<'a> {
             Kind::Answer => return self.offer_answered(at, bytes),
             Kind::Forward => return self.passed_on(at, bytes),
             Kind::PassedReceipt => return self.passed_receipt(at, bytes),
+            // Nobody is told that this device understands them, so nobody sends them.
+            Kind::Abilities | Kind::Fetch | Kind::Room | Kind::Chunk => {}
             Kind::Ignored => {}
             Kind::Receipt => {
                 if let Some(receipt) = self.protocol.read_receipt(bytes, &peer)? {

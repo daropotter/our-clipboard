@@ -85,7 +85,8 @@ fn waits(session: &mut Session, at: usize, end: &mut Peer, back_after: Option<u6
     let event = end.copy("text");
     pass(4_000);
     let (sender, incoming) = std::sync::mpsc::sync_channel(1);
-    sender.send(Ok((Kind::Event, event.to_wire()))).unwrap();
+    let frame = (Kind::Event, event.to_wire().into());
+    sender.send(Ok(frame)).unwrap();
     session.peers.channels[at].link.as_mut().unwrap().incoming = incoming;
     session.receive(at).unwrap();
     assert!(session.protocol.pending_source().is_some());

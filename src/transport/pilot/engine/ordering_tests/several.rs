@@ -524,7 +524,7 @@ fn loses_at_most_its_first_copy(before: usize) {
     stop_all([behind, ahead, c]);
 }
 
-type Frames = std::sync::mpsc::SyncSender<Result<(Kind, Vec<u8>)>>;
+type Frames = std::sync::mpsc::SyncSender<link::Incoming>;
 /// The session of device 1 with devices 2 and 3, run step by step on the test's own thread, so
 /// that a test decides what happens between two steps.
 pub(super) struct Steps<'a, 'b> {
@@ -731,7 +731,7 @@ impl Steps<'_, '_> {
     }
     pub(super) fn offer_frame(&mut self, kind: Kind, bytes: Vec<u8>) {
         let (sender, incoming) = std::sync::mpsc::sync_channel(1);
-        sender.send(Ok((kind, bytes))).unwrap();
+        sender.send(Ok((kind, bytes.into()))).unwrap();
         self.link(3).incoming = incoming;
         self.offered.push(sender);
     }

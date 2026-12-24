@@ -2,12 +2,13 @@
 use super::group::Member;
 use super::status::State as StatusState;
 use super::wire::Version;
+use super::writer::{Queued, Writer};
 use super::*;
 use crate::freshness::{Reach, WallClock};
 use outbound::{RelayError, RelayLifetime, RelayParts};
 use std::sync::{
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
-    mpsc::{Receiver, SyncSender, TrySendError},
+    mpsc::{Receiver, SyncSender},
 };
 use zeroize::Zeroizing;
 fn code(error: Error) -> u8 {
@@ -28,9 +29,11 @@ const MEET_LIMIT: Duration = Duration::from_secs(60);
 /// How long a connected peer may take for its hello. In a test it may first have to wait for the
 /// disk, which takes as long as it takes.
 const HELLO_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 15 });
+/// A frame or why there is none. It can be text, so it is overwritten once it was looked at or cannot be.
+pub(super) type Incoming = Result<(Kind, Zeroizing<Vec<u8>>)>;
 pub(super) struct Link {
-    pub incoming: Receiver<Result<(Kind, Vec<u8>)>>,
-    writer: SyncSender<(Kind, Zeroizing<Vec<u8>>)>,
+    pub incoming: Receiver<Incoming>,
+    writer: Writer,
     fault: Arc<AtomicU8>,
     _guard: Option<RelayLifetime>,
     /// Peer's Lamport clock from this transport generation's hello. Not judged yet: whoever takes
@@ -48,11 +51,12 @@ pub(super) struct Link {
 fn read_frames(
     mut input: impl Read,
     version: Version,
-    incoming: SyncSender<Result<(Kind, Vec<u8>)>>,
+    incoming: SyncSender<Incoming>,
     failed: Arc<AtomicU8>,
 ) {
     loop {
         let frame = wire::read_frame(&mut input, version);
+        let frame = frame.map(|(kind, bytes)| (kind, Zeroizing::new(bytes)));
         let stop = frame.is_err();
         if let Err(error) = frame.as_ref() {
             failed.fetch_max(code(*error), Ordering::Relaxed);
@@ -62,20 +66,10 @@ fn read_frames(
         }
     }
 }
-fn spawn_writer(
-    mut output: impl Write + Send + 'static,
-    failed: Arc<AtomicU8>,
-) -> SyncSender<(Kind, Zeroizing<Vec<u8>>)> {
-    let (writer, write_rx) = mpsc::sync_channel::<(Kind, Zeroizing<Vec<u8>>)>(1);
-    thread::spawn(move || {
-        while let Ok((kind, bytes)) = write_rx.recv() {
-            if let Err(error) = wire::send(&mut output, kind, &bytes) {
-                failed.fetch_max(code(error), Ordering::Relaxed);
-                break;
-            }
-        }
-    });
-    writer
+fn spawn_writer(output: impl Write + Send + 'static, failed: Arc<AtomicU8>) -> Writer {
+    Writer::spawn(output, move |error| {
+        failed.fetch_max(code(error), Ordering::Relaxed);
+    })
 }
 /// Wait for the thread which runs the first messages. None means that it ended without a result,
 /// was cancelled or took too long.
@@ -200,7 +194,8 @@ impl Link {
     pub fn disconnected(&self) {
         self.fault.fetch_max(1, Ordering::Relaxed);
     }
-    /// The bytes can be text, so they are overwritten once they were sent or cannot be.
+    /// False if there is no room now. There is some for one [`Kind::Chunk`] and for one other frame, which
+    /// goes first. The bytes can be text, so they are overwritten once they were sent or cannot be.
     pub fn queue(&self, kind: Kind, bytes: Vec<u8>) -> Result<bool> {
         let bytes = Zeroizing::new(bytes);
         // An older member would take it for invalid data.
@@ -214,10 +209,10 @@ impl Link {
                 Err(error)
             };
         }
-        match self.writer.try_send((kind, bytes)) {
-            Ok(()) => Ok(true),
-            Err(TrySendError::Full(_)) => Ok(false),
-            Err(TrySendError::Disconnected(_)) => {
+        match self.writer.queue(kind, bytes) {
+            Queued::Yes => Ok(true),
+            Queued::NoRoom => Ok(false),
+            Queued::Never => {
                 self.fault.fetch_max(1, Ordering::Relaxed);
                 Ok(false)
             }
@@ -528,7 +523,7 @@ mod tests {
         });
         for taken in 1..=5 {
             let frame = incoming.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_eq!(frame, Ok((Kind::Ignored, Vec::new())));
+            assert_eq!(frame, Ok((Kind::Ignored, Zeroizing::default())));
             thread::sleep(Duration::from_millis(20));
             // One in the queue and one which waits for room there.
             assert!(read.load(Ordering::Relaxed) <= (taken + 2) * 10);
