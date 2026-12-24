@@ -701,6 +701,8 @@ impl<'a> Session<'a> {
     /// can ever be met again.
     fn connections(&mut self, now: u64) -> Result<bool> {
         self.follow(now)?;
+        #[cfg(test)]
+        ordering_tests::cut_links(&mut self.peers.channels, now);
         for at in 0..self.peers.channels.len() {
             let channel = &self.peers.channels[at];
             channel.check_clock(self.o, now);

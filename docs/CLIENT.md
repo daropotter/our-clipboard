@@ -126,7 +126,8 @@ our-clipboard client run --group --replace-clipboard \
 
 - Each device keeps one connection to each other member, in a relay room of that
   pair and group. Text goes directly from the device where it was copied to every
-  connected member; no member passes it on.
+  connected member. A member which has no connection to that device can get it
+  [through another one](#copies-through-another-member).
 - Only the key of a current member can connect. The stored member list is read
   again for every connection.
 - On each connection the two devices compare their membership first. The one
@@ -159,8 +160,8 @@ our-clipboard client run --group --replace-clipboard \
   [older versions](#versions-in-a-group).
 - If several members copy at the same time, all of them end with the same text: the
   one which is latest in the common order.
-- If two members cannot reach each other, neither knows how far the order has moved
-  through the other's copies. A copy of one can then lose on a third device against an
+- If two members cannot reach each other and no third one can pass on their copies, neither knows how
+  far the order has moved through the other's copies. A copy of one can then lose on a third device against an
   older copy of the other. The third device notices this and from then on
   [tells the member the order](#how-a-member-learns-the-order), at most once a second and
   over the connection which it has. Copies made after that win.
@@ -190,6 +191,50 @@ has its own, so older and newer versions can be mixed, and the devices can be up
 The names of the versions are part of the TLS handshake, which the device keys sign. A relay can
 read them, but if it changes them, there is no connection. An approved pair and the upgrade of a
 pair to a group are unchanged.
+
+### Copies through another member
+
+Each member keeps the one text of another member which is the latest one there, exactly as its source
+has signed it, and offers it to the members which it is connected to. An offer says which copy it is and
+how long, and nothing of the text. Only who needs the text asks for it, and one member at a time. So a
+copy also reaches
+
+- two members which have lost their connection to each other, through a third one or a chain of them,
+- a member which returns after the source has left.
+
+Whoever receives it checks the signature of the source, the membership, the order and the age, as for
+every other copy. **Nobody else can say how old a text is**: that is judged only by signed clock replies
+which the source itself has given to the receiver. So a copy comes this way only if
+
+- receiver and source were connected within the last five minutes, both in their present run and with
+  the present membership. A member which has never met the source gets nothing of it through others;
+- the connection of both with each other, and each connection on the way, is `our-clipboard-group/2`;
+- the TTL is long enough. Once the connection to the source is gone, the receiver allows for a
+  computer which was suspended meanwhile, and is certain of the age only from two to three seconds after
+  the copy was made until two to three seconds before its TTL ends. With `--ttl-ms` below about 6000
+  nothing passes this way. The same holds for what was copied in the first three seconds
+  after the quiet period of the receiver;
+- it has at most 65,314 bytes. Longer copies still reach only the members which are
+  connected to the source;
+- the member in between is not Idle. A member which is Idle itself still receives copies this way.
+
+While the source is connected as well, it has a second to send the copy itself before somebody else is
+asked. A member which was asked and does not send the text within three seconds is not waited for
+any longer if another one offers it. Of copies above 4096 bytes, one is passed on over a connection and the next one
+only after a clock reply, five seconds later at most, so that they never cost the connection.
+
+The text is held in memory only, at most one for the whole device in addition to the others, and is wiped when
+its TTL ends, something newer is copied, or the membership changes. What is passed on counts for the
+[limits](#limits-for-each-member) of its source, and not for whoever passes it on.
+
+What a malicious member can do in between is to keep a copy back, or to delay it by three seconds
+where others have it as well. It cannot change it, make it younger, or send it twice. A malicious
+source can sign two different texts as the same copy and send them to different members. Each of
+those keeps the one it got first, and nothing tells the user. They are the same again with the next copy which
+anybody makes, however long that takes. No connection between others is closed for it.
+
+The relay sees neither offers nor text. It can notice that a connection carries about as many
+bytes as another one did shortly before.
 
 ### How a member learns the order
 

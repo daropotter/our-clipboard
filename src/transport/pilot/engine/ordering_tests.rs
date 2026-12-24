@@ -23,12 +23,14 @@ use std::{
     sync::mpsc::{Receiver, Sender, channel},
 };
 
+mod asking;
 mod ceiling;
 mod flood;
 mod gated;
 mod limits;
 mod passing;
 mod receipts;
+mod relayed;
 mod several;
 mod sources;
 
@@ -50,7 +52,22 @@ thread_local! {
     static RIGHT: WallClock = WallClock::at(TODAY);
     static FAKE: RefCell<Option<Fake>> = const { RefCell::new(None) };
     static SAMPLE_LIFETIME_MS: Cell<Option<u64>> = const { Cell::new(None) };
+    static CUTS: RefCell<Cuts> = RefCell::default();
     static STEPS_TTL: Cell<u32> = const { Cell::new(TTL) };
+}
+/// The members which a device cannot reach at the moment.
+type Cuts = Arc<Mutex<std::collections::BTreeSet<[u8; 32]>>>;
+pub(super) fn cut_links(channels: &mut [Channel], now: u64) {
+    CUTS.with_borrow(|cuts| {
+        let cuts = cuts.lock().unwrap();
+        for channel in channels.iter_mut().filter(|c| cuts.contains(&c.key)) {
+            channel.attempt = None;
+            channel.next_attempt = now + 500;
+            if let Some(link) = &channel.link {
+                link.disconnected();
+            }
+        }
+    });
 }
 /// That of the ends which the test on this thread drives itself.
 fn steps_ttl() -> u32 {
@@ -286,6 +303,7 @@ struct Device {
     logical_clock: Arc<AtomicU64>,
     /// How often its session has written its admission state.
     commits: Arc<AtomicU64>,
+    cuts: Cuts,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
 impl Device {
@@ -367,8 +385,11 @@ impl Device {
         };
         let clock = scenario::clock();
         let (counted, commits) = channel();
+        let cuts = Cuts::default();
+        let shared_cuts = cuts.clone();
         let thread = thread::spawn(move || {
             clock.enter();
+            CUTS.set(shared_cuts);
             counted.send(scenario::count_writes()).unwrap();
             match how.gate {
                 Gate::Off => FAKE.set(Some(fake)),
@@ -427,6 +448,7 @@ impl Device {
             wall,
             logical_clock,
             commits: commits.recv().unwrap(),
+            cuts,
             thread: Some(thread),
         }
     }

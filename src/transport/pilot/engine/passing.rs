@@ -4,8 +4,6 @@ use super::super::relay_slot::{Next, Slot};
 use super::*;
 use crate::transport::offer::{Answer as OfferAnswer, Offer, Wish};
 
-/// Until the rest is there: receipts do not come back this way yet.
-const SWITCHED_ON: bool = cfg!(test);
 /// Whether this device needs a text which it is offered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Need {
@@ -19,7 +17,7 @@ impl Session<'_> {
     /// Whether this device passes on what others have made. The only place which decides that: a
     /// device in Idle keeps the event, but does not pass it on yet. It is still a receiver.
     fn passes_on(&self) -> bool {
-        SWITCHED_ON && self.peers.roster.is_some() && !self.idle
+        self.peers.roster.is_some() && !self.idle
     }
     /// The event has just been admitted or found to be here already, and it wins. Whoever has brought it
     /// is its source or has offered it, like others which have it as well.
