@@ -150,6 +150,11 @@ something does not work, for [`client status`](CLIENT.md#reasons):
 - `own_clock_lowered`: this device's logical clock was beyond what its own date and time allow, so
   the date is wrong now or was wrong before. The clock was lowered and all connections are made
   again. An unconfirmed local copy and a buffered peer event are discarded without a record.
+- `incoming_copies_limited`: for more than ten seconds a member has sent more copies than this device
+  [takes from one member](CLIENT.md#limits-for-each-member). Only the latest ones are used. A broken
+  or malicious device can be the reason, or a program there which copies all the time. Written once
+  until there was no such copy for a minute. The record does not say which member it is. It is not
+  among the reasons of `client status`: everything still works, and no connection ends it.
 
 ### What became of a copy
 
@@ -161,8 +166,9 @@ client writes how many of all other members said what so far:
 ```
 
 - `applied`: written to the clipboard there.
-- `buffered`: held in memory of an Idle device. It is **not applied**; it will be if Idle ends
-  in time and nothing newer is copied.
+- `buffered`: held in memory of an Idle device, or of one which was just sent several
+  [large texts](CLIENT.md#limits-for-each-member). It is **not applied**; it will be if Idle ends, or
+  its turn comes, in time and nothing newer is copied.
 - `skipped`: it will not be applied, for example because it expired or something newer was copied.
   stderr says why. If the age could not be judged, it is sent again and can still be applied.
 - `failed`: applying it went wrong at that device. It is sent again until its TTL ends.

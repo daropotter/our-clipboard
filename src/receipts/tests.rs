@@ -702,4 +702,15 @@ fn the_outbox_sends_each_answer_once_and_the_latest_again_on_a_new_connection() 
         assert!(outbox.len() <= MAX_REPORTED_EVENTS);
     }
     assert_eq!(outcomes(&mut outbox, 99)[0], (3, buffered));
+    // One which is buffered goes last.
+    let mut outbox = ReceiptOutbox::default();
+    say(&mut outbox, 1, skipped(SkipReason::Older), 100);
+    say(&mut outbox, 2, buffered, 100);
+    for n in 3..=100 {
+        say(&mut outbox, n, skipped(SkipReason::Older), 100);
+        assert!(outbox.len() <= MAX_REPORTED_EVENTS);
+    }
+    let waiting: Vec<_> = outbox.buffered().map(|c| c.event.sequence).collect();
+    assert_eq!(waiting, [2]);
+    assert_eq!(outcomes(&mut outbox, 99)[1].0, 86);
 }

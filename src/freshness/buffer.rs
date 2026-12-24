@@ -95,6 +95,10 @@ impl BufferedDelivery {
     pub fn winner_hash(&self) -> Option<[u8; 32]> {
         self.delivery.winner_hash()
     }
+    /// See [`ReplayGuard::seen`].
+    pub fn seen(&self, event: &EventKey, hash: &[u8; 32]) -> ReplayDecision {
+        self.delivery.seen(event, hash)
+    }
     pub fn activate_authenticated_source(
         &mut self,
         binding: SessionBinding,

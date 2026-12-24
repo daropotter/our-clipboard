@@ -131,6 +131,10 @@ impl SignedTextEvent {
             sequence: self.context.sequence,
         }
     }
+    /// How long the text is. Like the context, this is what the event says, verified or not.
+    pub fn text_bytes(&self) -> usize {
+        self.text.len()
+    }
     fn header(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(HEADER);
         bytes.extend(MAGIC);

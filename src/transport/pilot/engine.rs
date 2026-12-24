@@ -12,7 +12,7 @@ use super::status::{Event as StatusEvent, Reporter, State as StatusState};
 use super::*;
 use crate::{
     client::control::Control,
-    events::SignedTextEvent,
+    events::{ReplayDecision, SignedTextEvent},
     freshness::{
         ClockError, ClockEstimate, ClockPolicy, ClockReply, DeliveryDecision, Freshness, Reach,
         WallClock, pair_group,
@@ -44,6 +44,10 @@ const DRIFT_HORIZON_MS: u64 = 2 * wire::CLOCK_SAMPLE_LIFETIME_MS;
 const GRANULARITY_MARGIN_MULTIPLIER: u64 = 8;
 const APPLY_RETRY_INTERVAL_MS: u64 = 250;
 const SEND_RETRY_INTERVAL_MS: u64 = 500;
+/// How many events of a source are answered for at once which a newer one has replaced before they
+/// were judged. It bounds how many receipts one judged event can cause, and leaves room for others
+/// among the [`crate::receipts::MAX_REPORTED_EVENTS`].
+const MAX_REPLACED: usize = 8;
 /// How often a peer is told the clock at most. One from before [`limit::CLOCKS`] writes each new value
 /// to its disk.
 const CLOCK_STATEMENT_INTERVAL_MS: u64 = 1000;
@@ -1213,6 +1217,14 @@ impl<'a> Session<'a> {
         if outcome == DeliveryOutcome::Skipped(SkipReason::Older) {
             self.notice_behind(at, true);
         }
+        self.answer(at, context, outcome)
+    }
+    fn answer(
+        &mut self,
+        at: usize,
+        context: ReceiptContext,
+        outcome: DeliveryOutcome,
+    ) -> Result<()> {
         let channel = &mut self.peers.channels[at];
         let known = channel.source.known;
         let Some((_, ttl)) = known.filter(|_| channel.version == Version::Second) else {
@@ -1238,14 +1250,16 @@ impl<'a> Session<'a> {
             .pending_receipt_context()
             .map(|context| context.envelope_hash);
         for at in 0..self.peers.channels.len() {
-            let reports = &mut self.peers.channels[at].source.reports;
-            reports.prune(now);
-            let lost: Vec<_> = reports
-                .buffered()
-                .filter(|context| !undecided && Some(context.envelope_hash) != pending)
+            let source = &mut self.peers.channels[at].source;
+            source.reports.prune(now);
+            let held = source.held.as_ref().map(|held| held.context.envelope_hash);
+            let here =
+                |context: &ReceiptContext| [pending, held].contains(&Some(context.envelope_hash));
+            let lost: Vec<_> = (source.reports.buffered())
+                .filter(|context| !undecided && !here(context))
                 .collect();
             let result = lost.into_iter().try_for_each(|context| {
-                let outcome = self.protocol.outcome_of_lost(&context.envelope_hash);
+                let outcome = self.protocol.outcome_of_lost(&context);
                 self.acknowledge(at, context, outcome)
             });
             let result = result.and_then(|()| self.peers.channels[at].send_receipts());
@@ -1253,58 +1267,175 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
-    /// Keep the latest event which is too young to be judged. Its source repeats an event only
-    /// while it is connected and not Idle.
+    /// An event which is too young to be judged. Its source repeats an event only while it is
+    /// connected and not Idle.
     fn hold(&mut self, at: usize, arrival: Arrival, event: &Arc<SignedTextEvent>) -> Result<()> {
-        let now = wire::now()?;
-        let channel = &mut self.peers.channels[at];
-        let held = &mut channel.source.held;
-        let lamport = event.context().lamport;
-        if held
-            .as_ref()
-            .is_none_or(|held| held.event.context().lamport < lamport)
-        {
+        let channel = &self.peers.channels[at];
+        if channel.source.held.is_none() {
             eprintln!(
                 "[{}] Peer event held until its age is certain.",
                 channel.name
             );
-            *held = Some(Held {
-                event: event.clone(),
-                arrival,
-                since: now,
-                next_check: now + APPLY_RETRY_INTERVAL_MS,
-            });
         }
-        Ok(())
+        let next_check = wire::now()? + APPLY_RETRY_INTERVAL_MS;
+        let context = self.protocol.receipt_context(event);
+        self.put_off(at, arrival, event, context, next_check)
+            .map(|_| ())
     }
-    /// Treat the held event of this source like one which arrives now: every check is made again.
-    /// The connection which brought it may have ended since the start of this round, and the event
-    /// ends with it.
+    /// Keep the newest event of this source which cannot be judged now, for whatever reason. An
+    /// older one is never judged any more. That is what its receipt says, once the newer one was
+    /// judged. False if this one waits already.
+    fn put_off(
+        &mut self,
+        at: usize,
+        arrival: Arrival,
+        event: &Arc<SignedTextEvent>,
+        context: ReceiptContext,
+        next_check: u64,
+    ) -> Result<bool> {
+        let lamport = event.context().lamport;
+        let slot = &mut self.peers.channels[at].source.held;
+        if let Some(held) = slot
+            && held.event.context().lamport >= lamport
+        {
+            let another = held.event.context().lamport > lamport;
+            let direct = self.peers.channels[at].id == arrival.link;
+            if another {
+                self.replaced(at, context);
+            } else if direct && let Some(held) = &mut self.peers.channels[at].source.held {
+                // It does not end with a link of somebody else any more.
+                held.arrival = arrival;
+            }
+            return Ok(another);
+        }
+        let mut older = slot.replace(Held {
+            event: event.clone(),
+            arrival,
+            context,
+            since: wire::now()?,
+            next_check,
+            told: false,
+            replaced: Vec::new(),
+        });
+        let Some(older) = &mut older else {
+            return Ok(true);
+        };
+        if let Some(held) = slot {
+            std::mem::swap(&mut held.replaced, &mut older.replaced);
+        }
+        if older.told {
+            // It may not be left at what was said before.
+            let older = (older.context, DeliveryOutcome::Skipped(SkipReason::Older));
+            let told = self.answer(at, older.0, older.1);
+            let on = self.peers.link(arrival.link).unwrap_or(at);
+            self.answered(on, at, told)?;
+        } else {
+            self.replaced(at, older.context);
+        }
+        Ok(true)
+    }
+    /// This event gives way to the held one of the same source.
+    fn replaced(&mut self, at: usize, event: ReceiptContext) {
+        // It could have been applied before, and seem too young by a later clock sample.
+        let judged = self.protocol.seen(&event) == ReplayDecision::Duplicate;
+        if let Some(held) = &mut self.peers.channels[at].source.held
+            && !judged
+            && !held.replaced.contains(&event)
+        {
+            if held.replaced.len() == MAX_REPLACED {
+                held.replaced.remove(0);
+            }
+            held.replaced.push(event);
+        }
+    }
+    /// What was held is this event which was judged now, or an older one. Answer for all which were
+    /// given up for this one. That says nothing about the order of others, so the source is not
+    /// [behind](Self::notice_behind) for it.
+    fn give_up(&mut self, at: usize, held: Held, judged: &ReceiptContext) -> Result<()> {
+        let waited = (held.context != *judged).then_some(held.context);
+        let waited = waited.filter(|w| self.protocol.seen(w) != ReplayDecision::Duplicate);
+        let older = DeliveryOutcome::Skipped(SkipReason::Older);
+        let mut given_up = held.replaced.into_iter().chain(waited);
+        given_up.try_for_each(|context| self.answer(at, context, older))
+    }
+    /// How long the limit for large texts makes this event wait, if it holds for it. It is for what is
+    /// written to the clipboard: not for an event which is only buffered, was admitted before or has
+    /// lost already.
+    ///
+    /// The source goes on sending a text all the time until it has an answer, which leaves no room for
+    /// its clock replies. The first version has none for a text which waits. So the wait is short
+    /// there, and an approved pair, which has only that version, has no such limit: there is no
+    /// other member whose connections the peer could disturb.
+    fn large_every_ms(&self, from: usize, event: &SignedTextEvent, known: bool) -> Option<u64> {
+        let wins = event.context().lamport >= self.protocol.winner_clock();
+        let holds = self.peers.roster.is_some() && !self.idle && !known && wins;
+        holds.then_some(match self.peers.channels[from].version {
+            Version::First => limit::LARGE_UNANSWERED_EVERY_MS,
+            Version::Second => limit::LARGE_EVERY_MS,
+        })
+    }
+    /// Treat the held event of this source like one which arrives now, once its age can be certain
+    /// and its source is within its limit: every check is made again. The connection which brought
+    /// it may have ended since the start of this round, and the event ends with it.
     fn judge_held(&mut self, at: usize) -> Result<()> {
         let now = wire::now()?;
         let Some(held) = &self.peers.channels[at].source.held else {
             return Ok(());
         };
+        let known = self.protocol.seen(&held.context) != ReplayDecision::New;
+        let large = self.large_every_ms(at, &held.event, known);
+        let ttl = self.o.ttl;
         let arrival = held.arrival;
-        let link = (self.peers.link(arrival.link)).map(|link| &self.peers.channels[link]);
+        let link = self.peers.link(arrival.link);
         let open =
             |channel: &&Channel| channel.link.as_ref().is_some_and(|l| l.failure().is_none());
-        let wrote = link.filter(open).map(|channel| channel.wrote);
-        let slot = &mut self.peers.channels[at].source.held;
-        let (Some(held), Some(wrote)) = (&mut *slot, wrote) else {
-            *slot = None;
+        let on = link.map(|link| &self.peers.channels[link]).filter(open);
+        let wrote = on.map(|channel| channel.wrote);
+        let source = &mut self.peers.channels[at].source;
+        let (Some(link), Some(wrote), Some(held)) = (link, wrote, &mut source.held) else {
+            source.held = None;
             return Ok(());
         };
-        if now.saturating_sub(held.since) >= u64::from(held.event.context().ttl_ms) {
-            *slot = None;
+        let waited = now.saturating_sub(held.since);
+        if waited >= u64::from(held.event.context().ttl_ms) {
+            let (told, context) = (held.told, held.context);
+            source.held = None;
+            if told {
+                let expired = DeliveryOutcome::Skipped(SkipReason::Expired);
+                let answered = self.answer(at, context, expired);
+                return self.answered(link, at, answered);
+            }
             return Ok(());
         }
         if now < held.next_check || wrote {
             return Ok(());
         }
+        let next = source.limits.next(&held.event, ttl, large);
+        if next > now {
+            // Its source would send the text again and again meanwhile. Not said about each one
+            // which arrives, since they can be many.
+            if !held.told
+                && waited >= APPLY_RETRY_INTERVAL_MS
+                && next - now > SEND_RETRY_INTERVAL_MS
+            {
+                held.told = true;
+                let context = held.context;
+                let answered = self.answer(at, context, DeliveryOutcome::Buffered);
+                return self.answered(link, at, answered);
+            }
+            return Ok(());
+        }
         held.next_check = now + APPLY_RETRY_INTERVAL_MS;
         let event = held.event.clone();
-        self.event(arrival, &event)
+        let clock = self.protocol.watermark();
+        let result = self.event(arrival, &event);
+        // Events of several sources can have arrived on the same link.
+        if self.protocol.watermark() != clock
+            && let Some(link) = self.peers.link(arrival.link)
+        {
+            self.peers.channels[link].wrote = true;
+        }
+        result
     }
     /// An error is the fault of the link which the event arrived on, and closes it. See
     /// [`Flaw::blames_sender`]: if only the source is at fault, the event is dropped.
@@ -1338,7 +1469,9 @@ impl<'a> Session<'a> {
     ) -> std::result::Result<(), Refused> {
         let name = self.peers.channels[at].name.clone();
         if self.protocol.is_former(event) {
-            eprintln!("[{name}] Peer event skipped: signed under an earlier membership.");
+            if !std::mem::replace(&mut self.peers.channels[at].said_former, true) {
+                eprintln!("[{name}] Peer events skipped: signed under an earlier membership.");
+            }
             return Ok(());
         }
         let from = (self.peers.source(arrival.source)).ok_or(Flaw::UntrustedSource)?;
@@ -1369,7 +1502,9 @@ impl<'a> Session<'a> {
                 return Ok(());
             }
             // The peer repeats the event, and its clock is taken over when it is due.
-            eprintln!("[{name}] Peer event skipped: its logical clock is not allowed yet.");
+            if !std::mem::replace(&mut self.peers.channels[at].said_ahead, true) {
+                eprintln!("[{name}] Peer events skipped: their logical clock is not allowed yet.");
+            }
             if direct {
                 self.peers.beyond_date(at, self.status)?;
             }
@@ -1388,6 +1523,28 @@ impl<'a> Session<'a> {
         }
         if !self.peers.channels[at].ready() {
             self.note_clock(event, peer);
+            return Ok(());
+        }
+        let (now, context) = (wire::now()?, self.protocol.receipt_context(event));
+        let known = self.protocol.seen(&context) != ReplayDecision::New;
+        let large = self.large_every_ms(from, event, known);
+        let source = &self.peers.channels[from].source;
+        let newer = |held: &Held| held.event.context().lamport > lamport;
+        let newer = source.held.as_ref().is_some_and(newer);
+        let allowed = source.limits.next(event, self.o.ttl, large) <= now;
+        if !allowed || newer || (known && !direct) {
+            // It may only take the place of another one if it is from the source.
+            if let Some(flaw) = flaw(&self.protocol) {
+                return Err(flaw.into());
+            }
+            // One which was admitted before has had its turn. If its source still needs an answer, it
+            // repeats the event. Anybody else could use up the allowance of the source with it.
+            if !known {
+                self.stated = self.stated.max(lamport);
+                if self.put_off(from, arrival, event, context, now)? && !allowed {
+                    self.limited(from, now)?;
+                }
+            }
             return Ok(());
         }
         // The event is about to be ordered against a local copy which no peer may have seen.
@@ -1429,19 +1586,22 @@ impl<'a> Session<'a> {
             }
         }
         let source = &mut self.peers.channels[from].source;
+        // Whatever became of it: each one can cost a commit, a write and a receipt. A large one counts
+        // as such only if its text was used.
+        let written = matches!(result, None | Some(DeliveryDecision::Applied { .. }));
+        source
+            .limits
+            .take(event, self.o.ttl, large.filter(|_| written), now);
         source.knows = source.knows.max(lamport);
         source.copied = source.copied.max(lamport);
-        let held = &mut source.held;
-        if held
-            .as_ref()
-            .is_some_and(|held| held.event.context().lamport <= lamport)
-        {
-            *held = None;
-        }
+        let held = source
+            .held
+            .take_if(|held| held.event.context().lamport <= lamport);
         if let Some(outcome) = DeliveryOutcome::of(result) {
             if self.peers.channels[from].version == Version::Second {
-                let context = self.protocol.receipt_context(event);
-                let told = self.acknowledge(from, context, outcome);
+                let told = self
+                    .acknowledge(from, context, outcome)
+                    .and_then(|()| held.map_or(Ok(()), |held| self.give_up(from, held, &context)));
                 self.answered(at, from, told)?;
             } else if outcome == DeliveryOutcome::Skipped(SkipReason::Older) {
                 self.notice_behind(from, true);
@@ -1478,6 +1638,19 @@ impl<'a> Session<'a> {
         }
         // Also if it was refused by age. An admitted one has already moved the clock beyond its own.
         self.stated = self.stated.max(lamport);
+        Ok(())
+    }
+    /// An event of this source had to wait because there were too many. One or a few are nothing
+    /// which the user would have to know.
+    fn limited(&mut self, at: usize, now: u64) -> Result<()> {
+        let channel = &mut self.peers.channels[at];
+        if channel.source.limits.exceeded(now) {
+            eprintln!(
+                "[{}] LIMIT: copies keep arriving faster than this device takes them; only the latest one of each moment is used.",
+                channel.name
+            );
+            self.status.event(StatusEvent::IncomingCopiesLimited)?;
+        }
         Ok(())
     }
     /// The source was told something on its own link. If that one is broken, it is not the fault of

@@ -1,5 +1,6 @@
 //! Transactional metadata only; no clipboard text or private signing keys.
 use super::*;
+use crate::events::EventKey;
 use rusqlite::{Connection, OpenFlags, params};
 use std::{
     fs::{self, File},
@@ -181,6 +182,10 @@ impl DurableAdmission {
     }
     pub fn winner_hash(&self) -> Option<[u8; 32]> {
         self.state.winner.as_ref().map(|winner| winner.hash)
+    }
+    /// See [`ReplayGuard::seen`].
+    pub fn seen(&self, event: &EventKey, hash: &[u8; 32]) -> ReplayDecision {
+        self.state.seen(event, hash)
     }
     fn healthy(&self) -> Result<(), StateError> {
         if self.poisoned {

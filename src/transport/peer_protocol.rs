@@ -9,7 +9,7 @@ use crate::receipts::{
 use crate::session::NativeSession;
 use crate::{
     events::{
-        EventContext, EventError, SessionBinding, SessionId, SignedTextEvent,
+        EventContext, EventError, ReplayDecision, SessionBinding, SessionId, SignedTextEvent,
         TEXT_EVENT_WIRE_OVERHEAD,
     },
     freshness::{
@@ -591,6 +591,10 @@ impl Protocol {
         self.winner_clock() == event.context().lamport
             && self.delivery.winner_hash() == Some(event.envelope_hash())
     }
+    /// Whether this event was admitted before. Its signature must have been verified.
+    pub fn seen(&self, event: &ReceiptContext) -> ReplayDecision {
+        self.delivery.seen(&event.event, &event.envelope_hash)
+    }
     /// Raise the clock to that of an event from the current session of its source, as an older
     /// device does it: at once. A session puts the commit off.
     #[cfg(test)]
@@ -891,10 +895,15 @@ impl Protocol {
         }
     }
     /// What to say about an event which was buffered and is not any more, without having been
-    /// judged again. If it still holds its place, nothing newer has replaced it.
-    pub fn outcome_of_lost(&self, hash: &[u8; 32]) -> DeliveryOutcome {
+    /// judged again. If it still holds its place, nothing newer has replaced it. If it never had one,
+    /// it has only waited to be judged, and nothing is known about its order.
+    pub fn outcome_of_lost(&self, event: &ReceiptContext) -> DeliveryOutcome {
         match self.delivery.winner_hash() {
-            Some(winner) if winner != *hash => DeliveryOutcome::Skipped(SkipReason::Older),
+            Some(winner)
+                if winner != event.envelope_hash && self.seen(event) != ReplayDecision::New =>
+            {
+                DeliveryOutcome::Skipped(SkipReason::Older)
+            }
             _ => DeliveryOutcome::Failed,
         }
     }

@@ -736,12 +736,16 @@ impl Steps<'_, '_> {
         let peer = self.session.peers.channels[at].source.known.unwrap().0;
         let protocol = &mut self.session.protocol;
         protocol.observe_event_clock(&event, &peer).unwrap();
+        let context = protocol.receipt_context(&event);
         let channel = &mut self.session.peers.channels[at];
         channel.source.held = Some(Held {
+            context,
+            told: false,
             event: Arc::new(event),
             arrival: Arrival::direct(channel),
             since: wire::now().unwrap(),
             next_check: 0,
+            replaced: Vec::new(),
         });
     }
     pub(super) fn local_copy(&mut self, text: &'static str) {

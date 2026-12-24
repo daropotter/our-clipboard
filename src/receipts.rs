@@ -91,7 +91,7 @@ pub enum DeliveryOutcome {
     Skipped(SkipReason),
     /// It should have been applied, but something went wrong at the receiver.
     Failed,
-    /// Held in memory while the receiver is Idle. Not applied.
+    /// Held in memory while the receiver is Idle, or because it was sent too much at once. Not applied.
     Buffered,
 }
 impl DeliveryOutcome {
