@@ -474,6 +474,10 @@ mod tests {
     }
 }
 
+// Nothing sends or asks for pieces yet.
+#[allow(dead_code)]
+#[cfg(feature = "clipboard")]
+mod chunks;
 #[cfg(feature = "clipboard")]
 mod clipboard_fixture;
 #[cfg(feature = "clipboard")]

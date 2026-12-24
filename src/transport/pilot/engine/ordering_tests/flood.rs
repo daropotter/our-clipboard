@@ -519,7 +519,8 @@ fn a_round_writes_one_event_of_each_member_and_all_stated_clocks_at_once() {
         let (sender, incoming) = std::sync::mpsc::sync_channel(8);
         for more in 1..=4 {
             let event = event_at(c, clock + 10 * more, "flood");
-            sender.send(Ok((Kind::Event, event.to_wire()))).unwrap();
+            let frame = (Kind::Event, event.to_wire().into());
+            sender.send(Ok(frame)).unwrap();
         }
         steps.link(3).incoming = incoming;
         let at = steps.at(3);
@@ -529,7 +530,8 @@ fn a_round_writes_one_event_of_each_member_and_all_stated_clocks_at_once() {
         // The same one again costs nothing.
         let event = event_at(c, clock + 20, "flood");
         for _ in 0..3 {
-            sender.send(Ok((Kind::Event, event.to_wire()))).unwrap();
+            let frame = (Kind::Event, event.to_wire().into());
+            sender.send(Ok(frame)).unwrap();
         }
         steps.session.receive(at).unwrap();
         assert!(steps.session.peers.channels[at].wrote);
@@ -549,7 +551,8 @@ fn a_round_writes_one_event_of_each_member_and_all_stated_clocks_at_once() {
         let clock = steps.session.protocol.watermark();
         for more in [20, 30, 10] {
             let statement = c.protocol.clock_statement(clock + more).unwrap();
-            sender.send(Ok((Kind::Event, statement.to_wire()))).unwrap();
+            let frame = (Kind::Event, statement.to_wire().into());
+            sender.send(Ok(frame)).unwrap();
             steps.session.receive(at).unwrap();
             assert_eq!(steps.session.protocol.watermark(), clock);
         }

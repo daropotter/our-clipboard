@@ -1,4 +1,5 @@
 //! Bounded synthetic protocol; public signing keys/sessions come from trusted setup pipes.
+use super::chunks::{ABILITIES_BYTES, FETCH_BYTES, MAX_CHUNK_FRAME, MIN_CHUNK_FRAME, ROOM_BYTES};
 use super::offer::{ANSWER_BYTES, OFFER_BYTES, Offer};
 use super::*;
 use crate::freshness::{BufferError, BufferedDelivery};
@@ -21,6 +22,7 @@ use crate::{
     },
     identity::{DeviceId, DeviceIdentity},
 };
+use zeroize::Zeroizing;
 /// A probe crosses the relay twice, so this is twice the sum of both devices' latencies to it.
 /// Each age interval contains the measured round trip of its own sample: a slower one costs usable
 /// TTL, never safety. Both ends decide for themselves; nothing on the wire carries this.
@@ -81,6 +83,15 @@ pub(super) enum Kind {
     Forward = 130,
     /// A receipt of version 2 which passes through another member, as its receiver has signed it.
     PassedReceipt = 131,
+    /// What the peer understands beyond the version. Builds which do not say it know nothing of the
+    /// kinds below, and are never sent any.
+    Abilities = 132,
+    /// The event of an offer is wanted in pieces: see [`super::chunks`].
+    Fetch = 133,
+    /// How much more of it there is room for.
+    Room = 134,
+    /// A piece of it.
+    Chunk = 135,
     /// Any other kind from [`FIRST_IGNORABLE_KIND`] on, without its payload. Never sent.
     Ignored = 0,
 }
@@ -88,9 +99,15 @@ impl Version {
     pub fn has(self, kind: Kind) -> bool {
         match kind {
             Kind::Applied => self == Self::First,
-            Kind::Receipt | Kind::Offer | Kind::Answer | Kind::Forward | Kind::PassedReceipt => {
-                self == Self::Second
-            }
+            Kind::Receipt
+            | Kind::Offer
+            | Kind::Answer
+            | Kind::Forward
+            | Kind::PassedReceipt
+            | Kind::Abilities
+            | Kind::Fetch
+            | Kind::Room
+            | Kind::Chunk => self == Self::Second,
             Kind::Ignored => false,
             _ => true,
         }
@@ -108,6 +125,10 @@ fn valid(kind: Kind, n: usize) -> bool {
         Kind::Offer => n == OFFER_BYTES,
         Kind::Answer => n == ANSWER_BYTES,
         Kind::Forward => (TEXT_EVENT_WIRE_OVERHEAD + 1..=MAX_FORWARD_BYTES).contains(&n),
+        Kind::Abilities => n == ABILITIES_BYTES,
+        Kind::Fetch => n == FETCH_BYTES,
+        Kind::Room => n == ROOM_BYTES,
+        Kind::Chunk => (MIN_CHUNK_FRAME..=MAX_CHUNK_FRAME).contains(&n),
         Kind::Retry | Kind::Rejected => n == 32,
         Kind::Ready => n == 1,
         Kind::Ignored => false,
@@ -157,6 +178,10 @@ pub(super) fn read_frame(stream: &mut impl Read, version: Version) -> Result<(Ki
         129 => Kind::Answer,
         130 => Kind::Forward,
         131 => Kind::PassedReceipt,
+        132 => Kind::Abilities,
+        133 => Kind::Fetch,
+        134 => Kind::Room,
+        135 => Kind::Chunk,
         FIRST_IGNORABLE_KIND.. if version == Version::Second => {
             if &h[..5] != FRAME_MAGIC || n > MAX_IGNORED_BYTES {
                 return Err(Error::Frame);
@@ -172,9 +197,10 @@ pub(super) fn read_frame(stream: &mut impl Read, version: Version) -> Result<(Ki
     if &h[..5] != FRAME_MAGIC || !version.has(kind) || !valid(kind, n) {
         return Err(Error::Frame);
     }
-    let mut bytes = vec![0; n];
+    // It can be text, and the rest of it may never come.
+    let mut bytes = Zeroizing::new(vec![0; n]);
     stream.read_exact(&mut bytes).map_err(io_error)?;
-    Ok((kind, bytes))
+    Ok((kind, std::mem::take(&mut *bytes)))
 }
 #[derive(Clone, Copy)]
 pub(super) struct PublicPeer {
@@ -1210,6 +1236,10 @@ mod tests {
                     TEXT_EVENT_WIRE_OVERHEAD + 1..=MAX_FORWARD_BYTES,
                 ),
                 (Kind::PassedReceipt, RECEIPT_V2_BYTES..=RECEIPT_V2_BYTES),
+                (Kind::Abilities, ABILITIES_BYTES..=ABILITIES_BYTES),
+                (Kind::Fetch, FETCH_BYTES..=FETCH_BYTES),
+                (Kind::Room, ROOM_BYTES..=ROOM_BYTES),
+                (Kind::Chunk, MIN_CHUNK_FRAME..=MAX_CHUNK_FRAME),
             ] {
                 let (shortest, longest) = (*lengths.start(), *lengths.end());
                 for (length, valid) in [
@@ -1233,7 +1263,7 @@ mod tests {
             for kind in [0, 9, 127] {
                 assert_eq!(accepts(&frame(kind, 0)), Err(Error::Frame));
             }
-            for kind in [132, 255] {
+            for kind in [136, 255] {
                 for length in [0, 1, MAX_IGNORED_BYTES] {
                     let later = [frame(kind, length), ready.clone()].concat();
                     let mut stream = &later[..];
@@ -1254,7 +1284,7 @@ mod tests {
                 assert_eq!(accepts(&foreign), Err(Error::Frame));
             }
         }
-        let cut_off = &frame(132, 5)[..12];
+        let cut_off = &frame(136, 5)[..12];
         assert!(read_frame(&mut &cut_off[..], Version::Second).is_err());
     }
     #[test]
