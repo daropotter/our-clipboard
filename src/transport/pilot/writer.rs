@@ -166,10 +166,14 @@ mod tests {
                 thread::sleep(Duration::from_millis(1));
             }
         }
-        /// The kinds of all frames which are written until the thread ends.
+        /// Gives up the connection. The kinds of all frames which are written until the thread ends.
         fn rest(self) -> Vec<u8> {
-            (0..100).for_each(|_| self.pass.send(()).unwrap());
+            // Before anything more is written, or it would depend on who is faster.
             drop(self.writer);
+            // The thread ends earlier than it needs all of them.
+            for _ in 0..100 {
+                let _ = self.pass.send(());
+            }
             let written: Vec<u8> = self.written.iter().flatten().collect();
             let mut left = &written[..];
             let mut kinds = Vec::new();
