@@ -1,6 +1,7 @@
 //! Members which send the same long text one after the other, honest ones and others: how long each of them
 //! has its turn, and that nobody can spoil or keep back what somebody else sends. Device 1 is the receiver.
 //! Time passes only as a test says.
+use super::asking::of_four;
 use super::fetching::*;
 use super::passing::*;
 use super::pieces::*;
@@ -224,11 +225,19 @@ fn a_member_which_completes_a_wrong_text_loses_its_link_and_nobody_else_anything
                         }
                     }
                 }
+                // It comes back and is not asked for this text any more.
+                if closed.is_some_and(|closed| closed + 500 == *waited) {
+                    let input = steps.meets(of_four(), 2, ends.b.protocol.own());
+                    ends.b.input = Box::new(Taken::from(input));
+                    steps.gives(2, able()).unwrap();
+                    steps.gives(2, offer(&event)).unwrap();
+                }
                 pass(TICK_MS);
                 !steps.is_applied().is_empty()
             });
             let (took, closed) = (took.unwrap(), closed.unwrap());
-            assert!(!steps.link_is_open(2) && steps.link_is_open(3));
+            assert!(steps.link_is_open(2) && steps.link_is_open(3));
+            assert_eq!(liar.asked.len(), 1);
             assert_eq!(liar.asked[0] > 0, right > 0);
             // It has cost its own turn, and the honest one goes on exactly where it was.
             assert!(closed <= 2 * TURN_MS && took <= NEEDS_MS + TURN_MS + 500);

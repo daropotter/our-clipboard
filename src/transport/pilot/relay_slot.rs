@@ -317,7 +317,7 @@ impl Exchange {
                 told.answered = true;
                 // The hash of all of it may have to be computed for each request, and it is sent as often
                 // in pieces as in one.
-                let left = usize::from(MAX_SENDS) * slot.wire.len() - told.sent;
+                let left = (usize::from(MAX_SENDS) * slot.wire.len()).saturating_sub(told.sent);
                 if told.sends < MAX_REQUESTS && left > 0 {
                     told.sends += 1;
                     self.ended = None;
