@@ -260,23 +260,47 @@ fn one_member_is_asked_and_the_next_one_if_it_does_not_answer() {
         assert_eq!(passing(steps.says(3, c)), [answer(&event, Wish::Want)]);
     });
 }
-/// Device 3 changes what it says about the event before its time is over.
+/// One of them changes what it says about the event before its time is over.
 #[test]
 fn nobody_can_keep_others_from_being_asked_with_ever_new_offers() {
     let _alone = alone();
-    Steps::pass_on_in(of_four(), Version::Second, |steps, b, c| {
-        let away = steps.has_met_fourth();
-        let event = steps.made_by(away, 4, 1, "text");
-        let mut offered = Offer::of(&event);
-        steps.gives(3, (Kind::Offer, offered.to_wire())).unwrap();
-        assert_eq!(passing(steps.says(3, c)).len(), 1);
-        steps.gives(2, offer(&event)).unwrap();
-        pass(2_900);
-        assert_eq!(passing(steps.says(2, b)), []);
-        offered.lamport += 1;
-        steps.gives(3, (Kind::Offer, offered.to_wire())).unwrap();
-        assert_eq!(passing(steps.says(3, c)), []);
-        assert_eq!(passing(steps.says(2, b)), [answer(&event, Wish::Want)]);
+    for (liar, honest) in [(2, 3), (3, 2)] {
+        Steps::pass_on_in(of_four(), Version::Second, |steps, b, c| {
+            let away = steps.has_met_fourth();
+            let event = steps.made_by(away, 4, 1, "text");
+            let mut offered = Offer::of(&event);
+            let mut says = |steps: &mut Steps, seed| {
+                let end = if seed == 2 { &mut *b } else { &mut *c };
+                passing(steps.says(seed, end))
+            };
+            steps.gives(liar, (Kind::Offer, offered.to_wire())).unwrap();
+            assert_eq!(says(steps, liar).len(), 1);
+            steps.gives(honest, offer(&event)).unwrap();
+            pass(2_900);
+            assert_eq!(says(steps, honest), []);
+            offered.lamport += 1;
+            steps.gives(liar, (Kind::Offer, offered.to_wire())).unwrap();
+            assert_eq!(says(steps, liar), []);
+            assert_eq!(says(steps, honest), [answer(&event, Wish::Want)]);
+        });
+    }
+}
+/// Its source has it, and so has whoever has sent it.
+#[test]
+fn an_event_is_offered_neither_to_its_source_nor_back() {
+    let _alone = alone();
+    Steps::pass_on(|steps, b, c| {
+        let event = made(b, 1, "text");
+        steps.gives(3, offer(&event)).unwrap();
+        pass(1_000);
+        assert_eq!(passing(steps.says(3, c)), [answer(&event, Wish::Want)]);
+        steps.gives(3, forward(&event)).unwrap();
+        assert!(steps.holds_for_others());
+        for _ in 0..3 {
+            assert_eq!(passing(steps.says(3, c)), []);
+            assert_eq!(passing(steps.says(2, b)), []);
+            pass(2_000);
+        }
     });
 }
 /// Whoever passes on an event vouches for its signature and for its own offer, and for nothing else.
