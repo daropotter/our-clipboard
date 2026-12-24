@@ -7,6 +7,7 @@ use super::gate::SessionGate;
 use super::group::Roster;
 use super::limit::{self, Allowance};
 use super::link::{self, Failure, Link, Reconnector, Supervision};
+use super::relay_slot::Slot;
 use super::source::{Arrival, Held};
 use super::status::{Event as StatusEvent, Reporter, State as StatusState};
 use super::*;
@@ -31,6 +32,7 @@ use std::{
         mpsc,
     },
 };
+mod passing;
 // Bound network work per iteration so native observation/retries remain serviceable.
 const MAX_FRAMES_PER_TICK: usize = 8;
 const NATIVE_POLL_MS: u64 = 15;
@@ -507,6 +509,8 @@ struct Session<'a> {
     supervision: &'a mut dyn Supervision,
     status: &'a mut Reporter,
     outgoing: Option<Outgoing>,
+    /// Group only: the event of another member which wins here, to be passed on.
+    slot: Option<Slot>,
     /// Group only: earlier copies, for receipts which are still on their way.
     ledger: DeliveryLedger,
     copies: u64,
@@ -557,6 +561,7 @@ impl<'a> Session<'a> {
             supervision,
             status,
             outgoing: None,
+            slot: None,
             ledger: DeliveryLedger::default(),
             copies: 0,
             stated: 0,
@@ -835,6 +840,7 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         discard(&mut self.protocol, &mut self.outgoing)?;
+        self.slot = None;
         // Receipts are bound to the head as well, in both directions.
         self.ledger.clear();
         self.protocol.rebind_membership(head)?;
@@ -1091,7 +1097,9 @@ impl<'a> Session<'a> {
         match kind {
             Kind::Request => {
                 let reply = self.protocol.clock_reply(bytes, &peer)?;
-                channel.queue(Kind::Reply, reply)?;
+                if channel.queue(Kind::Reply, reply)? {
+                    channel.exchange.clock_reply_sent();
+                }
             }
             Kind::Reply => {
                 let result = match ClockReply::from_wire(bytes) {
@@ -1146,8 +1154,11 @@ impl<'a> Session<'a> {
                     self.confirmed(at, &receipt)?;
                 }
             }
-            // Nothing is passed on yet.
-            Kind::Offer | Kind::Answer | Kind::Forward | Kind::PassedReceipt | Kind::Ignored => {}
+            Kind::Offer => return self.offered(at, bytes),
+            Kind::Answer => return self.offer_answered(at, bytes),
+            Kind::Forward => return self.passed_on(at, bytes),
+            // Receipts are not passed on yet.
+            Kind::PassedReceipt | Kind::Ignored => {}
             Kind::Receipt => {
                 if let Some(receipt) = self.protocol.read_receipt(bytes, &peer)? {
                     self.confirmed(at, &receipt)?;
@@ -1449,6 +1460,11 @@ impl<'a> Session<'a> {
             Err(Refused::Flaw(flaw)) if !flaw.blames_sender(direct) => flaw,
             Err(refused) => return Err(refused.into()),
         };
+        if flaw == Flaw::Contradiction {
+            // Its source has signed this clock, and another member may hold the event. What is copied
+            // here next has to win there.
+            self.stated = self.stated.max(event.context().lamport);
+        }
         eprintln!(
             "[{}] Event of another member dropped: {flaw:?}. The link goes on.",
             self.peers.channels[at].name
@@ -1592,6 +1608,10 @@ impl<'a> Session<'a> {
             return Ok(self.hold(from, arrival, event)?);
         }
         if self.protocol.is_winner(event) {
+            let refused = matches!(result, Some(DeliveryDecision::Skipped(_)));
+            if !refused {
+                self.keep_for_others(from, at, event);
+            }
             for (i, channel) in self.peers.channels.iter_mut().enumerate() {
                 if i != from {
                     channel.source.others = channel.source.others.max(lamport);
@@ -1898,7 +1918,8 @@ impl<'a> Session<'a> {
         self.at_head(|session| {
             session.send_receipts(now)?;
             session.state_clock(now)?;
-            session.publish(now)
+            session.publish(now)?;
+            session.pass_on(now)
         })
     }
     /// Send the current publication to every member which is ready, until its receipt says that

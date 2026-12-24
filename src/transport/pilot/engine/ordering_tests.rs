@@ -27,6 +27,7 @@ mod ceiling;
 mod flood;
 mod gated;
 mod limits;
+mod passing;
 mod receipts;
 mod several;
 mod sources;

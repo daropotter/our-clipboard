@@ -95,6 +95,13 @@ impl BufferedDelivery {
     pub fn winner_hash(&self) -> Option<[u8; 32]> {
         self.delivery.winner_hash()
     }
+    /// The place of that event in the order, which no event may have which would win.
+    pub fn winner_order(&self) -> Option<(u64, DeviceId)> {
+        self.delivery.winner_order()
+    }
+    pub fn receiver(&self) -> &ReceiverSession {
+        self.delivery.receiver()
+    }
     /// Whether the text of this event is buffered or was the last one to be applied.
     pub fn has_text(&self, hash: &[u8; 32]) -> bool {
         self.pending.as_ref().is_some_and(|p| p.hash == *hash) || self.delivery.has_applied(hash)

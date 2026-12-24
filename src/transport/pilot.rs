@@ -10,6 +10,7 @@ mod limit;
 mod link;
 mod preflight;
 mod probe;
+mod relay_slot;
 mod source;
 mod status;
 use super::outbound::{

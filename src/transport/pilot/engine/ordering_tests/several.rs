@@ -472,11 +472,10 @@ fn a_member_which_missed_copies_of_another_one_is_brought_up_to_date() {
     b.copy("up to date");
     c.holds("up to date");
     assert_eq!([b.lost_links(), c.lost_links()], [0, 0]);
-    assert_eq!(
-        a.content(),
-        "a5",
-        "nobody passes on the text of another member"
-    );
+    // Device 3 offers it. But the two have not met in this run, so device 1 cannot tell how old the
+    // text of device 2 is. See `relayed` for those which have.
+    pass(u64::from(TTL));
+    assert_eq!(a.content(), "a5", "text of unknown age was applied");
     stop_all([a, b, c]);
 }
 
@@ -534,7 +533,7 @@ pub(super) struct Steps<'a, 'b> {
     copies: Sender<&'static str>,
     pub(super) applied: Receiver<String>,
     /// Keeps the replaced ends of `offer` open.
-    offered: Vec<Frames>,
+    pub(super) offered: Vec<Frames>,
     /// The status records of the session.
     pub(super) status: std::path::PathBuf,
     /// Keeps the other ends of later links open.
@@ -542,7 +541,7 @@ pub(super) struct Steps<'a, 'b> {
 }
 /// What the session sends is taken from the pipe at once, whenever the test looks at it. A pipe has
 /// little room, on Windows for a few receipts, and nothing more could be sent once it is full.
-struct Taken {
+pub(super) struct Taken {
     chunks: Receiver<Vec<u8>>,
     left: std::io::Cursor<Vec<u8>>,
 }

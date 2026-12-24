@@ -148,6 +148,28 @@ impl ReceiverSession {
         })
     }
 }
+/// What an event says about its age. It is worth no more than whoever has told it.
+#[derive(Debug, Clone, Copy)]
+pub struct AgeClaim {
+    pub source: SessionBinding,
+    pub created_boot_ms: u64,
+    pub ttl_ms: u32,
+}
+impl AgeClaim {
+    fn of(event: &VerifiedTextEvent<'_>) -> Self {
+        let context = event.context();
+        Self {
+            source: SessionBinding {
+                group: context.group,
+                membership: context.membership,
+                source: event.source(),
+                session: context.session,
+            },
+            created_boot_ms: context.created_boot_ms,
+            ttl_ms: context.ttl_ms,
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Freshness {
     Fresh,
@@ -307,13 +329,21 @@ impl ClockEstimate {
         receiver: &ReceiverSession,
         now_ms: u64,
     ) -> Result<Freshness, ClockError> {
-        let context = event.context();
+        self.assess_claim(&AgeClaim::of(event), receiver, now_ms)
+    }
+    /// The same for what somebody says about an event. Nothing may be applied for it.
+    pub fn assess_claim(
+        &self,
+        claim: &AgeClaim,
+        receiver: &ReceiverSession,
+        now_ms: u64,
+    ) -> Result<Freshness, ClockError> {
         let binding = self.binding;
         let local = receiver.binding;
-        if context.group != binding.group
-            || context.membership != binding.membership
-            || context.session != binding.source_session
-            || event.source() != binding.source
+        if claim.source.group != binding.group
+            || claim.source.membership != binding.membership
+            || claim.source.session != binding.source_session
+            || claim.source.source != binding.source
             || local.group != binding.group
             || local.membership != binding.membership
             || local.receiver != binding.receiver
@@ -331,7 +361,7 @@ impl ClockEstimate {
         if !self.latest.usable(&self.policy, now_ms) {
             return Err(ClockError::StaleCalibration);
         }
-        let (age_min, age_max) = self.age(context.created_boot_ms, now_ms)?;
+        let (age_min, age_max) = self.age(claim.created_boot_ms, now_ms)?;
         let earliest = i128::from(now_ms) - age_max;
         let latest = i128::from(now_ms) - age_min;
         if latest < i128::from(receiver.accept_after_ms) {
@@ -343,7 +373,7 @@ impl ClockEstimate {
         if age_max < 0 {
             return Ok(Freshness::Future);
         }
-        let ttl = i128::from(context.ttl_ms.min(receiver.max_ttl_ms));
+        let ttl = i128::from(claim.ttl_ms.min(receiver.max_ttl_ms));
         if age_min >= ttl {
             return Ok(Freshness::Expired);
         }

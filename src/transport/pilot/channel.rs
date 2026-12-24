@@ -5,6 +5,7 @@
 use super::engine::Config;
 use super::link::{self, Attempt, Failure, Link, LinkId, Reconnector, Supervision};
 use super::probe::ProbeSchedule;
+use super::relay_slot::Exchange;
 use super::source::Source;
 use super::*;
 use crate::{
@@ -86,6 +87,8 @@ pub(super) struct Channel {
     pub said_ahead: bool,
     /// Of the latest connection. It belongs to the peer's software, so it is constant for its session.
     pub version: wire::Version,
+    /// What was said on this connection about passing on events of others.
+    pub exchange: Exchange,
     pub resumed: bool,
     pub announced_resume: bool,
 }
@@ -129,6 +132,7 @@ impl Channel {
             said_former: false,
             said_ahead: false,
             version: wire::Version::First,
+            exchange: Exchange::default(),
             resumed: false,
             announced_resume: false,
         }
@@ -195,6 +199,7 @@ impl Channel {
         self.link = None;
         self.source.link_ended(self.id, self.version);
         self.ahead = None;
+        self.exchange = Exchange::default();
         self.announced_short_ttl = false;
         (self.said_former, self.said_ahead) = (false, false);
         self.joined = false;

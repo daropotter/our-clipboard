@@ -1,5 +1,5 @@
 //! Bounded synthetic protocol; public signing keys/sessions come from trusted setup pipes.
-use super::offer::{ANSWER_BYTES, OFFER_BYTES};
+use super::offer::{ANSWER_BYTES, OFFER_BYTES, Offer};
 use super::*;
 use crate::freshness::{BufferError, BufferedDelivery};
 use crate::receipts::{
@@ -14,10 +14,10 @@ use crate::{
         TEXT_EVENT_WIRE_OVERHEAD,
     },
     freshness::{
-        ADMISSION_CAPACITY, AdmissionError, BootClock, ClockBinding, ClockError, ClockEstimate,
-        ClockPolicy, ClockProbe, ClockReply, ClockRequest, DeliveryDecision, DeliveryError,
-        DeliveryReceiver, DurableAdmission, Freshness, PeerState, PendingEvent, ReceiverBinding,
-        ReceiverSession, SessionClock, StateError,
+        ADMISSION_CAPACITY, AdmissionError, AgeClaim, BootClock, ClockBinding, ClockError,
+        ClockEstimate, ClockPolicy, ClockProbe, ClockReply, ClockRequest, DeliveryDecision,
+        DeliveryError, DeliveryReceiver, DurableAdmission, Freshness, PeerState, PendingEvent,
+        ReceiverBinding, ReceiverSession, SessionClock, StateError,
     },
     identity::{DeviceId, DeviceIdentity},
 };
@@ -622,6 +622,41 @@ impl Protocol {
     /// Whether this event was admitted before. Its signature must have been verified.
     pub fn seen(&self, event: &ReceiptContext) -> ReplayDecision {
         self.delivery.seen(&event.event, &event.envelope_hash)
+    }
+    pub fn winner_hash(&self) -> Option<[u8; 32]> {
+        self.delivery.winner_hash()
+    }
+    pub fn is_own(&self, device: DeviceId) -> bool {
+        device == self.signing.identity.id()
+    }
+    /// Whether the offered event would win here and is not here yet. That its source has signed it is
+    /// only known once it is.
+    pub fn needs(&self, offer: &Offer) -> bool {
+        if self.winner_hash() == Some(offer.hash) {
+            return !self.delivery.has_text(&offer.hash);
+        }
+        let order = Some((offer.lamport, offer.source));
+        let key = offer.key(self.settings.group);
+        order > self.delivery.winner_order()
+            && self.delivery.seen(&key, &offer.hash) == ReplayDecision::New
+    }
+    /// How old the offered event is now, if it is what the offer says.
+    pub fn freshness_of(
+        &self,
+        offer: &Offer,
+        estimate: &ClockEstimate,
+    ) -> std::result::Result<Freshness, ClockError> {
+        let claim = AgeClaim {
+            source: SessionBinding {
+                group: self.settings.group,
+                membership: self.settings.membership,
+                source: offer.source,
+                session: offer.session,
+            },
+            created_boot_ms: offer.created_boot_ms,
+            ttl_ms: offer.ttl_ms,
+        };
+        estimate.assess_claim(&claim, self.delivery.receiver(), SessionClock.now_ms()?)
     }
     /// Whether this event still wins here, but its text is gone before it was applied. Its signature
     /// must have been verified.
