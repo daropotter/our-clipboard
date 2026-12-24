@@ -779,14 +779,15 @@ fn receipts_of_others_are_passed_once_on_each_link_and_never_come_back_for_good(
         take(&mut passed, &one, n, last, (1, 200));
         assert!(passed.len() <= MAX_PASSED_EVENTS + 1);
     }
-    let left = [96, 97, 98, 99, 2].map(|n| (n, applied));
+    // Whoever has signed fewer does not wait for all of those.
+    let left = [96, 2, 97, 98, 99].map(|n| (n, applied));
     assert_eq!(read(&mut passed, 6, nobody, 9), left);
     take(&mut passed, &one, 95, last, (1, 200));
     take(&mut passed, &one, u64::MAX, last, (1, 200));
     take(&mut passed, &two, 3, last, (1, 200));
     assert_eq!(
         read(&mut passed, 6, nobody, 9),
-        [(u64::MAX, applied), (3, applied)]
+        [(3, applied), (u64::MAX, applied)]
     );
     passed.forget(one.id());
     passed.send_again(6);

@@ -337,6 +337,44 @@ fn a_false_offer_does_not_stand_in_the_way_of_a_true_one() {
         });
     }
 }
+/// Devices 2 and 3 offer the same, one of which was slow before or was asked often enough.
+#[test]
+fn whoever_was_slow_is_asked_last_and_who_may_not_be_asked_again_keeps_nobody_waiting() {
+    let _alone = alone();
+    for (first, second) in [(2, 3), (3, 2)] {
+        Steps::pass_on_in(of_four(), Version::Second, |steps, b, c| {
+            let away = steps.has_met_fourth();
+            let mut asked = |steps: &mut Steps, seed| {
+                let end = if seed == 2 { &mut *b } else { &mut *c };
+                let mut said = steps.says(seed, end);
+                said.retain(|(kind, bytes)| *kind == Kind::Answer && bytes[32] == 2);
+                said.len()
+            };
+            let slow = steps.made_by(away, 4, 1, "slow");
+            steps.gives(first, offer(&slow)).unwrap();
+            assert_eq!(asked(steps, first), 1);
+            pass(3_000);
+            let event = steps.made_by(away, 4, 2, "text");
+            for seed in [first, second] {
+                steps.gives(seed, offer(&event)).unwrap();
+            }
+            assert_eq!([second, first].map(|seed| asked(steps, seed)), [1, 0]);
+            // The text is lost here each time.
+            steps.session.set_idle(true).unwrap();
+            let lose = |steps: &mut Steps| {
+                assert!(steps.remembered(4).buffered);
+                let key = members::key(4);
+                steps.session.protocol.drop_pending_from(&key);
+            };
+            steps.gives(second, forward(&event)).unwrap();
+            lose(steps);
+            assert_eq!([second, first].map(|seed| asked(steps, seed)), [1, 0]);
+            steps.gives(second, forward(&event)).unwrap();
+            lose(steps);
+            assert_eq!([second, first].map(|seed| asked(steps, seed)), [0, 1]);
+        });
+    }
+}
 /// Its computer sleeps or has lost the network: the connection looks fine until too long without a clock
 /// reply. Device 3 comes back after that.
 #[test]

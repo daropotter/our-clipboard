@@ -840,13 +840,13 @@ fn a_new_sample_does_not_hide_a_suspension_since_the_text_was_made() {
         }
     }
     // What is made after the first sample has the usual bounds, whichever sample it is judged with.
-    let next = f.event(2, 2, 104_001, 1);
+    let next = f.event(2, 2, 108_400, 1);
     let next = next
         .verify_with_trusted_key(&f.source.public_key())
         .unwrap();
     for estimate in [first, later] {
         assert_eq!(
-            estimate.assess(&next, &receiver, 99_500),
+            estimate.assess(&next, &receiver, 99_600),
             Ok(Freshness::Fresh)
         );
     }
