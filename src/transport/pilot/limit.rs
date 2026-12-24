@@ -28,7 +28,9 @@ pub(super) const CLOCKS: Rate = Rate {
     burst: 5,
     every_ms: 500,
 };
-/// Receipts of one member about the events of one other one, which this device passes on. The source
+/// Receipts of one member about the events of one other one, which this device passes on. Twice: once
+/// for those which it brings itself, and once for those which come through others, who could use it up
+/// with older ones. The source
 /// matters as well, or it could use up with its own events what the receiver has left for others. An
 /// honest receiver judges two events of a source each second and seldom says more than two things about one.
 pub(super) const RECEIPTS: Rate = Rate {

@@ -232,14 +232,14 @@ impl Session<'_> {
         // only counts for its signer once that was found to be right.
         let (now, source) = (wire::now()?, &mut channel.source);
         if source.passed.knows(&context, receipt.answer(), bytes, link)
-            || !source.takes_receipt(context.receiver, false, now)
+            || !source.takes_receipt(context.receiver, at == signer, false, now)
         {
             return Ok(());
         }
         let Some(verified) = self.protocol.read_passed(&receipt, &key)? else {
             return Ok(());
         };
-        source.takes_receipt(context.receiver, true, now);
+        source.takes_receipt(context.receiver, at == signer, true, now);
         // It arrives after the event was made, and its source listens for two TTLs from then on.
         let until = now + 2 * u64::from(ttl);
         source.passed.take(&verified, bytes.to_vec(), link, until);

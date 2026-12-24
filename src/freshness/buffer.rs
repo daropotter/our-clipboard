@@ -24,6 +24,8 @@ struct Pending {
     wire: Zeroizing<Vec<u8>>,
     key: [u8; 32],
     binding: SessionBinding,
+    /// When it was buffered first. It was made before that.
+    arrived_ms: u64,
 }
 /// Serialized session owner. Caller drives maintenance even while Idle/disconnected.
 /// No clipboard reads occur here. Stop/rebaseline the native observer separately on Idle exit.
@@ -213,6 +215,10 @@ impl BufferedDelivery {
         if verified.text().len() + TEXT_EVENT_WIRE_OVERHEAD > self.limit {
             return Err(BufferError::Capacity);
         }
+        let now = clock.now_ms().map_err(BufferError::Clock)?;
+        let hash = event.envelope_hash();
+        let known = self.pending.as_ref().filter(|p| p.hash == hash);
+        let arrived_ms = known.map_or(now, |p| p.arrived_ms);
         let decision = if self.idle {
             self.delivery.defer(&verified, estimate, clock)
         } else {
@@ -232,6 +238,7 @@ impl BufferedDelivery {
                         source: verified.source(),
                         session: c.session,
                     },
+                    arrived_ms,
                 });
             }
             Ok(DeliveryDecision::Applied { .. } | DeliveryDecision::AlreadyApplied { .. }) => {
@@ -274,6 +281,33 @@ impl BufferedDelivery {
             return Ok(self.pending.is_none().then_some(freshness));
         }
         Ok(None)
+    }
+    /// The same while the candidate can only be judged once there is a new sample: it is dropped if it
+    /// has expired for certain, by this sample or because its TTL has passed since it arrived. That the
+    /// sample is too old by now says nothing about it.
+    pub fn expire<C: BootClock>(
+        &mut self,
+        estimate: &ClockEstimate,
+        clock: &C,
+    ) -> Result<bool, BufferError> {
+        self.healthy()?;
+        let Some(p) = &self.pending else {
+            return Ok(false);
+        };
+        let event = SignedTextEvent::from_wire(&p.wire).map_err(BufferError::Verification)?;
+        let verified = event
+            .verify_with_trusted_key(&p.key)
+            .map_err(BufferError::Verification)?;
+        let now = clock.now_ms().map_err(BufferError::Clock)?;
+        // The source could have signed any TTL.
+        let ttl = event.context().ttl_ms.min(self.receiver().max_ttl_ms);
+        let ttl = u64::from(ttl);
+        let expired = now.saturating_sub(p.arrived_ms) >= ttl
+            || self.delivery.assess(&verified, estimate, now) == Ok(Freshness::Expired);
+        if expired {
+            self.pending = None;
+        }
+        Ok(expired)
     }
     /// Use a current authenticated estimate for pending_source(); this does not start a new session.
     pub fn retry_pending<C: BootClock>(
