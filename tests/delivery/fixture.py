@@ -14,7 +14,8 @@ container per node (see node.py) and one for the relay (see relay.py). A scenari
 
 Other shapes come from the same calls: more names (up to five), several cuts (a chain A-E cuts
 all pairs which are not neighbours), `node.idle(True)` for an Idle member and `node.stop()` for
-one which leaves. Messages carry step and node names only, never clipboard text.
+one which leaves. `fixture.throttle("a", mbit=10)` limits what a node sends, in its own network
+namespace, and `fixture.freeze("a")` stops one without a word. Messages carry step and node names only, never clipboard text.
 
 OUR_CLIPBOARD_TEST_CLI is the Linux binary, OUR_CLIPBOARD_TEST_IMAGE the image built from
 tests/delivery/Dockerfile, OUR_CLIPBOARD_TEST_PREFIX the prefix of containers and networks.
@@ -53,7 +54,7 @@ class Container:
         binary = os.environ.get("OUR_CLIPBOARD_TEST_CLI_" + name.upper(), BINARY)
         volumes = [(binary, "/pilot"), (ROOT / "tests/delivery" / script, "/" + script), *mounts]
         args = ["docker", "run", "--rm", "-i", "--init", "--name", self.container, "--log-driver", "none",
-                "--network", fixture.network, "--network-alias", alias, "-e", "OUR_CLIPBOARD_RELAY_TOKEN"]
+                "--network", fixture.network, "--network-alias", alias, "--cap-add", "NET_ADMIN", "-e", "OUR_CLIPBOARD_RELAY_TOKEN"]
         for source, target in volumes:
             args += ["-v", f"{source}:{target}:ro"]
         self.process = subprocess.Popen([*args, IMAGE, "python3", "/" + script], env=fixture.env,
@@ -295,6 +296,40 @@ class Fixture:
 
     def wait_holds(self, name, text, seconds=None):
         wait_for(lambda: self.holds(name, text), f"the copy at {name}", seconds or self.ttl_ms / 1000)
+
+    def root(self, name, *command):
+        """A command as root in the container of a node, for its network. Its processes do not have that right."""
+        result = subprocess.run(["docker", "exec", "-u", "0", self.nodes[name].container, *command], check=True,
+                                capture_output=True, text=True, timeout=30)
+        return result.stdout
+
+    def throttle(self, name, mbit, delay_ms=20):
+        """All which this node sends leaves at this rate, after a queue as long as that of a bad router."""
+        self.root(name, "tc", "qdisc", "replace", "dev", "eth0", "root", "netem",
+                  "rate", f"{mbit}mbit", "delay", f"{delay_ms}ms")
+
+    def unthrottle(self, name):
+        self.root(name, "tc", "qdisc", "del", "dev", "eth0", "root")
+
+    def sent_bytes(self, name):
+        return int(self.root(name, "cat", "/sys/class/net/eth0/statistics/tx_bytes"))
+
+    def freeze(self, name):
+        """As if the computer slept: its connections stay open and nothing comes over them."""
+        self.docker("pause", self.nodes[name].container)
+
+    def thaw(self, name):
+        self.docker("unpause", self.nodes[name].container)
+
+    def long_text(self, label, size):
+        """What `copy_long` and `holds_long` make a text of this size from."""
+        return {"token": self.text(label), "size": size}
+
+    def copy_long(self, name, text):
+        self.nodes[name].ask(do="copy_long", **text)
+
+    def holds_long(self, name, text):
+        return self.nodes[name].ask(do="holds_long", **text)["holds"]
 
     def check_content_free(self):
         for name, node in self.nodes.items():
