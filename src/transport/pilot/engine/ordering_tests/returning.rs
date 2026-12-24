@@ -7,6 +7,7 @@ use super::several::*;
 use super::*;
 use crate::events::EventContext;
 use crate::receipts::{Answer, SkipReason};
+use crate::transport::pilot::group::tests::append;
 
 const APPLIED: DeliveryOutcome = DeliveryOutcome::Applied;
 const BUFFERED: DeliveryOutcome = DeliveryOutcome::Buffered;
@@ -286,6 +287,35 @@ fn receipts_of_others_are_kept_only_where_they_can_be_of_use() {
         }
         assert_eq!(steps.waiting_receipts(4), 1 + 4);
         assert!(steps.link_is_open(2) && steps.link_is_open(3));
+    });
+}
+
+/// Device 3 was removed on a branch which this device does not follow, so its own head stays.
+#[test]
+fn receipts_of_a_member_removed_on_another_branch_are_not_passed_on() {
+    let _alone = alone();
+    let Mode::Group(history) = members_up_to(3) else {
+        unreachable!()
+    };
+    Steps::pass_on_in(of_four(), Version::Second, |steps, b, c| {
+        let away = steps.has_met_fourth();
+        let event = steps.made_by(away, 4, 1, "text");
+        for (seed, signer) in [(2, b.protocol.own()), (3, c.protocol.own())] {
+            let receipt = applied_by(signer, seed, &event);
+            steps.gives(seed, pass_receipt(&receipt)).unwrap();
+        }
+        assert_eq!(steps.waiting_receipts(4), 2);
+        let head = steps.session.protocol.membership();
+        let removal = members::remove(history.last().unwrap(), 2, 3);
+        append(&steps.member, &[removal]);
+        steps.session.follow(wire::now().unwrap()).unwrap();
+        assert_eq!(steps.session.protocol.membership(), head);
+        assert_eq!(steps.waiting_receipts(4), 1);
+        // Nor is another one of it taken from somebody who does not know that yet.
+        let receipt = applied_by(c.protocol.own(), 3, &event);
+        steps.gives(2, pass_receipt(&receipt)).unwrap();
+        assert_eq!(steps.waiting_receipts(4), 1);
+        assert_eq!(passed(steps.says(2, b)), [] as [Vec<u8>; 0]);
     });
 }
 
