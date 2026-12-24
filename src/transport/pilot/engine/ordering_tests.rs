@@ -211,7 +211,22 @@ struct How {
     first_version_only: bool,
     /// Instead of [`TTL`], also for the quiet period.
     ttl: Option<u32>,
+    /// Instead of [`RECONNECT_WINDOW`], which real time uses up while a device writes to a slow disk.
+    window: Option<Duration>,
 }
+/// The device writes copies to its disk between the two hellos of a new connection, and the peer comes
+/// back only once. So the attempt may not end because that takes long.
+const COPIES_WHILE_MEETING: How = How {
+    policy: Policy::Pilot,
+    sample_lifetime_ms: None,
+    wrong_by_ms: 0,
+    stored_clock: 0,
+    cut_off: None,
+    gate: Gate::Off,
+    first_version_only: false,
+    ttl: None,
+    window: Some(Duration::from_secs(60)),
+};
 /// The system session gate of the device.
 #[derive(Clone, Copy, Default)]
 enum Gate {
@@ -311,7 +326,7 @@ impl Device {
             url: relay.url.clone(),
             token: relay.token.clone(),
             outer: relay.outer.clone(),
-            window: RECONNECT_WINDOW,
+            window: how.window.unwrap_or(RECONNECT_WINDOW),
             tcp_wait: RECONNECT_TCP_WAIT,
         });
         let approved = mode.end(&signing, peer);
@@ -720,7 +735,7 @@ fn an_event_faster_than_the_clock_sample_is_held_and_applied_once(mode: Mode) {
 fn a_restarted_peer_wins_over_copies_made_after_the_hello_it_received(mode: Mode) {
     let relay = Harness::new();
     let (ours, theirs) = pipes();
-    let a = Device::start(&mode, 1, 2, Some(ours), Some(&relay));
+    let a = Device::open(COPIES_WHILE_MEETING, &mode, 1, 2, Some(ours), Some(&relay));
     let mut b = Peer::meet(&mode, 2, theirs, || {});
     b.synchronize();
     a.wait("ready", 1);
@@ -1004,7 +1019,14 @@ fn text_sent_before_the_update_ends_the_connection_unread() {
 fn a_new_head_moves_the_running_session_and_keeps_its_order() {
     let relay = Harness::new();
     let (ours, theirs) = pipes();
-    let a = Device::start(&group(), 1, 2, Some(ours), Some(&relay));
+    let a = Device::open(
+        COPIES_WHILE_MEETING,
+        &group(),
+        1,
+        2,
+        Some(ours),
+        Some(&relay),
+    );
     let mut b = Peer::meet(&group(), 2, theirs, || {});
     b.synchronize();
     a.wait("ready", 1);

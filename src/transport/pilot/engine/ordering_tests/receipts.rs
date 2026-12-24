@@ -282,7 +282,7 @@ impl Steps<'_, '_> {
         }
     }
     /// The current copy is sent to every member which it is still sent to.
-    fn pass_copy(&mut self) {
+    pub(super) fn pass_copy(&mut self) {
         for channel in &mut self.session.peers.channels {
             channel.last_sent = Some(0);
         }

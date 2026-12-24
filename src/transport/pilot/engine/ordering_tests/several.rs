@@ -27,6 +27,7 @@ pub(super) const PATIENT: How = How {
     gate: Gate::Off,
     first_version_only: false,
     ttl: None,
+    window: None,
 };
 pub(super) fn start(mode: &Mode, seed: u8, relay: &Harness) -> Device {
     start_with(mode, seed, relay, How::default())

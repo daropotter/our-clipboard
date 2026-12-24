@@ -61,7 +61,8 @@ fn clocks_which_come_too_fast_are_kept_in_memory_until_a_local_copy_needs_them()
             assert_eq!(copy.event.context().lamport, 1001);
             assert_eq!(steps.session.stated, 0);
             pass(400);
-            steps.pass_text();
+            // The link can be busy with a clock request.
+            steps.pass_copy();
             // The last one is written without a local copy as well.
             steps.arrives(&Arc::new(raise(c, 2000)));
             pass(500);
