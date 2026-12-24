@@ -44,7 +44,8 @@ const DRIFT_HORIZON_MS: u64 = 2 * wire::CLOCK_SAMPLE_LIFETIME_MS;
 const GRANULARITY_MARGIN_MULTIPLIER: u64 = 8;
 const APPLY_RETRY_INTERVAL_MS: u64 = 250;
 const SEND_RETRY_INTERVAL_MS: u64 = 500;
-/// How often a peer is told the clock at most. It writes each new value to its disk.
+/// How often a peer is told the clock at most. One from before [`limit::CLOCKS`] writes each new value
+/// to its disk.
 const CLOCK_STATEMENT_INTERVAL_MS: u64 = 1000;
 /// Every refusal of a clock, also by versions with a limit relative to their own clock, means a
 /// larger lead than this.
