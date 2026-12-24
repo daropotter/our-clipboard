@@ -41,6 +41,9 @@ def main(fixture):
     # which it knows from before the cut.
     fixture.step("forwarding-c-gets-copy-of-a-through-b")
     receipts, expired, applied = len(a.confirmations()), a.events("local_event_expired"), c.events("local_applied")
+    # Without its connection c is certain about the age of what a has copied only if that was made some
+    # seconds after its own quiet period.
+    time.sleep(3)
     from_a = fixture.text("while-cut")
     copied = time.monotonic()
     fixture.copy("a", from_a)
