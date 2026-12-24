@@ -981,8 +981,8 @@ impl Protocol {
         SignedReceipt::sign(context, answer, &self.signing.identity).map_err(|_| Error::Worker)
     }
     /// A receipt of version 2 from the device at the other end. None if it is not from that device
-    /// or not about an event of this one. Nobody sends such a receipt yet, and it counts for
-    /// nothing, but a later version may pass on the receipts of others.
+    /// or not about an event of this one. Nobody sends such a receipt, and it counts for nothing: those
+    /// of others have a frame of their own.
     pub fn read_receipt(&self, bytes: &[u8], peer: &PublicPeer) -> Result<Option<VerifiedReceipt>> {
         let receipt = SignedReceipt::from_wire(bytes).map_err(|_| Error::Frame)?;
         let context = receipt.context();
@@ -993,6 +993,21 @@ impl Protocol {
         }
         let verified = receipt.verify_with_trusted_key(&peer.key);
         verified.map(Some).map_err(|_| Error::Authentication)
+    }
+    /// A receipt which passes through others, of the member with this key. None if it does not belong
+    /// here. Whoever passes it on has checked the signature, or should have.
+    pub fn read_passed(
+        &self,
+        receipt: &SignedReceipt,
+        key: &[u8; 32],
+    ) -> Result<Option<VerifiedReceipt>> {
+        let verified = receipt.verify_with_trusted_key(key);
+        let verified = verified.map_err(|_| Error::Frame)?;
+        let context = receipt.context();
+        let current = context.event.group == self.settings.group
+            && context.membership == self.settings.membership
+            && context.event.source != context.receiver;
+        Ok(current.then_some(verified))
     }
     /// The receipts of an own event; nobody is expected yet.
     pub fn receipts(&self, event: &SignedTextEvent) -> Result<DeliveryTracker> {

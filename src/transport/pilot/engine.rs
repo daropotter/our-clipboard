@@ -21,7 +21,7 @@ use crate::{
     identity::DeviceId,
     receipts::{
         DeliveryLedger, DeliveryOutcome, DeliveryTracker, ReceiptContext, ReceiptDecision,
-        SkipReason, VerifiedReceipt,
+        SignedReceipt, SkipReason, VerifiedReceipt,
     },
     session::{ClipboardSession, NativeSession},
 };
@@ -833,6 +833,9 @@ impl<'a> Session<'a> {
             if let Some(out) = &mut self.outgoing {
                 out.tracker.forget(channel.device);
             }
+            for other in &mut self.peers.channels {
+                other.source.passed.forget(channel.device);
+            }
         }
         let Some(roster) = &self.peers.roster else {
             return Ok(());
@@ -897,7 +900,12 @@ impl<'a> Session<'a> {
         channel.attach(link, now);
         channel.resumed = known;
         channel.announced_resume = false;
-        self.supervision.connected(channel.id);
+        let id = channel.id;
+        for other in &mut self.peers.channels {
+            other.source.reports.pass_again(id);
+            other.source.passed.send_again(id);
+        }
+        self.supervision.connected(id);
         let heard = self.hear(at, stated);
         self.contain(at, now, heard)?;
         let channel = &mut self.peers.channels[at];
@@ -1159,8 +1167,8 @@ impl<'a> Session<'a> {
             Kind::Offer => return self.offered(at, bytes),
             Kind::Answer => return self.offer_answered(at, bytes),
             Kind::Forward => return self.passed_on(at, bytes),
-            // Receipts are not passed on yet.
-            Kind::PassedReceipt | Kind::Ignored => {}
+            Kind::PassedReceipt => return self.passed_receipt(at, bytes),
+            Kind::Ignored => {}
             Kind::Receipt => {
                 if let Some(receipt) = self.protocol.read_receipt(bytes, &peer)? {
                     self.confirmed(at, &receipt)?;
@@ -1170,7 +1178,8 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
-    /// The peer says what became of a copy of this device. A receipt for a copy which is not known
+    /// A member says what became of a copy of this device, on its own link or through another one. `at`
+    /// is where that member is. A receipt for a copy which is not known
     /// any more, or which says nothing new, changes nothing.
     fn confirmed(&mut self, at: usize, receipt: &VerifiedReceipt) -> Result<()> {
         let group = self.peers.roster.is_some();
@@ -1921,7 +1930,8 @@ impl<'a> Session<'a> {
             session.send_receipts(now)?;
             session.state_clock(now)?;
             session.publish(now)?;
-            session.pass_on(now)
+            session.pass_on(now)?;
+            session.pass_receipts(now)
         })
     }
     /// Send the current publication to every member which is ready, until its receipt says that

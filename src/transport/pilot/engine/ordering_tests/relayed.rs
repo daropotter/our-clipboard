@@ -52,6 +52,12 @@ fn two_members_which_lost_their_link_stay_in_sync_through_a_third_one() {
         pass(500);
         let copies = devices.iter().map(|d| d.count("local_applied"));
         assert_eq!(copies.sum::<usize>(), 2 * (n + 1), "applied twice: {text}");
+        // Whoever has made it hears of both, one of them through device 2 unless that is the source.
+        from.until("both receipts", |d| {
+            d.confirmations().last() == Some(&(2, 2))
+                && d.deliveries().last() == Some(&[2, 0, 0, 0, 0, 0])
+        });
+        assert_eq!(from.count("local_event_expired"), 0);
     }
     // Links are neither closed nor made again for that, and later repetitions change nothing.
     let lost = devices.iter().map(Device::lost_links);
@@ -118,6 +124,9 @@ fn a_text_goes_round_a_cycle_of_four_once() {
         pass(1_000);
         let counts = devices.iter().map(|d| d.count("local_applied"));
         assert_eq!(counts.sum::<usize>(), applied, "{text}");
+        from.until("three receipts", |d| {
+            d.deliveries().last() == Some(&[3, 0, 0, 0, 0, 0])
+        });
     }
     // Nothing goes round any more. What is left are the clock probes of four connections.
     let sent = || relay.capture.lock().unwrap().len();
@@ -147,6 +156,10 @@ fn a_chain_of_four_works_and_heals_after_a_restart_in_between() {
     for (from, text) in [(0, "there"), (3, "and back")] {
         devices[from].copy(text);
         devices.iter().for_each(|device| device.holds(text));
+        // The last one comes through two others.
+        devices[from].until("three receipts", |d| {
+            d.deliveries().last() == Some(&[3, 0, 0, 0, 0, 0])
+        });
     }
     let old = std::mem::replace(
         &mut devices[2],

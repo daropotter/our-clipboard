@@ -309,7 +309,7 @@ fn an_event_of_another_device_ends_a_pair() {
 /// The session never does this yet, see [`Arrival::direct`]. An event of device 2 which arrived on
 /// the link of device 3.
 impl Steps<'_, '_> {
-    fn passed_on(&self) -> Arrival {
+    pub(super) fn passed_on(&self) -> Arrival {
         Arrival {
             link: self.session.peers.channels[self.at(3)].id,
             source: DeviceId::from_public_key(&members::key(2)),

@@ -223,6 +223,12 @@ asked. A member which was asked and does not send the text within three seconds 
 any longer if another one offers it. Of copies above 4096 bytes, one is passed on over a connection and the next one
 only after a clock reply, five seconds later at most, so that they never cost the connection.
 
+The answers of the receiver come back in the same way: to the source itself if it is connected, and
+otherwise to every connected member, each of which passes them on. They are signed by the receiver, so
+nobody can say for somebody else that a text was applied; whoever is in between can only keep them back.
+A member remembers the last four answers of each other member to each source, for two TTLs. They contain
+no text.
+
 The text is held in memory only, at most one for the whole device in addition to the others, and is wiped when
 its TTL ends, something newer is copied, or the membership changes. What is passed on counts for the
 [limits](#limits-for-each-member) of its source, and not for whoever passes it on.

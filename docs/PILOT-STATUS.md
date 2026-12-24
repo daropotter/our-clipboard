@@ -111,7 +111,8 @@ something does not work, for [`client status`](CLIENT.md#reasons):
   record for each member which applied it, for example
   `{"version":1,"event":"peer_application_confirmed","applied":1,"expected":2}`: `applied` members of
   the `expected` ones to which the text was sent. A member which was away is not expected; it
-  is once it returns in time to get the text.
+  is once it returns in time to get the text, or once its receipt comes
+  [through another member](CLIENT.md#copies-through-another-member).
 - `delivery_progress` (client with `--group` only): a member said something new about one of the
   latest copies made here, see [below](#what-became-of-a-copy).
 - `local_event_expired`: the outstanding local event reached its original TTL
@@ -173,7 +174,9 @@ client writes how many of all other members said what so far:
   stderr says why. If the age could not be judged, it is sent again and can still be applied.
 - `failed`: applying it went wrong at that device. It is sent again until its TTL ends.
 - `unconfirmed`: nothing was heard, also from a member which is away or has
-  [an older version](CLIENT.md#versions-in-a-group).
+  [an older version](CLIENT.md#versions-in-a-group). A member which got the copy
+  [through another one](CLIENT.md#copies-through-another-member) answers in the same way back. If that
+  way is gone, it stays `unconfirmed` although it may hold the text.
 - `later_copies`: how many copies were made here after this one; 0 is the latest one. Members have
   one more TTL after the first to say what became of a copy, also of one which was replaced.
 
