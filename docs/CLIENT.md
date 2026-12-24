@@ -213,8 +213,7 @@ which the source itself has given to the receiver. So a copy comes this way only
   computer which was suspended meanwhile, and is certain of the age only from two to three seconds after
   the copy was made until two to three seconds before its TTL ends. With `--ttl-ms` below about 6000
   nothing passes this way. The same holds for what was copied in the first three seconds
-  after the quiet period of the receiver, and for what was copied
-  [before a connection came back](#while-it-runs);
+  after the quiet period of the receiver;
 - it has at most 65,314 bytes. Longer copies still reach only the members which are
   connected to the source;
 - the member in between is not Idle. A member which is Idle itself still receives copies this way.
@@ -371,11 +370,9 @@ The protocol has not been reviewed by anyone outside the project.
 
 - Start the two computers in any order, any time apart. A waiting client stays
   in the relay room for 110 seconds per attempt.
-- A lost transport continues the same session; copies keep their original TTL. In a group
-  ([`our-clipboard-group/2`](#versions-in-a-group)) a text which was copied before the connection came back
-  is applied two to three seconds after it was copied at the earliest, and not in the last ones of its TTL:
-  one of the computers may have been suspended meanwhile, and its clock may be wrong by a second for that.
-  With `--ttl-ms` below about 6000 such a text is not applied.
+- A lost transport continues the same session; copies keep their original TTL. If a computer was suspended
+  after the copy, the clock which counts through that may be wrong for a moment. How much was not
+  measured; a text could then be applied that much after its TTL, by assumption at most a second.
 - A restarted peer is accepted as a new session. Nothing copied before that is
   sent to it.
 - [`client pause`](#status-and-control) ends the session and keeps the client running.

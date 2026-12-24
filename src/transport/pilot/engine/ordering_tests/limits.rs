@@ -3,7 +3,6 @@
 use super::flood::event_made;
 use super::receipts::{answers, kinds, outcomes};
 use super::several::*;
-use super::sources::LONG_TTL;
 use super::*;
 use crate::receipts::SkipReason;
 use crate::transport::pilot::group::tests::append;
@@ -650,8 +649,6 @@ fn a_member_cannot_renew_its_allowance_by_connecting_again() {
             };
             steps.meet_third_again(theirs);
             assert_eq!(steps.held(3), None);
-            // The next text is not from before the connection.
-            pass(300);
             let context = crate::events::EventContext {
                 session: theirs.session,
                 ..made(c, 60, "-").context()
@@ -660,7 +657,7 @@ fn a_member_cannot_renew_its_allowance_by_connecting_again() {
             steps.arrives(&Arc::new(again));
             steps.maintains();
             assert_eq!((steps.held(3), steps.texts().len()), (Some(60), 0));
-            pass(200);
+            pass(500);
             if restart {
                 // Only a sample of its new session says how old it is.
                 let at = steps.at(3);
@@ -680,8 +677,8 @@ fn a_member_cannot_renew_its_allowance_by_connecting_again() {
 fn a_large_text_which_waited_on_a_lost_connection_is_asked_for_again() {
     let _alone = alone();
     let mut again = Vec::new();
-    let test = |steps: &mut Steps, _: &mut Peer, c: &mut Peer| {
-        pass(5_000);
+    let [_, to_c] = Steps::run_as(Version::Second, |steps, c| {
+        pass(300);
         (1..=2).for_each(|clock| steps.arrives(&large(c, clock)));
         let third = large(c, 3);
         steps.arrives(&third);
@@ -698,8 +695,7 @@ fn a_large_text_which_waited_on_a_lost_connection_is_asked_for_again() {
         pass(250);
         steps.maintains();
         steps.answers_all();
-        // Half of the TTL after the first ones.
-        pass(4_500);
+        pass(1000);
         steps.maintains();
         assert_eq!(steps.texts().len(), 1);
         steps.answers_all();
@@ -707,8 +703,7 @@ fn a_large_text_which_waited_on_a_lost_connection_is_asked_for_again() {
         again.extend(std::iter::from_fn(|| {
             wire::read_frame(&mut input, Version::Second).ok()
         }));
-    };
-    let [_, to_c] = Steps::run_for(LONG_TTL, members_up_to(3), Version::Second, test);
+    });
     assert_eq!(outcomes(&to_c), [APPLIED, APPLIED, BUFFERED]);
     let again = answers(&again);
     let third: Vec<_> = again.iter().filter(|(clock, _)| *clock == 3).collect();
