@@ -38,7 +38,7 @@ impl Steps<'_, '_> {
         self.session.receive(at).unwrap();
         self.session.take_stated().unwrap();
     }
-    fn maintains(&mut self) {
+    pub(super) fn maintains(&mut self) {
         self.session.next_retry = 0;
         self.session.maintain(wire::now().unwrap()).unwrap();
     }

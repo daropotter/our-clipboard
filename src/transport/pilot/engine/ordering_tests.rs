@@ -49,6 +49,11 @@ thread_local! {
     static RIGHT: WallClock = WallClock::at(TODAY);
     static FAKE: RefCell<Option<Fake>> = const { RefCell::new(None) };
     static SAMPLE_LIFETIME_MS: Cell<Option<u64>> = const { Cell::new(None) };
+    static STEPS_TTL: Cell<u32> = const { Cell::new(TTL) };
+}
+/// That of the ends which the test on this thread drives itself.
+fn steps_ttl() -> u32 {
+    STEPS_TTL.get()
 }
 /// A shorter clock sample lifetime for the session on this thread.
 pub(super) fn sample_lifetime_ms() -> Option<u64> {
@@ -522,7 +527,7 @@ fn by_hand() -> Config {
     Config {
         role: "by hand",
         seconds: None,
-        ttl: TTL,
+        ttl: steps_ttl(),
         drift: 1000,
         granularity: 1,
         reconnect: false,
@@ -538,7 +543,7 @@ fn introduction(own: &SigningPeer) -> Introduction {
     Introduction {
         key: own.key,
         session: own.session,
-        ttl_ms: TTL,
+        ttl_ms: steps_ttl(),
         watermark: 0,
     }
 }
@@ -573,7 +578,7 @@ impl Peer {
                 before_hello();
                 Hello {
                     peer: own.public(),
-                    ttl: TTL,
+                    ttl: steps_ttl(),
                     watermark: 0,
                 }
                 .send(&mut output)

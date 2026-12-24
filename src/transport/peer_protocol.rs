@@ -500,6 +500,10 @@ impl Protocol {
     pub fn is_former(&self, event: &SignedTextEvent) -> bool {
         self.former.contains(&event.context().membership)
     }
+    #[cfg(test)]
+    pub fn add_former(&mut self, membership: [u8; 32]) {
+        self.former.push(membership);
+    }
     /// Forget a buffered event of a device which may no longer be a member.
     pub fn drop_pending_from(&mut self, peer: &[u8; 32]) {
         self.delivery
@@ -594,6 +598,13 @@ impl Protocol {
     /// Whether this event was admitted before. Its signature must have been verified.
     pub fn seen(&self, event: &ReceiptContext) -> ReplayDecision {
         self.delivery.seen(&event.event, &event.envelope_hash)
+    }
+    /// Whether this event still wins here, but its text is gone before it was applied. Its signature
+    /// must have been verified.
+    pub fn lost(&self, event: &ReceiptContext) -> bool {
+        self.seen(event) == ReplayDecision::Duplicate
+            && self.delivery.winner_hash() == Some(event.envelope_hash)
+            && !self.delivery.has_text(&event.envelope_hash)
     }
     /// Raise the clock to that of an event from the current session of its source, as an older
     /// device does it: at once. A session puts the commit off.

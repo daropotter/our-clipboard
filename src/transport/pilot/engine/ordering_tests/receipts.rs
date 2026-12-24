@@ -232,19 +232,20 @@ impl Steps<'_, '_> {
         deliveries(records(&self.status))
     }
     /// Device 3 connects again in this session, the same one or that of a restart, and this device takes it over as usual. Returns
-    /// what device 3 reads. The probes are left out: the link counts as ready.
+    /// what device 3 reads. The link counts as ready, after a clock probe which takes no time.
     pub(super) fn meet_third_again(&mut self, theirs: PublicPeer) -> Box<dyn Read + Send> {
         // It copied something before that, not at this very moment.
         pass(1);
         let ((input, output), (their_input, mut their_output)) = pipes();
         let (own, clock) = (self.session.own.peer, self.session.protocol.watermark());
+        let ttl = steps_ttl();
         let answers = thread::spawn(move || {
             let directory = tempfile::tempdir().unwrap();
             let store = Mutex::new(members_up_to(3).store(3, directory.path()).unwrap());
             let introduction = Introduction {
                 key: theirs.key,
                 session: theirs.session,
-                ttl_ms: TTL,
+                ttl_ms: ttl,
                 watermark: clock,
             };
             let mut input = their_input;
@@ -254,7 +255,7 @@ impl Steps<'_, '_> {
         });
         let hello = Hello {
             peer: own,
-            ttl: TTL,
+            ttl,
             watermark: clock,
         };
         let end = (self.member.clone(), members::key(3));
@@ -264,10 +265,20 @@ impl Steps<'_, '_> {
         // Closing it would end the link.
         self.kept.push(Box::new(their_output));
         let now = wire::now().unwrap();
-        self.session.adopt(members::key(3), link, now).unwrap();
         let at = self.at(3);
+        self.session.adopt(members::key(3), link, now).unwrap();
+        let probe = self.session.protocol.start_probe(&theirs).unwrap();
+        let reply = ClockReply::sign(probe.request(), &process(3).identity, now, now);
+        let sample = self
+            .session
+            .protocol
+            .finish_probe(probe, &reply.unwrap(), &theirs);
         let channel = &mut self.session.peers.channels[at];
         assert!(!channel.ready() && channel.resumed);
+        // A restarted device is not known well enough yet.
+        if channel.source.estimate.is_some() {
+            channel.source.estimate = Some(sample.unwrap());
+        }
         (channel.calibrated, channel.sent_ready, channel.peer_ready) = (true, true, true);
         assert!(channel.ready());
         their_input

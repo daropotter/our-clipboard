@@ -95,6 +95,10 @@ impl BufferedDelivery {
     pub fn winner_hash(&self) -> Option<[u8; 32]> {
         self.delivery.winner_hash()
     }
+    /// Whether the text of this event is buffered or was the last one to be applied.
+    pub fn has_text(&self, hash: &[u8; 32]) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.hash == *hash) || self.delivery.has_applied(hash)
+    }
     /// See [`ReplayGuard::seen`].
     pub fn seen(&self, event: &EventKey, hash: &[u8; 32]) -> ReplayDecision {
         self.delivery.seen(event, hash)

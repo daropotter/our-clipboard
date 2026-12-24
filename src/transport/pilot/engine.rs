@@ -789,6 +789,7 @@ impl<'a> Session<'a> {
     fn forget(&mut self, at: usize, now: u64) -> Result<()> {
         let channel = &mut self.peers.channels[at];
         channel.since = now;
+        channel.source.held = None;
         let (key, device) = (channel.key, channel.device);
         self.protocol.drop_pending_from(&key);
         self.withdraw(device)
@@ -900,8 +901,7 @@ impl<'a> Session<'a> {
             self.withdraw(device)?;
         }
         if replaced {
-            // They are about events of the old session.
-            self.peers.channels[at].source.reports.clear();
+            self.peers.channels[at].source.restarted();
             self.status.event(StatusEvent::PeerSessionReplaced)?;
             eprintln!(
                 "[{name}] PEER SESSION REPLACED: the approved peer restarted; its old session is retired and unconfirmed text is not resent."
@@ -1468,13 +1468,22 @@ impl<'a> Session<'a> {
         event: &Arc<SignedTextEvent>,
     ) -> std::result::Result<(), Refused> {
         let name = self.peers.channels[at].name.clone();
+        let from = self.peers.source(arrival.source);
+        if !direct {
+            // Whoever passes on an event has checked its signature, or should have. So do that before
+            // anything else: what this device knows or lacks at the moment may not hide a forgery.
+            let key = self.peers.channels[from.ok_or(Flaw::UntrustedSource)?].key;
+            if self.protocol.flaw(event, &key, None) == Some(Flaw::Forged) {
+                return Err(Flaw::Forged.into());
+            }
+        }
         if self.protocol.is_former(event) {
             if !std::mem::replace(&mut self.peers.channels[at].said_former, true) {
                 eprintln!("[{name}] Peer events skipped: signed under an earlier membership.");
             }
             return Ok(());
         }
-        let from = (self.peers.source(arrival.source)).ok_or(Flaw::UntrustedSource)?;
+        let from = from.ok_or(Flaw::UntrustedSource)?;
         let channel = &self.peers.channels[from];
         let (key, known) = (channel.key, channel.source.known);
         let Some((peer, _)) = &known else {
@@ -1532,14 +1541,17 @@ impl<'a> Session<'a> {
         let newer = |held: &Held| held.event.context().lamport > lamport;
         let newer = source.held.as_ref().is_some_and(newer);
         let allowed = source.limits.next(event, self.o.ttl, large) <= now;
-        if !allowed || newer || (known && !direct) {
+        // Somebody else may only repeat what is still needed here.
+        let repeated = known && !direct && !self.protocol.lost(&context);
+        if !allowed || newer || repeated {
             // It may only take the place of another one if it is from the source.
             if let Some(flaw) = flaw(&self.protocol) {
                 return Err(flaw.into());
             }
             // One which was admitted before has had its turn. If its source still needs an answer, it
-            // repeats the event. Anybody else could use up the allowance of the source with it.
-            if !known {
+            // repeats the event. Anybody else could use up the allowance of the source with it. Only a
+            // text which was lost here waits as well.
+            if !known || (!direct && !repeated) {
                 self.stated = self.stated.max(lamport);
                 if self.put_off(from, arrival, event, context, now)? && !allowed {
                     self.limited(from, now)?;
@@ -1594,6 +1606,10 @@ impl<'a> Session<'a> {
             .take(event, self.o.ttl, large.filter(|_| written), now);
         source.knows = source.knows.max(lamport);
         source.copied = source.copied.max(lamport);
+        let passer = &mut self.peers.channels[at].source;
+        // Whoever passes on an event has seen its clock as well.
+        passer.knows = passer.knows.max(lamport);
+        let source = &mut self.peers.channels[from].source;
         let held = source
             .held
             .take_if(|held| held.event.context().lamport <= lamport);
@@ -1802,7 +1818,9 @@ impl<'a> Session<'a> {
     }
     /// Apply a buffered event once that is possible, or drop it once it is too old. Its age can
     /// only be judged with the clock of the device it came from. It was valid when it arrived, so
-    /// whatever is found wrong now does not concern another link than that of its source.
+    /// whatever is found wrong now does not concern another link than that of its source. That link
+    /// need not be there if it is of the second version: the source may be gone, and another member
+    /// may have brought the text. What the clock samples still say decides.
     fn pending(&mut self, now: u64) -> Result<()> {
         if now < self.next_retry {
             return Ok(());
@@ -1821,7 +1839,11 @@ impl<'a> Session<'a> {
             return Ok(());
         };
         let session = match &mut self.clipboard {
-            Some(session) if !self.idle && channel.ready() => session,
+            Some(session)
+                if !self.idle && (channel.ready() || channel.version == Version::Second) =>
+            {
+                session
+            }
             _ => {
                 let result = match self.protocol.maintain(estimate) {
                     Ok(Some(outcome)) => self.acknowledge(at, context, outcome),

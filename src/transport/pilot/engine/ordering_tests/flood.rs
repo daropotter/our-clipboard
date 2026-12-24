@@ -20,7 +20,7 @@ pub(super) fn event_made(peer: &Peer, clock: u64, text: &str, created: u64) -> S
         lamport: clock,
         created_unix_ms: 1,
         created_boot_ms: created,
-        ttl_ms: TTL,
+        ttl_ms: steps_ttl(),
     };
     let own = peer.protocol.own().key;
     let seed = (1..=3).find(|seed| members::key(*seed) == own).unwrap();
@@ -35,7 +35,7 @@ impl Peer {
         let introduction = Introduction {
             key: own.key,
             session: own.session,
-            ttl_ms: TTL,
+            ttl_ms: steps_ttl(),
             watermark: self.protocol.watermark(),
         };
         let (store, key) = (Mutex::new(store), members::key(1));
@@ -85,7 +85,7 @@ impl Steps<'_, '_> {
         self.session.publish_clock();
         let hello = Hello {
             peer: self.session.own.peer,
-            ttl: TTL,
+            ttl: steps_ttl(),
             watermark: self.session.own.watermark.load(Ordering::Relaxed),
         };
         meanwhile(self);
