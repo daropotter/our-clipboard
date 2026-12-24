@@ -179,8 +179,14 @@ fn a_receipt_goes_unchanged_to_its_source_and_only_there_while_that_is_linked() 
         steps.session.set_idle(false).unwrap();
         assert_eq!(passed(steps.says(2, b)), [second]);
         assert_eq!(passed(steps.says(3, c)), [] as [Vec<u8>; 0]);
+        // Whoever has brought it: the source is linked, so nobody else needs it.
+        let event = made(b, 5, "text");
+        steps
+            .gives(2, pass_receipt(&applied_by(away, 4, &event)))
+            .unwrap();
+        assert_eq!(passed(steps.says(3, c)), [] as [Vec<u8>; 0]);
         // A buffered one which is applied later, twice in the wrong order.
-        let event = made(b, 2, "next");
+        let event = made(b, 6, "next");
         let applied = applied_by(away, 4, &event);
         let buffered = receipt_by(away, 4, &event, Answer::first(BUFFERED));
         steps.gives(3, pass_receipt(&applied)).unwrap();
@@ -314,6 +320,12 @@ fn an_own_receipt_goes_through_another_member_and_to_the_source_when_it_returns(
             steps.session.set_idle(false).unwrap();
             assert_eq!(said(steps.says(3, c)), expected(APPLIED));
             assert_eq!(said(steps.says(3, c)), []);
+            if second {
+                steps.loses(3);
+                let input = steps.meet_third_again(c.protocol.own());
+                c.input = Box::new(Taken::from(input));
+                assert_eq!(said(steps.says(3, c)), [APPLIED]);
+            }
             // It waits for the source as well.
             let reports = &mut steps.source(2).reports;
             let mut waiting = 0;
