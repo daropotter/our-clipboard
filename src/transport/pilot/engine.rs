@@ -1,6 +1,7 @@
 //! One application session: hello, admission, buffering, application receipts,
 //! Idle/Pause and reconnect, with one peer or with every other member of a group. The runner supplies the streams, settings and status
 //! output; nothing here parses arguments or establishes the first connection.
+use super::super::chunks::{self, Fetch, Room};
 use super::super::peer_protocol::{Flaw, Protocol, Refused, Retried, Settings, Version};
 use super::channel::{Channel, Outcome, Own};
 use super::gate::SessionGate;
@@ -36,6 +37,8 @@ mod passing;
 // Bound network work per iteration so native observation/retries remain serviceable.
 const MAX_FRAMES_PER_TICK: usize = 8;
 const NATIVE_POLL_MS: u64 = 15;
+/// While a text passes in pieces, since each round moves only one of them on a connection.
+const BUSY_POLL_MS: u64 = 3;
 // Lets the receiver be certain of the age at once on an ordinary link, without renewing TTL. The
 // reply of its clock probe took the same way as the event, so only a sample which was much slower
 // than the event can still make it wait; see Session::hold.
@@ -1179,8 +1182,11 @@ impl<'a> Session<'a> {
             Kind::Answer => return self.offer_answered(at, bytes),
             Kind::Forward => return self.passed_on(at, bytes),
             Kind::PassedReceipt => return self.passed_receipt(at, bytes),
-            // Nobody is told that this device understands them, so nobody sends them.
-            Kind::Abilities | Kind::Fetch | Kind::Room | Kind::Chunk => {}
+            Kind::Abilities => channel.exchange.is_able(chunks::abilities(bytes)?),
+            Kind::Fetch => channel.exchange.requested(Fetch::from_wire(bytes)?),
+            Kind::Room => channel.exchange.has_room(Room::from_wire(bytes)?),
+            // Nobody was asked for any.
+            Kind::Chunk => {}
             Kind::Ignored => {}
             Kind::Receipt => {
                 if let Some(receipt) = self.protocol.read_receipt(bytes, &peer)? {
@@ -1826,11 +1832,16 @@ impl<'a> Session<'a> {
     }
     fn local_copy(&mut self) -> Result<()> {
         let (o, role) = (self.o, self.role);
+        let wait = if self.is_busy() {
+            BUSY_POLL_MS
+        } else {
+            NATIVE_POLL_MS
+        };
         let Some(session) = &mut self.clipboard else {
             return Ok(());
         };
         let copy = session
-            .next_local_text(Duration::from_millis(NATIVE_POLL_MS))
+            .next_local_text(Duration::from_millis(wait))
             .map_err(|_| {
                 eprintln!("[{role}] Native clipboard observation failed.");
                 Error::Worker

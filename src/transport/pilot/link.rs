@@ -191,6 +191,11 @@ impl Link {
             _ => Some(Error::Frame),
         }
     }
+    /// See [`Writer::waits`].
+    #[cfg(test)]
+    pub fn waits(&self) -> bool {
+        self.writer.waits()
+    }
     pub fn disconnected(&self) {
         self.fault.fetch_max(1, Ordering::Relaxed);
     }

@@ -2,6 +2,7 @@
 //! one piece of a long text. The message goes first. So a clock reply waits for the piece which is just
 //! being written and never for the rest of the text, however long that is.
 use super::*;
+use crate::transport::chunks::MIN_CHUNK_FRAME;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
@@ -84,7 +85,8 @@ impl Writer {
             return Queued::Never;
         }
         let place = match kind {
-            Kind::Chunk => &mut waiting.piece,
+            // One without text says that no more will come, which is a message.
+            Kind::Chunk if bytes.len() > MIN_CHUNK_FRAME => &mut waiting.piece,
             _ => &mut waiting.message,
         };
         if place.is_some() {
@@ -93,6 +95,12 @@ impl Writer {
         *place = Some((kind, bytes));
         self.0.changed.notify_one();
         Queued::Yes
+    }
+    /// Whether anything is queued which the thread has not begun to write.
+    #[cfg(test)]
+    pub fn waits(&self) -> bool {
+        let waiting = self.0.waiting();
+        waiting.message.is_some() || waiting.piece.is_some()
     }
 }
 impl Drop for Writer {
@@ -157,11 +165,7 @@ mod tests {
         /// The thread has taken what was queued and is writing it.
         fn is_taken(&self) {
             let until = Instant::now() + LONG;
-            let waits = || {
-                let waiting = self.writer.as_ref().unwrap().0.waiting();
-                waiting.message.is_some() || waiting.piece.is_some()
-            };
-            while waits() {
+            while self.writer.as_ref().unwrap().waits() {
                 assert!(Instant::now() < until, "never taken");
                 thread::sleep(Duration::from_millis(1));
             }
@@ -197,16 +201,13 @@ mod tests {
         assert_eq!(slowly.queue(CHUNK, vec![3; 1000]), Queued::NoRoom);
         assert_eq!(slowly.queue(READY, vec![1]), Queued::Yes);
         assert_eq!(slowly.queue(READY, vec![1]), Queued::NoRoom);
+        // The word that no more text will come is a message.
+        assert_eq!(slowly.queue(CHUNK, vec![0; 8]), Queued::NoRoom);
         let writer = slowly.writer.as_ref().unwrap();
         let next = writer.0.next().map(|(kind, _)| kind);
         assert_eq!(next, Some(READY));
         assert_eq!(slowly.queue(READY, vec![1]), Queued::Yes);
-        let more = std::iter::from_fn(|| {
-            let waiting = writer.0.waiting();
-            let waits = waiting.message.is_some() || waiting.piece.is_some();
-            drop(waiting);
-            waits.then(|| writer.0.next().unwrap().0)
-        });
+        let more = std::iter::from_fn(|| writer.waits().then(|| writer.0.next().unwrap().0));
         assert_eq!(more.collect::<Vec<_>>(), [READY, CHUNK]);
         assert_eq!(slowly.rest(), [CHUNK as u8]);
     }

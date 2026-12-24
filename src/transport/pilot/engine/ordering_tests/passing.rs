@@ -29,7 +29,14 @@ pub(super) fn forward(event: &SignedTextEvent) -> Frame {
 }
 /// Those which are about passing on events.
 pub(super) fn passing(frames: Vec<Frame>) -> Vec<Frame> {
-    let kinds = [Kind::Offer, Kind::Answer, Kind::Forward];
+    let kinds = [
+        Kind::Offer,
+        Kind::Answer,
+        Kind::Forward,
+        Kind::Fetch,
+        Kind::Room,
+        Kind::Chunk,
+    ];
     let frames = frames.into_iter();
     frames.filter(|(kind, _)| kinds.contains(kind)).collect()
 }
@@ -70,9 +77,9 @@ impl Steps<'_, '_> {
             if self.session.peers.channels[at].link.is_none() {
                 return said;
             }
-            // Behind everything else.
+            // Behind everything else. A piece of text which only waits would come after it.
             let until = Instant::now() + WAIT;
-            while !self.link(seed).queue(Kind::Ready, vec![1]).unwrap() {
+            while self.link(seed).waits() || !self.link(seed).queue(Kind::Ready, vec![1]).unwrap() {
                 assert!(Instant::now() < until, "no room");
                 thread::sleep(Duration::from_millis(1));
             }

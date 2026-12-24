@@ -27,6 +27,8 @@ pub(super) struct ProbeSchedule {
     /// Late replies since the last accepted one, and whether they were reported.
     late: u32,
     reported: bool,
+    /// The latest probe was not answered in time.
+    failed: bool,
 }
 impl ProbeSchedule {
     pub fn new(now: u64) -> Self {
@@ -37,6 +39,7 @@ impl ProbeSchedule {
             valid_until: 0,
             late: 0,
             reported: false,
+            failed: false,
         }
     }
     /// The transport was lost or replaced: the calibration no longer counts.
@@ -53,6 +56,7 @@ impl ProbeSchedule {
             }
             self.abandoned.push_back(probe);
             self.next_at = now;
+            self.failed = true;
         }
         self.pending.is_none() && now >= self.next_at
     }
@@ -79,14 +83,21 @@ impl ProbeSchedule {
         self.reported |= report;
         report
     }
+    /// A probe is on its way after one which took too long. On a slow connection a long text can be the
+    /// reason, so none is sent meanwhile. A connection which is fast enough never has to wait for that.
+    pub fn needs_quiet(&self) -> bool {
+        self.failed && self.pending.is_some()
+    }
     pub fn accepted(&mut self, now: u64) {
         self.late = 0;
         self.reported = false;
+        self.failed = false;
         self.valid_until = now + wire::CLOCK_SAMPLE_LIFETIME_MS;
     }
     /// Keep the regular time unless there is, or by then will be, no calibration. A probe which
     /// is still outstanding decides that itself.
     pub fn rejected(&mut self, now: u64) {
+        self.failed = true;
         if self.pending.is_some() {
             return;
         }

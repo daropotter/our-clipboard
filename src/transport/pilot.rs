@@ -13,6 +13,7 @@ mod probe;
 mod relay_slot;
 mod source;
 mod status;
+mod transfer;
 mod writer;
 use super::outbound::{
     self, AccessToken, ApprovedPair, PublicOffer, RelayIdentity, Room, Side, SignedRelayOffer,

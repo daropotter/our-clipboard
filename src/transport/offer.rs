@@ -4,7 +4,7 @@
 //! nothing in it counts for anything but the decision to ask for the text. The event itself is
 //! then judged like every other one. An [`Answer`] says whether the text is wanted. That it is not is
 //! no receipt: nobody learns from it what became of the text.
-use super::{Error, Result};
+use super::{Error, Result, peer_protocol::MAX_FORWARD_BYTES};
 use crate::{
     events::{EventKey, SessionId, SignedTextEvent, TEXT_EVENT_WIRE_OVERHEAD},
     identity::DeviceId,
@@ -45,6 +45,10 @@ impl Offer {
             // Text has at most 10 MB.
             size: (event.text_bytes() + TEXT_EVENT_WIRE_OVERHEAD) as u32,
         }
+    }
+    /// Whether it is too long for one frame, so that it can only pass in pieces.
+    pub fn is_in_pieces(&self) -> bool {
+        self.size as usize > MAX_FORWARD_BYTES
     }
     pub fn key(&self, group: [u8; 32]) -> EventKey {
         EventKey {
