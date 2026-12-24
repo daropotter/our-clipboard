@@ -376,7 +376,12 @@ fn schedule(
     let hash = Offer::of(&event).hash;
     // At least one is honest and steady.
     let steady = dice.below(3) as usize;
-    let others = if slow { 1 } else { dice.between(1, 2) };
+    // The source comes in addition if it is linked.
+    let others = match (slow, source_linked) {
+        (true, _) => 1,
+        (_, true) => dice.between(1, 2),
+        _ => 2,
+    };
     for (i, end) in ends.iter_mut().enumerate() {
         let is_source = end.seed == 5;
         let takes_part = match is_source {
