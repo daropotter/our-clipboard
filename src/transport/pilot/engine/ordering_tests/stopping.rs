@@ -56,8 +56,9 @@ fn the_source_keeps_its_turn_and_is_asked_before_others() {
         steps.gives(3, offer(&event)).unwrap();
         assert_eq!(ends.asked(steps, 3), Some((1, 0)));
         let (mut at, mut until) = (0, FIRST);
-        for _ in 0..200 {
-            let to = until.min(at + 40_000);
+        for _ in 0..160 {
+            // All of it takes twenty seconds.
+            let to = until.min(at + 50_000);
             steps.sends(3, 1, &event, (at, to)).unwrap();
             at = to;
             for (kind, bytes) in ends.hears(steps, 3) {
@@ -452,7 +453,7 @@ fn a_member_which_ends_a_text_is_asked_again_only_if_it_offers_it_again_and_not_
     Steps::fetches(|steps, ends, away| {
         let event = steps.long_by(away, 1, MEGABYTE);
         steps.gives(2, offer(&event)).unwrap();
-        for number in 1..=10 {
+        for number in 1..=12 {
             assert_eq!(ends.asked(steps, 2), Some((number, 0)));
             steps.gives(2, end(number)).unwrap();
             assert_eq!(ends.asked(steps, 2), None);
@@ -466,10 +467,11 @@ fn a_member_which_ends_a_text_is_asked_again_only_if_it_offers_it_again_and_not_
                 continue;
             }
             steps.gives(2, offer(&event)).unwrap();
-            // Nothing is here, so nothing is remembered.
-            if number < 10 {
-                assert_eq!(steps.downloads(), 0);
-            }
+        }
+        for _ in 0..3 {
+            assert_eq!(ends.asked(steps, 2), None);
+            steps.gives(2, offer(&event)).unwrap();
+            pass(1_000);
         }
     });
 }

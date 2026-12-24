@@ -5,16 +5,35 @@ use super::*;
 use crate::{events::SessionId, identity::DeviceId, transport::offer::Offer};
 use std::collections::VecDeque;
 
-/// What became of a text over a connection which only exists in the test.
+/// A connection which only exists in the test and carries one thing after the other.
+struct Connection<'a> {
+    kbit_per_s: u64,
+    /// As the clock probe has measured it before.
+    round_trip_ms: u64,
+    /// How much longer a piece takes which leaves at this time, whatever else is on its way.
+    longer_ms: &'a dyn Fn(f64) -> f64,
+    /// How much something else has queued for the connection at least, from this time on. That goes on
+    /// with it, so the two share the connection by how much of the queue is of whom.
+    upload: Option<(f64, usize)>,
+}
+/// What became of a text.
 struct Run {
+    took_ms: f64,
     /// Of what the connection could carry from the request on.
     share: f64,
-    /// The longest time which a message of the sender had to wait after the start.
+    /// The longest time which a message of the sender had to wait behind the text.
     waits_ms: f64,
+    /// The same for the first window, which is a guess.
+    first_ms: f64,
 }
-/// Both ends as they are, and between them a connection of this rate and round trip which carries one
-/// thing after the other. Nothing here takes real time.
-fn run(kbit_per_s: u64, round_trip_ms: u64, size: usize) -> Run {
+/// Both ends as they are. Nothing here takes real time.
+fn run(connection: &Connection, size: usize) -> Run {
+    let &Connection {
+        kbit_per_s,
+        round_trip_ms,
+        longer_ms,
+        upload,
+    } = connection;
     let way = round_trip_ms as f64 / 2.0;
     let bytes_per_ms = kbit_per_s as f64 / 8.0;
     let wire = vec![0; size];
@@ -29,8 +48,9 @@ fn run(kbit_per_s: u64, round_trip_ms: u64, size: usize) -> Run {
         size: size as u32,
     };
     let mut download = Download::new(offer);
-    let fetch = download.request(1, 1);
-    let mut supply = Supply::start(&fetch, &wire);
+    let mut flow = Flow::default();
+    let fetch = download.request(1, 1, &flow);
+    let mut supply = Supply::start(&fetch, &wire, usize::MAX);
     download.asked(1, fetch, 0);
     // What the request gives room for is sent when it arrives.
     let first = Room {
@@ -41,32 +61,47 @@ fn run(kbit_per_s: u64, round_trip_ms: u64, size: usize) -> Run {
     let mut rooms = VecDeque::from([(way, first)]);
     let mut pieces = VecDeque::<(f64, Vec<u8>)>::new();
     // Until when the connection is used by what was sent.
-    let (mut used, mut waits) = (0f64, 0f64);
+    let (mut used, mut waits, mut first_ms, mut last) = (0f64, 0f64, 0f64, 0f64);
+    let mut first_until = 0f64;
     loop {
         // The next thing which happens at one of the ends.
         let arrives = pieces.front().map_or(f64::MAX, |(at, _)| *at);
         if let Some((now, room)) = rooms.pop_front_if(|(at, _)| *at <= arrives) {
             supply.give(room);
+            let before = used.max(now);
             while supply.next() < size && supply.has_room() {
                 let (piece, end) = supply.piece(&wire);
+                if let Some((from, queued)) = upload
+                    && now >= from
+                {
+                    used = used.max(now + queued as f64 / bytes_per_ms);
+                }
                 used = used.max(now) + piece.len() as f64 / bytes_per_ms;
                 supply.sent(end);
-                pieces.push_back((used + way, piece));
+                last = last.max(used + way + longer_ms(now));
+                pieces.push_back((last, piece));
             }
-            if now > 5_000.0 {
+            if first_ms == 0.0 {
+                first_ms = used - before;
+                // Until the sender can hear that all of it has arrived.
+                first_until = used + 2.0 * way;
+            } else if now >= first_until {
                 waits = waits.max(used - now);
             }
             continue;
         }
         let (now, piece) = pieces.pop_front().expect("nothing is on its way");
         let piece = Chunk::from_wire(&piece).unwrap();
-        if download.take(&piece, round_trip_ms, now as u64) == Ok(Progress::All) {
+        let came = download.take(&piece, round_trip_ms, &mut flow, now as u64);
+        if came == Ok(Progress::All) {
             return Run {
+                took_ms: now,
                 share: size as f64 / (now * bytes_per_ms),
                 waits_ms: waits,
+                first_ms,
             };
         }
-        if let Some(room) = download.more_room() {
+        if let Some(room) = download.more_room(&flow) {
             download.gave(room, now as u64);
             rooms.push_back((now + way, room));
         }
@@ -91,19 +126,112 @@ fn a_connection_is_used_and_clock_replies_are_in_time_at_every_speed_and_distanc
     for (kbit_per_s, least) in speeds {
         let size = (kbit_per_s as usize * 1_250).min(10_000_000);
         for (round_trip_ms, least) in ROUND_TRIPS_MS.into_iter().zip(least) {
-            let run = run(kbit_per_s, round_trip_ms, size);
+            let connection = Connection {
+                kbit_per_s,
+                round_trip_ms,
+                longer_ms: &|_| 0.0,
+                upload: None,
+            };
+            let run = run(&connection, size);
+            assert!(run.waits_ms > 0.0, "nothing was measured");
             // With the longest round trip that is accepted a reply is in time only on an idle one.
-            let in_time = (round_trip_ms as f64 + run.waits_ms) < wire::CLOCK_MAX_RTT_MS as f64;
-            let in_time = in_time || round_trip_ms == wire::CLOCK_MAX_RTT_MS;
-            failed |= 100.0 * run.share < f64::from(least) || !in_time;
+            let in_time = |waits: f64| {
+                let arrives = round_trip_ms as f64 + waits;
+                arrives <= wire::CLOCK_MAX_RTT_MS as f64 || round_trip_ms == wire::CLOCK_MAX_RTT_MS
+            };
+            // The first window is the known exception, on a slow connection.
+            let first = in_time(run.first_ms) || kbit_per_s * (1_000 - round_trip_ms) < 1_100_000;
+            let share = 100.0 * run.share >= f64::from(least);
+            let good = share && in_time(run.waits_ms) && first;
+            failed |= !good;
             table += &format!(
-                "{kbit_per_s:>7} kbit/s, {round_trip_ms:>4} ms: {:>3.0} % (at least {least}), \
-                 a reply waits {:.0} ms\n",
+                "{} {kbit_per_s:>7} kbit/s, {round_trip_ms:>4} ms: {:>3.0} % (at least {least}), \
+                 a reply waits {:.0} ms at first and {:.0} ms later\n",
+                if good { ' ' } else { '!' },
                 100.0 * run.share,
+                run.first_ms,
                 run.waits_ms,
             );
         }
     }
+    eprintln!("{table}");
+    assert!(!failed, "\n{table}");
+}
+/// The clock probe was before that. If all of it were taken for a queue, the window would shrink until
+/// nothing arrives any more.
+#[test]
+fn a_longer_way_is_not_taken_for_a_queue() {
+    let (mut table, mut failed) = (String::new(), false);
+    let never = |_: f64| 0.0;
+    let little = |_: f64| 150.0;
+    let quarter = |_: f64| 250.0;
+    let half = |_: f64| 500.0;
+    let whole = |_: f64| 1_000.0;
+    let half_later = |now: f64| if now > 2_000.0 { 500.0 } else { 0.0 };
+    let whole_later = |now: f64| if now > 2_000.0 { 1_000.0 } else { 0.0 };
+    let for_a_while = |now: f64| {
+        if (2_000.0..5_000.0).contains(&now) {
+            700.0
+        } else {
+            0.0
+        }
+    };
+    // Between nothing and 250 ms, without any order.
+    let jitter = |now: f64| ((now as u64).wrapping_mul(2_654_435_761) >> 7) as f64 % 250.0;
+    type Longer<'a> = &'a dyn Fn(f64) -> f64;
+    // How long the way becomes at most, and how much of the connection is left for the text.
+    let cases: [(&str, Longer, Option<f64>, u64, f64); 10] = [
+        ("150 ms from the start", &little, None, 150, 1.0),
+        ("250 ms from the start", &quarter, None, 250, 1.0),
+        ("500 ms from the start", &half, None, 500, 1.0),
+        ("1 s from the start", &whole, None, 1_000, 1.0),
+        ("500 ms later", &half_later, None, 500, 1.0),
+        ("1 s later", &whole_later, None, 1_000, 1.0),
+        ("700 ms for three seconds", &for_a_while, None, 700, 1.0),
+        ("jitter", &jitter, None, 250, 0.85),
+        ("an upload", &never, Some(0.0), 500, 0.6),
+        ("an upload later", &never, Some(1_500.0), 500, 0.6),
+    ];
+    let speeds = [(2_000, 1_000_000), (5_000, 3_500_000), (20_000, 10_000_000)];
+    for (kbit_per_s, size) in speeds {
+        for round_trip_ms in [30, 200] {
+            for (what, longer_ms, upload, longest, left) in cases {
+                // Half a second of queue.
+                let queued = kbit_per_s as usize * 500 / 8;
+                let took = run(
+                    &Connection {
+                        kbit_per_s,
+                        round_trip_ms,
+                        longer_ms,
+                        upload: upload.map(|from| (from, queued)),
+                    },
+                    size,
+                );
+                // If the clock probe had measured that.
+                let known = run(
+                    &Connection {
+                        kbit_per_s,
+                        round_trip_ms: round_trip_ms + longest,
+                        longer_ms: &never,
+                        upload: None,
+                    },
+                    size,
+                );
+                // It takes some rounds to find out.
+                let rounds = 4 * (round_trip_ms + longest);
+                let most = 1.2 * known.took_ms / left + rounds as f64;
+                let good = took.took_ms <= most && took.took_ms < 28_000.0;
+                failed |= !good;
+                table += &format!(
+                    "{} {kbit_per_s:>6} kbit/s, {round_trip_ms:>3} ms, {what}: {:.0} ms, \
+                     at most {most:.0}\n",
+                    if good { ' ' } else { '!' },
+                    took.took_ms,
+                );
+            }
+        }
+    }
+    eprintln!("{table}");
     assert!(!failed, "\n{table}");
 }
 #[test]
@@ -114,20 +242,69 @@ fn the_window_follows_the_queue_and_stays_within_its_bounds() {
     let mut flow = Flow::default();
     flow.round(140, 50);
     assert_eq!((flow.window(), flow.is_growing()), (2 * FIRST_WINDOW, true));
-    // As it should be.
-    let before = flow;
+    // As it should be. A little more is tried, which is a queue.
+    let before = flow.window();
     flow.round(50 + QUEUE_MS, 50);
-    assert_eq!((flow.window(), flow.is_growing()), (before.window(), false));
-    assert_eq!(flow.piece(), before.window() * 25 / 250);
+    assert_eq!((flow.window(), flow.is_growing()), (before / 4 * 5, false));
+    assert_eq!(flow.piece(), before * 25 / 250);
+    flow.round(300, 50);
+    flow.round(312, 50);
+    assert_eq!(flow.window(), before);
+    // Not in each round.
+    for _ in 0..TRY_AFTER {
+        flow.round(250, 50);
+        assert_eq!((flow.window(), flow.longer_ms), (before, 0));
+    }
+    flow.round(250, 50);
+    assert_eq!(flow.window(), before / 4 * 5);
+    flow.round(300, 50);
+    flow.round(312, 50);
     // Too long: as much as would take the round trip and the time which is allowed.
     flow.round(1_000, 50);
-    assert_eq!(flow.window(), before.window() / 4);
+    assert_eq!(flow.window(), before / 4);
+    // It was a queue.
+    flow.round(250, 50);
+    assert_eq!((flow.window(), flow.longer_ms), (before / 4, 0));
     for _ in 0..20 {
+        // The connection becomes slower and slower.
         flow.round(60_000, 50);
+        assert!(flow.window() >= LEAST_WINDOW);
+        flow.round(250, 50);
     }
-    assert_eq!((flow.window(), flow.piece()), (LEAST_WINDOW, LEAST_PIECE));
+    // And a little more is tried now and then.
+    assert!(flow.window() < 2 * LEAST_WINDOW && flow.piece() == LEAST_PIECE);
     for _ in 0..100 {
         flow.round(0, 1_000);
     }
     assert_eq!((flow.window(), flow.piece()), (MOST_WINDOW, CHUNK_BYTES));
+}
+#[test]
+fn a_delay_which_a_smaller_window_does_not_change_belongs_to_the_connection() {
+    let mut flow = Flow::default();
+    flow.round(850, 50);
+    assert_eq!(flow.window(), FIRST_WINDOW * 250 / 850);
+    flow.round(800, 50);
+    assert_eq!((flow.window(), flow.longer_ms), (FIRST_WINDOW, 750));
+    assert!(flow.is_growing());
+    // From there on it is judged as usual, and it grows again.
+    flow.round(800, 50);
+    assert!(flow.window() > FIRST_WINDOW);
+    // It is gone as soon as something comes faster.
+    flow.round(100, 50);
+    assert_eq!(flow.longer_ms, 50);
+}
+/// One which is too short to make the window smaller would keep it as small as it is.
+#[test]
+fn a_delay_which_a_larger_window_does_not_change_belongs_to_the_connection() {
+    let mut flow = Flow::default();
+    flow.round(250, 50);
+    let tried = flow.window();
+    assert_eq!(tried, FIRST_WINDOW / 4 * 5);
+    // This round began before that, so it says nothing.
+    flow.round(250, 50);
+    assert_eq!((flow.window(), flow.longer_ms), (tried, 0));
+    flow.round(260, 50);
+    assert_eq!((flow.window(), flow.longer_ms), (tried, 210));
+    flow.round(260, 50);
+    assert!(flow.window() > tried);
 }

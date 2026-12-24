@@ -179,20 +179,20 @@ fn a_piece_is_sent_only_where_there_is_room_for_it() {
         steps.gives(3, room(1, 1_000_000)).unwrap();
         same(&passing(steps.says(3, c)), &[], "room for the old request");
         // Members can take turns, so it is asked again, but not for ever.
-        for number in 3..=10 {
+        for number in 3..=12 {
             steps.gives(3, fetch(number, &event, 0, 5_000)).unwrap();
             let expected = [part(number, &event, 0, 5_000)];
             same(&passing(steps.says(3, c)), &expected, "once more");
         }
-        steps.gives(3, fetch(11, &event, 0, 5_000)).unwrap();
-        same(&passing(steps.says(3, c)), &[end(11)], "too often");
-        steps.gives(3, room(10, 1_000_000)).unwrap();
+        steps.gives(3, fetch(13, &event, 0, 5_000)).unwrap();
+        same(&passing(steps.says(3, c)), &[end(13)], "too often");
+        steps.gives(3, room(12, 1_000_000)).unwrap();
         same(&passing(steps.says(3, c)), &[], "given up");
         // Nobody has offered this one.
         steps
-            .gives(3, fetch(12, &long(b, 9, 70_000), 0, 5_000))
+            .gives(3, fetch(14, &long(b, 9, 70_000), 0, 5_000))
             .unwrap();
-        same(&passing(steps.says(3, c)), &[end(12)], "unknown");
+        same(&passing(steps.says(3, c)), &[end(14)], "unknown");
         assert!(steps.link_is_open(3));
         for kind in [Kind::Fetch, Kind::Room, Kind::Abilities] {
             assert_eq!(steps.gives(3, (kind, vec![1])), Err(Error::Frame));
@@ -208,13 +208,21 @@ fn a_text_is_not_sent_more_than_twice_on_one_connection() {
     Steps::pass_on(|steps, b, c| {
         let event = holds_long(steps, b, 300_000);
         steps.says(3, c);
-        let mut sent = 0;
+        let mut sent = Vec::new();
         for number in 1..=4 {
             steps.gives(3, fetch(number, &event, 0, 290_000)).unwrap();
             let said = passing(steps.says(3, c));
-            sent += said.iter().map(|(_, bytes)| bytes.len() - 8).sum::<usize>();
+            let bytes = said.iter().map(|(_, bytes)| bytes.len() - 8);
+            sent.push((bytes.sum::<usize>(), said.last() == Some(&end(number))));
         }
-        assert_eq!(sent, 3 * 290_000);
+        // It is told as soon as there will be no more.
+        let expected = [
+            (290_000, false),
+            (290_000, false),
+            (20_000, true),
+            (0, true),
+        ];
+        assert_eq!(sent, expected);
     });
 }
 /// The last piece waits behind the one before, which the connection does not take yet. A message would

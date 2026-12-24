@@ -9,7 +9,7 @@ use super::*;
 use crate::transport::{
     chunks::{CHUNK_BYTES, Fetch, Room, hash_of},
     offer::Offer,
-    pilot::download::TURN_MS,
+    pilot::turns::TURN_MS,
 };
 
 const TICK_MS: u64 = 100;
@@ -32,8 +32,11 @@ struct Sender<'a> {
     ticks: u64,
     /// Whether that number starts again with each request.
     again: bool,
-    /// The last part which it has said is right.
+    /// How much of its text has come here. What it sent after its turn is not kept.
+    here: usize,
+    /// Where it has gone on each time it was asked, and how much had come before.
     asked: Vec<usize>,
+    stopped: Vec<usize>,
 }
 impl<'a> Sender<'a> {
     fn new(seed: u8, wire: Vec<u8>, pace: Pace<'a>) -> Self {
@@ -46,7 +49,9 @@ impl<'a> Sender<'a> {
             until: 0,
             ticks: 0,
             again: true,
+            here: 0,
             asked: Vec::new(),
+            stopped: Vec::new(),
         }
     }
     fn hears(&mut self, frames: Vec<Frame>) {
@@ -57,6 +62,7 @@ impl<'a> Sender<'a> {
                     hash_of(&self.wire[..*length as usize]) == *hash
                 };
                 let parts = fetch.parts.iter().filter(same);
+                self.stopped.push(self.here);
                 self.at = parts.map(|(length, _)| *length as usize).max().unwrap_or(0);
                 self.until = self.at + fetch.room as usize;
                 self.number = fetch.number;
@@ -86,6 +92,7 @@ impl<'a> Sender<'a> {
             steps.gives(self.seed, piece).unwrap();
             self.at = to;
         }
+        self.here = self.here.max(steps.has_from(self.seed));
     }
 }
 /// How long it takes until the text is applied, if it is within this time.
@@ -119,6 +126,26 @@ fn drips(tick: u64) -> usize {
 }
 fn all(_: u64) -> usize {
     RATE
+}
+impl Steps<'_, '_> {
+    /// How much is here of the text which this member sends.
+    pub(super) fn has_from(&mut self, seed: u8) -> usize {
+        let at = self.at(seed);
+        let link = self.session.peers.channels[at].id;
+        let downloads = self.session.downloads.iter();
+        downloads.map(|d| d.text(link).len()).max().unwrap_or(0)
+    }
+}
+impl Sender<'_> {
+    /// Nothing of what an honest member has sent is asked for again.
+    fn loses_nothing(&self) -> bool {
+        let mut turns = self.asked.iter().zip(&self.stopped);
+        turns.all(|(from, stopped)| from >= stopped)
+    }
+}
+/// See the rule in [`turns`](super::super::super::turns). Each turn also has to begin.
+fn bound(others: u64) -> u64 {
+    (others + 1) * NEEDS_MS + others * TURN_MS + 500
 }
 
 /// The source is away. Device 3 is honest, and device 2 sends rubbish which only shows at the end.
@@ -159,54 +186,56 @@ fn a_member_which_sends_rubbish_costs_no_more_than_the_time_of_its_turns() {
             );
             let what = format!("device {first} first, reconnects: {reconnects}");
             let took = took.unwrap_or_else(|| panic!("never applied: {what}"));
-            assert!(took <= 2 * NEEDS_MS + 2 * TURN_MS, "{took} ms: {what}");
-            // The honest one has never lost anything, not even what was on its way.
-            let honest = &senders[1].asked;
-            assert!(honest.is_sorted(), "{honest:?}: {what}");
+            assert!(took <= bound(1), "{took} ms: {what}");
+            assert!(senders[1].loses_nothing(), "{:?}: {what}", senders[1].asked);
             assert!(steps.link_is_open(2) && steps.link_is_open(3), "{what}");
         });
     }
 }
-/// If its rubbish is complete first, that is all it was good for.
+/// If its rubbish is complete first, that is all it was good for. It is right up to some byte, so that it
+/// can also go on with what the honest one has sent.
 #[test]
 fn a_member_which_completes_a_wrong_text_loses_its_link_and_nobody_else_anything() {
     let _alone = alone();
-    Steps::fetches(|steps, ends, away| {
-        let event = steps.long_by(away, 1, SIZE);
-        let wire = event.to_wire();
-        let mut wrong = wire.clone();
-        wrong[1_000_000..].fill(b'x');
-        let mut honest = Sender::new(3, wire, &all);
-        steps.gives(3, offer(&event)).unwrap();
-        honest.hears(ends.hears(steps, 3));
-        steps.gives(2, offer(&event)).unwrap();
-        let mut liar = Sender::new(2, wrong, &|_| usize::MAX / 2);
-        let mut closed = None;
-        for waited in (0..25_000).step_by(TICK_MS as usize) {
+    for right in [0, 4_000_000] {
+        Steps::fetches(|steps, ends, away| {
+            let event = steps.long_by(away, 1, SIZE);
+            let wire = event.to_wire();
+            let mut wrong = wire.clone();
+            wrong[right..].fill(b'x');
+            let mut honest = Sender::new(3, wire, &all);
+            steps.gives(3, offer(&event)).unwrap();
             honest.hears(ends.hears(steps, 3));
-            honest.sends(steps);
-            if steps.link_is_open(2) {
-                liar.hears(ends.hears(steps, 2));
-                let end = liar.until.min(liar.wire.len());
-                while closed.is_none() && liar.at < end {
-                    let to = end.min(liar.at + CHUNK_BYTES);
-                    let sent = piece(liar.number, liar.at, &liar.wire[liar.at..to]);
-                    liar.at = to;
-                    if steps.gives(2, sent).is_err() {
-                        closed = Some(waited);
+            steps.gives(2, offer(&event)).unwrap();
+            let mut liar = Sender::new(2, wrong, &|_| usize::MAX / 2);
+            let mut closed = None;
+            let took = (0..25_000).step_by(TICK_MS as usize).find(|waited| {
+                honest.hears(ends.hears(steps, 3));
+                honest.sends(steps);
+                if steps.link_is_open(2) {
+                    liar.hears(ends.hears(steps, 2));
+                    let end = liar.until.min(liar.wire.len());
+                    while closed.is_none() && liar.at < end {
+                        let to = end.min(liar.at + CHUNK_BYTES);
+                        let sent = piece(liar.number, liar.at, &liar.wire[liar.at..to]);
+                        liar.at = to;
+                        if steps.gives(2, sent).is_err() {
+                            closed = Some(*waited);
+                        }
                     }
                 }
-            }
-            if !steps.is_applied().is_empty() {
-                assert!(waited <= NEEDS_MS + 2 * TURN_MS, "{waited}");
-                assert!(closed.is_some() && !steps.link_is_open(2));
-                assert!(steps.link_is_open(3) && honest.asked.is_sorted());
-                return;
-            }
-            pass(TICK_MS);
-        }
-        panic!("never applied, link closed at {closed:?}");
-    });
+                pass(TICK_MS);
+                !steps.is_applied().is_empty()
+            });
+            let (took, closed) = (took.unwrap(), closed.unwrap());
+            assert!(!steps.link_is_open(2) && steps.link_is_open(3));
+            assert_eq!(liar.asked[0] > 0, right > 0);
+            // It has cost its own turn, and the honest one goes on exactly where it was.
+            assert!(closed <= 2 * TURN_MS && took <= NEEDS_MS + TURN_MS + 500);
+            assert!(honest.asked.len() == 2 && honest.asked[1] >= 29 * RATE);
+            assert_eq!(honest.asked[1], honest.stopped[1]);
+        });
+    }
 }
 /// It costs a request each time, and hardly anything of the text is sent twice.
 #[test]
@@ -222,8 +251,11 @@ fn honest_members_which_take_turns_finish_the_text_together() {
         let took = run(steps, ends, &mut senders, 25_000, |_, _, _, _| {});
         assert!(took.unwrap() <= NEEDS_MS + 500, "{took:?}");
         let [one, other] = senders.map(|sender| sender.asked);
-        assert_eq!((one.len(), other.len()), (1, 1));
-        assert!(other[0] >= 3 * 10 * RATE - RATE, "{other:?}");
+        // Three seconds each, and the rest.
+        assert_eq!((one.len(), other.len()), (2, 1));
+        let turn = 30 * RATE;
+        assert!(other[0].abs_diff(turn) <= RATE, "{other:?}");
+        assert!(one[1].abs_diff(2 * turn) <= RATE, "{one:?}");
     });
 }
 /// Devices 2 and 3 are linked, and device 3 has made the text. Device 2 offers the same.
@@ -257,8 +289,8 @@ fn a_source_which_has_stopped_once_is_not_interrupted_later() {
                 steps.gives(2, offer(&event)).unwrap();
             }
         });
-        // Three seconds until it was given up, and one turn of the other one.
-        let most = NEEDS_MS + 3_000 + 2 * TURN_MS + 1_500;
+        // Three seconds until it was left, and one turn of the other one.
+        let most = NEEDS_MS + 3_000 + TURN_MS + 500;
         assert!(took.unwrap() <= most, "{took:?}");
         assert_eq!(senders[0].asked, [0]);
         let asked = senders[1].asked.clone();
@@ -280,6 +312,69 @@ fn a_source_which_has_stopped_once_is_not_interrupted_later() {
         assert!(took.unwrap() <= NEEDS_MS + 300, "{took:?}");
         assert_eq!((senders[0].asked.len(), senders[1].asked.len()), (0, 1));
     });
+}
+/// It has sent for ten seconds by then. That does not count against it.
+#[test]
+fn a_source_whose_connection_was_lost_is_asked_again_after_one_turn() {
+    let _alone = alone();
+    from_source(|steps, ends| {
+        // Takes sixteen seconds.
+        let event = long(ends.c, 1, 2 * SIZE);
+        let mut senders = [
+            Sender::new(2, vec![7; 2 * SIZE], &drips),
+            Sender::new(3, event.to_wire(), &all),
+        ];
+        for seed in [3, 2] {
+            steps.gives(seed, offer(&event)).unwrap();
+        }
+        let took = run(
+            steps,
+            ends,
+            &mut senders,
+            25_000,
+            |steps, ends, senders, now| {
+                if now == 10_000 {
+                    steps.loses(3);
+                    senders[1].number = 0;
+                }
+                if now == 10_500 {
+                    let input = steps.meet_third_again(ends.c.protocol.own());
+                    ends.c.input = Box::new(Taken::from(input));
+                    steps.gives(3, able()).unwrap();
+                    steps.gives(3, offer(&event)).unwrap();
+                }
+            },
+        );
+        let took = took.unwrap();
+        assert!(took <= 2 * NEEDS_MS + TURN_MS + 500, "{took}");
+        assert!(senders[1].loses_nothing());
+        assert_eq!((senders[0].asked.len(), senders[1].asked.len()), (1, 2));
+    });
+}
+/// Its connection is so busy that not even a question finds room.
+#[test]
+fn a_member_which_cannot_be_asked_does_not_keep_others_from_being_asked() {
+    let _alone = alone();
+    for first in [2, 3] {
+        Steps::fetches(|steps, ends, away| {
+            let event = steps.long_by(away, 1, SIZE);
+            for seed in [first, 5 - first] {
+                steps.gives(seed, offer(&event)).unwrap();
+            }
+            steps.link(2).refuses.set(u32::MAX);
+            let mut honest = Sender::new(3, event.to_wire(), &all);
+            for waited in (0..=NEEDS_MS + 300).step_by(TICK_MS as usize) {
+                assert!(waited <= NEEDS_MS + 200, "never applied");
+                honest.hears(ends.hears(steps, 3));
+                honest.sends(steps);
+                if !steps.is_applied().is_empty() {
+                    break;
+                }
+                pass(TICK_MS);
+            }
+            assert_eq!(honest.asked, [0], "it was interrupted for nobody");
+        });
+    }
 }
 /// The device in between may have a better connection to both.
 #[test]
@@ -386,9 +481,27 @@ fn a_member_which_changes_its_offer_again_and_again_is_not_asked_for_ever() {
             steps.gives(3, (Kind::Offer, older.to_wire())).unwrap();
             assert_eq!(ends.asked(steps, 3), None);
         }
-        assert_eq!(requests, 10);
+        assert_eq!(requests, 12);
         assert!(steps.link_is_open(3));
     });
+    // Both are needed, and nothing is ever here of any.
+    for sends in [0, 1] {
+        Steps::fetches(|steps, ends, away| {
+            let events = [5, 6].map(|clock| steps.long_by(away, clock, 1_000_000));
+            let mut requests = [0, 0];
+            for round in 0..60 {
+                let event = &events[round % 2];
+                steps.gives(3, offer(event)).unwrap();
+                if let Some((number, from)) = ends.asked(steps, 3) {
+                    assert_eq!(from, 0);
+                    requests[round % 2] += 1;
+                    steps.sends(3, number, event, (0, sends)).unwrap();
+                    steps.gives(3, end(number)).unwrap();
+                }
+            }
+            assert_eq!(requests, [12, 12]);
+        });
+    }
 }
 /// Both are read in one round. The word that no more will come is about the text before.
 #[test]

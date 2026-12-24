@@ -199,6 +199,10 @@ impl Link {
         }
     }
     pub fn has_room(&self) -> bool {
+        #[cfg(test)]
+        if self.refuses.get() > 0 {
+            return false;
+        }
         self.failure().is_none() && self.writer.has_room()
     }
     /// See [`Writer::piece_waits`].

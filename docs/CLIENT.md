@@ -241,8 +241,9 @@ have used: that memory is only released. What is passed on counts for the
 [limits](#limits-for-each-member) of its source, and not for whoever passes it on.
 
 What a malicious member can do in between is to keep a copy back, or to delay it where others have it as
-well: by three seconds. A [long one](#long-copies) takes about twice as long and six seconds more, if the
-member sends something wrong instead, and three times as long with two such members. It cannot change it, make it younger, or send it twice. A malicious
+well: by three seconds. A [long one](#long-copies) which comes through an honest member takes at most about twice as
+long and three seconds more if one other member sends something wrong instead, and three times as long and six
+seconds more with two such members. It cannot change it, make it younger, or send it twice. A malicious
 source can sign two different texts as the same copy and send them to different members. Each of
 those keeps the one it got first, and nothing tells the user. They are the same again with the next copy which
 anybody makes, however long that takes. No connection between others is closed for it.
@@ -257,19 +258,23 @@ still gets each copy of the source in one message, and nothing long through othe
 
 - **Only as much is on its way as arrives soon.** The receiver gives room for more, and measures how long
   that takes. So there is as much on its way as the connection holds and a fifth of a second more, between 4
-  KiB and 4 MB, and a clock reply behind it comes in time. If one does not, no piece is sent until the next one
-  has. A connection is used almost completely, but with a round trip of more than half a second it takes some
-  seconds until that is so.
+  KiB and 4 MB, and a clock reply behind it usually comes in time. If one does not, no piece is sent until the
+  next one has. That can happen at the start on a connection with less than about 1.2 Mbit/s, where the first 128
+  KiB take that long, and with a round trip of more than half a second. A connection is used almost completely,
+  but with such a round trip it takes some seconds until that is so. If something else uses the connection or
+  its round trip becomes longer, that slows a copy down but does not stop it.
 - **Nothing counts before all of it is here.** Then the receiver checks that it is what was offered, and the
   signature, membership, order and age as for every copy. If it is not what was offered, the connection
   to who has sent the last piece is closed.
-- **One member at a time sends it**, the source first. If the source stops for three seconds or its connection
-  is lost, another one which has the copy goes on where it has stopped, and the source is asked again after six
-  seconds at the latest. While there is nobody else, the receiver goes on waiting.
-- **Other members take turns** if several of them have the copy, of three seconds at first and six later. Nobody can
-  tell before the end whether what one of them sends is right. Each compares a hash of what is there already with
-  its own copy and goes on after the longest part which is the same, so it is answerable for the whole, and no
-  member loses what it has sent because of another one.
+- **One member at a time sends it**, the source first. If the source stops for three seconds, is too slow to be in
+  time or its connection is lost, another one which has the copy goes on where it has stopped. While there is nobody
+  else, the receiver goes on waiting.
+- **They take turns of three seconds** if several of them have the copy, also with a source which had stopped: it is
+  asked again as soon as each of the others had one turn. Nobody can tell before the end whether what one of them
+  sends is right. Each compares a hash of what is there already with its own copy and goes on after the longest part
+  which is the same, so it is answerable for the whole, and no member loses what has arrived from it because of
+  another one. What is wrong in the end costs only its sender the connection.
+- **Nobody sends it more than twice** on one connection, however often it is asked for a part of it.
 - **It stops at the next piece** when the copy expires, something newer is copied or the membership changes. What
   is there of a text which is not needed any more is overwritten in memory.
 - **You can lock the screen after copying.** Once a long copy has been offered to somebody, which is about 0.3

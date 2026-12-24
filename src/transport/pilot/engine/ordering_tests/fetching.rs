@@ -85,7 +85,9 @@ impl Steps<'_, '_> {
         from: usize,
     ) {
         let size = event.to_wire().len();
-        let (mut at, mut until) = (from, size.min(from + FIRST));
+        let mut downloads = self.session.downloads.iter();
+        let download = downloads.find(|d| d.offer == Offer::of(event)).unwrap();
+        let (mut at, mut until) = (from, size.min(download.room_from(from)));
         while at < size {
             assert!(at < until, "no more room at {at}");
             self.sends(seed, number, event, (at, until)).unwrap();
@@ -97,7 +99,7 @@ impl Steps<'_, '_> {
                     until = until.max(room.until as usize);
                 }
             }
-            assert!(until <= size && until - at <= 16 * CHUNK_BYTES);
+            assert!(until <= size && until - at <= 64 * CHUNK_BYTES);
         }
     }
     pub(super) fn has_applied(&mut self, event: &SignedTextEvent) -> bool {
@@ -274,6 +276,7 @@ fn a_text_which_is_not_what_was_offered_closes_the_link_and_is_never_applied() {
             assert_eq!(refused, Err(Error::Frame), "{what}");
             assert!(steps.link_is_open(2) && !steps.link_is_open(3), "{what}");
             assert_eq!(steps.is_applied(), [""; 0], "{what}");
+            ends.hears(steps, 2);
             assert_eq!((steps.downloads(), steps.session.clock()), (0, 0), "{what}");
             // Nothing of it is in the way of the true one.
             steps.gives(2, offer(&event)).unwrap();

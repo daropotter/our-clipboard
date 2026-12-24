@@ -78,7 +78,7 @@ impl Session<'_> {
             let result = result.and_then(|()| self.offer_slot(at, false, now));
             self.contain(at, now, result)?;
         }
-        self.downloads.retain(|download| !download.is_empty());
+        self.fetch_texts(now)?;
         self.give_room(now)
     }
     /// Whether a text is on its way in pieces.
@@ -159,13 +159,11 @@ impl Session<'_> {
             return Ok(());
         };
         let wish = match self.need(&offer) {
-            Need::Yes if self.asks(at, &offer, now) => Wish::Want,
+            // Who is asked for a text in pieces is decided for all links at once.
+            Need::Yes if !offer.is_in_pieces() && self.asks(at, &offer, now) => Wish::Want,
             Need::No if self.peers.channels[at].exchange.declines() => Wish::Have,
             _ => return Ok(()),
         };
-        if wish == Wish::Want && offer.is_in_pieces() {
-            return self.fetch(at, offer, now);
-        }
         let channel = &mut self.peers.channels[at];
         let hash = offer.hash;
         let answer = OfferAnswer { hash, wish };
@@ -180,9 +178,6 @@ impl Session<'_> {
     /// One supplier at a time for each event. The others which offer it are asked if that one does not
     /// send it.
     fn asks(&self, at: usize, offer: &Offer, now: u64) -> bool {
-        if offer.is_in_pieces() {
-            return self.fetches(at, offer, now);
-        }
         let channels = &self.peers.channels;
         let mut others = channels.iter().enumerate();
         let another =
