@@ -19,6 +19,11 @@ def link_records(fixture, *names):
     return sum("link_state" in record for name in names for record in fixture[name].records())
 
 
+def deliveries(node):
+    """Applied, skipped and unconfirmed, for each answer which the node has heard."""
+    return [(r["applied"], r["skipped"], r["unconfirmed"]) for r in node.records() if "unconfirmed" in r]
+
+
 def main(fixture):
     a, b, c, d = (fixture[name] for name in "abcd")
 
@@ -56,7 +61,22 @@ def main(fixture):
     print(f"  applied at c after {time.monotonic() - started:.1f} s", flush=True)
     assert fixture.holds_long("c", text)
     assert before == [r for r in c.records() if r.get("link_state") == "ready"], "the link was made again"
-    fixture.unthrottle("a")
+    fixture.step("2-mbit-per-second-and-300-ms-round-trip-to-one-member")
+    # The text takes 14 seconds. If only one piece were on its way at a time, it would take 30.
+    fixture.throttle("a", 2, delay_ms=150)
+    fixture.throttle("c", 100, delay_ms=150)
+    time.sleep(6)  # The clock samples follow.
+    text = fixture.long_text("far-away", 3_500_000)
+    started = time.monotonic()
+    fixture.copy_long("a", text)
+    wait_for(lambda: c.events("local_applied") == 3, "the text from far away at c", TTL_MS / 1000)
+    took = time.monotonic() - started
+    print(f"  applied at c after {took:.1f} s", flush=True)
+    assert fixture.holds_long("c", text)
+    assert took < 20, "the connection was not used"
+    assert before == [r for r in c.records() if r.get("link_state") == "ready"], "the link was made again"
+    for name in "ac":
+        fixture.unthrottle(name)
     fixture.start("b", "d")
     fixture.wait_links_ready()
     time.sleep(3)
@@ -75,8 +95,9 @@ def main(fixture):
     fixture.copy_long("a", text)
 
     def supplier():
-        return next((name for name in "bd" if fixture.sent_bytes(name) - sent[name] > 3_000_000), None)
-    wait_for(supplier, "a third of the text", 20)
+        return next((name for name in "bd" if fixture.sent_bytes(name) - sent[name] > 1_500_000), None)
+    # Before the first turn of three seconds ends.
+    wait_for(supplier, "a part of the text", 20)
     first = supplier()
     other = "d" if first == "b" else "b"
     assert fixture.sent_bytes(other) - sent[other] < 1_000_000, "both of them have sent the text"
@@ -95,6 +116,7 @@ def main(fixture):
     for name in "bd":
         fixture.throttle(name, 2)
     late = fixture.long_text("late", LONGEST)
+    earlier = len(deliveries(a))
     applied = c.events("local_applied")
     copied = time.monotonic()
     fixture.copy_long("a", late)
@@ -105,6 +127,8 @@ def main(fixture):
         assert c.link_states()["b"] == "ready" and c.link_states()["d"] == "ready", "a link broke"
         time.sleep(0.5)
     assert fixture.holds_long("c", text), "the text before it is gone"
+    # b and d have applied it. c was not offered it by a itself, so a hears nothing about c.
+    assert deliveries(a)[earlier:][-1] == (2, 0, 1), f"a was told {deliveries(a)[earlier:]}"
     for name in "bd":
         fixture.unthrottle(name)
     short = fixture.text("after-it")

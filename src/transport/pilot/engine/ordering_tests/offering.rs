@@ -156,8 +156,12 @@ fn an_own_text_stops_before_the_next_piece() {
             true,
         ),
         (
-            "Idle",
-            &|steps, _, _| steps.session.set_idle(true).unwrap(),
+            "a newer one of another member while Idle",
+            &|steps, ends, event| {
+                steps.session.set_idle(true).unwrap();
+                let newer = made(ends.b, event.context().lamport + 1, "newer");
+                steps.gives(2, (Kind::Event, newer.to_wire())).unwrap();
+            },
             true,
         ),
         (
@@ -206,6 +210,71 @@ fn an_own_text_stops_before_the_next_piece() {
             let pieces = said.iter().filter(|(kind, _)| *kind == Kind::Chunk);
             let expected = told.then(|| end(1));
             assert!(pieces.eq(expected.as_slice()), "{what}");
+        });
+    }
+}
+/// The user copies and locks the screen. A short text has left by then.
+#[test]
+fn a_long_copy_which_has_begun_to_go_out_still_reaches_everybody_while_idle() {
+    let _alone = alone();
+    for ends_idle in [false, true] {
+        Steps::copies(|steps, ends| {
+            steps.gives(2, able()).unwrap();
+            steps.loses(2);
+            let event = steps.copies_long(300_000);
+            assert!(ends.hears(steps, 3) == [offer(&event)]);
+            steps.gives(3, fetch(1, &event, 0, 100)).unwrap();
+            ends.hears(steps, 3);
+            steps.session.set_idle(true).unwrap();
+            // Its receiver gets the rest, and is asked for nothing new.
+            steps.gives(3, room(1, 300_000)).unwrap();
+            if ends_idle {
+                steps.session.set_idle(false).unwrap();
+            }
+            let said = ends.hears(steps, 3);
+            let sent = said.iter().map(|(_, bytes)| bytes.len() - 8);
+            assert_eq!(sent.sum::<usize>(), 300_000 - 100);
+            // It is still offered again, like before, until its TTL.
+            let input = steps.meet_third_again(ends.c.protocol.own());
+            ends.c.input = Box::new(Taken::from(input));
+            steps.gives(3, able()).unwrap();
+            assert!(ends.hears(steps, 3) == [offer(&event)]);
+            pass(u64::from(TTL_MS));
+            steps.gives(3, fetch(1, &event, 0, 100)).unwrap();
+            assert!(ends.hears(steps, 3) == [end(1)]);
+            assert!(steps.session.outgoing.is_none() && steps.session.slot.is_none());
+        });
+    }
+}
+/// Nobody has heard of it before Idle, or it needs no time to go out.
+#[test]
+fn nothing_new_goes_out_while_idle() {
+    let _alone = alone();
+    // Not offered yet.
+    Steps::copies(|steps, ends| {
+        steps.local_copy(copied(300_000));
+        steps.session.set_idle(true).unwrap();
+        pass(1_000);
+        assert!(steps.says(3, ends.c).is_empty() && steps.says(2, ends.b).is_empty());
+        assert!(steps.session.outgoing.is_none());
+    });
+    // Device 2 gets all of it in one frame, which is not repeated any more. Neither is a short one.
+    for size in [300_000, 1_000] {
+        Steps::copies(|steps, ends| {
+            let event = steps.copies_long(size);
+            assert!(events(&steps.says(2, ends.b)) == [event.to_wire()]);
+            let first = steps.says(3, ends.c);
+            assert_eq!(events(&first).is_empty(), size > 65_536);
+            for idle in [true, false] {
+                steps.session.set_idle(idle).unwrap();
+                pass(1_000);
+                assert!(events(&steps.says(2, ends.b)).is_empty(), "{size}");
+                assert!(events(&steps.says(3, ends.c)).is_empty(), "{size}");
+            }
+            assert_eq!(steps.session.outgoing.is_some(), size > 65_536);
+            // The next copy takes its place.
+            steps.local_copy("newer");
+            assert_eq!(steps.session.copies, 2);
         });
     }
 }
@@ -295,6 +364,53 @@ fn those_receipts_say_why() {
         assert_eq!(told.pop(), Some((own - 1, OLDER)));
     });
     assert_eq!(told, [(5, OLDER), (6, OLDER), (8, EXPIRED)]);
+}
+/// Most texts which are never fetched are replaced by the next copy on the same device.
+#[test]
+fn a_source_hears_that_a_long_text_was_older_than_its_next_one() {
+    let _alone = alone();
+    for next_size in [1_000, 90_000] {
+        for (asked, used_up) in [(true, false), (false, true)] {
+            Steps::copies(|steps, ends| {
+                let mut clock = 0;
+                if used_up {
+                    // Two large ones, so that the next one has to wait before it is fetched.
+                    for _ in 0..2 {
+                        clock += 1;
+                        let event = long(ends.c, clock, 1_100_000);
+                        steps.gives(3, offer(&event)).unwrap();
+                        let (number, _) = ends.asked(steps, 3).unwrap();
+                        steps.finishes(ends, 3, number, &event, 0);
+                    }
+                    steps.says(3, ends.c);
+                }
+                clock += 1;
+                let replaced = long(ends.c, clock, 1_100_000);
+                steps.gives(3, offer(&replaced)).unwrap();
+                assert_eq!(ends.asked(steps, 3).is_some(), asked);
+                let hash = replaced.envelope_hash();
+                assert!(steps.source(3).reports.next(&hash, OLDER).is_some());
+                let next = long(ends.c, clock + 1, next_size);
+                if next_size > 65_536 {
+                    steps.gives(3, offer(&next)).unwrap();
+                    let (number, _) = ends.asked(steps, 3).unwrap();
+                    steps.finishes(ends, 3, number, &next, 0);
+                } else {
+                    steps.gives(3, (Kind::Event, next.to_wire())).unwrap();
+                }
+                steps.says(3, ends.c);
+                // That was said, and could only be followed by the word that it was applied.
+                let reports = &steps.source(3).reports;
+                let what = format!("{next_size}, asked: {asked}");
+                assert!(reports.next(&hash, OLDER).is_none(), "{what}");
+                assert!(
+                    reports.next(&hash, DeliveryOutcome::Applied).is_some(),
+                    "{what}"
+                );
+                assert!(steps.source(3).announced.is_empty());
+            });
+        }
+    }
 }
 /// As with events which it sends.
 #[test]
@@ -416,6 +532,58 @@ fn a_long_copy_is_offered_early_if_its_place_in_the_order_is_needed() {
         assert_eq!(steps.is_applied(), [""; 0]);
     });
 }
+/// The word that it is ready would let the peer send its texts in one frame.
+#[test]
+fn a_device_which_could_not_say_what_it_understands_is_not_ready_yet() {
+    let _alone = alone();
+    Steps::copies(|steps, ends| {
+        let at = steps.at(3);
+        steps.is_sampled(3, ends.c);
+        let channel = &mut steps.session.peers.channels[at];
+        (channel.said_abilities, channel.sent_ready) = (false, false);
+        channel.link.as_ref().unwrap().refuses.set(1);
+        let now = wire::now().unwrap();
+        steps.session.greet(at, now).unwrap();
+        let channel = &steps.session.peers.channels[at];
+        assert!(!channel.said_abilities && !channel.sent_ready);
+        let mut kinds = Vec::new();
+        while !steps.session.peers.channels[at].sent_ready {
+            steps.session.greet(at, now).unwrap();
+        }
+        while kinds.last() != Some(&Kind::Ready) {
+            kinds.push(ends.c.read().unwrap().0);
+        }
+        assert_eq!(kinds, [Kind::Abilities, Kind::Ready]);
+    });
+}
+/// The place for a message can be taken by the word that there is more room. Without the reply the peer
+/// would send no text for a second.
+#[test]
+fn a_clock_reply_which_finds_no_room_is_sent_as_soon_as_there_is_some() {
+    let _alone = alone();
+    Steps::copies(|steps, ends| {
+        let session = ends.c.session;
+        let probe = ends.c.protocol.start_probe(&session).unwrap();
+        steps.link(3).refuses.set(1);
+        steps
+            .gives(3, (Kind::Request, probe.request().to_wire()))
+            .unwrap();
+        let at = steps.at(3);
+        assert!(steps.session.peers.channels[at].reply.is_some());
+        steps.session.greet(at, wire::now().unwrap()).unwrap();
+        let (kind, bytes) = ends.c.read().unwrap();
+        assert_eq!(kind, Kind::Reply);
+        let reply = ClockReply::from_wire(&bytes).unwrap();
+        let sample = ends.c.protocol.finish_probe(probe, &reply, &session);
+        assert!(sample.is_ok() && steps.session.peers.channels[at].reply.is_none());
+        // Not twice, and not on the next connection.
+        let said = steps.says(3, ends.c);
+        assert!(said.iter().all(|(kind, _)| *kind != Kind::Reply));
+        steps.session.peers.channels[at].reply = Some(bytes);
+        steps.loses(3);
+        assert!(steps.session.peers.channels[at].reply.is_none());
+    });
+}
 /// Before a peer can send anything. One which does not say it gets every text in one frame.
 #[test]
 fn a_device_says_that_it_understands_pieces_before_it_is_ready() {
@@ -464,16 +632,29 @@ fn a_text_of_the_greatest_length_reaches_everybody_and_no_link_is_lost() {
         })
         .collect();
     devices.iter().for_each(|device| device.wait_ready_links(3));
+    // From here on time passes ten times as slowly, or a slow computer would use up the TTL.
+    let time = scenario::by_hand();
+    let slowly = |device: &Device, done: &dyn Fn(&Device) -> bool| {
+        for _ in 0..1_000 {
+            if done(device) {
+                return;
+            }
+            pass(5);
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the long text never came: {:#?}", device.records());
+    };
     for (from, size) in [(0, LARGEST), (3, 2_000_000)] {
         let text = copied(size);
         devices[from].copy(text);
         for device in &devices {
-            device.until("the long text", |device| device.content() == text);
+            slowly(device, &|device| device.content() == text);
         }
-        devices[from].until("three receipts", |d| {
+        slowly(&devices[from], &|d| {
             d.confirmations().last() == Some(&(3, 3))
         });
     }
+    drop(time);
     assert!(devices.iter().all(|device| device.lost_links() == 0));
     let applied = devices.iter().map(|d| d.count("local_applied"));
     assert_eq!(applied.collect::<Vec<_>>(), [1, 2, 2, 1]);

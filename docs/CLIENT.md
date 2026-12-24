@@ -241,7 +241,8 @@ have used: that memory is only released. What is passed on counts for the
 [limits](#limits-for-each-member) of its source, and not for whoever passes it on.
 
 What a malicious member can do in between is to keep a copy back, or to delay it where others have it as
-well: by three seconds, and a long one by up to half of the time which is left. It cannot change it, make it younger, or send it twice. A malicious
+well: by three seconds. A [long one](#long-copies) takes about twice as long and six seconds more, if the
+member sends something wrong instead, and three times as long with two such members. It cannot change it, make it younger, or send it twice. A malicious
 source can sign two different texts as the same copy and send them to different members. Each of
 those keeps the one it got first, and nothing tells the user. They are the same again with the next copy which
 anybody makes, however long that takes. No connection between others is closed for it.
@@ -255,26 +256,36 @@ answers, goes between the pieces, so that a copy of 10 MB does not cost the conn
 still gets each copy of the source in one message, and nothing long through others.
 
 - **Only as much is on its way as arrives soon.** The receiver gives room for more, and measures how long
-  that takes: up to 1 MiB on a fast connection, and 16 KiB on a very slow one, so that a clock reply behind it
-  comes in time. If one does not, no piece is sent until the next one has.
+  that takes. So there is as much on its way as the connection holds and a fifth of a second more, between 4
+  KiB and 4 MB, and a clock reply behind it comes in time. If one does not, no piece is sent until the next one
+  has. A connection is used almost completely, but with a round trip of more than half a second it takes some
+  seconds until that is so.
 - **Nothing counts before all of it is here.** Then the receiver checks that it is what was offered, and the
   signature, membership, order and age as for every copy. If it is not what was offered, the connection
   to who has sent the last piece is closed.
-- **One member at a time sends it.** If that one stops for three seconds or its connection is lost, another
-  one which has the copy goes on where it has stopped. It compares a hash of what is there already with its
-  own copy and starts again if they differ, so it is answerable for the whole. If there is nobody else, the
-  receiver goes on waiting. If there is, a member other than the source has half of the time which is left.
-- **It stops at the next piece** when the copy expires, something newer is copied, the sender becomes Idle or
-  is paused, or the membership changes. A receiver in Idle goes on and keeps the text for later. What is there of a
-  text which is not needed any more is overwritten in memory.
+- **One member at a time sends it**, the source first. If the source stops for three seconds or its connection
+  is lost, another one which has the copy goes on where it has stopped, and the source is asked again after six
+  seconds at the latest. While there is nobody else, the receiver goes on waiting.
+- **Other members take turns** if several of them have the copy, of three seconds at first and six later. Nobody can
+  tell before the end whether what one of them sends is right. Each compares a hash of what is there already with
+  its own copy and goes on after the longest part which is the same, so it is answerable for the whole, and no
+  member loses what it has sent because of another one.
+- **It stops at the next piece** when the copy expires, something newer is copied or the membership changes. What
+  is there of a text which is not needed any more is overwritten in memory.
+- **You can lock the screen after copying.** Once a long copy has been offered to somebody, which is about 0.3
+  seconds after it was made, it still reaches the other members until its TTL ends, like a short one which was
+  sent before. Nothing newer leaves the device while it is Idle. [Pause](#status-and-control) and the end of the client stop everything
+  at once. A member in between which becomes Idle stops passing on what others have copied; a receiver in Idle
+  goes on and keeps the text for later.
 - **It has to come within the TTL**, which starts when the text is copied. With 30 seconds, 10 MB need about
   3 Mbit/s for each receiver, and twice as much if they go through another member. A source sends to all
-  members at once, so its upload is divided among them. If it is plain that a copy cannot come in
-  time, it is not fetched, or not to the end, and its source is told `skipped` when it has expired.
+  members at once, so its upload is divided among them. A copy which cannot come in time any more is not
+  fetched. When it has expired, a source which has offered it to the receiver itself is told `skipped`. One which has lost
+  its connection to the receiver before that hears nothing, and the copy stays `unconfirmed`.
 
 A device holds at most one unfinished text for each connection. An offer is not signed by the source, so with
 one for the whole device a single member could keep out the texts of all others: it would only have to
-promise something newer and send it slowly.
+promise something newer and send it slowly. A member which offers something else gives up only its own.
 
 What this can take in memory at worst, in a group of five and with 10 MB each: 40 MB for unfinished texts, 40
 MB for texts which wait for the [limits](#limits-for-each-member), 10 MB for a text buffered in Idle, 10 MB for

@@ -142,6 +142,9 @@ struct Outgoing {
     published: bool,
     /// Its number among the copies of this session.
     copy: u64,
+    /// This device has become Idle since. Nothing is published any more, but a long copy which was
+    /// offered before is still sent to who asks for it, until its TTL.
+    idle_since: bool,
 }
 /// Drop the current publication. One which never left takes no place in the order:
 /// no peer can know about it, and its next copy would be ranked as older.
@@ -1052,8 +1055,15 @@ impl<'a> Session<'a> {
         self.protocol.set_idle(requested)?;
         self.idle = requested;
         // Never publish a retained local copy after a pause; already queued frames
-        // cannot be recalled. Fresh native changes are required after resuming.
-        self.retire()?;
+        // cannot be recalled. Fresh native changes are required after resuming. A long copy takes its
+        // time, so one which has begun to go out goes on like a frame which was queued.
+        self.check_slot();
+        let slot = self.slot.as_ref();
+        let own = slot.is_some_and(|slot| self.protocol.is_own(slot.offer.source));
+        match &mut self.outgoing {
+            Some(out) if own && out.published => out.idle_since = true,
+            _ => self.retire()?,
+        }
         eprintln!(
             "[{}] {}",
             self.role,
@@ -1123,10 +1133,8 @@ impl<'a> Session<'a> {
         };
         match kind {
             Kind::Request => {
-                let reply = self.protocol.clock_reply(bytes, &peer)?;
-                if channel.queue(Kind::Reply, reply)? {
-                    channel.exchange.clock_reply_sent();
-                }
+                channel.reply = Some(self.protocol.clock_reply(bytes, &peer)?);
+                channel.send_reply()?;
             }
             Kind::Reply => {
                 let result = match ClockReply::from_wire(bytes) {
@@ -1792,6 +1800,7 @@ impl<'a> Session<'a> {
         let Some((peer, _)) = known.filter(|_| channel.link.is_some()) else {
             return Ok(());
         };
+        channel.send_reply()?;
         if channel.probes.due(now) {
             let probe = self.protocol.start_probe(&peer)?;
             if channel.queue(Kind::Request, probe.request().to_wire())? {
@@ -1899,6 +1908,7 @@ impl<'a> Session<'a> {
             send_after,
             published: false,
             copy: self.copies,
+            idle_since: false,
         });
         Ok(())
     }
@@ -2031,7 +2041,8 @@ impl<'a> Session<'a> {
             }
         }
         for at in 0..self.peers.channels.len() {
-            let Some(out) = self.outgoing.as_mut().filter(|out| now >= out.send_after) else {
+            let due = |out: &&mut Outgoing| now >= out.send_after && !out.idle_since;
+            let Some(out) = self.outgoing.as_mut().filter(due) else {
                 break;
             };
             let channel = &mut self.peers.channels[at];
@@ -2148,6 +2159,7 @@ mod tests {
             send_after: 0,
             published: true,
             copy: 1,
+            idle_since: false,
         })
     }
     /// A replacement transport on which the peer only said hello.

@@ -39,7 +39,7 @@ impl Session<'_> {
     }
     /// A local copy, a newer event, the end of its TTL, of its source or of the session of that, or a
     /// missing clock sample all end it.
-    fn check_slot(&mut self) {
+    pub(super) fn check_slot(&mut self) {
         let current = |slot: &Slot| {
             let offer = &slot.offer;
             let wins = self.protocol.winner_hash() == Some(offer.hash);
@@ -124,6 +124,8 @@ impl Session<'_> {
             .next(slot, channel.probes.needs_quiet(), now);
         let queued = match next {
             Next::Nothing => return Ok(()),
+            // The last piece of a text can still wait, which would come after the offer.
+            Next::Offer if channel.link.as_ref().is_some_and(Link::piece_waits) => return Ok(()),
             Next::Offer => channel.queue(Kind::Offer, slot.offer.to_wire())?,
             Next::Send => channel.queue(Kind::Forward, slot.wire())?,
             Next::Piece => {
@@ -265,7 +267,7 @@ impl Session<'_> {
         for at in 0..self.peers.channels.len() {
             for offer in std::mem::take(&mut self.peers.channels[at].source.announced) {
                 let seen = self.protocol.seen_offered(&offer);
-                if seen != ReplayDecision::New {
+                if seen == ReplayDecision::Duplicate {
                     continue;
                 }
                 let source = &self.peers.channels[at].source;
@@ -273,7 +275,8 @@ impl Session<'_> {
                 let held = held.is_some_and(|held| held.context.envelope_hash == offer.hash);
                 let outcome = if held {
                     None
-                } else if self.protocol.is_older(&offer) {
+                } else if seen == ReplayDecision::RetiredSequence || self.protocol.is_older(&offer)
+                {
                     Some(DeliveryOutcome::Skipped(SkipReason::Older))
                 } else {
                     let age = source.estimate.as_ref();

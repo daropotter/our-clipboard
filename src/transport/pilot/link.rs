@@ -47,6 +47,9 @@ pub(super) struct Link {
     /// None for an approved pair, whose context follows from the two keys.
     pub context: Option<Context>,
     pub version: Version,
+    /// So many messages find no room next, whether or not there is some.
+    #[cfg(test)]
+    pub refuses: std::cell::Cell<u32>,
 }
 fn read_frames(
     mut input: impl Read,
@@ -131,6 +134,8 @@ impl Link {
                 told,
                 context: None,
                 version: Version::First,
+                #[cfg(test)]
+                refuses: Default::default(),
             },
             hello,
         ))
@@ -172,6 +177,8 @@ impl Link {
                 told,
                 context: Some(context),
                 version,
+                #[cfg(test)]
+                refuses: Default::default(),
             },
             hello,
         ))
@@ -193,6 +200,10 @@ impl Link {
     }
     pub fn has_room(&self) -> bool {
         self.failure().is_none() && self.writer.has_room()
+    }
+    /// See [`Writer::piece_waits`].
+    pub fn piece_waits(&self) -> bool {
+        self.writer.piece_waits()
     }
     /// See [`Writer::waits`].
     #[cfg(test)]
@@ -216,6 +227,11 @@ impl Link {
             } else {
                 Err(error)
             };
+        }
+        #[cfg(test)]
+        if let Some(left) = self.refuses.get().checked_sub(1) {
+            self.refuses.set(left);
+            return Ok(false);
         }
         match self.writer.queue(kind, bytes) {
             Queued::Yes => Ok(true),

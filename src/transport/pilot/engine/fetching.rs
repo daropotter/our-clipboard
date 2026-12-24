@@ -169,7 +169,8 @@ impl Session<'_> {
     fn give_room_for(&mut self, i: usize, at: usize, now: u64) -> Result<()> {
         let channel = &mut self.peers.channels[at];
         let download = &mut self.downloads[i];
-        if channel.probes.needs_quiet() {
+        // A clock reply which waits for room goes first.
+        if channel.probes.needs_quiet() || channel.reply.is_some() {
             return Ok(());
         }
         let Some(room) = download.more_room() else {
