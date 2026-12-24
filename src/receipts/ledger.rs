@@ -49,6 +49,12 @@ impl DeliveryLedger {
             event.tracker.forget(device);
         }
     }
+    /// See [`DeliveryTracker::reached`].
+    pub fn reached(&mut self, receipt: &VerifiedReceipt) {
+        for event in &mut self.0 {
+            event.tracker.reached(receipt);
+        }
+    }
     /// The event which the receipt says something new about. None also for an unknown event.
     pub fn observe(&mut self, receipt: &VerifiedReceipt) -> Option<(&DeliveryTracker, u64)> {
         self.0.iter_mut().find_map(|event| {
@@ -69,6 +75,8 @@ struct Reported {
     answer: Answer,
     wire: Vec<u8>,
     sent: bool,
+    /// The links to other members which were sent it, to pass it on to the source.
+    passed: Vec<usize>,
     until: u64,
 }
 /// The latest own receipt for each recent event of one source. Each is sent once
@@ -98,6 +106,7 @@ impl ReceiptOutbox {
             known.answer = receipt.answer;
             known.wire = receipt.to_wire();
             known.sent = false;
+            known.passed.clear();
             return;
         }
         if self.0.len() >= MAX_REPORTED_EVENTS {
@@ -111,6 +120,7 @@ impl ReceiptOutbox {
             answer: receipt.answer,
             wire: receipt.to_wire(),
             sent: false,
+            passed: Vec::new(),
             until,
         });
     }
@@ -132,10 +142,31 @@ impl ReceiptOutbox {
         }
         Ok(())
     }
+    /// The source cannot be reached. Hands over what the link to another member was not sent, whether
+    /// or not the source was sent it before: nobody knows what has arrived there.
+    pub fn pass<E>(
+        &mut self,
+        link: usize,
+        mut send: impl FnMut(Vec<u8>) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        for receipt in self.0.iter_mut().filter(|r| !r.passed.contains(&link)) {
+            if !send(receipt.wire.clone())? {
+                break;
+            }
+            receipt.passed.push(link);
+        }
+        Ok(())
+    }
     /// The connection was replaced, and nobody knows what arrived on the old one.
     pub fn send_again(&mut self) {
         for receipt in &mut self.0 {
             receipt.sent = false;
+        }
+    }
+    /// The same for a link to another member.
+    pub fn pass_again(&mut self, link: usize) {
+        for receipt in &mut self.0 {
+            receipt.passed.retain(|passed| *passed != link);
         }
     }
     pub fn prune(&mut self, now: u64) {

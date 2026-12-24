@@ -522,8 +522,9 @@ group use it if both ends of a connection know it. The answers of a
 receiver are numbered, so late and repeated receipts change nothing.
 `DeliveryLedger` keeps the trackers of at most 16 earlier local copies, for one more
 TTL, and `ReceiptOutbox` a receiver's own receipts for at most 16 events of each
-source. Both retain metadata only, in memory. Forwarding receipts of other
-members remains a future increment. The two-clipboard TLS fixture exercises
+source. `PassedReceipts` has those of other members on their way to a source which is not
+connected, for the last four events of each receiver. All of them retain metadata only, in
+memory. The two-clipboard TLS fixture exercises
 signed receipts in both directions, including tampered ACK rejection and
 idempotent per-target progress. Retry/rejection control hashes remain separate
 frame types and never count as application receipts.

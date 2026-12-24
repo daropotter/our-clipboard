@@ -61,8 +61,8 @@ def main(fixture):
         time.sleep(0.25)
     assert c.events("local_applied") == applied + 1, "c applied the copy twice"
     assert a.link_states()["b"] == "ready" and c.link_states()["b"] == "ready", "another link broke"
-    # a counts only the members it could send to: receipts do not come back through b yet.
-    assert a.confirmations()[receipts:] == [(1, 1)], f"receipts at a: {a.confirmations()[receipts:]}"
+    # c was not sent the copy by a, and is counted since its receipt came through b.
+    assert a.confirmations()[receipts:] == [(1, 1), (2, 2)], f"receipts at a: {a.confirmations()[receipts:]}"
     assert a.events("local_event_expired") == expired, "a reported the copy as expired"
     refused = fixture.refused("a", "b", "c")
     assert refused["a"] > 0 and refused["c"] > 0 and refused["b"] == 0, f"cut joins: {refused}"

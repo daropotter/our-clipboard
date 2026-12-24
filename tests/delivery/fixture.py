@@ -18,6 +18,7 @@ one which leaves. Messages carry step and node names only, never clipboard text.
 
 OUR_CLIPBOARD_TEST_CLI is the Linux binary, OUR_CLIPBOARD_TEST_IMAGE the image built from
 tests/delivery/Dockerfile, OUR_CLIPBOARD_TEST_PREFIX the prefix of containers and networks.
+OUR_CLIPBOARD_TEST_CLI_A and so on give a single node another binary, for a group of several versions.
 """
 from itertools import combinations
 import json
@@ -49,7 +50,8 @@ class Container:
         self.name = name
         self.container = f"{fixture.run_name}-{name}"
         fixture.containers.append(self.container)
-        volumes = [(BINARY, "/pilot"), (ROOT / "tests/delivery" / script, "/" + script), *mounts]
+        binary = os.environ.get("OUR_CLIPBOARD_TEST_CLI_" + name.upper(), BINARY)
+        volumes = [(binary, "/pilot"), (ROOT / "tests/delivery" / script, "/" + script), *mounts]
         args = ["docker", "run", "--rm", "-i", "--init", "--name", self.container, "--log-driver", "none",
                 "--network", fixture.network, "--network-alias", alias, "-e", "OUR_CLIPBOARD_RELAY_TOKEN"]
         for source, target in volumes:

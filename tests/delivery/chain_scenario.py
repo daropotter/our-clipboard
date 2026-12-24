@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Four group members in a chain: every copy and every receipt has to pass through the ones in between.
+
+Needs Docker on the host; see fixture.py for the variables. Everything else runs in containers
+of a private internal network, and no host clipboard, keychain, profile or port is used.
+"""
+import time
+
+from fixture import Fixture, wait_for
+
+
+def deliveries(node):
+    """Applied, buffered and unconfirmed, for each answer which the node has heard."""
+    return [(r["applied"], r["buffered"], r["unconfirmed"]) for r in node.records() if "unconfirmed" in r]
+
+
+def go_idle(node):
+    node.idle(True)
+    wait_for(lambda: [r["state"] for r in node.records() if "state" in r][-1] == "idle", f"{node.name} Idle", 10)
+
+
+def main(fixture):
+    a, b, c, d = (fixture[name] for name in "abcd")
+
+    fixture.step("group-of-four")
+    fixture.form_group()
+    fixture.start()
+    # Without its connection a receiver is certain about the age of a text only if that was made some
+    # seconds after its own quiet period.
+    time.sleep(3)
+
+    fixture.step("only-neighbours-are-linked")
+    cuts = [("a", "c"), ("a", "d"), ("b", "d")]
+    for pair in cuts:
+        fixture.cut(*pair)
+    fixture.wait_links_ready(but=cuts)
+
+    fixture.step("copy-reaches-the-other-end-and-its-receipts-come-back")
+    for source in "ad":
+        text = fixture.text("from-" + source)
+        fixture.copy(source, text)
+        for name in "abcd":
+            fixture.wait_holds(name, text)
+        wait_for(lambda: deliveries(fixture[source])[-1:] == [(3, 0, 0)], f"three receipts at {source}", 10)
+        assert fixture[source].confirmations()[-1] == (3, 3)
+    assert [node.events("local_applied") for node in (a, b, c, d)] == [1, 2, 2, 1], "a copy was applied twice"
+
+    fixture.step("idle-end-of-the-chain-buffers-and-says-so")
+    go_idle(d)
+    before, text = text, fixture.text("while-d-idle")
+    fixture.copy("a", text)
+    fixture.wait_holds("c", text)
+    wait_for(lambda: deliveries(a)[-1:] == [(2, 1, 0)], "the buffered receipt at a", 10)
+    assert fixture.holds("d", before), "an Idle member changed its clipboard"
+    d.idle(False)
+    fixture.wait_holds("d", text)
+    wait_for(lambda: deliveries(a)[-1:] == [(3, 0, 0)], "the last receipt at a", 10)
+
+    fixture.step("idle-member-in-between-passes-nothing-on")
+    go_idle(b)
+    before, text = text, fixture.text("while-b-idle")
+    fixture.copy("a", text)
+    wait_for(lambda: deliveries(a)[-1:] == [(0, 1, 2)], "the buffered receipt of b", 10)
+    time.sleep(3)
+    assert all(fixture.holds(name, before) for name in "bcd"), "an Idle member passed on a copy"
+    b.idle(False)
+    for name in "bcd":
+        fixture.wait_holds(name, text)
+
+    fixture.step("copy-goes-on-after-its-source-has-left")
+    text = fixture.text("last-word")
+    fixture.copy("a", text)
+    fixture.wait_holds("b", text)
+    a.stop()
+    for name in "cd":
+        fixture.wait_holds(name, text)
+    answer = fixture.text("answer")
+    fixture.copy("d", answer)
+    for name in "bc":
+        fixture.wait_holds(name, answer)
+
+    fixture.step("content-free-output")
+    fixture.check_content_free()
+    for node in (b, c, d):
+        node.stop()
+
+
+if __name__ == "__main__":
+    started = time.monotonic()
+    with Fixture("abcd") as fixture:
+        main(fixture)
+    print(f"Delivery chain scenario passed in {time.monotonic() - started:.0f} s.")

@@ -714,3 +714,146 @@ fn the_outbox_sends_each_answer_once_and_the_latest_again_on_a_new_connection() 
     assert_eq!(waiting, [2]);
     assert_eq!(outcomes(&mut outbox, 99)[1].0, 86);
 }
+#[test]
+fn receipts_of_others_are_passed_once_on_each_link_and_never_come_back_for_good() {
+    let [source, one, two] = [(); 3].map(|_| DeviceIdentity::generate().unwrap());
+    let take = |passed: &mut PassedReceipts, by: &DeviceIdentity, n, answer, (link, until)| {
+        let event = numbered(&source, n);
+        let event = event.verify_with_trusted_key(&source.public_key()).unwrap();
+        let receipt = SignedReceipt::sign(context(&event, by), answer, by).unwrap();
+        let verified = receipt.verify_with_trusted_key(&by.public_key()).unwrap();
+        passed.take(&verified, receipt.to_wire(), link, until);
+    };
+    let read = |passed: &mut PassedReceipts, link, reader: DeviceId, room| {
+        let mut sent = Vec::new();
+        let send = |wire: Vec<u8>| {
+            if sent.len() < room {
+                sent.push(SignedReceipt::from_wire(&wire).unwrap());
+                return Ok::<_, ()>(true);
+            }
+            Ok(false)
+        };
+        passed.flush(link, reader, send).unwrap();
+        let said = |r: &SignedReceipt| (r.context.event.sequence, r.answer.outcome);
+        sent.iter().map(said).collect::<Vec<_>>()
+    };
+    let (buffered, applied) = (DeliveryOutcome::Buffered, DeliveryOutcome::Applied);
+    let [first, last] = [buffered, applied].map(Answer::first);
+    let nobody = source.id();
+    let mut passed = PassedReceipts::default();
+    take(&mut passed, &one, 1, first, (1, 100));
+    take(&mut passed, &two, 1, last, (2, 100));
+    // Neither back nor to who has signed it.
+    assert_eq!(read(&mut passed, 1, nobody, 9), [(1, applied)]);
+    assert_eq!(read(&mut passed, 3, two.id(), 9), [(1, buffered)]);
+    assert_eq!(read(&mut passed, 3, nobody, 0), []);
+    assert_eq!(read(&mut passed, 3, nobody, 9), [(1, applied)]);
+    assert_eq!(read(&mut passed, 3, nobody, 9), []);
+    // The same one from another link, and then a later and an earlier answer.
+    take(&mut passed, &one, 1, first, (4, 100));
+    assert_eq!(read(&mut passed, 4, two.id(), 9), []);
+    take(&mut passed, &one, 1, last, (3, 900));
+    take(&mut passed, &one, 1, first, (4, 900));
+    assert_eq!(read(&mut passed, 3, nobody, 9), []);
+    assert_eq!(read(&mut passed, 4, two.id(), 9), [(1, applied)]);
+    passed.send_again(4);
+    assert_eq!(read(&mut passed, 4, two.id(), 9), [(1, applied)]);
+    assert_eq!(read(&mut passed, 3, nobody, 9), []);
+    // A later answer does not renew the time, and what has ended does not begin again.
+    passed.prune(100);
+    assert!(passed.is_empty());
+    for n in [1, 2] {
+        take(&mut passed, &one, n, last, (1, 200));
+    }
+    assert_eq!(read(&mut passed, 5, nobody, 9), [(2, applied)]);
+    // One receiver only pushes out its own.
+    take(&mut passed, &two, 2, last, (1, 200));
+    for n in 3..100 {
+        take(&mut passed, &one, n, last, (1, 200));
+        assert!(passed.len() <= MAX_PASSED_EVENTS + 1);
+    }
+    let left = [96, 97, 98, 99, 2].map(|n| (n, applied));
+    assert_eq!(read(&mut passed, 6, nobody, 9), left);
+    take(&mut passed, &one, 95, last, (1, 200));
+    take(&mut passed, &one, u64::MAX, last, (1, 200));
+    take(&mut passed, &two, 3, last, (1, 200));
+    assert_eq!(
+        read(&mut passed, 6, nobody, 9),
+        [(u64::MAX, applied), (3, applied)]
+    );
+    passed.forget(one.id());
+    passed.send_again(6);
+    assert_eq!(
+        read(&mut passed, 6, nobody, 9),
+        [(2, applied), (3, applied)]
+    );
+}
+#[test]
+fn own_receipts_are_passed_to_others_apart_from_the_source() {
+    let [source, receiver] = [(); 2].map(|_| DeviceIdentity::generate().unwrap());
+    let event = numbered(&source, 1);
+    let event = event.verify_with_trusted_key(&source.public_key()).unwrap();
+    let mut outbox = ReceiptOutbox::default();
+    let say = |outbox: &mut ReceiptOutbox, outcome| {
+        let answer = outbox.next(&event.envelope_hash(), outcome).unwrap();
+        let receipt = SignedReceipt::sign(context(&event, &receiver), answer, &receiver);
+        outbox.record(&receipt.unwrap(), 100);
+    };
+    let count = |outbox: &mut ReceiptOutbox, link: Option<usize>| {
+        let mut count = 0;
+        let send = |_| {
+            count += 1;
+            Ok::<_, ()>(true)
+        };
+        match link {
+            Some(link) => outbox.pass(link, send),
+            None => outbox.flush(send),
+        }
+        .unwrap();
+        count
+    };
+    say(&mut outbox, DeliveryOutcome::Buffered);
+    for (link, sent) in [
+        (None, 1),
+        (Some(1), 1),
+        (Some(1), 0),
+        (Some(2), 1),
+        (None, 0),
+    ] {
+        assert_eq!(count(&mut outbox, link), sent, "{link:?}");
+    }
+    outbox.pass_again(1);
+    for (link, sent) in [(Some(1), 1), (Some(2), 0), (None, 0)] {
+        assert_eq!(count(&mut outbox, link), sent, "{link:?}");
+    }
+    say(&mut outbox, DeliveryOutcome::Applied);
+    for (link, sent) in [(Some(1), 1), (Some(2), 1), (None, 1)] {
+        assert_eq!(count(&mut outbox, link), sent, "{link:?}");
+    }
+}
+#[test]
+fn a_member_which_was_not_sent_the_event_is_expected_once_it_has_answered() {
+    let [source, receiver] = [(); 2].map(|_| DeviceIdentity::generate().unwrap());
+    let [event, other] = [1, 2].map(|n| numbered(&source, n));
+    let verify = |event: &SignedTextEvent, outcome| {
+        let event = event.verify_with_trusted_key(&source.public_key()).unwrap();
+        let receipt = signed(&event, &receiver, outcome);
+        receipt
+            .verify_with_trusted_key(&receiver.public_key())
+            .unwrap()
+    };
+    let verified = event.verify_with_trusted_key(&source.public_key()).unwrap();
+    let mut tracker = DeliveryTracker::without_targets(&verified);
+    let applied = verify(&event, DeliveryOutcome::Applied);
+    assert!(tracker.observe(&applied).is_err());
+    tracker.reached(&verify(&other, DeliveryOutcome::Applied));
+    assert_eq!(tracker.progress().expected, 0);
+    tracker.reached(&applied);
+    assert_eq!(tracker.observe(&applied), Ok(ReceiptDecision::New));
+    assert!(tracker.progress().complete());
+    // What was said before its connection was closed stays its last word.
+    tracker.withdraw(receiver.id());
+    tracker.reached(&applied);
+    assert!(tracker.observe(&applied).is_err());
+    assert_eq!(tracker.outcomes(1).applied, 1);
+}

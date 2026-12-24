@@ -16,7 +16,7 @@
 //! - An event which was admitted before is ignored if another link brings it again, unless its text was
 //!   lost here meanwhile. Nobody may use up the [`Limits`] of a source with its own old events.
 //!
-//! Receipts still go out only on the link of the source.
+//! Receipts go to the source itself while its link is ready, and to everybody else otherwise.
 //!
 //! What belongs to which, and how long it lives:
 //!
@@ -27,6 +27,7 @@
 //! | `held`: an event which cannot be judged yet | its TTL, the link it arrived on, invalid data from the source, a new session or a new head |
 //! | `limits`: what it may still make this device do | the member is removed |
 //! | `reports`: own receipts about its events | a new session or a new head |
+//! | `passed`: receipts of others about its events | a new session, a new head, or the removal of who has signed it |
 //! | `knows` | set anew by each hello |
 //! | `copied`, `others` | the own clock is lowered |
 //! | `behind` | the member is removed |
@@ -57,7 +58,7 @@ use crate::{
     events::SignedTextEvent,
     freshness::ClockEstimate,
     identity::DeviceId,
-    receipts::{ReceiptContext, ReceiptOutbox},
+    receipts::{PassedReceipts, ReceiptContext, ReceiptOutbox},
 };
 
 /// Where an event came from. The two mean different things, even while they name the same member.
@@ -123,6 +124,8 @@ pub(super) struct Source {
     /// What this device has said and has yet to say about its events, on a connection of the second
     /// version.
     pub reports: ReceiptOutbox,
+    /// What others have said about its events, for the source or for who is nearer to it.
+    pub passed: PassedReceipts,
     /// It outlives connections and sessions. A member could renew it otherwise.
     pub limits: Limits,
 }
@@ -148,12 +151,14 @@ impl Source {
     pub fn restarted(&mut self) {
         self.held = None;
         self.reports.clear();
+        self.passed.clear();
     }
     /// Clock samples and receipts are bound to the membership head.
     pub fn head_moved(&mut self) {
         self.estimate = None;
         self.held = None;
         self.reports.clear();
+        self.passed.clear();
     }
     /// The own clock was lowered, and with it every clock it is compared to.
     pub fn clock_lowered(&mut self) {

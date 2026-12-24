@@ -16,7 +16,9 @@ const DOMAIN_V2: &[u8] = b"our-clipboard/application-receipt/v2\0";
 pub const RECEIPT_V2_BYTES: usize = 272;
 const MAX_TARGETS: usize = 1024;
 mod ledger;
+mod passed;
 pub use ledger::{DeliveryLedger, MAX_ENDED_EVENTS, MAX_REPORTED_EVENTS, ReceiptOutbox};
+pub use passed::{MAX_PASSED_EVENTS, PassedReceipts};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptError {
     Encoding,
@@ -495,6 +497,23 @@ impl DeliveryTracker {
             self.withdrawn.push((device, outcome));
         }
         self.targets.retain(|(t, _)| t.device != device);
+    }
+    /// A member which this event was never sent to can have it from another one, and its receipt comes
+    /// back in the same way. It is expected from then on. One which was withdrawn stays that. The
+    /// caller has checked that the receipt is from the current session of that member.
+    pub fn reached(&mut self, receipt: &VerifiedReceipt) {
+        let c = receipt.context();
+        let about_this = c.event == self.event
+            && c.membership == self.membership
+            && c.envelope_hash == self.hash;
+        let withdrawn = self.withdrawn.iter().any(|(d, _)| *d == c.receiver);
+        if about_this && !withdrawn && self.is_applied(c.receiver).is_none() {
+            // Too many targets are not possible in a group.
+            let _ = self.expect(ExpectedReceiver {
+                device: c.receiver,
+                session: c.receiver_session,
+            });
+        }
     }
     /// The device is not a member any more: nothing which it said counts.
     pub fn forget(&mut self, device: DeviceId) {

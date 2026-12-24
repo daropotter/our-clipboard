@@ -17,7 +17,7 @@ fn changed(event: &SignedTextEvent, change: impl FnOnce(&mut EventContext)) -> E
 }
 impl Steps<'_, '_> {
     /// Device 4 was met in this session and is away.
-    fn has_met_fourth(&mut self) -> PublicPeer {
+    pub(super) fn has_met_fourth(&mut self) -> PublicPeer {
         let peer = process(4).public();
         self.session.protocol.admit_member(peer).unwrap();
         self.source(4).known = Some((peer, steps_ttl()));
@@ -31,7 +31,7 @@ impl Steps<'_, '_> {
         self.loses(4);
         peer
     }
-    fn made_by(&self, peer: PublicPeer, seed: u8, clock: u64, text: &str) -> Event {
+    pub(super) fn made_by(&self, peer: PublicPeer, seed: u8, clock: u64, text: &str) -> Event {
         let context = EventContext {
             group: members::group().0,
             membership: self.session.protocol.membership(),
@@ -45,7 +45,7 @@ impl Steps<'_, '_> {
         Arc::new(SignedTextEvent::sign(context, text, &process(seed).identity).unwrap())
     }
 }
-fn of_four() -> Mode {
+pub(super) fn of_four() -> Mode {
     members_up_to(4)
 }
 

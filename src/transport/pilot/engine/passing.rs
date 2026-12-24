@@ -191,4 +191,78 @@ impl Session<'_> {
             }
         }
     }
+    /// A receipt which another member has signed, or the peer for somebody else than this device. It is
+    /// for this device, or waits here to be passed on.
+    pub(super) fn passed_receipt(&mut self, at: usize, bytes: &[u8]) -> Result<()> {
+        let receipt = SignedReceipt::from_wire(bytes).map_err(|_| Error::Frame)?;
+        let context = receipt.context();
+        // Another member may still trust a device which was removed here.
+        let Some(signer) = self.peers.source(context.receiver) else {
+            return Ok(());
+        };
+        let key = self.peers.channels[signer].key;
+        let Some(verified) = self.protocol.read_passed(&receipt, &key)? else {
+            return Ok(());
+        };
+        let session = |at: usize| self.peers.channels[at].source.known.map(|(p, _)| p.session);
+        if self.protocol.is_own(context.event.source) {
+            if session(signer) != Some(context.receiver_session) {
+                return Ok(());
+            }
+            if let Some(out) = &mut self.outgoing {
+                out.tracker.reached(&verified);
+            }
+            self.ledger.reached(&verified);
+            return self.confirmed(signer, &verified);
+        }
+        // One which cannot be sent there would be of no use.
+        let from = self.peers.source(context.event.source);
+        let current = |from: &usize| {
+            session(*from) == Some(context.event.session)
+                && self.peers.channels[*from].version == Version::Second
+        };
+        let Some(from) = from.filter(current) else {
+            return Ok(());
+        };
+        let link = self.peers.channels[at].id;
+        let source = &mut self.peers.channels[from].source;
+        let ttl = source.known.map_or(0, |(_, ttl)| u64::from(ttl));
+        // It arrives after the event was made, and its source listens for two TTLs from then on.
+        let until = wire::now()? + 2 * ttl;
+        source.passed.take(&verified, bytes.to_vec(), link, until);
+        Ok(())
+    }
+    /// The receipts of others go to the source while its link is ready. Otherwise they and the own ones
+    /// go to everybody else, once on each connection: somebody may be nearer to it.
+    pub(super) fn pass_receipts(&mut self, now: u64) -> Result<()> {
+        let passes_on = self.passes_on();
+        for from in 0..self.peers.channels.len() {
+            self.peers.channels[from].source.passed.prune(now);
+            if self.peers.roster.is_none() || self.peers.channels[from].version != Version::Second {
+                continue;
+            }
+            let linked = self.peers.channels[from].ready();
+            for to in 0..self.peers.channels.len() {
+                let channels = &mut self.peers.channels;
+                let (ready, version) = (channels[to].ready(), channels[to].version);
+                if !ready || version != Version::Second || linked != (from == to) {
+                    continue;
+                }
+                let mut source = std::mem::take(&mut channels[from].source);
+                let (link, reader) = (channels[to].id, channels[to].device);
+                let send = |wire| channels[to].queue(Kind::PassedReceipt, wire);
+                let own = match linked {
+                    true => Ok(()),
+                    false => source.reports.pass(link, send),
+                };
+                let result = own.and_then(|()| match passes_on {
+                    true => source.passed.flush(link, reader, send),
+                    false => Ok(()),
+                });
+                channels[from].source = source;
+                self.contain(to, now, result)?;
+            }
+        }
+        Ok(())
+    }
 }

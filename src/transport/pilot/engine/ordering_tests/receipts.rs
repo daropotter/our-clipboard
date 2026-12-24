@@ -5,7 +5,7 @@ use crate::receipts::{Answer, SignedReceipt, SkipReason};
 use crate::transport::pilot::group::tests::append;
 
 /// Applied, buffered, skipped, failed, unconfirmed, and the number of later copies.
-type Counts = [u64; 6];
+pub(super) type Counts = [u64; 6];
 /// What a device was told about its copies, each time it learned something new.
 fn deliveries(records: Vec<serde_json::Value>) -> Vec<Counts> {
     let names = [
@@ -23,7 +23,7 @@ fn deliveries(records: Vec<serde_json::Value>) -> Vec<Counts> {
         .collect()
 }
 impl Device {
-    fn deliveries(&self) -> Vec<Counts> {
+    pub(super) fn deliveries(&self) -> Vec<Counts> {
         deliveries(self.records())
     }
     fn wait_delivery(&self, counts: Counts) {
@@ -228,7 +228,7 @@ impl Steps<'_, '_> {
         let at = self.at(3);
         self.session.receive(at)
     }
-    fn deliveries(&self) -> Vec<Counts> {
+    pub(super) fn deliveries(&self) -> Vec<Counts> {
         deliveries(records(&self.status))
     }
     /// Device 3 connects again in this session, the same one or that of a restart, and this device takes it over as usual. Returns
@@ -283,7 +283,7 @@ impl Steps<'_, '_> {
         assert!(channel.ready());
         their_input
     }
-    fn told(&self) -> Option<DeliveryOutcome> {
+    pub(super) fn told(&self) -> Option<DeliveryOutcome> {
         let device = DeviceId::from_public_key(&members::key(3));
         let out = self.session.outgoing.as_ref();
         out.and_then(|out| out.tracker.outcome(device))
@@ -328,12 +328,16 @@ impl Steps<'_, '_> {
     }
 }
 /// The first receipt of device 3 for this event.
-fn sign(c: &Peer, context: ReceiptContext, outcome: DeliveryOutcome) -> Vec<u8> {
+pub(super) fn sign(c: &Peer, context: ReceiptContext, outcome: DeliveryOutcome) -> Vec<u8> {
     let receipt = c.protocol.sign_receipt(context, Answer::first(outcome));
     receipt.unwrap().to_wire()
 }
 /// The receipts of device 3 for this event, one after the other.
-fn sign_all(c: &Peer, context: ReceiptContext, outcomes: &[DeliveryOutcome]) -> Vec<Vec<u8>> {
+pub(super) fn sign_all(
+    c: &Peer,
+    context: ReceiptContext,
+    outcomes: &[DeliveryOutcome],
+) -> Vec<Vec<u8>> {
     let mut known = None;
     let receipts = outcomes.iter().map(|outcome| {
         known = Some(Answer::after(known, *outcome).unwrap());
@@ -342,7 +346,7 @@ fn sign_all(c: &Peer, context: ReceiptContext, outcomes: &[DeliveryOutcome]) -> 
     receipts.map(|receipt| receipt.to_wire()).collect()
 }
 /// The context of the current copy at the device which is driven by hand.
-fn at_third(steps: &Steps, c: &Peer) -> ReceiptContext {
+pub(super) fn at_third(steps: &Steps, c: &Peer) -> ReceiptContext {
     let own = c.protocol.own();
     ReceiptContext {
         receiver: DeviceId::from_public_key(&own.key),
