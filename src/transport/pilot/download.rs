@@ -231,7 +231,10 @@ impl Download {
         }
         part.push(piece.bytes);
         match supplier.first {
-            None => supplier.first = Some(now),
+            None => {
+                supplier.first = Some(now);
+                flow.begins(now.saturating_sub(supplier.since), piece.bytes.len());
+            }
             Some(_) => supplier.received += piece.bytes.len() as u64,
         }
         let mut asked = None;

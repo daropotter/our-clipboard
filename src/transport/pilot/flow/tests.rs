@@ -12,8 +12,8 @@ struct Connection<'a> {
     round_trip_ms: u64,
     /// How much longer a piece takes which leaves at this time, whatever else is on its way.
     longer_ms: &'a dyn Fn(f64) -> f64,
-    /// How much something else has queued for the connection at least, from this time on. That goes on
-    /// with it, so the two share the connection by how much of the queue is of whom.
+    /// How much something else keeps queued for the connection from this time on. It also takes half of
+    /// what the connection carries.
     upload: Option<(f64, usize)>,
 }
 /// What became of a text.
@@ -75,6 +75,7 @@ fn run(connection: &Connection, size: usize) -> Run {
                     && now >= from
                 {
                     used = used.max(now + queued as f64 / bytes_per_ms);
+                    used += piece.len() as f64 / bytes_per_ms;
                 }
                 used = used.max(now) + piece.len() as f64 / bytes_per_ms;
                 supply.sent(end);
@@ -189,8 +190,8 @@ fn a_longer_way_is_not_taken_for_a_queue() {
         ("1 s later", &whole_later, None, 1_000, 1.0),
         ("700 ms for three seconds", &for_a_while, None, 700, 1.0),
         ("jitter", &jitter, None, 250, 0.85),
-        ("an upload", &never, Some(0.0), 500, 0.6),
-        ("an upload later", &never, Some(1_500.0), 500, 0.6),
+        ("an upload", &never, Some(0.0), 500, 0.5),
+        ("an upload later", &never, Some(1_500.0), 500, 0.5),
     ];
     let speeds = [(2_000, 1_000_000), (5_000, 3_500_000), (20_000, 10_000_000)];
     for (kbit_per_s, size) in speeds {
@@ -234,6 +235,31 @@ fn a_longer_way_is_not_taken_for_a_queue() {
     eprintln!("{table}");
     assert!(!failed, "\n{table}");
 }
+/// It is 300 ms longer than the clock probe says, and up to 120 ms more for some of the pieces.
+#[test]
+fn a_long_and_restless_way_costs_no_more_than_two_seconds() {
+    for (kbit_per_s, size) in [(2_000, 3_500_000), (4_000, 7_000_000)] {
+        for number in 1..=20_u64 {
+            // The same in each run.
+            let restless = |now: f64| {
+                let x = (now as u64 / 10 + 1000 * number).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                300.0 + ((x >> 32) % 120) as f64
+            };
+            let connection = Connection {
+                kbit_per_s,
+                round_trip_ms: 10,
+                longer_ms: &restless,
+                upload: None,
+            };
+            let run = run(&connection, size);
+            let lost = run.took_ms - (size as u64 * 8 / kbit_per_s) as f64;
+            let what = format!("{kbit_per_s} kbit/s, {number}");
+            assert!(lost <= 2_000.0, "{lost} ms: {what}");
+            assert!(run.waits_ms <= 580.0, "{} ms: {what}", run.waits_ms);
+        }
+    }
+}
 #[test]
 fn the_window_follows_the_queue_and_stays_within_its_bounds() {
     let mut flow = Flow::default();
@@ -242,69 +268,73 @@ fn the_window_follows_the_queue_and_stays_within_its_bounds() {
     let mut flow = Flow::default();
     flow.round(140, 50);
     assert_eq!((flow.window(), flow.is_growing()), (2 * FIRST_WINDOW, true));
-    // As it should be. A little more is tried, which is a queue.
+    // As it should be, or almost.
     let before = flow.window();
-    flow.round(50 + QUEUE_MS, 50);
-    assert_eq!((flow.window(), flow.is_growing()), (before / 4 * 5, false));
-    assert_eq!(flow.piece(), before * 25 / 250);
-    flow.round(300, 50);
-    flow.round(312, 50);
-    assert_eq!(flow.window(), before);
-    // Not in each round.
-    for _ in 0..TRY_AFTER {
-        flow.round(250, 50);
-        assert_eq!((flow.window(), flow.longer_ms), (before, 0));
+    for queue in [QUEUE_MS, QUEUE_MS * 5 / 4] {
+        flow.round(50 + queue, 50);
+        assert_eq!((flow.window(), flow.is_growing()), (before, false));
     }
-    flow.round(250, 50);
-    assert_eq!(flow.window(), before / 4 * 5);
-    flow.round(300, 50);
-    flow.round(312, 50);
+    assert_eq!(flow.piece(), before * 25 / 300);
     // Too long: as much as would take the round trip and the time which is allowed.
     flow.round(1_000, 50);
     assert_eq!(flow.window(), before / 4);
     // It was a queue.
     flow.round(250, 50);
     assert_eq!((flow.window(), flow.longer_ms), (before / 4, 0));
+    // There is room for a little more.
+    flow.round(200, 50);
+    assert_eq!(flow.window(), before / 4 * 5 / 4);
     for _ in 0..20 {
         // The connection becomes slower and slower.
         flow.round(60_000, 50);
-        assert!(flow.window() >= LEAST_WINDOW);
         flow.round(250, 50);
     }
-    // And a little more is tried now and then.
-    assert!(flow.window() < 2 * LEAST_WINDOW && flow.piece() == LEAST_PIECE);
+    assert_eq!((flow.window(), flow.piece()), (LEAST_WINDOW, LEAST_PIECE));
     for _ in 0..100 {
         flow.round(0, 1_000);
     }
     assert_eq!((flow.window(), flow.piece()), (MOST_WINDOW, CHUNK_BYTES));
 }
+/// Nothing else is on its way when the first piece comes.
+#[test]
+fn the_first_piece_shows_how_long_the_way_is() {
+    let mut flow = Flow::default();
+    // 100 ms of it for its own bytes, as the other seven eighths of the window need 700 ms.
+    flow.begins(500, FIRST_WINDOW / 8);
+    flow.round(1_200, 50);
+    assert_eq!(flow.longer_ms, 350);
+    // What is allowed is judged by that, and not only by the clock probe.
+    assert_eq!(flow.window(), FIRST_WINDOW * 600 / 1_200);
+    // The next request finds that it is as short as before.
+    flow.begins(60, FIRST_WINDOW / 2);
+    flow.round(70, 50);
+    assert_eq!(flow.longer_ms, 0);
+    // Pieces which all come at the same moment say nothing about how long one needs.
+    flow.begins(400, 1_000);
+    flow.round(400, 50);
+    assert_eq!(flow.longer_ms, 350);
+}
+/// It has become longer since the first piece.
 #[test]
 fn a_delay_which_a_smaller_window_does_not_change_belongs_to_the_connection() {
     let mut flow = Flow::default();
     flow.round(850, 50);
-    assert_eq!(flow.window(), FIRST_WINDOW * 250 / 850);
+    let smaller = FIRST_WINDOW * 250 / 850;
+    assert_eq!(flow.window(), smaller);
+    // One round alone can be an accident, and nothing changes until the next one.
     flow.round(800, 50);
-    assert_eq!((flow.window(), flow.longer_ms), (FIRST_WINDOW, 750));
-    assert!(flow.is_growing());
+    assert_eq!((flow.window(), flow.longer_ms), (smaller, 0));
+    let mut other = flow;
+    other.round(300, 50);
+    assert_eq!((other.window(), other.longer_ms), (smaller, 0));
+    flow.round(800, 50);
+    let window = FIRST_WINDOW * 900 / 850;
+    assert_eq!((flow.window(), flow.longer_ms), (window, 750));
     // From there on it is judged as usual, and it grows again.
+    assert!(flow.is_growing());
     flow.round(800, 50);
-    assert!(flow.window() > FIRST_WINDOW);
+    assert!(flow.window() >= 3 * window / 2);
     // It is gone as soon as something comes faster.
     flow.round(100, 50);
     assert_eq!(flow.longer_ms, 50);
-}
-/// One which is too short to make the window smaller would keep it as small as it is.
-#[test]
-fn a_delay_which_a_larger_window_does_not_change_belongs_to_the_connection() {
-    let mut flow = Flow::default();
-    flow.round(250, 50);
-    let tried = flow.window();
-    assert_eq!(tried, FIRST_WINDOW / 4 * 5);
-    // This round began before that, so it says nothing.
-    flow.round(250, 50);
-    assert_eq!((flow.window(), flow.longer_ms), (tried, 0));
-    flow.round(260, 50);
-    assert_eq!((flow.window(), flow.longer_ms), (tried, 210));
-    flow.round(260, 50);
-    assert!(flow.window() > tried);
 }
