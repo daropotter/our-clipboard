@@ -22,8 +22,11 @@
 //! at the latest, if m others have offered it and never send anything right: for each of its own turns
 //! it waits for one turn of each of them. That is 2 N + 3 s for one and 3 N + 6 s for two of them. Each
 //! turn also takes a round trip until its first piece comes, and what is still on its way when it ends is
-//! lost. An honest source alone takes N, since nobody interrupts it. One which is not honest can take
-//! longer turns than others by looking as if it were in time, but only with a text of its own.
+//! lost. That is a small part of a turn, since the [`Flow`](super::flow::Flow) begins with less for who
+//! takes turns and learns from one which has ended too early.
+//!
+//! An honest source alone takes N, since nobody interrupts it. One which is not honest can take longer
+//! turns than others by looking as if it were in time, but only with a text of its own.
 //!
 //! `ordering_tests::schedules` tries this with many random schedules.
 use super::link::LinkId;
@@ -72,8 +75,7 @@ impl Turns {
     }
     pub fn asked(&mut self, link: LinkId, offer: &Offer, now: u64, ttl_ms: u32) {
         let same = |turn: &Turn| turn.link == link && turn.offer == *offer;
-        if let Some(turn) = self.turns.iter_mut().find(|turn| same(turn)) {
-            turn.asks += 1;
+        if self.turns.iter().any(same) {
             return;
         }
         let of_link = self.turns.iter().enumerate();
@@ -87,7 +89,7 @@ impl Turns {
         self.turns.push(Turn {
             link,
             offer: *offer,
-            asks: 1,
+            asks: 0,
             ended,
             until: now + u64::from(ttl_ms.min(offer.ttl_ms)),
         });
@@ -99,11 +101,12 @@ impl Turns {
             None => self.forgotten.push((link, ended)),
         }
     }
-    /// Its turn is over, for whatever reason.
+    /// Its turn is over, for whatever reason. Only that counts as one, and not each request.
     pub fn ended(&mut self, link: LinkId, offer: &Offer, now: u64) {
         let same = |turn: &&mut Turn| turn.link == link && turn.offer == *offer;
         if let Some(turn) = self.turns.iter_mut().find(same) {
             turn.ended = now;
+            turn.asks = turn.asks.saturating_add(1);
         }
     }
     /// What it has sent was wrong.

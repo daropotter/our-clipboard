@@ -152,7 +152,7 @@ fn whoever_goes_on_gets_a_part_of_its_own_and_spoils_nothing() {
     assert!(download.text(OTHER) == &text[..1_700]);
     assert_eq!((download.parts(), download.here()), (3, CHUNK_BYTES));
     // One which sends something else now loses only its own part.
-    download.forget_part(ONE);
+    download.forget_part(ONE, false);
     assert_eq!((download.parts(), download.length(OTHER)), (2, 1_700));
 }
 #[test]
@@ -173,14 +173,14 @@ fn a_member_stands_by_its_own_part() {
     assert_eq!(download.comes(500, 600, 3), Err(Error::Frame));
     // The part is gone meanwhile, for which nobody can be blamed.
     download.ask(OTHER, 2);
-    download.forget_part(ONE);
+    download.forget_part(ONE, false);
     assert_eq!(download.comes(1_000, 1_100, 3), Ok(Progress::Lost));
     assert!(download.is_empty());
     // As it is if there is another one of the same length.
     let mut download = started();
     download.comes(0, 1_000, 1).unwrap();
     download.ask(OTHER, 2);
-    download.forget_part(ONE);
+    download.forget_part(ONE, false);
     download.ask(9, 2);
     download
         .take(&piece(0, &[9; 1_000]), 0, &mut Flow::default(), 3)
@@ -236,7 +236,7 @@ fn a_supplier_is_too_slow_if_it_would_be_late_at_its_speed() {
         "it may become faster"
     );
     // A queue has shown that this is all.
-    flow.round(1_000, 20);
+    flow.round(flow.window(), false, 1_000, 20);
     assert!(download.is_too_slow(27_000, flow, 6_900));
     assert!(download.is_too_slow(96_000, flow, 6_900));
     assert!(!download.is_too_slow(98_000, flow, 6_900));

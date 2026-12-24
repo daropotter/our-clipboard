@@ -19,6 +19,10 @@ use crate::transport::{
     },
 };
 
+/// Parts which only wait for the answer of somebody who was told of them. One malicious member alone can
+/// not reach that in a group of five.
+const MAX_LEFT_PARTS: usize = 4;
+
 impl Session<'_> {
     /// How long this text can still be applied, if that is known.
     fn left_ms(&self, offer: &Offer) -> Option<u64> {
@@ -95,7 +99,10 @@ impl Session<'_> {
                 continue;
             };
             if let (Some(i), Some(at)) = (known, supplier) {
-                self.peers.channels[at].exchange.stopped();
+                let channel = &mut self.peers.channels[at];
+                let round_trip_ms = channel.round_trip_ms();
+                self.downloads[i].cut_off(round_trip_ms, &mut channel.exchange.flow, now);
+                channel.exchange.stopped();
                 self.end_turn(i, now);
             }
             let result = self.fetch(next, offer, now);
@@ -125,7 +132,10 @@ impl Session<'_> {
             self.downloads.len() - 1
         });
         let channel = &mut self.peers.channels[at];
-        let exchange = &channel.exchange;
+        let exchange = &mut channel.exchange;
+        if channel.device != offer.source {
+            exchange.flow.begins_a_turn();
+        }
         let number = exchange.next_request();
         let fetch = self.downloads[i].request(channel.id, number, &exchange.flow);
         if !channel.queue(Kind::Fetch, fetch.to_wire())? {
@@ -143,9 +153,10 @@ impl Session<'_> {
         let link = channel.id;
         download.asked(link, fetch, now);
         // Each connection has one place for what has come. So nobody can fill that of another one.
+        let left: usize = self.downloads.iter().map(Download::left_parts).sum();
         for (other, download) in self.downloads.iter_mut().enumerate() {
             if other != i {
-                download.forget_part(link);
+                download.forget_part(link, left < MAX_LEFT_PARTS);
             }
         }
         Ok(())
@@ -219,8 +230,7 @@ impl Session<'_> {
         let Some(i) = downloads.position(|d| d.comes_from(link, piece.number)) else {
             return Ok(());
         };
-        let estimate = channel.source.estimate.as_ref();
-        let round_trip_ms = estimate.map_or(0, ClockEstimate::round_trip_ms);
+        let round_trip_ms = channel.round_trip_ms();
         let flow = &mut channel.exchange.flow;
         match self.downloads[i].take(&piece, round_trip_ms, flow, now)? {
             Progress::More => {
@@ -233,9 +243,9 @@ impl Session<'_> {
                 self.turns.ended(link, offer, now);
                 Ok(())
             }
+            // Only if too many parts were left. That was no turn, and it is asked again at once.
             Progress::Lost => {
                 channel.exchange.stopped();
-                self.turns.ended(link, &self.downloads[i].offer, now);
                 Ok(())
             }
             Progress::All => {
@@ -246,7 +256,7 @@ impl Session<'_> {
                 let Some(event) = event else {
                     self.end_turn(i, now);
                     self.turns.never_again(link, &offer);
-                    self.downloads[i].forget_part(link);
+                    self.downloads[i].forget_part(link, false);
                     return Err(Error::Frame);
                 };
                 self.downloads.remove(i);
