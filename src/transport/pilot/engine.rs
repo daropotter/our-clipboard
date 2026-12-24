@@ -1146,7 +1146,8 @@ impl<'a> Session<'a> {
                     self.confirmed(at, &receipt)?;
                 }
             }
-            Kind::Ignored => {}
+            // Nothing is passed on yet.
+            Kind::Offer | Kind::Answer | Kind::Forward | Kind::PassedReceipt | Kind::Ignored => {}
             Kind::Receipt => {
                 if let Some(receipt) = self.protocol.read_receipt(bytes, &peer)? {
                     self.confirmed(at, &receipt)?;

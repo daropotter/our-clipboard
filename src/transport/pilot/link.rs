@@ -508,7 +508,7 @@ mod tests {
     struct Flood(Arc<std::sync::atomic::AtomicUsize>);
     impl Read for Flood {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            const FRAME: &[u8; 10] = b"OCdf\x01\x80\0\0\0\0";
+            const FRAME: &[u8; 10] = b"OCdf\x01\xff\0\0\0\0";
             for byte in buffer.iter_mut() {
                 *byte = FRAME[self.0.fetch_add(1, Ordering::Relaxed) % FRAME.len()];
             }

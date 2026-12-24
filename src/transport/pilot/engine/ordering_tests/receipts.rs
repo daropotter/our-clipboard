@@ -1005,7 +1005,7 @@ fn invalid_receipts_close_only_the_link_of_their_sender_and_unknown_frames_none(
         c.synchronize();
         a.wait_ready_links(2);
         // A later version may add frames which this one skips.
-        let mut later = b"OCdf\x01\x80\x00\x00\x00\x03abc".to_vec();
+        let mut later = b"OCdf\x01\x90\x00\x00\x00\x03abc".to_vec();
         later.extend(b"OCdf\x01\xff\x00\x00\x00\x00");
         c.output.write_all(&later).unwrap();
         let (kind, bytes) = frame(&mut c);
