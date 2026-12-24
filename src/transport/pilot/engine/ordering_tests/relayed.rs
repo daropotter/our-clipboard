@@ -104,6 +104,27 @@ fn a_member_which_returns_gets_the_text_of_one_which_has_left() {
     b.holds("an answer");
     stop_all(devices);
 }
+/// Its client was started behind a locked screen, so it has never opened its clipboard.
+#[test]
+fn a_text_buffered_since_the_start_is_applied_without_any_link() {
+    let _alone = alone();
+    let relay = Harness::new();
+    let mode = members_up_to(3);
+    let start = |seed| start_with(&mode, seed, &relay, LASTING);
+    let (a, c) = (start(1), start(3));
+    c.go_idle();
+    a.wait_ready_links(1);
+    c.wait_ready_links(1);
+    pass_first_moments();
+    a.copy("text");
+    c.wait("peer_buffered_idle", 1);
+    cut((&a, 1), (&c, 3));
+    c.wait_ready_links(0);
+    assert!(!c.opened.load(Ordering::Relaxed));
+    c.end_idle();
+    c.holds("text");
+    stop_all([a, c]);
+}
 /// Each device has two neighbours. The text comes to the opposite one over both.
 #[test]
 fn a_text_goes_round_a_cycle_of_four_once() {

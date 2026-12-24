@@ -142,20 +142,23 @@ impl ReceiptOutbox {
         }
         Ok(())
     }
-    /// The source cannot be reached. Hands over what the link to another member was not sent, whether
-    /// or not the source was sent it before: nobody knows what has arrived there.
+    /// The source cannot be reached. Hands over one receipt which the link to another member was not
+    /// sent, whether or not the source was sent it before: nobody knows what has arrived there. None if
+    /// there is none, and else whether `send` had room.
     pub fn pass<E>(
         &mut self,
         link: usize,
-        mut send: impl FnMut(Vec<u8>) -> Result<bool, E>,
-    ) -> Result<(), E> {
-        for receipt in self.0.iter_mut().filter(|r| !r.passed.contains(&link)) {
-            if !send(receipt.wire.clone())? {
-                break;
-            }
+        send: impl FnOnce(Vec<u8>) -> Result<bool, E>,
+    ) -> Result<Option<bool>, E> {
+        let mut waiting = self.0.iter_mut().filter(|r| !r.passed.contains(&link));
+        let Some(receipt) = waiting.next() else {
+            return Ok(None);
+        };
+        let sent = send(receipt.wire.clone())?;
+        if sent {
             receipt.passed.push(link);
         }
-        Ok(())
+        Ok(Some(sent))
     }
     /// The connection was replaced, and nobody knows what arrived on the old one.
     pub fn send_again(&mut self) {

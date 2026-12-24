@@ -43,11 +43,11 @@ impl Device {
             "the text was repeated"
         );
     }
-    fn go_idle(&self) {
+    pub(super) fn go_idle(&self) {
         std::fs::write(self.path("idle"), []).unwrap();
         self.wait("idle", 1);
     }
-    fn end_idle(&self) {
+    pub(super) fn end_idle(&self) {
         // See `a_copy_dropped_by_idle_does_not_outrank_a_later_peer_copy`.
         std::fs::rename(self.path("idle"), self.path("idle-ended")).unwrap();
     }
@@ -277,7 +277,7 @@ impl Steps<'_, '_> {
         assert!(!channel.ready() && channel.resumed);
         // A restarted device is not known well enough yet.
         if channel.source.estimate.is_some() {
-            channel.source.estimate = Some(sample.unwrap());
+            channel.source.estimate = Some(sample.unwrap().retainable());
         }
         (channel.calibrated, channel.sent_ready, channel.peer_ready) = (true, true, true);
         assert!(channel.ready());

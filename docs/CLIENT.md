@@ -227,10 +227,15 @@ The answers of the receiver come back in the same way: to the source itself if i
 otherwise to every connected member, each of which passes them on. They are signed by the receiver, so
 nobody can say for somebody else that a text was applied; whoever is in between can only keep them back.
 A member remembers the last four answers of each other member to each source, for two TTLs. They contain
-no text.
+no text. Of one member about the copies of one other one it passes on 16 at once and then 4 each second;
+what is beyond that is dropped, and the copy can stay `unconfirmed`. Members and sources take turns on a
+connection, so nobody can keep back the answers of others by sending many.
 
-The text is held in memory only, at most one for the whole device in addition to the others, and is wiped when
-its TTL ends, something newer is copied, or the membership changes. What is passed on counts for the
+The text is held in memory only, at most one for the whole device in addition to the others. That copy is
+overwritten when its TTL ends, something newer is copied, or the membership changes. One which was
+already handed to a connection is overwritten when it was sent, or when that connection ends. As for
+every other copy, that is not so for what the decoder, the encryption or the clipboard of the system
+have used: that memory is only released. What is passed on counts for the
 [limits](#limits-for-each-member) of its source, and not for whoever passes it on.
 
 What a malicious member can do in between is to keep a copy back, or to delay it by three seconds
@@ -365,7 +370,9 @@ The protocol has not been reviewed by anyone outside the project.
 
 - Start the two computers in any order, any time apart. A waiting client stays
   in the relay room for 110 seconds per attempt.
-- A lost transport continues the same session; copies keep their original TTL.
+- A lost transport continues the same session; copies keep their original TTL. If a computer was suspended
+  after the copy, the clock which counts through that may be wrong for a moment. How much was not
+  measured; a text could then be applied that much after its TTL, by assumption at most a second.
 - A restarted peer is accepted as a new session. Nothing copied before that is
   sent to it.
 - [`client pause`](#status-and-control) ends the session and keeps the client running.

@@ -68,11 +68,17 @@ impl ClockError {
         }
     }
 }
-/// How long a sample may still be used once the connection to its source has ended.
+/// How long a sample may still be used once there are no newer ones from its source.
 const RETAINED_SAMPLE_AGE_MS: u64 = 300_000;
 /// What is added to each bound of an age then. The connection may have ended because one of the two
 /// computers was suspended, and this allows each of both clocks an error of one second for that. It is
 /// an assumption and not measured. More than one suspension of the same computer is not covered.
+///
+/// Nor is a text which was made before a suspension and is judged by a sample from after it, whoever
+/// brings the text: the new sample is right and does not show that the clock went wrong in between. Such
+/// a text can be applied up to that error, about a second, after its TTL. To allow for it in each text
+/// from before a connection would delay what was copied while the network was gone for a moment, and
+/// lose it with a short TTL.
 const SUSPENSION_ERROR_MS: u64 = 2_000;
 #[derive(Clone, Copy)]
 pub struct ClockPolicy {
@@ -80,7 +86,7 @@ pub struct ClockPolicy {
     max_sample_age_ms: u64,
     max_relative_drift_ppm: u32,
     granularity_ms: u64,
-    /// Zero as long as the connection to the source stands.
+    /// Zero while the connection to the source stands and brings samples.
     suspension_error_ms: u64,
 }
 impl ClockPolicy {
@@ -103,6 +109,13 @@ impl ClockPolicy {
             granularity_ms,
             suspension_error_ms: 0,
         })
+    }
+    fn retained(self) -> Self {
+        Self {
+            max_sample_age_ms: RETAINED_SAMPLE_AGE_MS,
+            suspension_error_ms: SUSPENSION_ERROR_MS,
+            ..self
+        }
     }
     /// What drift over this time, rounded clock readings and a suspension can add to each bound of
     /// an age.
@@ -234,6 +247,8 @@ pub struct ClockEstimate {
     latest: Sample,
     /// The narrowest one at the time of the latest. Used within its own lifetime.
     best: Sample,
+    /// Whether the latest sample is used for longer than its usual lifetime if there is no newer one.
+    retainable: bool,
 }
 impl ClockEstimate {
     fn new(binding: ClockBinding, policy: ClockPolicy, sample: Sample) -> Self {
@@ -242,15 +257,33 @@ impl ClockEstimate {
             policy,
             latest: sample,
             best: sample,
+            retainable: false,
         }
+    }
+    /// Text of this source can also come from others, so its samples are used for longer than usual
+    /// once there are no newer ones: see [`Self::retain`].
+    #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
+    pub(crate) fn retainable(mut self) -> Self {
+        self.retainable = true;
+        self
     }
     /// The connection to the source has ended, so there will be no newer sample for a while. This one
     /// may be used for longer, counted from when it was taken, and with wider bounds. That a text is
     /// judged with it says nothing about who has brought the text: nobody else can say how old it is.
+    /// The same happens by itself as soon as the latest sample is too old, since a source which says
+    /// nothing any more is noticed only later.
     #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
     pub(crate) fn retain(&mut self) {
-        self.policy.max_sample_age_ms = RETAINED_SAMPLE_AGE_MS;
-        self.policy.suspension_error_ms = SUSPENSION_ERROR_MS;
+        if self.retainable {
+            self.policy = self.policy.retained();
+        }
+    }
+    /// What holds for the samples now.
+    fn policy(&self, now_ms: u64) -> ClockPolicy {
+        match self.retainable && !self.latest.usable(&self.policy, now_ms) {
+            true => self.policy.retained(),
+            false => self.policy,
+        }
     }
     /// Keep a narrower sample of the previous estimate beside this newer one, so that a single
     /// slow reply does not widen a good calibration. Not one from before a connection was lost, which
@@ -310,11 +343,12 @@ impl ClockEstimate {
     }
     /// Every sample bounds the true age, so the narrowest one may be used alone.
     fn age(&self, created_ms: u64, now_ms: u64) -> Result<(i128, i128), ClockError> {
-        let latest = self.latest.age(&self.policy, created_ms, now_ms)?;
-        if !self.best.usable(&self.policy, now_ms) {
+        let policy = self.policy(now_ms);
+        let latest = self.latest.age(&policy, created_ms, now_ms)?;
+        if !self.best.usable(&policy, now_ms) {
             return Ok(latest);
         }
-        let best = self.best.age(&self.policy, created_ms, now_ms)?;
+        let best = self.best.age(&policy, created_ms, now_ms)?;
         // Samples which exclude each other show that a clock broke its bounds since the older one.
         let agree = best.0 <= latest.1 && latest.0 <= best.1;
         Ok(if agree && best.1 - best.0 < latest.1 - latest.0 {
@@ -358,7 +392,8 @@ impl ClockEstimate {
         if now_ms < receiver.accept_after_ms {
             return Ok(Freshness::Muted);
         }
-        if !self.latest.usable(&self.policy, now_ms) {
+        let policy = self.policy(now_ms);
+        if !self.latest.usable(&policy, now_ms) {
             return Err(ClockError::StaleCalibration);
         }
         let (age_min, age_max) = self.age(claim.created_boot_ms, now_ms)?;

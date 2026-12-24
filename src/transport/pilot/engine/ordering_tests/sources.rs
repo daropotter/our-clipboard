@@ -12,7 +12,7 @@ pub(super) struct Remembered {
     session: SessionId,
     ttl: u32,
     estimate: bool,
-    held: bool,
+    pub(super) held: bool,
     reports: usize,
     knows: u64,
     copied: u64,
@@ -413,6 +413,9 @@ fn a_flaw_of_the_source_costs_only_its_own_link() {
     Steps::run_ends(members_up_to(3), Version::Second, |steps, b, c| {
         for (what, change) in cases {
             for idle in [false, true] {
+                // Both events count for the allowance of their source.
+                pass(1_000);
+                steps.is_sampled(2, b);
                 steps.session.set_idle(idle).unwrap();
                 // From device 2, passed on by device 3.
                 let valid = event_at(b, steps.session.protocol.watermark() + 1, "valid");
@@ -437,6 +440,7 @@ fn a_flaw_of_the_source_costs_only_its_own_link() {
                 assert!(!says_beyond(steps));
             }
         }
+        steps.is_sampled(3, c);
         // What device 3 does itself.
         steps.session.set_idle(false).unwrap();
         for (what, change) in &cases[..7] {

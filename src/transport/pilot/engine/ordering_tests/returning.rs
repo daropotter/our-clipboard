@@ -229,6 +229,125 @@ fn a_receipt_goes_to_everybody_else_while_its_source_is_away_and_again_on_a_new_
         assert_eq!(steps.waiting_receipts(4), 0);
     });
 }
+/// Device 4 is the source and away. Device 5 signs all the time, and device 2 once.
+#[test]
+fn receipts_of_one_member_neither_flood_others_nor_shut_out_theirs() {
+    let _alone = alone();
+    Steps::pass_on_in(members_up_to(5), Version::Second, |steps, b, c| {
+        let away = steps.has_met_fourth();
+        let flooding = process(5).public();
+        let say = |frames: Vec<Frame>| -> Vec<DeviceId> {
+            let receipts = passed(frames).into_iter();
+            receipts
+                .map(|bytes| SignedReceipt::from_wire(&bytes).unwrap().context().receiver)
+                .collect()
+        };
+        let [second, fifth] = [2, 5].map(|seed| DeviceId::from_public_key(&members::key(seed)));
+        let receipt = |steps: &Steps, peer, seed, clock| {
+            let event = steps.made_by(away, 4, clock, "-");
+            applied_by(peer, seed, &event)
+        };
+        for clock in 1..=4 {
+            let receipt = receipt(steps, flooding, 5, clock);
+            steps.gives(2, pass_receipt(&receipt)).unwrap();
+        }
+        let once = receipt(steps, b.protocol.own(), 2, 1);
+        // Neither repetitions nor forgeries count for who has signed the true one.
+        for _ in 0..50 {
+            steps.gives(2, pass_receipt(&once)).unwrap();
+        }
+        let next = receipt(steps, b.protocol.own(), 2, 2);
+        steps.gives(2, pass_receipt(&next)).unwrap();
+        // They take turns.
+        let expected = [fifth, second, fifth, second, fifth, fifth];
+        assert_eq!(say(steps.says(3, c)), expected);
+        let mut count = 4;
+        for clock in 5..=100 {
+            let receipt = receipt(steps, flooding, 5, clock);
+            steps.gives(2, pass_receipt(&receipt)).unwrap();
+            count += say(steps.says(3, c)).len();
+        }
+        assert_eq!(count, 16);
+        for clock in 101..=300 {
+            pass(10);
+            let receipt = receipt(steps, flooding, 5, clock);
+            steps.gives(2, pass_receipt(&receipt)).unwrap();
+            count += say(steps.says(3, c)).len();
+        }
+        assert_eq!(count, 16 + 8);
+        // What is beyond the limit is not even checked. Otherwise a forgery is found.
+        let mut forged = receipt(steps, flooding, 5, 301);
+        *forged.last_mut().unwrap() ^= 1;
+        steps.gives(2, pass_receipt(&forged)).unwrap();
+        pass(250);
+        let result = steps.gives(2, pass_receipt(&forged));
+        assert_eq!(result, Err(Error::Frame));
+    });
+}
+/// Devices 2 and 4 are sources, and both away in the end.
+#[test]
+fn receipts_for_several_sources_take_turns_on_a_link() {
+    let _alone = alone();
+    Steps::pass_on_in(of_four(), Version::Second, |steps, b, c| {
+        let away = steps.has_met_fourth();
+        for clock in 1..=4 {
+            let event = steps.made_by(away, 4, clock, "-");
+            let receipt = applied_by(b.protocol.own(), 2, &event);
+            steps.gives(2, pass_receipt(&receipt)).unwrap();
+        }
+        steps.loses(2);
+        for clock in 1..=2 {
+            let event = made(b, clock, "-");
+            steps.session.event(steps.passed_on(), &event).unwrap();
+        }
+        let sources: Vec<_> = (passed(steps.says(3, c)).iter())
+            .map(|bytes| {
+                SignedReceipt::from_wire(bytes)
+                    .unwrap()
+                    .context()
+                    .event
+                    .source
+            })
+            .collect();
+        assert_eq!(sources.len(), 6);
+        assert!(
+            sources[..4].windows(2).all(|two| two[0] != two[1]),
+            "no turns"
+        );
+    });
+}
+/// Device 3 was away when the copy was made, got it from device 2 and is linked to its source by now.
+#[test]
+fn a_receipt_on_its_own_link_counts_as_well_if_the_source_has_not_sent_the_copy() {
+    let _alone = alone();
+    for idle in [false, true] {
+        Steps::pass_on(|steps, _, c| {
+            steps.loses(3);
+            steps.local_copy("text");
+            steps.pass_copy();
+            let context = at_third(steps, c);
+            if idle {
+                steps.session.set_idle(true).unwrap();
+                assert!(steps.session.outgoing.is_none());
+            }
+            let input = steps.meet_third_again(c.protocol.own());
+            c.input = Box::new(Taken::from(input));
+            let other = ReceiptContext {
+                receiver_session: SessionId([9; 16]),
+                ..context
+            };
+            for (context, count) in [(other, 0), (context, 1)] {
+                let receipt = (Kind::Receipt, sign(c, context, APPLIED));
+                steps.gives(3, receipt).unwrap();
+                assert_eq!(steps.deliveries().len(), count);
+            }
+            assert_eq!(steps.deliveries(), [[1, 0, 0, 0, 1, 0]]);
+            // Nor does the source send it after that.
+            let said = steps.says(3, c);
+            assert!(said.iter().all(|(kind, _)| *kind != Kind::Event));
+        });
+    }
+}
 #[test]
 fn receipts_of_others_are_kept_only_where_they_can_be_of_use() {
     let _alone = alone();

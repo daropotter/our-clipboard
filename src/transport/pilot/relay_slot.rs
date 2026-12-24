@@ -7,7 +7,7 @@
 //!
 //! Only members with the second version of the protocol take part, as source, in between and at the end.
 use super::*;
-use crate::{events::SignedTextEvent, transport::offer::Offer};
+use crate::{events::SignedTextEvent, identity::DeviceId, transport::offer::Offer};
 use zeroize::Zeroizing;
 
 /// An offer without an answer is made again after this long. The other end may not know the source
@@ -25,8 +25,9 @@ const MAX_SENDS: u8 = 2;
 const LONG_BYTES: usize = 4 * 1024;
 
 /// The one event of another member which this device may pass on: it was admitted here, still wins, and
-/// is still valid by the clock of its source. Whoever uses it checks that again. It is wiped from
-/// memory as soon as that ends.
+/// is still valid by the clock of its source. Whoever uses it checks that again. As soon as that ends,
+/// this copy of the text is overwritten in memory. One which was handed to a connection before is
+/// overwritten when it was sent, or when that connection ends.
 pub(super) struct Slot {
     pub offer: Offer,
     wire: Zeroizing<Vec<u8>>,
@@ -88,6 +89,8 @@ pub(super) struct Exchange {
     unreliable: bool,
     /// No clock reply has left since the last long event.
     long: bool,
+    /// The source whose receipts were sent last there, for others.
+    pub receipts_of: Option<DeviceId>,
 }
 impl Exchange {
     pub fn offered(&mut self, offer: Offer, now: u64) {
@@ -111,8 +114,10 @@ impl Exchange {
     pub fn offer(&self) -> Option<Offer> {
         self.offered.as_ref().map(|offered| offered.offer)
     }
-    pub fn offers(&self, hash: &[u8; 32]) -> bool {
-        self.offered.as_ref().is_some_and(|o| o.offer.hash == *hash)
+    /// Everything in the two has to agree. An offer which says something else about the same event is
+    /// false, and may not stand in the way of a true one.
+    pub fn offers(&self, offer: &Offer) -> bool {
+        self.offered.as_ref().is_some_and(|o| o.offer == *offer)
     }
     /// Whether the peer still has to be told that its offer is not needed. If it was offered the
     /// same event, it knows.
@@ -135,9 +140,14 @@ impl Exchange {
         }
     }
     /// It was asked for this text and has some time left to send it.
-    pub fn supplies(&self, hash: &[u8; 32]) -> bool {
-        let asked = |offered: &Offered| offered.offer.hash == *hash && offered.asked.is_some();
-        !self.unreliable && self.offered.as_ref().is_some_and(asked)
+    pub fn supplies(&self, offer: &Offer) -> bool {
+        let asked = |offered: &Offered| offered.asked.is_some();
+        !self.unreliable && self.offers(offer) && self.offered.as_ref().is_some_and(asked)
+    }
+    /// Those who have let this device down are asked last. They are asked at once if nobody else could
+    /// be: who only offers an event does not keep others from being asked.
+    pub fn is_asked_last(&self) -> bool {
+        self.unreliable
     }
     /// Whether the peer may be asked for what it offers. `source_linked` says that the source is
     /// somebody else, who can send the event itself.
@@ -147,11 +157,6 @@ impl Exchange {
                 && offered.asks < MAX_SENDS
                 && !(source_linked && now.saturating_sub(offered.since) < SOURCE_FIRST_MS)
         })
-    }
-    /// Whether to ask this one before another one which has let this device down.
-    pub fn is_better(&self, than: &Self, hash: &[u8; 32]) -> bool {
-        let left = |offered: &Offered| offered.offer.hash == *hash && offered.asks < MAX_SENDS;
-        than.unreliable && !self.unreliable && self.offered.as_ref().is_some_and(left)
     }
     pub fn asked(&mut self, now: u64) {
         if let Some(offered) = &mut self.offered {
@@ -200,7 +205,7 @@ impl Exchange {
     }
     pub fn next(&mut self, slot: &Slot, now: u64) -> Next {
         let hash = &slot.offer.hash;
-        if self.offers(hash) {
+        if self.offers(&slot.offer) {
             // Remembered, since its next offer takes the place of this one.
             self.has(hash);
         }

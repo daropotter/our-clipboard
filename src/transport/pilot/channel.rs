@@ -85,6 +85,8 @@ pub(super) struct Channel {
     /// allowed yet. They are outside of the limits of a source, so there can be many.
     pub said_former: bool,
     pub said_ahead: bool,
+    /// The same for an event of somebody else which was dropped for what its source has done.
+    pub said_flawed: bool,
     /// Of the latest connection. It belongs to the peer's software, so it is constant for its session.
     pub version: wire::Version,
     /// What was said on this connection about passing on events of others.
@@ -131,6 +133,7 @@ impl Channel {
             announced_short_ttl: false,
             said_former: false,
             said_ahead: false,
+            said_flawed: false,
             version: wire::Version::First,
             exchange: Exchange::default(),
             resumed: false,
@@ -197,11 +200,12 @@ impl Channel {
     /// clock estimate of the peer's session stays valid for its own lifetime.
     pub fn reset(&mut self, now: u64) {
         self.link = None;
-        self.source.link_ended(self.id, self.version);
+        self.source.link_ended(self.id);
         self.ahead = None;
         self.exchange = Exchange::default();
         self.announced_short_ttl = false;
         (self.said_former, self.said_ahead) = (false, false);
+        self.said_flawed = false;
         self.joined = false;
         self.probes.reset(now);
         self.calibrated = false;
