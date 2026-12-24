@@ -284,6 +284,39 @@ fn receipts_of_one_member_neither_flood_others_nor_shut_out_theirs() {
         assert_eq!(result, Err(Error::Frame));
     });
 }
+/// Device 3 has collected old receipts of device 2 which this device has never seen, and sends them all
+/// just before device 2 has something new to say about device 4.
+#[test]
+fn old_receipts_from_somebody_else_do_not_keep_back_a_new_one_from_its_signer() {
+    let _alone = alone();
+    Steps::pass_on_in(of_four(), Version::Second, |steps, b, c| {
+        let away = steps.has_met_fourth();
+        let signer = b.protocol.own();
+        let receipt = |steps: &Steps, clock| {
+            let event = steps.made_by(away, 4, clock, "-");
+            applied_by(signer, 2, &event)
+        };
+        for clock in 1..=30 {
+            let old = receipt(steps, clock);
+            steps.gives(3, pass_receipt(&old)).unwrap();
+        }
+        // They have a limit as well: the last four of the first 16 are left.
+        assert_eq!(steps.waiting_receipts(4), 4);
+        let more = receipt(steps, 31);
+        steps.gives(3, pass_receipt(&more)).unwrap();
+        assert!(!passed(steps.says(3, c)).contains(&more));
+        let new = receipt(steps, 32);
+        steps.gives(2, pass_receipt(&new)).unwrap();
+        assert_eq!(passed(steps.says(3, c)), [new]);
+        // What the signer brings itself does not go on for ever either.
+        let brought = (33..=100).filter(|clock| {
+            let next = receipt(steps, *clock);
+            steps.gives(2, pass_receipt(&next)).unwrap();
+            passed(steps.says(3, c)) == [next]
+        });
+        assert_eq!(brought.count(), 15);
+    });
+}
 /// Devices 2 and 4 are sources, and both away in the end.
 #[test]
 fn receipts_for_several_sources_take_turns_on_a_link() {

@@ -34,6 +34,7 @@ mod relayed;
 mod returning;
 mod several;
 mod sources;
+mod waiting;
 
 const WAIT: Duration = Duration::from_secs(20);
 /// Long enough that a busy test machine still delivers within it.

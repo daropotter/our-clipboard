@@ -798,6 +798,12 @@ impl Protocol {
             Err(error) => Err(receive_error(error)),
         }
     }
+    /// The same while a buffered event waits for a new clock sample. See [`BufferedDelivery::expire`].
+    pub fn expire(&mut self, estimate: &ClockEstimate) -> Result<Option<DeliveryOutcome>> {
+        let expired = self.delivery.expire(estimate, &SessionClock);
+        let expired = expired.map_err(receive_error)?;
+        Ok(expired.then_some(DeliveryOutcome::Skipped(SkipReason::Expired)))
+    }
     pub fn receive_idle(
         &mut self,
         event: &SignedTextEvent,

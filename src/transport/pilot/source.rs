@@ -129,8 +129,9 @@ pub(super) struct Source {
     pub passed: PassedReceipts,
     /// It outlives connections and sessions. A member could renew it otherwise.
     pub limits: Limits,
-    /// How many receipts about its events are still passed on for each of the others.
-    pub receipts: Vec<(DeviceId, Allowance)>,
+    /// How many receipts about its events are still passed on for each of the others, and for those
+    /// which that one brings itself apart from the rest.
+    pub receipts: Vec<(DeviceId, bool, Allowance)>,
 }
 impl Source {
     /// Its hello on a new link, which also told it this clock. The estimate of a session stays valid
@@ -162,17 +163,23 @@ impl Source {
         self.passed.clear();
     }
     /// Whether another receipt of this member about an event of this source is looked at, and if it `is_new`
-    /// also counted.
-    pub fn takes_receipt(&mut self, signer: DeviceId, is_new: bool, now: u64) -> bool {
+    /// also counted. `itself` says that the signer has brought it.
+    pub fn takes_receipt(
+        &mut self,
+        signer: DeviceId,
+        itself: bool,
+        is_new: bool,
+        now: u64,
+    ) -> bool {
         let at = self
             .receipts
             .iter()
-            .position(|(device, _)| *device == signer);
+            .position(|(device, direct, _)| (*device, *direct) == (signer, itself));
         let at = at.unwrap_or_else(|| {
-            self.receipts.push((signer, Allowance::default()));
+            self.receipts.push((signer, itself, Allowance::default()));
             self.receipts.len() - 1
         });
-        let allowance = &mut self.receipts[at].1;
+        let allowance = &mut self.receipts[at].2;
         let allowed = allowance.has(limit::RECEIPTS, now);
         if allowed && is_new {
             allowance.take(limit::RECEIPTS, now);
@@ -182,7 +189,7 @@ impl Source {
     /// This other member was removed.
     pub fn forget(&mut self, signer: DeviceId) {
         self.passed.forget(signer);
-        self.receipts.retain(|(device, _)| *device != signer);
+        self.receipts.retain(|(device, ..)| *device != signer);
     }
     /// The own clock was lowered, and with it every clock it is compared to.
     pub fn clock_lowered(&mut self) {

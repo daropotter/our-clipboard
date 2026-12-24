@@ -227,9 +227,11 @@ The answers of the receiver come back in the same way: to the source itself if i
 otherwise to every connected member, each of which passes them on. They are signed by the receiver, so
 nobody can say for somebody else that a text was applied; whoever is in between can only keep them back.
 A member remembers the last four answers of each other member to each source, for two TTLs. They contain
-no text. Of one member about the copies of one other one it passes on 16 at once and then 4 each second;
+no text. Of one member about the copies of one other one it passes on 16 at once and then 4 each second, and
+as many again of those which come through others;
 what is beyond that is dropped, and the copy can stay `unconfirmed`. Members and sources take turns on a
-connection, so nobody can keep back the answers of others by sending many.
+connection. So nobody can keep back, by sending many, what a member brings itself. An answer which comes
+through another member can still be lost if somebody sends many older ones of the same member just before.
 
 The text is held in memory only, at most one for the whole device in addition to the others. That copy is
 overwritten when its TTL ends, something newer is copied, or the membership changes. One which was

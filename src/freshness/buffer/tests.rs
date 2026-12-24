@@ -249,3 +249,33 @@ fn a_failed_rebind_leaves_no_usable_state() {
     );
     assert_eq!(state.reserve_publication(), Err(StateError::Poisoned));
 }
+#[test]
+fn a_candidate_which_waits_for_a_new_sample_ends_only_when_it_has_expired_for_certain() {
+    let _l = STATE_TEST_LOCK.lock().unwrap();
+    // Made at 40 000 of this clock, and here ten seconds later.
+    let (_d, f, mut b) = setup();
+    let e = f.event(1, 1, 50_000, 1);
+    let key = f.source.public_key();
+    let probe = ClockProbe::start(f.binding, 40_000).unwrap();
+    let reply = ClockReply::sign(probe.request(), &f.source, 50_000, 50_000).unwrap();
+    let policy = ClockPolicy::new(100, 20_000, Some(0), Some(0)).unwrap();
+    let too_old = probe.finish(&reply, &key, 40_000, policy).unwrap();
+    b.set_idle(true).unwrap();
+    for (sample, last) in [(f.estimate(), 69_999), (too_old, 80_000)] {
+        // Sent twice, which does not make it arrive later.
+        for now in [50_001, 60_000] {
+            let clock = Clock(Cell::new(now));
+            let buffered = b.receive(&e, &key, &f.estimate(), &clock, |_| panic!());
+            assert!(matches!(
+                buffered,
+                Ok(DeliveryDecision::BufferedIdle { .. })
+            ));
+        }
+        let expire = |b: &mut BufferedDelivery, now| b.expire(&sample, &Clock(Cell::new(now)));
+        assert_eq!(expire(&mut b, last), Ok(false));
+        assert!(b.pending_source().is_some());
+        assert_eq!(expire(&mut b, last + 1), Ok(true));
+        assert_eq!(b.pending_source(), None);
+        assert_eq!(expire(&mut b, last + 1), Ok(false));
+    }
+}
