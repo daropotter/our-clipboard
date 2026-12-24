@@ -59,6 +59,8 @@ pub(super) struct Channel {
     /// Nothing which was copied before this may be sent to the peer.
     pub since: u64,
     pub probes: ProbeSchedule,
+    /// The reply to the latest clock probe of the peer, while there was no room to send it.
+    pub reply: Option<Vec<u8>>,
     pub last_verified_clock: u64,
     pub calibrated: bool,
     /// The peer was told what this device understands.
@@ -123,6 +125,7 @@ impl Channel {
             unready_drops: 0,
             since: now,
             probes: ProbeSchedule::new(now),
+            reply: None,
             last_verified_clock: now,
             calibrated: false,
             said_abilities: false,
@@ -156,6 +159,17 @@ impl Channel {
             Some(link) => link.queue(kind, bytes),
             None => Ok(false),
         }
+    }
+    /// It goes before everything else which waits for room. That it is late only makes the clock sample
+    /// less certain, which the peer measures itself.
+    pub fn send_reply(&mut self) -> Result<()> {
+        if let Some(reply) = &self.reply
+            && self.queue(Kind::Reply, reply.clone())?
+        {
+            self.reply = None;
+            self.exchange.clock_reply_sent();
+        }
+        Ok(())
     }
     /// Whether [`Self::queue`] would take a message now.
     pub fn has_room(&self) -> bool {
@@ -224,6 +238,7 @@ impl Channel {
         self.said_flawed = false;
         self.joined = false;
         self.probes.reset(now);
+        self.reply = None;
         self.calibrated = false;
         self.said_abilities = false;
         self.sent_ready = false;

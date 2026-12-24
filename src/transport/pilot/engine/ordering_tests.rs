@@ -531,6 +531,11 @@ impl Device {
             thread::sleep(Duration::from_millis(5));
         }
     }
+    /// How often the status stream has `value`. A connection can be `disconnected` before the first one.
+    fn said(&self, value: &str) -> usize {
+        let status = std::fs::read_to_string(self.path("status")).unwrap();
+        status.matches(&format!("\"{value}\"")).count()
+    }
     /// The user copies text; returns once the session has dealt with it.
     fn copy(&self, text: &'static str) {
         self.copies.send(text).unwrap();
@@ -780,8 +785,9 @@ fn a_restarted_peer_wins_over_copies_made_after_the_hello_it_received(mode: Mode
     let mut b = Peer::meet(&mode, 2, theirs, || {});
     b.synchronize();
     a.wait("ready", 1);
+    let before = a.said("disconnected");
     drop(b);
-    a.wait("disconnected", 1);
+    a.wait("disconnected", before + 1);
     let own = process(2);
     let (input, output, _guard) = outbound::connect_pair(
         &mode.end(&own, 1),
@@ -813,8 +819,9 @@ fn a_restarted_peer_wins_over_copies_made_in_its_quiet_period(mode: Mode) {
         let mut first = Peer::meet(&mode, restarted, theirs, || {});
         first.synchronize();
         a.wait("ready", 1);
+        let before = a.said("disconnected");
         drop(first);
-        a.wait("disconnected", 1);
+        a.wait("disconnected", before + 1);
         let b = Device::start(&mode, restarted, survivor, None, Some(&relay));
         a.wait("peer_session_replaced", 1);
         // Late enough that they are still valid, and sent, when the quiet period ends.
@@ -1082,8 +1089,9 @@ fn a_new_head_moves_the_running_session_and_keeps_its_order() {
     b.send(&buffered);
     a.wait("peer_buffered_idle", 1);
     // Idle ends only without a transport, so that the event cannot be applied before the change.
+    let before = a.said("disconnected");
     drop(b);
-    a.wait("disconnected", 1);
+    a.wait("disconnected", before + 1);
     std::fs::rename(a.path("idle"), a.path("idle-ended")).unwrap();
 
     let own = process(2);

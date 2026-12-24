@@ -78,6 +78,12 @@ fn same(said: &[Frame], expected: &[Frame], what: &str) {
     assert_eq!(short(said), short(expected), "{what}");
     assert!(said == expected, "{what}: another text");
 }
+impl Steps<'_, '_> {
+    fn is_sending(&self, seed: u8) -> bool {
+        let channel = &self.session.peers.channels[self.at(seed)];
+        channel.exchange.is_sending()
+    }
+}
 /// Device 2 has made an event of this size, and device 3 is told of it in the way which it understands.
 fn holds_long(steps: &mut Steps, b: &Peer, wire: usize) -> Event {
     steps.gives(3, able()).unwrap();
@@ -209,6 +215,39 @@ fn a_text_is_not_sent_more_than_twice_on_one_connection() {
             sent += said.iter().map(|(_, bytes)| bytes.len() - 8).sum::<usize>();
         }
         assert_eq!(sent, 3 * 290_000);
+    });
+}
+/// The last piece waits behind the one before, which the connection does not take yet. A message would
+/// go before it, and then the peer would hear of the next text before it has all of this one.
+#[test]
+fn a_new_offer_does_not_overtake_the_last_piece() {
+    let _alone = alone();
+    Steps::pass_on(|steps, b, c| {
+        let event = long(b, 1, 2 * CHUNK_BYTES);
+        steps.gives(2, (Kind::Event, event.to_wire())).unwrap();
+        // Nobody reads there for now.
+        let input = steps.meet_third_again(c.protocol.own());
+        steps.gives(3, able()).unwrap();
+        steps
+            .gives(3, fetch(1, &event, 0, 2 * CHUNK_BYTES))
+            .unwrap();
+        let send = |steps: &mut Steps| steps.session.send(wire::now().unwrap()).unwrap();
+        let until = Instant::now() + WAIT;
+        while !steps.link(3).piece_waits() || steps.is_sending(3) {
+            assert!(Instant::now() < until, "the last piece does not wait");
+            send(steps);
+        }
+        let newer = made(b, 2, "newer");
+        steps.gives(2, (Kind::Event, newer.to_wire())).unwrap();
+        send(steps);
+        c.input = Box::new(Taken::from(input));
+        let said = passing(steps.says(3, c));
+        let expected = [
+            part(1, &event, 0, CHUNK_BYTES),
+            part(1, &event, CHUNK_BYTES, 2 * CHUNK_BYTES),
+            offer(&newer),
+        ];
+        same(&said, &expected, "in this order");
     });
 }
 /// Whatever ends it, not one more piece leaves after that, and the peer hears of it so that it can ask

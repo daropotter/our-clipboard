@@ -100,6 +100,10 @@ impl Writer {
     pub fn has_room(&self) -> bool {
         self.0.waiting().message.is_none()
     }
+    /// Whether a piece waits. A message which is queued now goes before it.
+    pub fn piece_waits(&self) -> bool {
+        self.0.waiting().piece.is_some()
+    }
     /// Whether anything is queued which the thread has not begun to write.
     #[cfg(test)]
     pub fn waits(&self) -> bool {
