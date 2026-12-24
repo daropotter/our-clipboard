@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Three group members, one pair cut and restored. Pins what happens today, without forwarding.
+"""Three group members, one pair cut and restored. The third one passes on the copies of the two.
 
 Needs Docker on the host; see fixture.py for the variables. Everything else runs in containers
 of a private internal network, and no host clipboard, keychain, profile or port is used.
@@ -37,22 +37,31 @@ def main(fixture):
     fixture.wait_holds("a", from_b)
     fixture.wait_holds("c", from_b)
 
-    # PINNED CURRENT BEHAVIOUR: no member passes text on, so c misses a copy of a although b is
-    # linked to both. Forwarding (increment 5.6) must flip this step: c then has to get it.
-    fixture.step("pinned-no-forwarding-c-misses-copy-of-a")
-    receipts, expired = len(a.confirmations()), a.events("local_event_expired")
-    missed = fixture.text("while-cut")
+    # b is linked to both and passes on the copy as a has signed it. c judges its age by the clock of a,
+    # which it knows from before the cut.
+    fixture.step("forwarding-c-gets-copy-of-a-through-b")
+    receipts, expired, applied = len(a.confirmations()), a.events("local_event_expired"), c.events("local_applied")
+    # Without its connection c is certain about the age of what a has copied only if that was made some
+    # seconds after its own quiet period.
+    time.sleep(3)
+    from_a = fixture.text("while-cut")
     copied = time.monotonic()
-    fixture.copy("a", missed)
-    fixture.wait_holds("b", missed)
-    # Longer than the whole TTL, counted from before the copy.
-    while time.monotonic() - copied < fixture.ttl_ms / 1000 + 2:
-        assert fixture.holds("c", from_b), "c changed although its link to a is cut"
+    fixture.copy("a", from_a)
+    fixture.wait_holds("b", from_a)
+    fixture.wait_holds("c", from_a)
+    fixture.step("forwarding-a-gets-copy-of-c-through-b")
+    from_c = fixture.text("while-cut-from-c")
+    fixture.copy("c", from_c)
+    fixture.wait_holds("b", from_c)
+    fixture.wait_holds("a", from_c)
+    # Longer than the whole TTL, counted from before the copies.
+    while time.monotonic() - copied < fixture.ttl_ms / 1000 + 5:
+        assert all(fixture.holds(name, from_c) for name in "abc"), "a copy came back or was lost"
         assert a.link_states()["c"] != "ready", "the cut did not hold"
         time.sleep(0.25)
-    assert fixture.holds("b", missed), "b lost the copy"
+    assert c.events("local_applied") == applied + 1, "c applied the copy twice"
     assert a.link_states()["b"] == "ready" and c.link_states()["b"] == "ready", "another link broke"
-    # a counts only the members it could send to, so it reports the copy as delivered to all.
+    # a counts only the members it could send to: receipts do not come back through b yet.
     assert a.confirmations()[receipts:] == [(1, 1)], f"receipts at a: {a.confirmations()[receipts:]}"
     assert a.events("local_event_expired") == expired, "a reported the copy as expired"
     refused = fixture.refused("a", "b", "c")
@@ -62,8 +71,7 @@ def main(fixture):
     fixture.restore("a", "c")
     fixture.wait_links_ready()
     time.sleep(2)
-    assert fixture.holds("c", from_b), "an expired copy reached c after the restore"
-    assert fixture.holds("b", missed), "the restore changed b"
+    assert all(fixture.holds(name, from_c) for name in "abc"), "the restore changed something"
 
     fixture.step("restored-copy-reaches-both")
     receipts = len(a.confirmations())

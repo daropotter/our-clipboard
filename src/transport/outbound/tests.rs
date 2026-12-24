@@ -27,7 +27,7 @@ pub(in crate::transport) struct Harness {
     pub(in crate::transport) token: Arc<AccessToken>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<R<()>>>,
-    pub(super) capture: Arc<Mutex<Vec<u8>>>,
+    pub(in crate::transport) capture: Arc<Mutex<Vec<u8>>>,
 }
 fn token() -> Arc<AccessToken> {
     let mut random = [0; 32];
