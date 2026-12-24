@@ -1610,7 +1610,7 @@ impl<'a> Session<'a> {
         if self.protocol.is_winner(event) {
             let refused = matches!(result, Some(DeliveryDecision::Skipped(_)));
             if !refused {
-                self.keep_for_others(from, at, event);
+                self.keep_for_others(from, event);
             }
             for (i, channel) in self.peers.channels.iter_mut().enumerate() {
                 if i != from {

@@ -21,8 +21,9 @@ impl Session<'_> {
     fn passes_on(&self) -> bool {
         SWITCHED_ON && self.peers.roster.is_some() && !self.idle
     }
-    /// The event has just been admitted or found to be here already, and it wins. `at` has brought it.
-    pub(super) fn keep_for_others(&mut self, from: usize, at: usize, event: &SignedTextEvent) {
+    /// The event has just been admitted or found to be here already, and it wins. Whoever has brought it
+    /// is its source or has offered it, like others which have it as well.
+    pub(super) fn keep_for_others(&mut self, from: usize, event: &SignedTextEvent) {
         if self.peers.roster.is_none() || self.peers.channels[from].version != Version::Second {
             self.slot = None;
             return;
@@ -31,8 +32,8 @@ impl Session<'_> {
         if (self.slot.as_ref()).is_none_or(|slot| slot.offer.hash != hash) {
             self.slot = Slot::of(event);
         }
-        for (i, channel) in self.peers.channels.iter_mut().enumerate() {
-            if i == at || channel.exchange.offers(&hash) {
+        for channel in &mut self.peers.channels {
+            if channel.exchange.offers(&hash) {
                 channel.exchange.has(&hash);
             }
         }
