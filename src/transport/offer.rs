@@ -50,6 +50,9 @@ impl Offer {
     pub fn is_in_pieces(&self) -> bool {
         self.size as usize > MAX_FORWARD_BYTES
     }
+    pub fn text_bytes(&self) -> usize {
+        self.size as usize - TEXT_EVENT_WIRE_OVERHEAD
+    }
     pub fn key(&self, group: [u8; 32]) -> EventKey {
         EventKey {
             group,

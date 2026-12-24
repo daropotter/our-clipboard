@@ -96,6 +96,10 @@ impl Writer {
         self.0.changed.notify_one();
         Queued::Yes
     }
+    /// Whether there is room for a message.
+    pub fn has_room(&self) -> bool {
+        self.0.waiting().message.is_none()
+    }
     /// Whether anything is queued which the thread has not begun to write.
     #[cfg(test)]
     pub fn waits(&self) -> bool {

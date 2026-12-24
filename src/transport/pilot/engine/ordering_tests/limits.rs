@@ -535,10 +535,16 @@ fn a_large_text_waits_less_where_the_source_cannot_be_told() {
     ] {
         Steps::run_as(version, |steps, c| {
             let (at, event) = (steps.at(3), made(c, 1, "any"));
-            let wait = |steps: &Steps| steps.session.large_every_ms(at, &event, false);
+            let wait = |steps: &Steps| {
+                steps
+                    .session
+                    .large_every_ms(at, event.context().lamport, false)
+            };
             assert_eq!(wait(steps), Some(every_ms));
             // One which was admitted before is not written again.
-            let known = steps.session.large_every_ms(at, &event, true);
+            let known = steps
+                .session
+                .large_every_ms(at, event.context().lamport, true);
             assert_eq!(known, None);
             steps.session.set_idle(true).unwrap();
             assert_eq!(wait(steps), None);

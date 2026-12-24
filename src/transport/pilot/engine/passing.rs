@@ -7,7 +7,7 @@ use crate::transport::offer::{Answer as OfferAnswer, Offer, Wish};
 
 /// Whether this device needs a text which it is offered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Need {
+pub(super) enum Need {
     Yes,
     /// It has the text, or would not use it.
     No,
@@ -60,8 +60,9 @@ impl Session<'_> {
         for channel in &mut self.peers.channels {
             channel.exchange.check_supply(now);
         }
+        self.check_downloads(now);
         let mut order: Vec<_> = (0..self.peers.channels.len()).collect();
-        order.sort_by_key(|at| self.peers.channels[*at].exchange.is_asked_last());
+        order.sort_by_key(|at| self.peers.channels[*at].exchange.turn());
         for at in order {
             let channel = &self.peers.channels[at];
             if !channel.ready() || channel.version != Version::Second {
@@ -71,12 +72,13 @@ impl Session<'_> {
             let result = result.and_then(|()| self.offer_slot(at, now));
             self.contain(at, now, result)?;
         }
-        Ok(())
+        self.give_room(now)
     }
     /// Whether a text is on its way in pieces.
     pub(super) fn is_busy(&self) -> bool {
         let mut channels = self.peers.channels.iter();
         channels.any(|channel| channel.exchange.is_sending())
+            || self.downloads.iter().any(|d| d.supplier().is_some())
     }
     /// Whether what is in the slot may go to this peer now. Asked again before each piece.
     fn may_have_slot(&self, at: usize) -> bool {
@@ -133,6 +135,9 @@ impl Session<'_> {
             Need::No if self.peers.channels[at].exchange.declines() => Wish::Have,
             _ => return Ok(()),
         };
+        if wish == Wish::Want && offer.is_in_pieces() {
+            return self.fetch(at, offer, now);
+        }
         let channel = &mut self.peers.channels[at];
         let hash = offer.hash;
         let answer = OfferAnswer { hash, wish };
@@ -153,9 +158,11 @@ impl Session<'_> {
         let mut others = channels.iter().enumerate();
         let another =
             others.any(|(i, other)| i != at && other.ready() && other.exchange.supplies(offer));
-        !another && channels[at].exchange.may_be_asked(source_linked, now)
+        !another
+            && channels[at].exchange.may_be_asked(source_linked, now)
+            && (!offer.is_in_pieces() || self.may_fetch(at, offer, now))
     }
-    fn need(&self, offer: &Offer) -> Need {
+    pub(super) fn need(&self, offer: &Offer) -> Need {
         if self.protocol.is_own(offer.source) {
             return Need::No;
         }
@@ -169,14 +176,15 @@ impl Session<'_> {
             return Need::Unknown;
         };
         if channel.version != Version::Second
-            || offer.size as usize > wire::MAX_FORWARD_BYTES
             || self.own.wall.reach(offer.lamport) != Reach::Allowed
             || !(self.idle || self.clipboard.is_some())
         {
             return Need::Unknown;
         }
         let newer = |held: &Held| held.event.context().lamport >= offer.lamport;
-        if source.held.as_ref().is_some_and(newer) || !self.protocol.needs(offer) {
+        // Its source has made another copy after it, which is here or was offered by the source itself.
+        let replaced = offer.lamport < source.copied;
+        if replaced || source.held.as_ref().is_some_and(newer) || !self.protocol.needs(offer) {
             return Need::No;
         }
         match self.protocol.freshness_of(offer, estimate) {

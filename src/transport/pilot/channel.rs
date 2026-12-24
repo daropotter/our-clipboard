@@ -150,6 +150,10 @@ impl Channel {
             None => Ok(false),
         }
     }
+    /// Whether [`Self::queue`] would take a message now.
+    pub fn has_room(&self) -> bool {
+        self.link.as_ref().is_some_and(Link::has_room)
+    }
     /// Send an own event, if the peer is ready for it.
     pub fn publish(&mut self, event: &SignedTextEvent) -> Result<bool> {
         let context = event.context();

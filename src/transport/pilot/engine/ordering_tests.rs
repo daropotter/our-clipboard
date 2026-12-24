@@ -25,6 +25,7 @@ use std::{
 
 mod asking;
 mod ceiling;
+mod fetching;
 mod flood;
 mod gated;
 mod limits;

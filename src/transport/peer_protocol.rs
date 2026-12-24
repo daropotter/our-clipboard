@@ -666,13 +666,13 @@ impl Protocol {
         order > self.delivery.winner_order()
             && self.delivery.seen(&key, &offer.hash) == ReplayDecision::New
     }
-    /// How old the offered event is now, if it is what the offer says.
-    pub fn freshness_of(
-        &self,
-        offer: &Offer,
-        estimate: &ClockEstimate,
-    ) -> std::result::Result<Freshness, ClockError> {
-        let claim = AgeClaim {
+    /// Whether an event with this number and hash was admitted before.
+    pub fn has_seen(&self, offer: &Offer) -> bool {
+        let key = offer.key(self.settings.group);
+        self.delivery.seen(&key, &offer.hash) != ReplayDecision::New
+    }
+    fn claim(&self, offer: &Offer) -> AgeClaim {
+        AgeClaim {
             source: SessionBinding {
                 group: self.settings.group,
                 membership: self.settings.membership,
@@ -681,7 +681,21 @@ impl Protocol {
             },
             created_boot_ms: offer.created_boot_ms,
             ttl_ms: offer.ttl_ms,
-        };
+        }
+    }
+    /// How long the offered event can still be applied. None if that is not known.
+    pub fn left_ms(&self, offer: &Offer, estimate: &ClockEstimate) -> Option<u64> {
+        let now = SessionClock.now_ms().ok()?;
+        let left = estimate.left_ms(&self.claim(offer), self.delivery.receiver(), now);
+        left.ok()
+    }
+    /// How old the offered event is now, if it is what the offer says.
+    pub fn freshness_of(
+        &self,
+        offer: &Offer,
+        estimate: &ClockEstimate,
+    ) -> std::result::Result<Freshness, ClockError> {
+        let claim = self.claim(offer);
         estimate.assess_claim(&claim, self.delivery.receiver(), SessionClock.now_ms()?)
     }
     /// Whether this event still wins here, but its text is gone before it was applied. Its signature

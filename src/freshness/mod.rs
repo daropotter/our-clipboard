@@ -332,6 +332,23 @@ impl ClockEstimate {
         }
         u64::try_from(least).map_err(|_| ClockError::InvalidPolicy)
     }
+    /// How long the exchange of a sample took, the faster one if there are two.
+    #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
+    pub(crate) fn round_trip_ms(&self) -> u64 {
+        self.latest.rtt_ms.min(self.best.rtt_ms)
+    }
+    /// How long something with this claim surely stays within its TTL, whatever else is wrong with it.
+    #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
+    pub(crate) fn left_ms(
+        &self,
+        claim: &AgeClaim,
+        receiver: &ReceiverSession,
+        now_ms: u64,
+    ) -> Result<u64, ClockError> {
+        let (_, age_max) = self.age(claim.created_boot_ms, now_ms)?;
+        let ttl = i128::from(claim.ttl_ms.min(receiver.max_ttl_ms));
+        Ok(u64::try_from(ttl - age_max.max(0)).unwrap_or(0))
+    }
     /// How far apart the bounds are for the age of something created about now.
     #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
     pub(crate) fn uncertainty_ms(&self, now_ms: u64) -> Result<u64, ClockError> {

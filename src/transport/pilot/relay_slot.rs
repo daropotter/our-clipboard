@@ -72,6 +72,8 @@ struct Offered {
     asked: Option<u64>,
     asks: u8,
     taken: u8,
+    /// The peer has said that it will send no more of it. It offers it again if that changes.
+    gone: bool,
 }
 /// What the peer was told about the event in the slot of this device.
 struct Told {
@@ -100,12 +102,19 @@ pub(super) struct Exchange {
     /// The peer was asked for a text and did not send it in time, or has offered another one instead.
     /// It is not waited for any more until it sends one.
     unreliable: bool,
+    /// When it was given up last.
+    failed: u64,
+    /// The peer has stopped sending a text in pieces and said so. That is no fault, but it could do so
+    /// again and again.
+    withdrew: bool,
     /// No clock reply has left since the last long event.
     long: bool,
     /// The source whose receipts were sent last there, for others.
     pub receipts_of: Option<DeviceId>,
     /// The peer has said that it understands texts in pieces. Until then it is one which does not.
     in_pieces: bool,
+    /// The number of the latest request to the peer for such a text.
+    requests: u32,
     /// The latest request of the peer for a text in pieces, until it was looked at.
     request: Option<Fetch>,
     supply: Option<Supply>,
@@ -116,7 +125,7 @@ impl Exchange {
     pub fn offered(&mut self, offer: Offer, now: u64) {
         match &mut self.offered {
             // It has not got the answer, or lost the text and has it again.
-            Some(known) if known.offer == offer => known.declined = false,
+            Some(known) if known.offer == offer => (known.declined, known.gone) = (false, false),
             known => {
                 // Else it could be the one who is asked for as long as it changes its offer.
                 self.unreliable |= known.as_ref().is_some_and(|o| o.asked.is_some());
@@ -127,6 +136,7 @@ impl Exchange {
                     asked: None,
                     asks: 0,
                     taken: 0,
+                    gone: false,
                 })
             }
         }
@@ -150,13 +160,17 @@ impl Exchange {
             offered.declined = true;
         }
     }
-    /// The peer has had its time to send what it was asked for.
+    /// The peer has had its time to send what it was asked for. For a text in pieces, that is since the
+    /// last one of them.
+    pub fn is_late(&self, now: u64) -> bool {
+        let asked = self.offered.as_ref().and_then(|offered| offered.asked);
+        asked.is_some_and(|asked| now.saturating_sub(asked) >= SUPPLY_TIMEOUT_MS)
+    }
+    /// Whoever sends a text in pieces is left only for somebody else, which is looked at elsewhere: most
+    /// of it can be here, and the connection may only have stopped for a moment.
     pub fn check_supply(&mut self, now: u64) {
-        let late = |asked: &mut u64| now.saturating_sub(*asked) >= SUPPLY_TIMEOUT_MS;
-        if let Some(offered) = &mut self.offered
-            && offered.asked.take_if(late).is_some()
-        {
-            self.unreliable = true;
+        if self.is_late(now) && self.offer().is_some_and(|offer| !offer.is_in_pieces()) {
+            self.gave_up(now);
         }
     }
     /// It was asked for this text and has some time left to send it.
@@ -167,13 +181,19 @@ impl Exchange {
     /// Those who have let this device down are asked last. They are asked at once if nobody else could
     /// be: who only offers an event does not keep others from being asked.
     pub fn is_asked_last(&self) -> bool {
-        self.unreliable
+        self.unreliable || self.withdrew
+    }
+    /// Who is asked earlier than others. Of two which have let this device down, the one which did so
+    /// longer ago.
+    pub fn turn(&self) -> (bool, u64) {
+        (self.is_asked_last(), self.failed)
     }
     /// Whether the peer may be asked for what it offers. `source_linked` says that the source is
     /// somebody else, who can send the event itself.
     pub fn may_be_asked(&self, source_linked: bool, now: u64) -> bool {
         self.offered.as_ref().is_some_and(|offered| {
             offered.asked.is_none()
+                && !offered.gone
                 && offered.asks < MAX_SENDS
                 && !(source_linked && now.saturating_sub(offered.since) < SOURCE_FIRST_MS)
         })
@@ -183,6 +203,58 @@ impl Exchange {
             offered.asked = Some(now);
             offered.asks += 1;
             offered.declined = false;
+        }
+    }
+    pub fn takes_pieces(&self) -> bool {
+        self.in_pieces
+    }
+    /// The peer was asked for its offer in pieces, and whether or not it has sent some of them, it is
+    /// expected to go on.
+    pub fn is_asked_for(&self, offer: &Offer) -> bool {
+        let offered = self.offered.as_ref();
+        offered.is_some_and(|offered| offered.offer == *offer && offered.asked.is_some())
+    }
+    pub fn next_request(&self) -> u32 {
+        self.requests + 1
+    }
+    pub fn fetched(&mut self, now: u64) {
+        self.requests += 1;
+        self.asked(now);
+    }
+    /// Whether there was a request with this number, whatever became of it.
+    pub fn has_requested(&self, number: u32) -> bool {
+        number <= self.requests
+    }
+    /// The peer has sent a part of the text, or can do so only now.
+    pub fn progress(&mut self, now: u64) {
+        if let Some(asked) = self.offered.as_mut().and_then(|o| o.asked.as_mut()) {
+            *asked = now;
+        }
+    }
+    /// The text is not wanted from the peer any more, which is not its fault.
+    pub fn stopped(&mut self) {
+        if let Some(offered) = &mut self.offered {
+            offered.asked = None;
+        }
+    }
+    /// It is, since it does not send it in time.
+    pub fn gave_up(&mut self, now: u64) {
+        self.stopped();
+        (self.unreliable, self.failed) = (true, now);
+    }
+    /// It cannot send this one in time, so it is not asked for it again.
+    pub fn is_hopeless(&mut self, now: u64) {
+        self.gave_up(now);
+        if let Some(offered) = &mut self.offered {
+            offered.asks = MAX_SENDS;
+        }
+    }
+    /// The peer does not send its text any more.
+    pub fn withdrawn(&mut self) {
+        self.stopped();
+        self.withdrew = true;
+        if let Some(offered) = &mut self.offered {
+            offered.gone = true;
         }
     }
     /// The peer has sent this event. Returns its offer if it was asked for that, also if the time for
@@ -197,7 +269,7 @@ impl Exchange {
         offered.asked = None;
         // It knows that the text is here now.
         offered.declined = true;
-        self.unreliable = false;
+        (self.unreliable, self.withdrew) = (false, false);
         Some(offered.offer)
     }
     fn told_about(&self, hash: &[u8; 32]) -> Option<&Told> {
@@ -222,6 +294,9 @@ impl Exchange {
         if let Some(told) = self.told.as_mut().filter(|told| told.hash == *hash) {
             (told.answered, told.wanted) = (true, wanted);
         }
+        // What is on its way in pieces is not needed any more.
+        self.supply
+            .take_if(|supply| supply.hash == *hash && !wanted);
     }
     /// The peer has said what it understands.
     pub fn is_able(&mut self, abilities: u32) {
@@ -279,7 +354,7 @@ impl Exchange {
         supply.sent(end);
         self.supply.take_if(|_| end == slot.wire.len()).is_some()
     }
-    /// Whether text could be sent in this moment.
+    /// Whether a text in pieces could be sent in this moment.
     pub fn is_sending(&self) -> bool {
         self.supply.as_ref().is_some_and(Supply::has_room)
     }

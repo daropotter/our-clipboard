@@ -87,8 +87,8 @@ impl Limits {
         }
     }
     /// None if this limit does not hold for the event.
-    fn large(event: &SignedTextEvent, ttl: u32, every_ms: Option<u64>) -> Option<Rate> {
-        let every_ms = every_ms.filter(|_| event.text_bytes() > LARGE_TEXT_BYTES)?;
+    fn large(text_bytes: usize, ttl: u32, every_ms: Option<u64>) -> Option<Rate> {
+        let every_ms = every_ms.filter(|_| text_bytes > LARGE_TEXT_BYTES)?;
         Some(Rate {
             burst: LARGE_BURST,
             every_ms: every_ms.min(u64::from(ttl) / 2),
@@ -97,13 +97,17 @@ impl Limits {
     /// From when on this event may be judged. `large` is the interval for large texts, if that limit
     /// holds for this event.
     pub fn next(&self, event: &SignedTextEvent, ttl: u32, large: Option<u64>) -> u64 {
-        let large = Self::large(event, ttl, large).map_or(0, |rate| self.large.next(rate));
+        self.next_for(event.text_bytes(), ttl, large)
+    }
+    /// The same for an event which is not here yet and has a text of this length.
+    pub fn next_for(&self, text_bytes: usize, ttl: u32, large: Option<u64>) -> u64 {
+        let large = Self::large(text_bytes, ttl, large).map_or(0, |rate| self.large.next(rate));
         self.events.next(Self::events(ttl)).max(large)
     }
     /// It was judged.
     pub fn take(&mut self, event: &SignedTextEvent, ttl: u32, large: Option<u64>, now: u64) {
         self.events.take(Self::events(ttl), now);
-        if let Some(rate) = Self::large(event, ttl, large) {
+        if let Some(rate) = Self::large(event.text_bytes(), ttl, large) {
             self.large.take(rate, now);
         }
     }
