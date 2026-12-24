@@ -34,7 +34,7 @@ impl Dice {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Role {
-    /// Has the text, sends it at a steady rate and never loses its connection.
+    /// Has the text, sends it at a steady rate and loses its connection once at most.
     Steady,
     /// Has the text as well, but stops for a while or loses its connection now and then.
     Unlucky,
@@ -252,7 +252,17 @@ fn schedule(
     // The rule. Each turn also has to begin, and this test only looks every 100 ms.
     let needs = ticks * TICK_MS;
     let turns = needs.div_ceil(TURN_MS) * others + 1;
-    let bound = ends[steady].offers_at + needs + others * (needs + TURN_MS) + turns * 300 + 1_000;
+    let mut bound = ends[steady].offers_at + needs + others * (needs + TURN_MS);
+    bound += turns * 300 + 1_000;
+    // A lost connection ends its turn early, and does not count against it otherwise.
+    let lost_at = match dice.below(2) {
+        0 => ends[steady].offers_at + dice.between(1, 80) * TICK_MS,
+        _ => u64::MAX,
+    };
+    let away = dice.between(3, 10) * TICK_MS;
+    if lost_at < u64::MAX {
+        bound += away + (others + 1) * (TURN_MS + 300);
+    }
     let (mut took, mut held) = (None, 0);
     for now in (0..u64::from(TTL_MS)).step_by(TICK_MS as usize) {
         for end in ends.iter_mut() {
@@ -267,6 +277,11 @@ fn schedule(
                 continue;
             }
             if end.closed {
+                continue;
+            }
+            if end.role == Role::Steady && now == lost_at {
+                steps.loses(end.seed);
+                (end.closed, end.away_until) = (true, now + away);
                 continue;
             }
             // Something happens about every four seconds.

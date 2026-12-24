@@ -360,6 +360,27 @@ fn a_source_whose_connection_was_lost_is_asked_again_after_one_turn() {
         assert_eq!((senders[0].asked.len(), senders[1].asked.len()), (1, 2));
     });
 }
+/// Neither had a turn yet, and both can be asked at the same moment.
+#[test]
+fn the_source_goes_first_of_those_who_had_no_turn() {
+    let _alone = alone();
+    from_source(|steps, ends| {
+        let event = long(ends.c, 1, SIZE);
+        for seed in [2, 3] {
+            steps.gives(seed, offer(&event)).unwrap();
+            steps.link(seed).refuses.set(u32::MAX);
+        }
+        for _ in 0..20 {
+            steps.maintains();
+            pass(TICK_MS);
+        }
+        for seed in [2, 3] {
+            steps.link(seed).refuses.set(0);
+        }
+        assert_eq!(ends.asked(steps, 2), None);
+        assert_eq!(ends.asked(steps, 3), Some((1, 0)));
+    });
+}
 /// Its connection is so busy that not even a question finds room.
 #[test]
 fn a_member_which_cannot_be_asked_does_not_keep_others_from_being_asked() {
