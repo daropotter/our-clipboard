@@ -1,4 +1,5 @@
 //! Bounded synthetic protocol; public signing keys/sessions come from trusted setup pipes.
+use super::offer::{ANSWER_BYTES, OFFER_BYTES};
 use super::*;
 use crate::freshness::{BufferError, BufferedDelivery};
 use crate::receipts::{
@@ -52,9 +53,15 @@ pub(super) enum Version {
 }
 /// In the second version a frame of an unknown kind from here on is ignored, so that later versions
 /// can add some. Only its payload is skipped while reading; it takes its place in the queue and
-/// among the frames of a round like any other, so that many of them cost no more. Every other unknown kind is invalid data, as in the first version.
+/// among the frames of a round like any other, so that many of them cost no more. Every other
+/// unknown kind is invalid data, as in the first version.
+///
+/// The kinds for passing on events are in this range: the first builds with the second version do
+/// not know them. They never answer an offer, so they are never sent a [`Kind::Forward`].
 const FIRST_IGNORABLE_KIND: u8 = 128;
 const MAX_IGNORED_BYTES: usize = 64 * 1024;
+/// The largest event which one frame passes on, so that nobody ever takes it for invalid data.
+pub(super) const MAX_FORWARD_BYTES: usize = MAX_IGNORED_BYTES;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Request = 1,
@@ -66,14 +73,24 @@ pub(super) enum Kind {
     Rejected = 7,
     /// A receipt of version 2.
     Receipt = 8,
-    /// Any kind from [`FIRST_IGNORABLE_KIND`] on, without its payload. Never sent.
-    Ignored = FIRST_IGNORABLE_KIND as isize,
+    /// This device holds the text of an event of another member: see [`super::offer::Offer`].
+    Offer = 128,
+    /// Whether it is wanted.
+    Answer = 129,
+    /// An event of another member which was asked for, as its source has signed it.
+    Forward = 130,
+    /// A receipt of version 2 which passes through another member, as its receiver has signed it.
+    PassedReceipt = 131,
+    /// Any other kind from [`FIRST_IGNORABLE_KIND`] on, without its payload. Never sent.
+    Ignored = 0,
 }
 impl Version {
     pub fn has(self, kind: Kind) -> bool {
         match kind {
             Kind::Applied => self == Self::First,
-            Kind::Receipt => self == Self::Second,
+            Kind::Receipt | Kind::Offer | Kind::Answer | Kind::Forward | Kind::PassedReceipt => {
+                self == Self::Second
+            }
             Kind::Ignored => false,
             _ => true,
         }
@@ -87,7 +104,10 @@ fn valid(kind: Kind, n: usize) -> bool {
             ..=crate::text::MAX_TEXT_BYTES + TEXT_EVENT_WIRE_OVERHEAD)
             .contains(&n),
         Kind::Applied => n == RECEIPT_BYTES,
-        Kind::Receipt => n == RECEIPT_V2_BYTES,
+        Kind::Receipt | Kind::PassedReceipt => n == RECEIPT_V2_BYTES,
+        Kind::Offer => n == OFFER_BYTES,
+        Kind::Answer => n == ANSWER_BYTES,
+        Kind::Forward => (TEXT_EVENT_WIRE_OVERHEAD + 1..=MAX_FORWARD_BYTES).contains(&n),
         Kind::Retry | Kind::Rejected => n == 32,
         Kind::Ready => n == 1,
         Kind::Ignored => false,
@@ -133,6 +153,10 @@ pub(super) fn read_frame(stream: &mut impl Read, version: Version) -> Result<(Ki
         6 => Kind::Retry,
         7 => Kind::Rejected,
         8 => Kind::Receipt,
+        128 => Kind::Offer,
+        129 => Kind::Answer,
+        130 => Kind::Forward,
+        131 => Kind::PassedReceipt,
         FIRST_IGNORABLE_KIND.. if version == Version::Second => {
             if &h[..5] != FRAME_MAGIC || n > MAX_IGNORED_BYTES {
                 return Err(Error::Frame);
@@ -1128,10 +1152,38 @@ mod tests {
                 let wrong = accepts(&frame(Kind::Receipt as u8, length));
                 assert_eq!(wrong, Err(Error::Frame));
             }
+            for (kind, lengths) in [
+                (Kind::Offer, OFFER_BYTES..=OFFER_BYTES),
+                (Kind::Answer, ANSWER_BYTES..=ANSWER_BYTES),
+                (
+                    Kind::Forward,
+                    TEXT_EVENT_WIRE_OVERHEAD + 1..=MAX_FORWARD_BYTES,
+                ),
+                (Kind::PassedReceipt, RECEIPT_V2_BYTES..=RECEIPT_V2_BYTES),
+            ] {
+                let (shortest, longest) = (*lengths.start(), *lengths.end());
+                for (length, valid) in [
+                    (shortest - 1, false),
+                    (shortest, true),
+                    (longest, true),
+                    (longest + 1, false),
+                ] {
+                    let read = accepts(&frame(kind as u8, length));
+                    if valid && version == Version::Second {
+                        assert_eq!(read, Ok((kind, vec![0; length])));
+                    } else {
+                        assert_eq!(read, Err(Error::Frame), "{kind:?} {length}");
+                    }
+                    assert_eq!(send(&mut Vec::new(), kind, &vec![0; length]).is_ok(), valid);
+                }
+                assert_eq!(version.has(kind), version == Version::Second);
+                // Builds of the second version from before these kinds skip them.
+                assert!(kind as u8 >= FIRST_IGNORABLE_KIND && longest <= MAX_IGNORED_BYTES);
+            }
             for kind in [0, 9, 127] {
                 assert_eq!(accepts(&frame(kind, 0)), Err(Error::Frame));
             }
-            for kind in [128, 255] {
+            for kind in [132, 255] {
                 for length in [0, 1, MAX_IGNORED_BYTES] {
                     let later = [frame(kind, length), ready.clone()].concat();
                     let mut stream = &later[..];
@@ -1152,7 +1204,7 @@ mod tests {
                 assert_eq!(accepts(&foreign), Err(Error::Frame));
             }
         }
-        let cut_off = &frame(128, 5)[..12];
+        let cut_off = &frame(132, 5)[..12];
         assert!(read_frame(&mut &cut_off[..], Version::Second).is_err());
     }
     #[test]

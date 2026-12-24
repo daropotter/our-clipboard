@@ -480,6 +480,9 @@ mod clipboard_fixture;
 pub use clipboard_fixture::run as run_synthetic_clipboard_fixture;
 
 #[cfg(feature = "clipboard")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod offer;
+#[cfg(feature = "clipboard")]
 mod peer_protocol;
 #[cfg(feature = "clipboard")]
 pub(crate) mod pilot;
