@@ -36,6 +36,7 @@ mod relayed;
 mod returning;
 mod several;
 mod sources;
+mod stopping;
 mod waiting;
 
 const WAIT: Duration = Duration::from_secs(20);
