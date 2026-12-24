@@ -738,7 +738,8 @@ fn a_retained_sample_never_makes_expired_text_fresh_even_after_a_suspension_of_e
         for request in [0, 500, 1000] {
             let truth = Truth { ppm };
             let legs = (request * 1000, (1000 - request) * 1000);
-            let mut sample = truth.sample(&f, 100_000_999, legs, 1000).unwrap();
+            let sample = truth.sample(&f, 100_000_999, legs, 1000).unwrap();
+            let mut sample = sample.retainable();
             sample.retain();
             let sampled = 101_000_999;
             // By how much the two clocks are wrong together since the sample was taken.
@@ -779,7 +780,8 @@ fn a_retained_sample_never_makes_expired_text_fresh_even_after_a_suspension_of_e
 #[test]
 fn a_sample_is_retained_for_five_minutes_and_not_mixed_with_a_new_one() {
     let f = Fixture::new();
-    let mut sample = documented_sample(&f, 60_000, 60_000, 70_000);
+    let mut usual = documented_sample(&f, 60_000, 60_000, 70_000);
+    let mut sample = usual.retainable();
     let receiver = f.receiver(0);
     let assess = |sample: &ClockEstimate, now: u64| {
         let event = f.event(now, now, now + 10_000 - 5_000, 1);
@@ -787,22 +789,65 @@ fn a_sample_is_retained_for_five_minutes_and_not_mixed_with_a_new_one() {
         sample.assess(&event.unwrap(), &receiver, now)
     };
     let (fresh, stale) = (Ok(Freshness::Fresh), Err(ClockError::StaleCalibration));
-    assert_eq!(
-        [80_000, 80_001].map(|now| assess(&sample, now)),
-        [fresh, stale]
-    );
-    sample.retain();
-    // Counted from when it was taken, however often the connection ends.
-    sample.retain();
-    assert_eq!(
-        [80_001, 360_000, 360_001].map(|now| assess(&sample, now)),
-        [fresh, fresh, stale]
-    );
+    // There is no moment in between at which it is of no use, whether or not the connection was found
+    // to be dead by then. It is counted from when it was taken, however often the connection ends.
+    for _ in 0..3 {
+        assert_eq!(
+            [80_001, 80_500, 360_000, 360_001].map(|now| assess(&sample, now)),
+            [fresh, fresh, fresh, stale]
+        );
+        sample.retain();
+    }
+    // Others end after their usual time.
+    for _ in 0..2 {
+        assert_eq!(assess(&usual, 80_001), stale);
+        usual.retain();
+    }
     // 1 s of a slow sample, drift, granularity and twice 2 s for the suspensions.
-    let mut slow = documented_sample(&f, 60_000, 61_000, 70_500);
+    let mut slow = documented_sample(&f, 60_000, 61_000, 70_500).retainable();
     slow.retain();
     let width = slow.uncertainty_ms(361_000).unwrap();
     assert!((5_000..=6_250).contains(&width), "{width}");
     let next = documented_sample(&f, 70_000, 70_900, 80_450).keeping_best_of(Some(&sample));
     assert!(next.uncertainty_ms(70_900).unwrap() > 900);
+}
+/// The source makes a text and is suspended for longer than the connection lasts, for which its clock is
+/// wrong by a second. The samples of the next connection are right, and do not show that.
+#[test]
+fn a_new_sample_does_not_hide_a_suspension_since_the_text_was_made() {
+    let f = Fixture::new();
+    let receiver = f.receiver(0);
+    // It was made at 70 000 of the receiver's clock, and at 80 000 of the own one.
+    let event = f.event(1, 1, 80_000, 1);
+    let event = event
+        .verify_with_trusted_key(&f.source.public_key())
+        .unwrap();
+    let mut before = documented_sample(&f, 69_000, 69_000, 79_000).retainable();
+    before.retain();
+    // From now on the clocks are 9 s apart and not 10.
+    let sample = |at| documented_sample(&f, at, at, at + 9_000).retainable();
+    let first = sample(95_000).keeping_best_of(Some(&before));
+    let later = sample(99_500).keeping_best_of(Some(&first));
+    assert_eq!(
+        first.assess(&event, &receiver, 97_000),
+        Ok(Freshness::Fresh)
+    );
+    for estimate in [first, later] {
+        for now in [100_000, 100_500] {
+            // It is not said to be expired for certain either.
+            let result = estimate.assess(&event, &receiver, now);
+            assert_eq!(result, Ok(Freshness::Uncertain), "{now}");
+        }
+    }
+    // What is made after the first sample has the usual bounds, whichever sample it is judged with.
+    let next = f.event(2, 2, 104_001, 1);
+    let next = next
+        .verify_with_trusted_key(&f.source.public_key())
+        .unwrap();
+    for estimate in [first, later] {
+        assert_eq!(
+            estimate.assess(&next, &receiver, 99_500),
+            Ok(Freshness::Fresh)
+        );
+    }
 }

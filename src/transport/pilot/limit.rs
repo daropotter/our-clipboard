@@ -28,6 +28,13 @@ pub(super) const CLOCKS: Rate = Rate {
     burst: 5,
     every_ms: 500,
 };
+/// Receipts of one member about the events of one other one, which this device passes on. The source
+/// matters as well, or it could use up with its own events what the receiver has left for others. An
+/// honest receiver judges two events of a source each second and seldom says more than two things about one.
+pub(super) const RECEIPTS: Rate = Rate {
+    burst: 16,
+    every_ms: 250,
+};
 /// Only who is over the limit for so long is worth a word to the user.
 const REPORT_AFTER_MS: u64 = 10_000;
 /// Being within the limit for so long is a pause.

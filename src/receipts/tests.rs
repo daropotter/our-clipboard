@@ -722,18 +722,25 @@ fn receipts_of_others_are_passed_once_on_each_link_and_never_come_back_for_good(
         let event = event.verify_with_trusted_key(&source.public_key()).unwrap();
         let receipt = SignedReceipt::sign(context(&event, by), answer, by).unwrap();
         let verified = receipt.verify_with_trusted_key(&by.public_key()).unwrap();
-        passed.take(&verified, receipt.to_wire(), link, until);
+        let wire = receipt.to_wire();
+        if !passed.knows(&receipt.context(), receipt.answer(), &wire, link) {
+            passed.take(&verified, wire, link, until);
+        }
     };
     let read = |passed: &mut PassedReceipts, link, reader: DeviceId, room| {
         let mut sent = Vec::new();
-        let send = |wire: Vec<u8>| {
-            if sent.len() < room {
-                sent.push(SignedReceipt::from_wire(&wire).unwrap());
-                return Ok::<_, ()>(true);
+        loop {
+            let send = |wire: Vec<u8>| {
+                if sent.len() < room {
+                    sent.push(SignedReceipt::from_wire(&wire).unwrap());
+                    return Ok::<_, ()>(true);
+                }
+                Ok(false)
+            };
+            if passed.pass(link, reader, send) != Ok(Some(true)) {
+                break;
             }
-            Ok(false)
-        };
-        passed.flush(link, reader, send).unwrap();
+        }
         let said = |r: &SignedReceipt| (r.context.event.sequence, r.answer.outcome);
         sent.iter().map(said).collect::<Vec<_>>()
     };
@@ -806,10 +813,9 @@ fn own_receipts_are_passed_to_others_apart_from_the_source() {
             Ok::<_, ()>(true)
         };
         match link {
-            Some(link) => outbox.pass(link, send),
-            None => outbox.flush(send),
+            Some(link) => assert!(outbox.pass(link, send).is_ok()),
+            None => outbox.flush(send).unwrap(),
         }
-        .unwrap();
         count
     };
     say(&mut outbox, DeliveryOutcome::Buffered);

@@ -26,13 +26,13 @@ impl Session<'_> {
             self.slot = None;
             return;
         }
-        let hash = event.envelope_hash();
-        if (self.slot.as_ref()).is_none_or(|slot| slot.offer.hash != hash) {
+        let offer = Offer::of(event);
+        if (self.slot.as_ref()).is_none_or(|slot| slot.offer != offer) {
             self.slot = Slot::of(event);
         }
         for channel in &mut self.peers.channels {
-            if channel.exchange.offers(&hash) {
-                channel.exchange.has(&hash);
+            if channel.exchange.offers(&offer) {
+                channel.exchange.has(&offer.hash);
             }
         }
     }
@@ -59,7 +59,9 @@ impl Session<'_> {
         for channel in &mut self.peers.channels {
             channel.exchange.check_supply(now);
         }
-        for at in 0..self.peers.channels.len() {
+        let mut order: Vec<_> = (0..self.peers.channels.len()).collect();
+        order.sort_by_key(|at| self.peers.channels[*at].exchange.is_asked_last());
+        for at in order {
             let channel = &self.peers.channels[at];
             if !channel.ready() || channel.version != Version::Second {
                 continue;
@@ -121,12 +123,8 @@ impl Session<'_> {
         let source = channels.iter().position(|c| c.device == offer.source);
         let source_linked = source.is_some_and(|from| from != at && channels[from].ready());
         let mut others = channels.iter().enumerate();
-        let another = others.any(|(i, other)| {
-            let better = other
-                .exchange
-                .is_better(&channels[at].exchange, &offer.hash);
-            i != at && other.ready() && (better || other.exchange.supplies(&offer.hash))
-        });
+        let another =
+            others.any(|(i, other)| i != at && other.ready() && other.exchange.supplies(offer));
         !another && channels[at].exchange.may_be_asked(source_linked, now)
     }
     fn need(&self, offer: &Offer) -> Need {
@@ -191,6 +189,19 @@ impl Session<'_> {
             }
         }
     }
+    /// The signer says what became of a copy of this device, on its own link or through another member,
+    /// from which it can have the copy as well. `at` is the signer.
+    pub(super) fn confirmed_by(&mut self, at: usize, receipt: &VerifiedReceipt) -> Result<()> {
+        let known = self.peers.channels[at].source.known;
+        if known.map(|(peer, _)| peer.session) != Some(receipt.context().receiver_session) {
+            return Ok(());
+        }
+        if let Some(out) = &mut self.outgoing {
+            out.tracker.reached(receipt);
+        }
+        self.ledger.reached(receipt);
+        self.confirmed(at, receipt)
+    }
     /// A receipt which another member has signed, or the peer for somebody else than this device. It is
     /// for this device, or waits here to be passed on.
     pub(super) fn passed_receipt(&mut self, at: usize, bytes: &[u8]) -> Result<()> {
@@ -201,68 +212,96 @@ impl Session<'_> {
             return Ok(());
         };
         let key = self.peers.channels[signer].key;
+        if self.protocol.is_own(context.event.source) {
+            return match self.protocol.read_passed(&receipt, &key)? {
+                Some(verified) => self.confirmed_by(signer, &verified),
+                None => Ok(()),
+            };
+        }
+        let Some(from) = self.peers.source(context.event.source) else {
+            return Ok(());
+        };
+        let (link, channel) = (self.peers.channels[at].id, &mut self.peers.channels[from]);
+        // One which cannot be sent to its source would be of no use.
+        let known = channel.source.known;
+        let known = known.filter(|(peer, _)| peer.session == context.event.session);
+        let Some((_, ttl)) = known.filter(|_| channel.version == Version::Second) else {
+            return Ok(());
+        };
+        // Neither what is known already nor what exceeds the limit is worth a look at the signature. It
+        // only counts for its signer once that was found to be right.
+        let (now, source) = (wire::now()?, &mut channel.source);
+        if source.passed.knows(&context, receipt.answer(), bytes, link)
+            || !source.takes_receipt(context.receiver, false, now)
+        {
+            return Ok(());
+        }
         let Some(verified) = self.protocol.read_passed(&receipt, &key)? else {
             return Ok(());
         };
-        let session = |at: usize| self.peers.channels[at].source.known.map(|(p, _)| p.session);
-        if self.protocol.is_own(context.event.source) {
-            if session(signer) != Some(context.receiver_session) {
-                return Ok(());
-            }
-            if let Some(out) = &mut self.outgoing {
-                out.tracker.reached(&verified);
-            }
-            self.ledger.reached(&verified);
-            return self.confirmed(signer, &verified);
-        }
-        // One which cannot be sent there would be of no use.
-        let from = self.peers.source(context.event.source);
-        let current = |from: &usize| {
-            session(*from) == Some(context.event.session)
-                && self.peers.channels[*from].version == Version::Second
-        };
-        let Some(from) = from.filter(current) else {
-            return Ok(());
-        };
-        let link = self.peers.channels[at].id;
-        let source = &mut self.peers.channels[from].source;
-        let ttl = source.known.map_or(0, |(_, ttl)| u64::from(ttl));
+        source.takes_receipt(context.receiver, true, now);
         // It arrives after the event was made, and its source listens for two TTLs from then on.
-        let until = wire::now()? + 2 * ttl;
+        let until = now + 2 * u64::from(ttl);
         source.passed.take(&verified, bytes.to_vec(), link, until);
         Ok(())
     }
     /// The receipts of others go to the source while its link is ready. Otherwise they and the own ones
-    /// go to everybody else, once on each connection: somebody may be nearer to it.
+    /// go to everybody else, once on each connection: somebody may be nearer to it. A link has room for
+    /// one at a time, so sources take turns as well as those who have signed.
     pub(super) fn pass_receipts(&mut self, now: u64) -> Result<()> {
-        let passes_on = self.passes_on();
-        for from in 0..self.peers.channels.len() {
-            self.peers.channels[from].source.passed.prune(now);
-            if self.peers.roster.is_none() || self.peers.channels[from].version != Version::Second {
+        if self.peers.roster.is_none() {
+            return Ok(());
+        }
+        for channel in &mut self.peers.channels {
+            channel.source.passed.prune(now);
+        }
+        for to in 0..self.peers.channels.len() {
+            let channel = &self.peers.channels[to];
+            if !channel.ready() || channel.version != Version::Second {
                 continue;
             }
-            let linked = self.peers.channels[from].ready();
-            for to in 0..self.peers.channels.len() {
-                let channels = &mut self.peers.channels;
-                let (ready, version) = (channels[to].ready(), channels[to].version);
-                if !ready || version != Version::Second || linked != (from == to) {
-                    continue;
-                }
-                let mut source = std::mem::take(&mut channels[from].source);
-                let (link, reader) = (channels[to].id, channels[to].device);
-                let send = |wire| channels[to].queue(Kind::PassedReceipt, wire);
-                let own = match linked {
-                    true => Ok(()),
-                    false => source.reports.pass(link, send),
-                };
-                let result = own.and_then(|()| match passes_on {
-                    true => source.passed.flush(link, reader, send),
-                    false => Ok(()),
-                });
-                channels[from].source = source;
-                self.contain(to, now, result)?;
+            let mut result = Ok(true);
+            while result == Ok(true) {
+                result = self.pass_receipts_to(to);
             }
+            self.contain(to, now, result.map(|_| ()))?;
         }
         Ok(())
+    }
+    /// One receipt about the events of each source. False if there is nothing more, or no room.
+    fn pass_receipts_to(&mut self, to: usize) -> Result<bool> {
+        let passes_on = self.passes_on();
+        let channels = &mut self.peers.channels;
+        let count = channels.len();
+        let last = channels[to].exchange.receipts_of;
+        let last = channels.iter().position(|c| Some(c.device) == last);
+        let first = last.map_or(0, |last| last + 1);
+        let mut more = false;
+        for from in (first..first + count).map(|from| from % count) {
+            let linked = channels[from].ready();
+            if channels[from].version != Version::Second || linked != (from == to) {
+                continue;
+            }
+            let (link, reader) = (channels[to].id, channels[to].device);
+            let mut source = std::mem::take(&mut channels[from].source);
+            let send = |wire| channels[to].queue(Kind::PassedReceipt, wire);
+            let mut sent = match linked {
+                true => Ok(None),
+                false => source.reports.pass(link, send),
+            };
+            if sent == Ok(None) && passes_on {
+                sent = source.passed.pass(link, reader, send);
+            }
+            channels[from].source = source;
+            match sent? {
+                None => {}
+                Some(false) => return Ok(false),
+                Some(true) => {
+                    channels[to].exchange.receipts_of = Some(channels[from].device);
+                    more = true;
+                }
+            }
+        }
+        Ok(more)
     }
 }

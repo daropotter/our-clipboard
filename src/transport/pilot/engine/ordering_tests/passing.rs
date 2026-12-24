@@ -90,6 +90,17 @@ impl Steps<'_, '_> {
     pub(super) fn is_applied(&self) -> Vec<String> {
         self.applied.try_iter().collect()
     }
+    /// Device `seed` answers a clock probe of this device, on its link and at once.
+    pub(super) fn is_sampled(&mut self, seed: u8, end: &Peer) {
+        let (at, now) = (self.at(seed), wire::now().unwrap());
+        let peer = end.protocol.own();
+        let probe = self.session.protocol.start_probe(&peer).unwrap();
+        let reply = ClockReply::sign(probe.request(), &process(seed).identity, now, now);
+        self.session.peers.channels[at].probes.sent(probe, now);
+        let reply = (Kind::Reply, reply.unwrap().to_wire());
+        self.gives(seed, reply).unwrap();
+        assert_eq!(self.session.peers.channels[at].last_verified_clock, now);
+    }
     pub(super) fn holds_for_others(&self) -> bool {
         self.session.slot.is_some()
     }

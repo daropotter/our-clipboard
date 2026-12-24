@@ -11,7 +11,8 @@
 //!   after its link has ended, with wider bounds: see [`ClockEstimate::retain`]. On a connection of
 //!   the first version they are not kept for longer than before.
 //! - A buffered text is applied whether or not the link of its source is there, if that was of the
-//!   second version. It is dropped if that link brings invalid data, whatever link the text came on.
+//!   second version. If that link brings invalid data, the text is dropped here, whatever link it came
+//!   on. It is still what its source has signed, so while it is valid it may come from another member.
 //! - A held event ends with the link which has brought it, and not with that of its source.
 //! - An event which was admitted before is ignored if another link brings it again, unless its text was
 //!   lost here meanwhile. Nobody may use up the [`Limits`] of a source with its own old events.
@@ -51,7 +52,7 @@
 //! The replay and Lamport watermarks of each source, which outlive all this, are in the admission
 //! state on disk.
 use super::channel::Channel;
-use super::limit::Limits;
+use super::limit::{self, Allowance, Limits};
 use super::link::LinkId;
 use super::*;
 use crate::{
@@ -128,6 +129,8 @@ pub(super) struct Source {
     pub passed: PassedReceipts,
     /// It outlives connections and sessions. A member could renew it otherwise.
     pub limits: Limits,
+    /// How many receipts about its events are still passed on for each of the others.
+    pub receipts: Vec<(DeviceId, Allowance)>,
 }
 impl Source {
     /// Its hello on a new link, which also told it this clock. The estimate of a session stays valid
@@ -139,11 +142,9 @@ impl Source {
     }
     /// The link to it is gone or new. An event which another one has brought still waits. Where text
     /// can come over other links, the estimate is kept for that.
-    pub fn link_ended(&mut self, link: LinkId, version: wire::Version) {
+    pub fn link_ended(&mut self, link: LinkId) {
         self.held.take_if(|held| held.arrival.link == link);
-        if version == wire::Version::Second
-            && let Some(estimate) = &mut self.estimate
-        {
+        if let Some(estimate) = &mut self.estimate {
             estimate.retain();
         }
     }
@@ -159,6 +160,29 @@ impl Source {
         self.held = None;
         self.reports.clear();
         self.passed.clear();
+    }
+    /// Whether another receipt of this member about an event of this source is looked at, and if it `is_new`
+    /// also counted.
+    pub fn takes_receipt(&mut self, signer: DeviceId, is_new: bool, now: u64) -> bool {
+        let at = self
+            .receipts
+            .iter()
+            .position(|(device, _)| *device == signer);
+        let at = at.unwrap_or_else(|| {
+            self.receipts.push((signer, Allowance::default()));
+            self.receipts.len() - 1
+        });
+        let allowance = &mut self.receipts[at].1;
+        let allowed = allowance.has(limit::RECEIPTS, now);
+        if allowed && is_new {
+            allowance.take(limit::RECEIPTS, now);
+        }
+        allowed
+    }
+    /// This other member was removed.
+    pub fn forget(&mut self, signer: DeviceId) {
+        self.passed.forget(signer);
+        self.receipts.retain(|(device, _)| *device != signer);
     }
     /// The own clock was lowered, and with it every clock it is compared to.
     pub fn clock_lowered(&mut self) {

@@ -9,6 +9,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     mpsc::{Receiver, SyncSender, TrySendError},
 };
+use zeroize::Zeroizing;
 fn code(error: Error) -> u8 {
     match error {
         Error::Io => 1,
@@ -29,7 +30,7 @@ const MEET_LIMIT: Duration = Duration::from_secs(60);
 const HELLO_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 15 });
 pub(super) struct Link {
     pub incoming: Receiver<Result<(Kind, Vec<u8>)>>,
-    writer: SyncSender<(Kind, Vec<u8>)>,
+    writer: SyncSender<(Kind, Zeroizing<Vec<u8>>)>,
     fault: Arc<AtomicU8>,
     _guard: Option<RelayLifetime>,
     /// Peer's Lamport clock from this transport generation's hello. Not judged yet: whoever takes
@@ -64,8 +65,8 @@ fn read_frames(
 fn spawn_writer(
     mut output: impl Write + Send + 'static,
     failed: Arc<AtomicU8>,
-) -> SyncSender<(Kind, Vec<u8>)> {
-    let (writer, write_rx) = mpsc::sync_channel::<(Kind, Vec<u8>)>(1);
+) -> SyncSender<(Kind, Zeroizing<Vec<u8>>)> {
+    let (writer, write_rx) = mpsc::sync_channel::<(Kind, Zeroizing<Vec<u8>>)>(1);
     thread::spawn(move || {
         while let Ok((kind, bytes)) = write_rx.recv() {
             if let Err(error) = wire::send(&mut output, kind, &bytes) {
@@ -199,7 +200,9 @@ impl Link {
     pub fn disconnected(&self) {
         self.fault.fetch_max(1, Ordering::Relaxed);
     }
+    /// The bytes can be text, so they are overwritten once they were sent or cannot be.
     pub fn queue(&self, kind: Kind, bytes: Vec<u8>) -> Result<bool> {
+        let bytes = Zeroizing::new(bytes);
         // An older member would take it for invalid data.
         if !self.version.has(kind) {
             return Err(Error::Worker);

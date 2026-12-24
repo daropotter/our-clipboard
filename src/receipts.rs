@@ -323,6 +323,10 @@ impl SignedReceipt {
     pub fn context(&self) -> ReceiptContext {
         self.context
     }
+    /// What it says, verified or not.
+    pub fn answer(&self) -> Answer {
+        self.answer
+    }
     fn unsigned(&self) -> Vec<u8> {
         let mut bytes = MAGIC_V2.to_vec();
         self.context.extend(&mut bytes);

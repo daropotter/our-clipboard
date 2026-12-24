@@ -614,7 +614,9 @@ impl<'a> Session<'a> {
             }
             self.take_stated()?;
             let ready = self.peers.channels.iter().any(Channel::ready);
-            if !self.idle && self.clipboard.is_none() && ready {
+            // A text which was buffered since the start does not need a link any more.
+            let usable = ready || self.has_usable_text();
+            if !self.idle && self.clipboard.is_none() && usable {
                 self.clipboard = Some(open_clipboard(o)?);
                 eprintln!(
                     "[{role}] READY: copy new text now. Pilot changes the peer clipboard; contents are never logged."
@@ -626,9 +628,7 @@ impl<'a> Session<'a> {
                 self.local_copy()?;
                 self.maintain(now)?;
             } else {
-                if self.idle {
-                    self.maintain(now)?;
-                }
+                self.maintain(now)?;
                 thread::sleep(Duration::from_millis(5));
             }
             let now = wire::now()?;
@@ -639,6 +639,12 @@ impl<'a> Session<'a> {
         }
         eprintln!("[{role}] Pilot duration ended; temporary session buffers discarded.");
         Ok(())
+    }
+    /// Whether a text is buffered which can be applied without the link of its source.
+    fn has_usable_text(&self) -> bool {
+        let source = self.protocol.pending_source();
+        let at = source.and_then(|source| self.peers.source(source));
+        at.is_some_and(|at| self.peers.channels[at].version == Version::Second)
     }
     /// The next local copy is ordered after this.
     fn clock(&self) -> u64 {
@@ -791,8 +797,9 @@ impl<'a> Session<'a> {
         channel.retry(failure, now, self.supervision)?;
         self.forget(at, now)
     }
-    /// Neither text of this peer which was not applied yet nor text which it has not confirmed
-    /// passes any more, even if it is met again.
+    /// Text of this peer which was not applied yet is dropped, and what it has not confirmed is not sent
+    /// to it any more, even if it is met again. That is about the peer at the other end of this link. Text
+    /// which it has signed, and which is still valid, may be fetched from another member.
     fn forget(&mut self, at: usize, now: u64) -> Result<()> {
         let channel = &mut self.peers.channels[at];
         channel.since = now;
@@ -834,7 +841,7 @@ impl<'a> Session<'a> {
                 out.tracker.forget(channel.device);
             }
             for other in &mut self.peers.channels {
-                other.source.passed.forget(channel.device);
+                other.source.forget(channel.device);
             }
         }
         let Some(roster) = &self.peers.roster else {
@@ -1124,6 +1131,10 @@ impl<'a> Session<'a> {
                 match result {
                     Ok(estimate) => {
                         let source = &mut channel.source;
+                        let estimate = match channel.version {
+                            Version::First => estimate,
+                            Version::Second => estimate.retainable(),
+                        };
                         source.estimate = Some(estimate.keeping_best_of(source.estimate.as_ref()));
                         channel.calibrated = true;
                         channel.last_verified_clock = now;
@@ -1171,7 +1182,7 @@ impl<'a> Session<'a> {
             Kind::Ignored => {}
             Kind::Receipt => {
                 if let Some(receipt) = self.protocol.read_receipt(bytes, &peer)? {
-                    self.confirmed(at, &receipt)?;
+                    self.confirmed_by(at, &receipt)?;
                 }
             }
             Kind::Retry | Kind::Rejected => return Err(Error::Frame),
@@ -1476,13 +1487,20 @@ impl<'a> Session<'a> {
             // here next has to win there.
             self.stated = self.stated.max(event.context().lamport);
         }
-        eprintln!(
-            "[{}] Event of another member dropped: {flaw:?}. The link goes on.",
-            self.peers.channels[at].name
-        );
+        let channel = &mut self.peers.channels[at];
+        if !std::mem::replace(&mut channel.said_flawed, true) {
+            eprintln!(
+                "[{}] Event of another member dropped: {flaw:?}. The link goes on.",
+                channel.name
+            );
+        }
         if let Some(from) = self.peers.source(arrival.source) {
-            let held = &mut self.peers.channels[from].source.held;
-            held.take_if(|held| Arc::ptr_eq(&held.event, event));
+            let source = &mut self.peers.channels[from].source;
+            (source.held).take_if(|held| Arc::ptr_eq(&held.event, event));
+            if flaw == Flaw::Contradiction {
+                // It was judged like every other one, and its source can sign as many as it likes.
+                source.limits.take(event, self.o.ttl, None, wire::now()?);
+            }
         }
         Ok(())
     }
@@ -1593,6 +1611,13 @@ impl<'a> Session<'a> {
         self.show_local_copy()?;
         let unseen = |out: &Outgoing| !out.published && out.event.context().lamport >= lamport;
         if self.outgoing.as_ref().is_some_and(unseen) {
+            if !direct {
+                // Only its source repeats an event as often as it takes.
+                self.stated = self.stated.max(lamport);
+                let next_check = now + APPLY_RETRY_INTERVAL_MS;
+                self.put_off(from, arrival, event, context, next_check)?;
+                return Ok(());
+            }
             // Not possible just now. The peer repeats the event.
             self.note_clock(event, peer);
             return Ok(());
@@ -1611,8 +1636,11 @@ impl<'a> Session<'a> {
             self.note_clock(event, peer);
             return Ok(());
         };
-        let result = result.inspect_err(|_e| {
-            eprintln!("[{name}] Receive admission failed.");
+        let result = result.inspect_err(|error| {
+            // The caller says it for an event of somebody else.
+            if direct || matches!(error, Refused::Failed(_)) {
+                eprintln!("[{name}] Receive admission failed.");
+            }
         })?;
         if result == Some(DeliveryDecision::Skipped(Freshness::TooYoung)) {
             self.stated = self.stated.max(lamport);

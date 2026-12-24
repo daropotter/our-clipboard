@@ -25,7 +25,7 @@ impl Steps<'_, '_> {
         let now = wire::now().unwrap();
         let reply = ClockReply::sign(probe.request(), &process(4).identity, now, now).unwrap();
         let sample = self.session.protocol.finish_probe(probe, &reply, &peer);
-        self.source(4).estimate = Some(sample.unwrap());
+        self.source(4).estimate = Some(sample.unwrap().retainable());
         let at = self.at(4);
         self.session.peers.channels[at].version = Version::Second;
         self.loses(4);
@@ -288,10 +288,126 @@ fn nobody_can_keep_others_from_being_asked_with_ever_new_offers() {
             assert_eq!(says(steps, honest), []);
             offered.lamport += 1;
             steps.gives(liar, (Kind::Offer, offered.to_wire())).unwrap();
-            assert_eq!(says(steps, liar), []);
+            // That is another offer, for whoever wants to believe it.
+            assert_eq!(says(steps, liar).len(), 1);
             assert_eq!(says(steps, honest), [answer(&event, Wish::Want)]);
         });
     }
+}
+/// A member which has taken too long once is asked last. That may not mean never, whatever another one
+/// says about the same event.
+#[test]
+fn a_false_offer_does_not_stand_in_the_way_of_a_true_one() {
+    let _alone = alone();
+    type Lie = fn(&mut Offer);
+    let cases: [(&str, Lie, usize); 5] = [
+        ("too long to be asked for", |o| o.size = 70_000, 0),
+        ("an older one", |o| o.lamport -= 5, 1),
+        ("expired", |o| o.created_boot_ms -= 9_000, 1),
+        ("for later", |o| o.lamport = u64::MAX, 0),
+        ("almost true", |o| o.ttl_ms -= 1, 1),
+    ];
+    for (liar, honest) in [(2, 3), (3, 2)] {
+        Steps::pass_on_in(of_four(), Version::Second, |steps, b, c| {
+            let away = steps.has_met_fourth();
+            let mut says = |steps: &mut Steps, seed| {
+                let end = if seed == 2 { &mut *b } else { &mut *c };
+                let mut said = steps.says(seed, end);
+                said.retain(|(kind, _)| *kind == Kind::Answer);
+                said
+            };
+            for (clock, (what, lie, said)) in (10..).zip(cases) {
+                let slow = steps.made_by(away, 4, 2 * clock, "slow");
+                steps.gives(honest, offer(&slow)).unwrap();
+                assert_eq!(says(steps, honest), [answer(&slow, Wish::Want)]);
+                pass(3_000);
+                let event = steps.made_by(away, 4, 2 * clock + 1, "text");
+                let mut offered = Offer::of(&event);
+                lie(&mut offered);
+                steps.gives(liar, (Kind::Offer, offered.to_wire())).unwrap();
+                assert_eq!(says(steps, liar).len(), said, "{what}");
+                steps.gives(honest, offer(&event)).unwrap();
+                let want = [answer(&event, Wish::Want)];
+                let asked = says(steps, honest);
+                assert!(asked.ends_with(&want), "{what}: {}", asked.len());
+                steps.gives(honest, forward(&event)).unwrap();
+                assert_eq!(steps.is_applied(), ["text"], "{what}");
+                says(steps, liar);
+            }
+        });
+    }
+}
+/// Its computer sleeps or has lost the network: the connection looks fine until too long without a clock
+/// reply. Device 3 comes back after that.
+#[test]
+fn a_source_which_falls_silent_takes_neither_its_text_nor_its_clock_with_it() {
+    let _alone = alone();
+    for idle in [false, true] {
+        Steps::run_for(30_000, members_up_to(3), Version::Second, |steps, b, c| {
+            pass(5_000);
+            steps.loses(3);
+            steps.is_sampled(2, b);
+            steps.session.set_idle(idle).unwrap();
+            let event = made(b, 1, "text");
+            steps.gives(2, (Kind::Event, event.to_wire())).unwrap();
+            assert_eq!(steps.is_applied().len(), usize::from(!idle));
+            let at = steps.at(2);
+            let mut lost = None;
+            for waited in (0..23_000).step_by(50) {
+                pass(50);
+                steps.maintains();
+                let now = wire::now().unwrap();
+                steps.session.send(now).unwrap();
+                assert!(steps.holds_for_others(), "after {waited} ms");
+                assert_eq!(steps.remembered(2).buffered, idle, "after {waited} ms");
+                let channel = &steps.session.peers.channels[at];
+                if lost.is_none() && link::clock_stalled(now, channel.last_verified_clock) {
+                    steps.loses(2);
+                    lost = Some(waited);
+                }
+            }
+            assert_eq!(lost, Some(21_000));
+            steps.session.set_idle(false).unwrap();
+            steps.maintains();
+            assert_eq!(steps.is_applied().len(), usize::from(idle));
+            let input = steps.meet_third_again(c.protocol.own());
+            c.input = Box::new(Taken::from(input));
+            assert_eq!(passing(steps.says(3, c)), [offer(&event)]);
+        });
+    }
+}
+/// It has the same clock as a copy made here which nobody could be sent, and comes after that. Whoever
+/// passes on an event does not repeat it.
+#[test]
+fn an_event_waits_for_an_own_copy_which_was_never_shown() {
+    let _alone = alone();
+    let id = |seed| DeviceId::from_public_key(&members::key(seed));
+    assert!(id(3) > id(1));
+    Steps::run_for(30_000, members_up_to(3), Version::Second, |steps, b, c| {
+        pass(5_000);
+        steps.loses(3);
+        let at = steps.at(2);
+        steps.session.peers.channels[at].since = u64::MAX;
+        steps.local_copy("never shown");
+        let own = steps.session.outgoing.as_ref().unwrap().event.context();
+        pass(8_000);
+        let event = made(c, own.lamport, "from device 3");
+        steps.gives(2, offer(&event)).unwrap();
+        assert_eq!(passing(steps.says(2, b)), [answer(&event, Wish::Want)]);
+        steps.gives(2, forward(&event)).unwrap();
+        // It is not lost, so nobody is asked again.
+        for _ in 0..21 {
+            assert_eq!(passing(steps.says(2, b)), []);
+            assert_eq!(steps.is_applied(), [""; 0]);
+            pass(1_000);
+        }
+        // That one has expired by now.
+        pass(2_000);
+        steps.says(2, b);
+        pass(APPLY_RETRY_INTERVAL_MS);
+        steps.says(2, b);
+        assert_eq!(steps.is_applied(), ["from device 3"]);
+    });
 }
 /// Its source has it, and so has whoever has sent it.
 #[test]
@@ -575,6 +691,38 @@ fn two_versions_of_one_event_stay_apart_until_the_next_copy_of_anybody() {
             assert!(next.lamport > one.context().lamport);
         });
     }
+}
+/// Device 2 has signed a number of texts with one number, and device 3 brings them all.
+#[test]
+fn versions_of_one_event_use_up_the_allowance_of_its_source() {
+    let _alone = alone();
+    Steps::pass_on(|steps, b, c| {
+        steps.loses(2);
+        let one = made(b, 10, "one");
+        steps.session.event(steps.passed_on(), &one).unwrap();
+        steps.says(3, c);
+        for more in 1..=10 {
+            let other = changed(&one, |c| c.lamport += more);
+            steps.gives(3, offer(&other)).unwrap();
+            assert_eq!(passing(steps.says(3, c)).len(), 1);
+            steps.gives(3, forward(&other)).unwrap();
+            // One was judged before.
+            assert_eq!(steps.remembered(2).held, more > 4, "{more}");
+        }
+        // The later ones have replaced each other, and half a second allows one more.
+        let next = |steps: &mut Steps| {
+            let now = wire::now().unwrap();
+            steps.source(2).limits.next(&one, steps_ttl(), None) > now
+        };
+        assert!(next(steps));
+        pass(500);
+        steps.says(3, c);
+        assert!(!steps.remembered(2).held && next(steps));
+        assert_eq!(steps.is_applied(), ["one"]);
+        assert!(steps.link_is_open(3));
+        let at = steps.at(3);
+        assert!(steps.session.peers.channels[at].said_flawed);
+    });
 }
 /// A text which this device has said it has can still get lost.
 #[test]
