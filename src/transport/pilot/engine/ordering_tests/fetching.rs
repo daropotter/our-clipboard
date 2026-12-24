@@ -15,13 +15,14 @@ pub(super) const LASTING: u32 = 30_000;
 pub(super) const FIRST: usize = 2 * CHUNK_BYTES;
 pub(super) const MEGABYTE: usize = 1_000_000;
 
-/// The number of the request and where it starts, if there is one among these frames.
+/// The number of the request and how much is said to be here, if there is one among these frames.
 pub(super) fn asked(said: &[Frame]) -> Option<(u32, usize)> {
     let mut fetches = said.iter().filter(|(kind, _)| *kind == Kind::Fetch);
     let (_, bytes) = fetches.next()?;
     assert!(fetches.next().is_none(), "asked twice");
     let fetch = Fetch::from_wire(bytes).unwrap();
-    Some((fetch.number, fetch.from as usize))
+    let parts = fetch.parts.iter().map(|(length, _)| *length as usize);
+    Some((fetch.number, parts.max().unwrap_or(0)))
 }
 /// Devices 2 and 3 as the test drives them.
 pub(super) struct Ends<'a> {
@@ -113,7 +114,7 @@ impl Steps<'_, '_> {
     /// What has come so far of the only text which is on its way.
     pub(super) fn here(&self) -> usize {
         assert_eq!(self.downloads(), 1);
-        self.session.downloads[0].bytes().len()
+        self.session.downloads[0].here()
     }
 }
 
@@ -133,7 +134,10 @@ fn a_long_text_is_fetched_in_pieces_and_counts_only_once_all_of_it_is_here() {
             let event = steps.long_by(away, 1, size);
             steps.gives(3, offer(&event)).unwrap();
             let said = ends.hears(steps, 3);
-            assert!(said == [fetch(1, &event, 0, size.min(FIRST))]);
+            assert!(said.len() == 1);
+            let first = Fetch::from_wire(&said[0].1).unwrap();
+            assert_eq!((first.number, first.hash), (1, event.envelope_hash()));
+            assert_eq!((first.room as usize, first.parts.len()), (FIRST, 0));
             let last = size - 1;
             let before = (steps.session.clock(), steps.source(3).knows);
             // All but one byte.
@@ -144,7 +148,7 @@ fn a_long_text_is_fetched_in_pieces_and_counts_only_once_all_of_it_is_here() {
                 at = until.min(last);
                 let more = ends.hears(steps, 3);
                 let more = more.iter().filter(|(kind, _)| *kind == Kind::Room);
-                let more = more.map(|(_, b)| u32::from_be_bytes(b[4..].try_into().unwrap()));
+                let more = more.map(|(_, b)| u32::from_be_bytes(b[4..8].try_into().unwrap()));
                 until = until.max(more.max().unwrap_or(0) as usize);
             }
             assert_eq!((steps.session.clock(), steps.source(3).knows), before);
@@ -305,7 +309,7 @@ fn another_member_goes_on_where_the_first_one_has_stopped() {
                     at = until.min(*stage);
                     let more = ends.hears(steps, first);
                     let more = more.iter().filter(|(kind, _)| *kind == Kind::Room);
-                    let more = more.map(|(_, b)| u32::from_be_bytes(b[4..].try_into().unwrap()));
+                    let more = more.map(|(_, b)| u32::from_be_bytes(b[4..8].try_into().unwrap()));
                     until = until.max(more.max().unwrap_or(0) as usize);
                 }
                 match how {
@@ -338,7 +342,7 @@ fn another_member_goes_on_where_the_first_one_has_stopped() {
 /// The second one finds that by the hash. It cannot be blamed for what the first one has sent, and
 /// nobody can tell which of the two is wrong before the end.
 #[test]
-fn a_part_which_the_next_member_does_not_have_like_that_is_thrown_away() {
+fn a_part_which_the_next_member_does_not_have_like_that_is_not_gone_on_with() {
     let _alone = alone();
     Steps::fetches(|steps, ends, away| {
         let event = steps.long_by(away, 1, MEGABYTE);
@@ -358,13 +362,13 @@ fn a_part_which_the_next_member_does_not_have_like_that_is_thrown_away() {
         for seed in [2, 3] {
             steps.gives(seed, offer(&event)).unwrap();
         }
-        assert_eq!(ends.asked(steps, 3), Some((2, 0)));
-        steps.gives(3, piece(2, 0, &vec![7; CHUNK_BYTES])).unwrap();
-        steps.gives(3, end(2)).unwrap();
-        assert_eq!(ends.asked(steps, 2), Some((2, CHUNK_BYTES)));
-        let refused = steps.sends(2, 2, &event, (CHUNK_BYTES, FIRST));
+        assert_eq!(ends.asked(steps, 2), Some((2, 0)));
+        steps.gives(2, piece(2, 0, &vec![7; CHUNK_BYTES])).unwrap();
+        steps.gives(2, end(2)).unwrap();
+        assert_eq!(ends.asked(steps, 3), Some((2, CHUNK_BYTES)));
+        let refused = steps.sends(3, 2, &event, (CHUNK_BYTES, FIRST));
         assert_eq!(refused, Err(Error::Frame));
-        assert!(!steps.link_is_open(2) && steps.link_is_open(3));
+        assert!(!steps.link_is_open(3) && steps.link_is_open(2));
         assert_eq!(steps.is_applied(), [""; 0]);
     });
 }
@@ -409,7 +413,7 @@ fn unfinished_texts_are_limited_in_number() {
                 most = most.max(steps.downloads());
             }
         }
-        assert_eq!(most, steps.session.peers.channels.len());
+        assert_eq!(most, 2);
         // The TTL ends for those which nobody sends any more as well.
         pass(u64::from(LASTING));
         ends.hears(steps, 2);

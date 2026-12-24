@@ -16,63 +16,27 @@ fn wishes(said: &[Frame]) -> Vec<Frame> {
     let answers = said.iter().filter(|(kind, _)| *kind == Kind::Answer);
     answers.cloned().collect()
 }
+/// Two bytes now and then are progress, but nobody can see whether they are right. What members do who
+/// go on like that is in [`turns`](super::turns).
 #[test]
-fn a_member_which_is_too_slow_is_left_while_there_is_time_for_somebody_else() {
+fn a_member_has_its_turn_for_three_seconds_if_somebody_else_has_the_text_too() {
     let _alone = alone();
-    // Two bytes each two seconds are progress, but not enough. The rest of the time is measured by a
-    // retained clock sample, which leaves more than two seconds of the TTL out.
     Steps::fetches(|steps, ends, away| {
         let event = steps.long_by(away, 1, MEGABYTE);
         steps.gives(3, offer(&event)).unwrap();
         assert_eq!(ends.asked(steps, 3), Some((1, 0)));
+        for second in 0..5 {
+            steps
+                .sends(3, 1, &event, (2 * second, 2 * second + 2))
+                .unwrap();
+            assert_eq!(ends.asked(steps, 3), None);
+            pass(1_000);
+        }
         steps.gives(2, offer(&event)).unwrap();
-        pass(2_000);
-        steps.sends(3, 1, &event, (0, 2)).unwrap();
-        assert_eq!(ends.asked(steps, 2), None);
-        pass(1_000);
-        assert_eq!(ends.asked(steps, 2), Some((1, 2)));
-        steps.finishes(ends, 2, 1, &event, 2);
+        assert_eq!(ends.asked(steps, 2), Some((1, 10)));
+        steps.finishes(ends, 2, 1, &event, 10);
         assert!(steps.has_applied(&event));
     });
-    // This one is fast enough to be in time, but nobody has seen what it sends.
-    for others in [true, false] {
-        Steps::fetches(|steps, ends, away| {
-            let event = steps.long_by(away, 1, LARGEST);
-            steps.gives(3, offer(&event)).unwrap();
-            assert_eq!(ends.asked(steps, 3), Some((1, 0)));
-            if others {
-                steps.gives(2, offer(&event)).unwrap();
-            }
-            let left = steps.session.downloads[0].offer;
-            let estimate = steps.source(4).estimate.unwrap();
-            let left = steps.session.protocol.left_ms(&left, &estimate).unwrap();
-            assert!((20_000..28_000).contains(&left), "{left}");
-            let (mut at, mut until) = (0, FIRST);
-            let mut taken_over = None;
-            for waited in (0..left / 2 + 600).step_by(100) {
-                let to = until.min(at + 40_000);
-                steps.sends(3, 1, &event, (at, to)).unwrap();
-                at = to;
-                for (kind, bytes) in ends.hears(steps, 3) {
-                    if kind == Kind::Room {
-                        until = u32::from_be_bytes(bytes[4..].try_into().unwrap()) as usize;
-                    }
-                }
-                if let Some(asked) = ends.asked(steps, 2) {
-                    taken_over = Some((waited, asked));
-                    break;
-                }
-                pass(100);
-            }
-            assert_eq!(taken_over.is_some(), others);
-            if let Some((waited, asked)) = taken_over {
-                assert_eq!(asked, (1, at));
-                assert!(waited.abs_diff(left / 2) <= 100, "{waited} of {left}");
-                steps.finishes(ends, 2, 1, &event, at);
-                assert!(steps.has_applied(&event));
-            }
-        });
-    }
 }
 /// The source itself can only harm its own text.
 #[test]
@@ -98,7 +62,7 @@ fn the_source_keeps_its_turn_and_is_asked_before_others() {
             at = to;
             for (kind, bytes) in ends.hears(steps, 3) {
                 if kind == Kind::Room {
-                    until = u32::from_be_bytes(bytes[4..].try_into().unwrap()) as usize;
+                    until = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
                 }
             }
             pass(100);
@@ -123,7 +87,7 @@ impl Steps<'_, '_> {
         while at < size {
             for (kind, bytes) in ends.hears(self, seed) {
                 if kind == Kind::Room {
-                    until = u32::from_be_bytes(bytes[4..].try_into().unwrap()) as usize;
+                    until = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
                 }
             }
             assert!(at < until, "no more room at {at}");
@@ -404,11 +368,14 @@ fn no_room_is_given_while_a_clock_probe_is_repeated() {
         let said = ends.hears(steps, 3);
         assert!(said.len() == 1 && said[0].0 == Kind::Room);
         // Three seconds from now on.
-        steps.gives(2, offer(&event)).unwrap();
+        let late = |steps: &Steps| {
+            let now = wire::now().unwrap();
+            steps.session.peers.channels[at].exchange.is_late(now)
+        };
         pass(2_999);
-        assert_eq!(ends.asked(steps, 2), None);
+        assert!(!late(steps));
         pass(1);
-        assert_eq!(ends.asked(steps, 2), Some((1, FIRST)));
+        assert!(late(steps));
     });
 }
 /// It sends all of it in one frame, for as long as that takes.
@@ -457,50 +424,52 @@ fn a_member_which_stops_is_waited_for_as_long_as_there_is_nobody_else() {
         let event = steps.long_by(away, 1, MEGABYTE);
         steps.gives(3, offer(&event)).unwrap();
         assert_eq!(ends.asked(steps, 3), Some((1, 0)));
-        for _ in 0..3 {
+        for _ in 0..2 {
             pass(4_000);
             assert_eq!(ends.asked(steps, 3), None);
         }
         steps.sends(3, 1, &event, (0, FIRST)).unwrap();
         ends.hears(steps, 3);
-        pass(3_000);
-        // It may be asked twice for one text, and so may device 2.
+        pass(2_900);
         steps.gives(2, offer(&event)).unwrap();
-        for (seed, number) in [(2, 1), (3, 2), (2, 2)] {
+        // It has had its turn for long enough. Then both stop, and are asked one after the other.
+        for (seed, number) in [(2, 1), (3, 2), (2, 2), (3, 3)] {
             assert_eq!(ends.asked(steps, seed), Some((number, FIRST)));
             assert_eq!(ends.asked(steps, 5 - seed), None);
-            pass(3_000);
+            pass(2_900);
+            assert_eq!(ends.asked(steps, 5 - seed), None);
+            pass(100);
         }
-        assert_eq!(ends.asked(steps, 3), None);
-        steps.sends(2, 2, &event, (FIRST, FIRST + 9)).unwrap();
+        assert_eq!(ends.asked(steps, 2), Some((3, FIRST)));
+        steps.sends(2, 3, &event, (FIRST, FIRST + 9)).unwrap();
         assert_eq!(steps.here(), FIRST + 9);
     });
 }
-/// It has become Idle, or only says so. Each request costs a look at all which is here.
+/// It has become Idle, or only says so.
 #[test]
 fn a_member_which_ends_a_text_is_asked_again_only_if_it_offers_it_again_and_not_for_ever() {
     let _alone = alone();
     Steps::fetches(|steps, ends, away| {
         let event = steps.long_by(away, 1, MEGABYTE);
         steps.gives(2, offer(&event)).unwrap();
-        for number in 1..=2 {
+        for number in 1..=10 {
             assert_eq!(ends.asked(steps, 2), Some((number, 0)));
             steps.gives(2, end(number)).unwrap();
             assert_eq!(ends.asked(steps, 2), None);
+            // Another one is asked at once, and this one comes back only after that.
+            if number == 1 {
+                steps.gives(3, offer(&event)).unwrap();
+                assert_eq!(ends.asked(steps, 3), Some((1, 0)));
+                steps.gives(2, offer(&event)).unwrap();
+                assert_eq!(ends.asked(steps, 2), None);
+                steps.gives(3, end(1)).unwrap();
+                continue;
+            }
             steps.gives(2, offer(&event)).unwrap();
+            // Nothing is here, so nothing is remembered.
+            if number < 10 {
+                assert_eq!(steps.downloads(), 0);
+            }
         }
-        for _ in 0..3 {
-            assert_eq!(ends.asked(steps, 2), None);
-            steps.gives(2, offer(&event)).unwrap();
-            pass(1_000);
-        }
-        // Whoever has not done that comes first, whatever its number.
-        let event = steps.long_by(away, 2, MEGABYTE);
-        for seed in [2, 3] {
-            steps.gives(seed, offer(&event)).unwrap();
-        }
-        assert_eq!(ends.asked(steps, 3), Some((1, 0)));
-        steps.gives(3, end(1)).unwrap();
-        assert!(ends.asked(steps, 2).is_some());
     });
 }
