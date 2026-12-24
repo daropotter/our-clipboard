@@ -279,3 +279,26 @@ fn a_candidate_which_waits_for_a_new_sample_ends_only_when_it_has_expired_for_ce
         assert_eq!(expire(&mut b, last + 1), Ok(false));
     }
 }
+#[test]
+fn a_waiting_candidate_does_not_stay_longer_than_the_ttl_of_the_receiver() {
+    let _l = STATE_TEST_LOCK.lock().unwrap();
+    let (_d, f, mut b) = setup();
+    let context = crate::events::EventContext {
+        ttl_ms: u32::MAX,
+        ..f.event(1, 1, 50_000, 1).context()
+    };
+    let e = SignedTextEvent::sign(context, "synthetic test", &f.source).unwrap();
+    let key = f.source.public_key();
+    let probe = ClockProbe::start(f.binding, 40_000).unwrap();
+    let reply = ClockReply::sign(probe.request(), &f.source, 50_000, 50_000).unwrap();
+    let policy = ClockPolicy::new(100, 20_000, Some(0), Some(0)).unwrap();
+    let too_old = probe.finish(&reply, &key, 40_000, policy).unwrap();
+    b.set_idle(true).unwrap();
+    let arrival = Clock(Cell::new(50_001));
+    b.receive(&e, &key, &f.estimate(), &arrival, |_| panic!())
+        .unwrap();
+    let expire = |b: &mut BufferedDelivery, now| b.expire(&too_old, &Clock(Cell::new(now)));
+    assert_eq!(expire(&mut b, 80_000), Ok(false));
+    assert_eq!(expire(&mut b, 80_001), Ok(true));
+    assert_eq!(b.pending_source(), None);
+}

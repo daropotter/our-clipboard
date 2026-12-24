@@ -299,7 +299,9 @@ impl BufferedDelivery {
             .verify_with_trusted_key(&p.key)
             .map_err(BufferError::Verification)?;
         let now = clock.now_ms().map_err(BufferError::Clock)?;
-        let ttl = u64::from(event.context().ttl_ms);
+        // The source could have signed any TTL.
+        let ttl = event.context().ttl_ms.min(self.receiver().max_ttl_ms);
+        let ttl = u64::from(ttl);
         let expired = now.saturating_sub(p.arrived_ms) >= ttl
             || self.delivery.assess(&verified, estimate, now) == Ok(Freshness::Expired);
         if expired {
