@@ -1907,7 +1907,13 @@ impl<'a> Session<'a> {
                 session
             }
             _ => {
-                let result = match self.protocol.maintain(estimate) {
+                // Not Idle any more and still without a clipboard: it is opened once a link is ready,
+                // which brings a new sample.
+                let dropped = match !self.idle && self.clipboard.is_none() {
+                    true => self.protocol.expire(estimate),
+                    false => self.protocol.maintain(estimate),
+                };
+                let result = match dropped {
                     Ok(Some(outcome)) => self.acknowledge(at, context, outcome),
                     Ok(None) => Ok(()),
                     Err(error) => Err(error),
