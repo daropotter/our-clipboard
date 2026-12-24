@@ -10,13 +10,15 @@ pub(super) struct Supply {
     pub hash: [u8; 32],
     next: usize,
     until: usize,
+    /// Not further than this, whatever room there is.
+    last: usize,
     /// The greatest length of a piece.
     piece: usize,
 }
 impl Supply {
     /// `wire` is the whole event. What the peer has got from somebody else is only gone on with if it is
-    /// the same here. Else this device would have to answer for it.
-    pub fn start(fetch: &Fetch, wire: &[u8]) -> Self {
+    /// the same here. Else this device would have to answer for it. At most `left` bytes are sent.
+    pub fn start(fetch: &Fetch, wire: &[u8], left: usize) -> Self {
         let mut parts = fetch.parts.clone();
         parts.sort_unstable();
         let mut hash = Context::new(&SHA256);
@@ -37,6 +39,7 @@ impl Supply {
             hash: fetch.hash,
             next,
             until: next.saturating_add(fetch.room as usize),
+            last: next.saturating_add(left),
             piece: 0,
         };
         supply.limit(fetch.piece);
@@ -53,7 +56,11 @@ impl Supply {
         }
     }
     pub fn has_room(&self) -> bool {
-        self.next < self.until
+        self.next < self.until.min(self.last)
+    }
+    /// Nothing more may be sent, and that is not all of it.
+    pub fn is_used_up(&self) -> bool {
+        self.next == self.last
     }
     /// How much of the event was sent or was there before.
     pub fn next(&self) -> usize {
@@ -61,7 +68,8 @@ impl Supply {
     }
     /// The next piece, and how much of the event has been sent with it.
     pub fn piece(&self, wire: &[u8]) -> (Vec<u8>, usize) {
-        let end = self.until.min(self.next + self.piece).min(wire.len());
+        let end = self.until.min(self.last).min(self.next + self.piece);
+        let end = end.min(wire.len());
         let piece = Chunk {
             number: self.number,
             // An event has at most 10 MB.
@@ -117,7 +125,7 @@ mod tests {
     #[test]
     fn an_event_is_sent_without_gaps_and_only_as_far_as_there_is_room() {
         let wire = text(3 * CHUNK_BYTES + 5);
-        let mut supply = Supply::start(&fetch(&[], CHUNK_BYTES + 10), &wire);
+        let mut supply = Supply::start(&fetch(&[], CHUNK_BYTES + 10), &wire, usize::MAX);
         let first = [(0, CHUNK_BYTES), (CHUNK_BYTES, 10)];
         assert_eq!(pieces(&mut supply, &wire), first);
         let room = |number, until: usize, piece| Room {
@@ -143,15 +151,21 @@ mod tests {
             (at + CHUNK_BYTES, wire.len() - at - CHUNK_BYTES),
         ];
         assert_eq!(pieces(&mut supply, &wire), rest);
-        let mut supply = Supply::start(&fetch(&[], 2), &wire);
+        let mut supply = Supply::start(&fetch(&[], 2), &wire, usize::MAX);
         supply.limit(0);
         assert_eq!(pieces(&mut supply, &wire), [(0, 1), (1, 1)]);
+        // Or no further than this.
+        let mut supply = Supply::start(&fetch(&[], 100), &wire, 7);
+        assert!(!supply.is_used_up());
+        assert_eq!(pieces(&mut supply, &wire), [(0, 7)]);
+        supply.give(room(7, 200, 5));
+        assert!(supply.is_used_up() && !supply.has_room());
     }
     #[test]
     fn the_longest_part_which_is_the_same_here_is_gone_on_with() {
         let wire = text(1000);
         let first = |parts: &[(usize, [u8; 32])]| {
-            let mut supply = Supply::start(&fetch(parts, 100), &wire);
+            let mut supply = Supply::start(&fetch(parts, 100), &wire, usize::MAX);
             pieces(&mut supply, &wire)
         };
         let good = |length| (length, hash_of(&wire[..length]));

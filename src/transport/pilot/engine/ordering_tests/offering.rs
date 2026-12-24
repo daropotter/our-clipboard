@@ -616,6 +616,18 @@ const LASTING: How = How {
     ttl: Some(10_000),
     ..PATIENT
 };
+/// Waits for real devices while time is moved by hand. It passes ten times as slowly then, or a slow
+/// computer would use up the TTL.
+fn slowly(device: &Device, done: impl Fn(&Device) -> bool) {
+    for _ in 0..1_000 {
+        if done(device) {
+            return;
+        }
+        pass(5);
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the long text never came: {:#?}", device.records());
+}
 /// Real devices over a relay. Device 4 is of an older build which knows only the first version.
 #[test]
 fn a_text_of_the_greatest_length_reaches_everybody_and_no_link_is_lost() {
@@ -632,25 +644,14 @@ fn a_text_of_the_greatest_length_reaches_everybody_and_no_link_is_lost() {
         })
         .collect();
     devices.iter().for_each(|device| device.wait_ready_links(3));
-    // From here on time passes ten times as slowly, or a slow computer would use up the TTL.
     let time = scenario::by_hand();
-    let slowly = |device: &Device, done: &dyn Fn(&Device) -> bool| {
-        for _ in 0..1_000 {
-            if done(device) {
-                return;
-            }
-            pass(5);
-            thread::sleep(Duration::from_millis(50));
-        }
-        panic!("the long text never came: {:#?}", device.records());
-    };
     for (from, size) in [(0, LARGEST), (3, 2_000_000)] {
         let text = copied(size);
         devices[from].copy(text);
         for device in &devices {
-            slowly(device, &|device| device.content() == text);
+            slowly(device, |device| device.content() == text);
         }
-        slowly(&devices[from], &|d| {
+        slowly(&devices[from], |d| {
             d.confirmations().last() == Some(&(3, 3))
         });
     }
@@ -675,14 +676,14 @@ fn a_long_text_goes_through_another_member() {
         device.cuts.lock().unwrap().insert(members::key(other));
         device.wait_ready_links(1);
     }
+    let time = scenario::by_hand();
     let text = copied(3_000_000);
     a.copy(text);
     for device in [b, c] {
-        device.until("the long text", |device| device.content() == text);
+        slowly(device, |device| device.content() == text);
     }
-    a.until("both receipts", |a| {
-        a.deliveries().last() == Some(&[2, 0, 0, 0, 0, 0])
-    });
+    slowly(a, |a| a.deliveries().last() == Some(&[2, 0, 0, 0, 0, 0]));
+    drop(time);
     let lost = devices.iter().map(Device::lost_links);
     assert_eq!(lost.collect::<Vec<_>>(), [1, 0, 1]);
     stop_all(devices);

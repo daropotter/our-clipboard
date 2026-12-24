@@ -31,7 +31,7 @@ pub(super) const MAX_PARTS: usize = 4;
 pub(super) const ROOM_BYTES: usize = 4 + 4 + 4;
 /// How often one event is asked for and sent on one connection. Members can take turns, so that is
 /// more often than for an event in one frame.
-pub(super) const MAX_REQUESTS: u8 = 10;
+pub(super) const MAX_REQUESTS: u8 = 12;
 
 pub(super) fn is_fetch(length: usize) -> bool {
     let parts = length.checked_sub(FETCH_BYTES);

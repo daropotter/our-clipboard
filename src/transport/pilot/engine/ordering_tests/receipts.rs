@@ -234,6 +234,15 @@ impl Steps<'_, '_> {
     /// Device 3 connects again in this session, the same one or that of a restart, and this device takes it over as usual. Returns
     /// what device 3 reads. The link counts as ready, after a clock probe which takes no time.
     pub(super) fn meet_third_again(&mut self, theirs: PublicPeer) -> Box<dyn Read + Send> {
+        self.meets(members_up_to(3), 3, theirs)
+    }
+    /// The same for any device, which knows this membership.
+    pub(super) fn meets(
+        &mut self,
+        mode: Mode,
+        seed: u8,
+        theirs: PublicPeer,
+    ) -> Box<dyn Read + Send> {
         // It copied something before that, not at this very moment.
         pass(1);
         let ((input, output), (their_input, mut their_output)) = pipes();
@@ -241,7 +250,7 @@ impl Steps<'_, '_> {
         let ttl = steps_ttl();
         let answers = thread::spawn(move || {
             let directory = tempfile::tempdir().unwrap();
-            let store = Mutex::new(members_up_to(3).store(3, directory.path()).unwrap());
+            let store = Mutex::new(mode.store(seed, directory.path()).unwrap());
             let introduction = Introduction {
                 key: theirs.key,
                 session: theirs.session,
@@ -258,23 +267,23 @@ impl Steps<'_, '_> {
             ttl,
             watermark: clock,
         };
-        let end = (self.member.clone(), members::key(3));
+        let end = (self.member.clone(), members::key(seed));
         let link = Link::open_member(input, output, hello, end, Version::Second, None, None);
         let (link, _) = link.unwrap();
         let (their_input, their_output) = answers.join().unwrap();
         // Closing it would end the link.
         self.kept.push(Box::new(their_output));
         let now = wire::now().unwrap();
-        let at = self.at(3);
-        self.session.adopt(members::key(3), link, now).unwrap();
+        let at = self.at(seed);
+        self.session.adopt(members::key(seed), link, now).unwrap();
         let probe = self.session.protocol.start_probe(&theirs).unwrap();
-        let reply = ClockReply::sign(probe.request(), &process(3).identity, now, now);
+        let reply = ClockReply::sign(probe.request(), &process(seed).identity, now, now);
         let sample = self
             .session
             .protocol
             .finish_probe(probe, &reply.unwrap(), &theirs);
         let channel = &mut self.session.peers.channels[at];
-        assert!(!channel.ready() && channel.resumed);
+        assert!(!channel.ready());
         // A restarted device is not known well enough yet.
         if channel.source.estimate.is_some() {
             channel.source.estimate = Some(sample.unwrap().retainable());

@@ -9,6 +9,7 @@
 //!
 //! A text which fits in one frame is sent in one. A longer one passes in pieces, and only between two
 //! members which have both said that they understand that: see [`chunks`](super::super::chunks).
+use super::flow::Flow;
 use super::transfer::Supply;
 use crate::{
     events::SignedTextEvent,
@@ -116,6 +117,8 @@ pub(super) struct Exchange {
     in_pieces: bool,
     /// The number of the latest request to the peer for such a text.
     requests: u32,
+    /// How much of a text in pieces the connection holds, as far as it is known.
+    pub flow: Flow,
     /// The latest request of the peer for a text in pieces, until it was looked at.
     request: Option<Fetch>,
     supply: Option<Supply>,
@@ -312,14 +315,18 @@ impl Exchange {
             if let Some(slot) = slot.filter(|slot| slot.offer.hash == fetch.hash) {
                 let told = self.told_about_mut(&fetch.hash);
                 told.answered = true;
-                // The hash of all of it may have to be computed for each request.
-                if told.sends < MAX_REQUESTS && told.sent < usize::from(MAX_SENDS) * slot.wire.len()
-                {
+                // The hash of all of it may have to be computed for each request, and it is sent as often
+                // in pieces as in one.
+                let left = (usize::from(MAX_SENDS) * slot.wire.len()).saturating_sub(told.sent);
+                if told.sends < MAX_REQUESTS && left > 0 {
                     told.sends += 1;
                     self.ended = None;
-                    self.supply = Some(Supply::start(&fetch, &slot.wire));
+                    self.supply = Some(Supply::start(&fetch, &slot.wire, left));
                 }
             }
+        }
+        if let Some(supply) = self.supply.take_if(|supply| supply.is_used_up()) {
+            self.ended = Some(supply.number);
         }
         let gone = |supply: &mut Supply| slot.is_none_or(|slot| slot.offer.hash != supply.hash);
         if let Some(supply) = self.supply.take_if(gone) {

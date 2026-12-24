@@ -1,26 +1,22 @@
-//! How a session gets a long text in pieces. Which member is asked for it is decided like for every other
-//! text, see [`passing`](super::passing); here is what follows from its taking so long.
+//! How a session gets a long text in pieces. Whether it is needed is decided like for every other text,
+//! see [`passing`](super::passing); here is what follows from its taking so long.
 //!
 //! - **One transfer for each connection**, and one supplier for each text. So as long as nobody says
 //!   something wrong there is one at a time. A limit of one for the whole device would let a single
 //!   member keep the texts of all others out: an offer is not signed, so it can promise something newer
 //!   again and again and then send it slowly or never. On its own connection it keeps out nobody else.
-//! - A supplier is left as soon as its connection has ended, and for somebody else who has the text as
-//!   well if nothing has come for three seconds. While there is nobody else it is waited for: most of the
-//!   text can be here, and the connection may only have stopped for a moment.
-//! - **Members other than the source take turns.** Nobody can tell before the end whether what one of
-//!   them sends is right. So none gets much more time than another one, whoever came first or comes back
-//!   on a new connection. That costs little if all of them are honest, since each goes on where the last
-//!   one has stopped.
-//! - The source goes on as long as something comes from it, unless it is plainly too slow. If it has
-//!   stopped it is asked again after one turn of somebody else.
+//! - Members take turns by the rule in [`turns`](super::super::turns).
+//! - What was completed and is wrong costs its member the link and its own part, and nobody else anything.
 //! - Whether the text is still needed is asked in each round. What has come of it is overwritten in
 //!   memory as soon as it is not.
 use super::*;
 use crate::transport::{
     chunks::Chunk,
     offer::Offer,
-    pilot::download::{Download, Progress, TURN_MS},
+    pilot::{
+        download::{Download, Progress},
+        turns::TURN_MS,
+    },
 };
 
 impl Session<'_> {
@@ -30,8 +26,8 @@ impl Session<'_> {
         let estimate = self.peers.channels[from].source.estimate.as_ref()?;
         self.protocol.left_ms(offer, estimate)
     }
-    /// Whether this peer is the one to ask for a long text now.
-    pub(super) fn fetches(&self, at: usize, offer: &Offer, now: u64) -> bool {
+    /// Whether anybody is asked for this text now, whoever has it.
+    fn is_fetched(&self, offer: &Offer, now: u64) -> bool {
         let channels = &self.peers.channels;
         let Some(from) = self.peers.source(offer.source) else {
             return false;
@@ -41,35 +37,79 @@ impl Session<'_> {
             return false;
         }
         // Its turn has not come if there are too many. It is asked for then, if it is still valid.
-        if !self.is_within_limits(from, offer, now) {
-            return false;
-        }
-        let new = Download::new(*offer);
-        let known = self.downloads.iter().find(|d| d.offer == *offer);
-        let download = known.unwrap_or(&new);
-        let left = self.left_ms(offer);
-        download.supplier().is_none()
-            && self.next_supplier(download, None, now) == Some(at)
-            && left.is_none_or(|left| download.can_come(left))
+        self.is_within_limits(from, offer, now)
     }
-    /// Who is asked for this text next, other than the peer on the link `but`: whoever has had its turn
-    /// for the shortest time, and of several the source.
-    fn next_supplier(&self, download: &Download, but: Option<usize>, now: u64) -> Option<usize> {
-        let (offer, channels) = (&download.offer, &self.peers.channels);
+    /// Who is asked for this text next, other than the peer on the link `but`: see
+    /// [`turns`](super::super::turns).
+    fn next_in_line(&self, offer: &Offer, but: Option<usize>, now: u64) -> Option<usize> {
+        let channels = &self.peers.channels;
         let can = |at: &usize| {
             let (channel, exchange) = (&channels[*at], &channels[*at].exchange);
             Some(*at) != but
                 && channel.ready()
+                && channel.has_room()
                 && exchange.takes_pieces()
                 && exchange.offers(offer)
                 && exchange.may_be_asked(self.source_linked(*at, offer), now)
-                && download.may_ask(channel.id)
+                && self.turns.may_ask(channel.id, offer)
         };
         (0..channels.len()).filter(can).min_by_key(|at| {
             let channel = &channels[*at];
-            let spent = download.spent(channel.id, now);
-            (spent, channel.device != offer.source, *at)
+            let last = self.turns.last(channel.id, offer);
+            (last, channel.device != offer.source, *at)
         })
+    }
+    /// Whether the peer at `at`, which was asked for this text, may be left for somebody else.
+    fn turn_is_over(&self, download: &Download, at: usize, now: u64) -> bool {
+        let (offer, channel) = (&download.offer, &self.peers.channels[at]);
+        let left = self.left_ms(offer);
+        let too_slow = |left| download.is_too_slow(left, &channel.exchange.flow, now);
+        if channel.device == offer.source && !left.is_some_and(too_slow) {
+            return channel.exchange.is_late(now);
+        }
+        download.asked_for_ms(now) >= TURN_MS
+    }
+    /// Ask for each long text which is needed, and let the next one have its turn.
+    pub(super) fn fetch_texts(&mut self, now: u64) -> Result<()> {
+        let mut looked_at = Vec::new();
+        for at in 0..self.peers.channels.len() {
+            let offer = self.peers.channels[at].exchange.offer();
+            let offer = offer.filter(|o| o.is_in_pieces() && !looked_at.contains(o));
+            let Some(offer) = offer else { continue };
+            looked_at.push(offer);
+            if self.need(&offer) != passing::Need::Yes || !self.is_fetched(&offer, now) {
+                continue;
+            }
+            let new = Download::new(offer);
+            let known = self.downloads.iter().position(|d| d.offer == offer);
+            let download = known.map_or(&new, |i| &self.downloads[i]);
+            let left = self.left_ms(&offer);
+            if left.is_some_and(|left| !download.can_come(left)) {
+                continue;
+            }
+            let supplier = download.supplier().and_then(|link| self.peers.link(link));
+            if supplier.is_some_and(|at| !self.turn_is_over(download, at, now)) {
+                continue;
+            }
+            let Some(next) = self.next_in_line(&offer, supplier, now) else {
+                continue;
+            };
+            if let (Some(i), Some(at)) = (known, supplier) {
+                self.peers.channels[at].exchange.stopped();
+                self.end_turn(i, now);
+            }
+            let result = self.fetch(next, offer, now);
+            self.contain(next, now, result)?;
+        }
+        Ok(())
+    }
+    /// Nobody sends this text any more for now.
+    fn end_turn(&mut self, i: usize, now: u64) {
+        let download = &mut self.downloads[i];
+        if let Some(link) = download.supplier() {
+            self.turns.ended(link, &download.offer, now);
+            download.leave_supplier();
+        }
     }
     fn is_within_limits(&self, from: usize, offer: &Offer, now: u64) -> bool {
         let known = self.protocol.seen_offered(offer) != ReplayDecision::New;
@@ -78,21 +118,21 @@ impl Session<'_> {
         limits.next_for(offer.text_bytes(), self.o.ttl, large) <= now
     }
     /// Ask this peer for all of the text, or for the rest of it.
-    pub(super) fn fetch(&mut self, at: usize, offer: Offer, now: u64) -> Result<()> {
-        if !self.peers.channels[at].has_room() {
-            return Ok(());
-        }
+    fn fetch(&mut self, at: usize, offer: Offer, now: u64) -> Result<()> {
         let known = self.downloads.iter().position(|d| d.offer == offer);
         let i = known.unwrap_or_else(|| {
             self.downloads.push(Download::new(offer));
             self.downloads.len() - 1
         });
         let channel = &mut self.peers.channels[at];
-        let fetch = self.downloads[i].request(channel.id, channel.exchange.next_request());
+        let exchange = &channel.exchange;
+        let number = exchange.next_request();
+        let fetch = self.downloads[i].request(channel.id, number, &exchange.flow);
         if !channel.queue(Kind::Fetch, fetch.to_wire())? {
             return Ok(());
         }
         channel.exchange.fetched(now);
+        self.turns.asked(channel.id, &offer, now, self.o.ttl);
         let download = &mut self.downloads[i];
         if !fetch.parts.is_empty() && !std::mem::replace(&mut download.said, true) {
             eprintln!(
@@ -110,8 +150,9 @@ impl Session<'_> {
         }
         Ok(())
     }
-    /// Give up what is not needed any more, and whoever does not send it as it should.
+    /// Give up what is not needed any more, and whoever cannot send it any more.
     pub(super) fn check_downloads(&mut self, now: u64) {
+        self.turns.prune(now);
         for i in (0..self.downloads.len()).rev() {
             let offer = self.downloads[i].offer;
             let at = self.downloads[i].supplier();
@@ -121,36 +162,15 @@ impl Session<'_> {
             });
             let left = self.left_ms(&offer);
             let can_come = left.is_none_or(|left| self.downloads[i].can_come(left));
-            if self.need(&offer) != passing::Need::Yes || !can_come {
+            let needed = self.need(&offer) == passing::Need::Yes && can_come;
+            match at {
+                Some(_) if needed => {}
                 // An offer which is not needed is answered as ever.
-                if let Some(at) = at {
-                    self.peers.channels[at].exchange.stopped();
-                }
+                Some(at) => self.peers.channels[at].exchange.stopped(),
+                None => self.end_turn(i, now),
+            }
+            if !needed || self.downloads[i].is_empty() {
                 self.downloads.remove(i);
-                continue;
-            }
-            let Some(at) = at else {
-                self.downloads[i].leave_supplier(true, now);
-                continue;
-            };
-            let download = &self.downloads[i];
-            let Some(next) = self.next_supplier(download, Some(at), now) else {
-                continue;
-            };
-            let channels = &self.peers.channels;
-            let stopped = channels[at].exchange.is_late(now);
-            let is_source = channels[at].device == offer.source;
-            let too_slow = left.is_some_and(|left| download.is_too_slow(left, now));
-            let spent = |at: usize| download.spent(channels[at].id, now);
-            let over = spent(at) >= spent(next) + TURN_MS && (too_slow || !is_source);
-            if !(stopped || over) {
-                continue;
-            }
-            let link = channels[at].id;
-            self.peers.channels[at].exchange.stopped();
-            self.downloads[i].leave_supplier(!is_source || too_slow, now);
-            if stopped {
-                self.downloads[i].has_stopped(link);
             }
         }
     }
@@ -173,7 +193,7 @@ impl Session<'_> {
         if channel.probes.needs_quiet() || channel.reply.is_some() {
             return Ok(());
         }
-        let Some(room) = download.more_room() else {
+        let Some(room) = download.more_room(&channel.exchange.flow) else {
             return Ok(());
         };
         let waited = download.waits_for_room();
@@ -201,30 +221,36 @@ impl Session<'_> {
         };
         let estimate = channel.source.estimate.as_ref();
         let round_trip_ms = estimate.map_or(0, ClockEstimate::round_trip_ms);
-        match self.downloads[i].take(&piece, round_trip_ms, now)? {
+        let flow = &mut channel.exchange.flow;
+        match self.downloads[i].take(&piece, round_trip_ms, flow, now)? {
             Progress::More => {
                 channel.exchange.progress(now);
                 self.give_room_for(i, at, now)
             }
             Progress::Ended => {
-                channel.exchange.withdrawn(&self.downloads[i].offer);
+                let offer = &self.downloads[i].offer;
+                channel.exchange.withdrawn(offer);
+                self.turns.ended(link, offer, now);
                 Ok(())
             }
             Progress::Lost => {
                 channel.exchange.stopped();
+                self.turns.ended(link, &self.downloads[i].offer, now);
                 Ok(())
             }
             Progress::All => {
-                let download = self.downloads.remove(i);
-                let event = SignedTextEvent::from_wire(download.text(link));
-                let offer = download.offer;
-                drop(download);
-                let event = event.map_err(|_| Error::Frame)?;
-                channel.exchange.take(&offer.hash);
+                let offer = self.downloads[i].offer;
+                let event = SignedTextEvent::from_wire(self.downloads[i].text(link));
                 // It has offered the event, or has compared what was here before with its own copy.
-                if Offer::of(&event) != offer {
+                let event = event.ok().filter(|event| Offer::of(event) == offer);
+                let Some(event) = event else {
+                    self.end_turn(i, now);
+                    self.turns.never_again(link, &offer);
+                    self.downloads[i].forget_part(link);
                     return Err(Error::Frame);
-                }
+                };
+                self.downloads.remove(i);
+                channel.exchange.take(&offer.hash);
                 let arrival = Arrival::passed_on(channel, &event);
                 self.event(arrival, &Arc::new(event))
             }

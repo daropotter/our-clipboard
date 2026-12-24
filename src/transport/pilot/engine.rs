@@ -12,6 +12,7 @@ use super::link::{self, Failure, Link, Reconnector, Supervision};
 use super::relay_slot::Slot;
 use super::source::{Arrival, Held};
 use super::status::{Event as StatusEvent, Reporter, State as StatusState};
+use super::turns::Turns;
 use super::*;
 use crate::{
     client::control::Control,
@@ -522,6 +523,8 @@ struct Session<'a> {
     slot: Option<Slot>,
     /// Group only: long texts of others which come here in pieces. At most one for each connection.
     downloads: Vec<Download>,
+    /// Group only: who had its turn to send them.
+    turns: Turns,
     /// Group only: earlier copies, for receipts which are still on their way.
     ledger: DeliveryLedger,
     copies: u64,
@@ -574,6 +577,7 @@ impl<'a> Session<'a> {
             outgoing: None,
             slot: None,
             downloads: Vec::new(),
+            turns: Turns::default(),
             ledger: DeliveryLedger::default(),
             copies: 0,
             stated: 0,
@@ -866,6 +870,7 @@ impl<'a> Session<'a> {
         discard(&mut self.protocol, &mut self.outgoing)?;
         self.slot = None;
         self.downloads.clear();
+        self.turns = Turns::default();
         // Receipts are bound to the head as well, in both directions.
         self.ledger.clear();
         self.protocol.rebind_membership(head)?;

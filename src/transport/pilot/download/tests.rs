@@ -30,7 +30,7 @@ fn piece(offset: usize, bytes: &[u8]) -> Chunk<'_> {
 }
 impl Download {
     fn ask(&mut self, link: LinkId, now: u64) -> Fetch {
-        let fetch = self.request(link, 1);
+        let fetch = self.request(link, 1, &Flow::default());
         self.asked(link, fetch.clone(), now);
         fetch
     }
@@ -41,13 +41,15 @@ impl Download {
     }
     /// The supplier sends this part of the text.
     fn comes(&mut self, from: usize, to: usize, now: u64) -> Result<Progress> {
-        self.take(&piece(from, &text()[from..to]), 0, now)
+        self.take(
+            &piece(from, &text()[from..to]),
+            0,
+            &mut Flow::default(),
+            now,
+        )
     }
     fn length(&self, link: LinkId) -> usize {
         self.text(link).len()
-    }
-    fn speed(&mut self) -> &mut Speed {
-        &mut self.supplier.as_mut().unwrap().speed
     }
 }
 fn started() -> Download {
@@ -66,7 +68,7 @@ fn pieces_make_up_the_text_and_never_leave_the_memory_which_was_reserved() {
         (FIRST_WINDOW, FIRST_PIECE)
     );
     // Not before it is known where the supplier starts.
-    assert_eq!(download.more_room(), None);
+    assert_eq!(download.more_room(&Flow::default()), None);
     assert!(!download.waits_for_room());
     assert_eq!(download.comes(0, 9, 5), Ok(Progress::More));
     let memory = download.text(ONE).as_ptr();
@@ -81,7 +83,7 @@ fn pieces_make_up_the_text_and_never_leave_the_memory_which_was_reserved() {
         assert_eq!(download.comes(at, to, 10), Ok(expected));
         at = to;
         assert_eq!(download.waits_for_room(), at == until);
-        if let Some(room) = download.more_room() {
+        if let Some(room) = download.more_room(&Flow::default()) {
             assert_eq!(room.number, 1);
             download.gave(room, 10);
             until = room.until as usize;
@@ -89,7 +91,7 @@ fn pieces_make_up_the_text_and_never_leave_the_memory_which_was_reserved() {
     }
     assert!(download.text(ONE) == text());
     assert_eq!(download.text(ONE).as_ptr(), memory);
-    assert_eq!(download.more_room(), None);
+    assert_eq!(download.more_room(&Flow::default()), None);
 }
 #[test]
 fn a_piece_which_does_not_follow_the_last_one_or_has_no_room_is_refused() {
@@ -138,7 +140,10 @@ fn whoever_goes_on_gets_a_part_of_its_own_and_spoils_nothing() {
     const LIAR: LinkId = 7;
     let other = vec![9; CHUNK_BYTES];
     assert_eq!(download.told(LIAR), [1_600, 1_500]);
-    assert_eq!(download.take(&piece(0, &other), 0, 4), Ok(Progress::More));
+    assert_eq!(
+        download.take(&piece(0, &other), 0, &mut Flow::default(), 4),
+        Ok(Progress::More)
+    );
     let lengths = [ONE, OTHER, LIAR].map(|link| download.length(link));
     assert_eq!(lengths, [1_600, 1_500, CHUNK_BYTES]);
     // Whoever is honest goes on with what is right.
@@ -177,7 +182,9 @@ fn a_member_stands_by_its_own_part() {
     download.ask(OTHER, 2);
     download.forget_part(ONE);
     download.ask(9, 2);
-    download.take(&piece(0, &[9; 1_000]), 0, 3).unwrap();
+    download
+        .take(&piece(0, &[9; 1_000]), 0, &mut Flow::default(), 3)
+        .unwrap();
     download.supplier = Some(Supplier {
         link: OTHER,
         parts: vec![(1_000, hash_of(&text()[..1_000]))],
@@ -186,77 +193,60 @@ fn a_member_stands_by_its_own_part() {
     });
     assert_eq!(download.comes(1_000, 1_100, 3), Ok(Progress::Lost));
 }
+/// The hash would keep a copy of what is no whole block.
 #[test]
-fn the_time_of_all_turns_of_a_member_counts() {
-    let mut download = Download::new(offer(SIZE));
-    let spent = |download: &Download, now| [ONE, OTHER].map(|link| download.spent(link, now));
-    download.ask(ONE, 1_000);
-    assert_eq!(spent(&download, 4_000), [3_000, 0]);
-    download.leave_supplier(true, 4_000);
-    download.ask(OTHER, 4_000);
-    download.leave_supplier(true, 5_000);
-    assert_eq!(spent(&download, 9_000), [3_000, 1_000]);
-    download.ask(ONE, 9_000);
-    assert_eq!(spent(&download, 9_500), [3_500, 1_000]);
-    download.leave_supplier(false, 9_500);
-    assert_eq!(spent(&download, 9_500), [3_000, 1_000]);
-    download.has_stopped(OTHER);
-    assert_eq!(spent(&download, 9_500), [3_000, 3_000 + TURN_MS]);
-    // Each request can cost its supplier a look at the whole text.
-    for asked in 2..MAX_REQUESTS {
-        assert!(download.may_ask(ONE), "{asked}");
-        download.ask(ONE, 0);
+fn the_running_hash_is_that_of_the_part_and_holds_whole_blocks_only() {
+    let text = text();
+    let mut part = Part::new(ONE, SIZE);
+    for length in [0, 1, 63, 64, 65, 1, 126, 128, 1_000] {
+        let here = part.len();
+        part.push(&text[here..here + length]);
+        assert_eq!(part.hashed, part.len() / 64 * 64);
+        assert_eq!(part.hash(), hash_of(&text[..part.len()]));
+        assert_eq!(part.hash(), hash_of(&text[..part.len()]), "looked at twice");
     }
-    assert!(!download.may_ask(ONE) && download.may_ask(OTHER));
 }
 /// What it is judged by is how fast it was from its first piece on, and not while more and more is
 /// tried.
 #[test]
-fn a_supplier_is_only_too_slow_if_that_is_plain() {
+fn a_supplier_is_too_slow_if_it_would_be_late_at_its_speed() {
     let size = 10_000_000;
     let mut download = Download::new(offer(size));
     assert!(download.can_come(1_000) && !download.can_come(999));
     download.ask(ONE, 1_000);
     let zeros = vec![0; CHUNK_BYTES];
-    // It begins late.
-    download.take(&piece(0, &zeros), 9_000, 3_900).unwrap();
-    download
-        .take(&piece(CHUNK_BYTES, &zeros[..9]), 9_000, 4_000)
-        .unwrap();
-    assert!(!download.is_too_slow(27_000, 5_000));
-    // 64 KiB a second are 7 MB in the time which is left, if it were four times as fast.
-    let next = piece(CHUNK_BYTES + 9, &zeros[..CHUNK_BYTES - 9]);
-    download.take(&next, 9_000, 4_899).unwrap();
-    assert_eq!(download.speed().best, None);
+    let flow = &mut Flow::default();
+    // It begins late, which does not count.
+    let first = piece(0, &zeros[..1]);
+    download.take(&first, 9_000, flow, 3_900).unwrap();
     let room = Room {
         number: 1,
         until: size as u32,
         piece: 1,
     };
-    download.gave(room, 4_899);
-    download
-        .take(&piece(2 * CHUNK_BYTES, &zeros[..9]), 0, 4_900)
-        .unwrap();
-    assert_eq!(download.speed().best, Some(CHUNK_BYTES as u64 + 9));
-    assert!(!download.is_too_slow(27_000, 6_899), "too early");
-    assert!(!download.is_too_slow(27_000, 6_900), "it may become faster");
+    download.gave(room, 4_000);
+    // 100 kB in each second, for three seconds.
+    for (sent, at) in (0..5).zip([4_500, 5_000, 5_500, 6_000, 6_900]) {
+        let next = piece(1 + sent * 60_000, &zeros[..60_000]);
+        download.take(&next, 9_000, flow, at).unwrap();
+    }
+    assert!(!download.is_too_slow(27_000, flow, 6_899), "too early");
+    assert!(
+        !download.is_too_slow(27_000, flow, 6_900),
+        "it may become faster"
+    );
     // A queue has shown that this is all.
-    download.member(ONE).flow.round(1_000, 20);
-    assert!(!download.is_too_slow(27_000, 6_899));
-    assert!(download.is_too_slow(27_000, 6_900));
-    // It was faster before.
-    download.speed().best = Some(100_000);
-    assert!(!download.is_too_slow(27_000, 6_900));
-    // It stops for a while, which says nothing.
-    let at = 2 * CHUNK_BYTES + 9;
-    download.speed().best = None;
-    download.take(&piece(at, &zeros[..9]), 0, 9_000).unwrap();
-    download
-        .take(&piece(at + 9, &zeros[..9]), 0, 9_999)
-        .unwrap();
-    assert!(!download.is_too_slow(27_000, 9_999));
-    download
-        .take(&piece(at + 18, &zeros[..9]), 0, 10_000)
-        .unwrap();
-    assert!(download.is_too_slow(27_000, 10_000));
+    flow.round(1_000, 20);
+    assert!(download.is_too_slow(27_000, flow, 6_900));
+    assert!(download.is_too_slow(96_000, flow, 6_900));
+    assert!(!download.is_too_slow(98_000, flow, 6_900));
+    // That it has stopped counts as well.
+    assert!(download.is_too_slow(98_000, flow, 7_500));
+    // Room which is not used up for so long shows the same as a queue.
+    let flow = &Flow::default();
+    assert!(!download.is_too_slow(27_000, flow, 6_999));
+    assert!(download.is_too_slow(27_000, flow, 7_000));
+    let mut other = Download::new(offer(size));
+    other.ask(ONE, 1_000);
+    assert!(!other.is_too_slow(1, flow, 30_000), "nothing has come");
 }
