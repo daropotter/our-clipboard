@@ -347,6 +347,12 @@ fn a_source_whose_connection_was_lost_is_asked_again_after_one_turn() {
                     senders[1].number = 0;
                 }
                 if now == 10_500 {
+                    // It counts as a turn which ended then, however long it was.
+                    let at = steps.at(3);
+                    let link = steps.session.peers.channels[at].id;
+                    let last = steps.session.turns.last(link, &Offer::of(&event));
+                    assert_eq!(last + 500, wire::now().unwrap());
+
                     let input = steps.meet_third_again(ends.c.protocol.own());
                     ends.c.input = Box::new(Taken::from(input));
                     steps.gives(3, able()).unwrap();
