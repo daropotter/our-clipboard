@@ -27,6 +27,7 @@ pub(super) const PATIENT: How = How {
     gate: Gate::Off,
     first_version_only: false,
     ttl: None,
+    window: None,
 };
 pub(super) fn start(mode: &Mode, seed: u8, relay: &Harness) -> Device {
     start_with(mode, seed, relay, How::default())
@@ -539,6 +540,38 @@ pub(super) struct Steps<'a, 'b> {
     /// Keeps the other ends of later links open.
     pub(super) kept: Vec<Box<dyn Write + Send>>,
 }
+/// What the session sends is taken from the pipe at once, whenever the test looks at it. A pipe has
+/// little room, on Windows for a few receipts, and nothing more could be sent once it is full.
+struct Taken {
+    chunks: Receiver<Vec<u8>>,
+    left: std::io::Cursor<Vec<u8>>,
+}
+impl From<Box<dyn Read + Send>> for Taken {
+    fn from(mut input: Box<dyn Read + Send>) -> Self {
+        let (sender, chunks) = channel();
+        thread::spawn(move || {
+            let mut chunk = vec![0; 65536];
+            while let Ok(read @ 1..) = input.read(&mut chunk) {
+                if sender.send(chunk[..read].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            chunks,
+            left: Default::default(),
+        }
+    }
+}
+impl Read for Taken {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.left.position() == self.left.get_ref().len() as u64 {
+            // The link was closed if there is nothing more.
+            self.left = std::io::Cursor::new(self.chunks.recv().unwrap_or_default());
+        }
+        self.left.read(buffer)
+    }
+}
 impl Steps<'_, '_> {
     /// Runs `test` once both links are ready. Returns the texts which devices 2 and 3 were sent.
     pub(super) fn run(test: impl FnOnce(&mut Steps, &mut Peer)) -> [Vec<String>; 2] {
@@ -647,7 +680,11 @@ impl Steps<'_, '_> {
             }
             thread::sleep(Duration::from_millis(1));
         }
-        let mut ends = ends.into_iter().map(|end| end.join().unwrap());
+        let mut ends = ends.into_iter().map(|end| {
+            let mut end = end.join().unwrap();
+            end.input = Box::new(Taken::from(end.input));
+            end
+        });
         let [mut b, mut c] = [ends.next().unwrap(), ends.next().unwrap()];
         let mut steps = Steps {
             session: &mut session,

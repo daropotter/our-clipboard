@@ -591,13 +591,9 @@ impl Protocol {
         self.winner_clock() == event.context().lamport
             && self.delivery.winner_hash() == Some(event.envelope_hash())
     }
-    /// Raise the clock to that of an event from this current peer session, even if
-    /// the event itself is refused by age or arrives before this end is ready.
-    /// Otherwise a later local copy could rank below what the peer already holds.
-    /// This never makes the event acceptable: replay and winner stay as they are.
-    /// The caller has judged the clock by [`crate::freshness::WallClock::reach`].
-    /// `peer` is the device at the other end of the connection the event came from: nobody
-    /// speaks for another member.
+    /// Raise the clock to that of an event from the current session of its source, as an older
+    /// device does it: at once. A session puts the commit off.
+    #[cfg(test)]
     pub fn observe_event_clock(
         &mut self,
         event: &SignedTextEvent,
@@ -633,9 +629,9 @@ impl Protocol {
         }
     }
     /// States a clock, as a hello does, on a connection which is in use. It is an event
-    /// which every receiver so far refuses by its age and still takes the clock from, see
-    /// [`Self::observe_event_clock`]. So no version applies it, and none treats it as invalid unless
-    /// it would also refuse a hello with this clock: it claims to be as old as the computer has been running, with the shortest TTL there is.
+    /// which every receiver so far refuses by its age and still takes the clock from. So no version
+    /// applies it, and none treats it as invalid unless it would also refuse a hello with this clock:
+    /// it claims to be as old as the computer has been running, with the shortest TTL there is.
     /// It has no place in the order. Its sequence means nothing, since no receiver gets as far as
     /// looking at it, and nothing is reserved or stored for it, so that this is possible while Idle.
     ///

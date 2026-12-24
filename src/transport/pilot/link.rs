@@ -24,6 +24,9 @@ pub(super) struct Context {
 }
 /// Bounds the membership exchange, which can carry a whole history.
 const MEET_LIMIT: Duration = Duration::from_secs(60);
+/// How long a connected peer may take for its hello. In a test it may first have to wait for the
+/// disk, which takes as long as it takes.
+const HELLO_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 15 });
 pub(super) struct Link {
     pub incoming: Receiver<Result<(Kind, Vec<u8>)>>,
     writer: SyncSender<(Kind, Vec<u8>)>,
@@ -117,7 +120,7 @@ impl Link {
             }
             read_frames(input, Version::First, incoming_tx, failed);
         });
-        let hello = await_setup(&hello_rx, Duration::from_secs(15), control).ok_or(Error::Io)??;
+        let hello = await_setup(&hello_rx, HELLO_LIMIT, control).ok_or(Error::Io)??;
         if expected.is_some_and(|e| !same_peer(e, hello.peer)) {
             return Err(Error::Authentication);
         }
