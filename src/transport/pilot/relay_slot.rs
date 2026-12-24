@@ -6,8 +6,18 @@
 //! once, and offers only what it has admitted.
 //!
 //! Only members with the second version of the protocol take part, as source, in between and at the end.
-use super::*;
-use crate::{events::SignedTextEvent, identity::DeviceId, transport::offer::Offer};
+//!
+//! A text which fits in one frame is sent in one. A longer one passes in pieces, and only between two
+//! members which have both said that they understand that: see [`chunks`](super::super::chunks).
+use super::transfer::Supply;
+use crate::{
+    events::SignedTextEvent,
+    identity::DeviceId,
+    transport::{
+        chunks::{self, Fetch, Room},
+        offer::Offer,
+    },
+};
 use zeroize::Zeroizing;
 
 /// An offer without an answer is made again after this long. The other end may not know the source
@@ -33,18 +43,19 @@ pub(super) struct Slot {
     wire: Zeroizing<Vec<u8>>,
 }
 impl Slot {
-    /// None for an event which one frame cannot carry. Longer ones are not passed on yet: a frame
-    /// of several megabytes would hold up everything else on the connection.
-    pub fn of(event: &SignedTextEvent) -> Option<Self> {
-        let offer = Offer::of(event);
-        (offer.size as usize <= wire::MAX_FORWARD_BYTES).then(|| Self {
-            offer,
+    pub fn of(event: &SignedTextEvent) -> Self {
+        Self {
+            offer: Offer::of(event),
             wire: Zeroizing::new(event.to_wire()),
-        })
+        }
     }
     /// The bytes which the source has signed.
     pub fn wire(&self) -> Vec<u8> {
         self.wire.to_vec()
+    }
+    /// One frame cannot carry it.
+    fn is_in_pieces(&self) -> bool {
+        self.offer.is_in_pieces()
     }
     fn is_long(&self) -> bool {
         self.wire.len() > LONG_BYTES
@@ -78,6 +89,8 @@ pub(super) enum Next {
     Nothing,
     Offer,
     Send,
+    /// The next piece of it.
+    Piece,
 }
 /// Of one connection. All of it ends with that.
 #[derive(Default)]
@@ -91,6 +104,13 @@ pub(super) struct Exchange {
     long: bool,
     /// The source whose receipts were sent last there, for others.
     pub receipts_of: Option<DeviceId>,
+    /// The peer has said that it understands texts in pieces. Until then it is one which does not.
+    in_pieces: bool,
+    /// The latest request of the peer for a text in pieces, until it was looked at.
+    request: Option<Fetch>,
+    supply: Option<Supply>,
+    /// The peer has to be told that no more will come for this request.
+    ended: Option<u32>,
 }
 impl Exchange {
     pub fn offered(&mut self, offer: Offer, now: u64) {
@@ -203,14 +223,81 @@ impl Exchange {
             (told.answered, told.wanted) = (true, wanted);
         }
     }
-    pub fn next(&mut self, slot: &Slot, now: u64) -> Next {
+    /// The peer has said what it understands.
+    pub fn is_able(&mut self, abilities: u32) {
+        self.in_pieces = abilities & chunks::CHUNKS != 0;
+    }
+    pub fn requested(&mut self, fetch: Fetch) {
+        self.request = Some(fetch);
+    }
+    pub fn has_room(&mut self, room: Room) {
+        if let Some(supply) = &mut self.supply {
+            supply.give(room);
+        }
+    }
+    /// What the peer has asked for in pieces is sent as long as it is in the slot. `slot` is None if this
+    /// device may not send that to the peer now.
+    pub fn serve(&mut self, slot: Option<&Slot>) {
+        let slot = slot.filter(|slot| slot.is_in_pieces());
+        if let Some(fetch) = self.request.take() {
+            // The peer waits for nothing else any more.
+            (self.supply, self.ended) = (None, Some(fetch.number));
+            if let Some(slot) = slot.filter(|slot| slot.offer.hash == fetch.hash) {
+                let told = self.told_about_mut(&fetch.hash);
+                told.answered = true;
+                if told.sends < MAX_SENDS {
+                    told.sends += 1;
+                    self.ended = None;
+                    self.supply = Some(Supply::start(&fetch, &slot.wire));
+                }
+            }
+        }
+        let gone = |supply: &mut Supply| slot.is_none_or(|slot| slot.offer.hash != supply.hash);
+        if let Some(supply) = self.supply.take_if(gone) {
+            self.ended = Some(supply.number);
+            // It is offered again if that changes.
+            self.told = None;
+        }
+    }
+    /// The request for which the peer still has to be told that no more will come. That goes before a
+    /// new offer, or the peer would take this device for one which does not send what it has offered.
+    pub fn ended(&self) -> Option<u32> {
+        self.ended
+    }
+    pub fn told_end(&mut self) {
+        self.ended = None;
+    }
+    /// The next piece of the event in the slot and where it ends.
+    pub fn piece(&self, slot: &Slot) -> Option<(Vec<u8>, usize)> {
+        self.supply.as_ref().map(|supply| supply.piece(&slot.wire))
+    }
+    /// True for the last one.
+    pub fn sent_piece(&mut self, slot: &Slot, end: usize) -> bool {
+        let Some(supply) = &mut self.supply else {
+            return false;
+        };
+        supply.sent(end);
+        self.supply.take_if(|_| end == slot.wire.len()).is_some()
+    }
+    /// Whether text could be sent in this moment.
+    pub fn is_sending(&self) -> bool {
+        self.supply.as_ref().is_some_and(Supply::has_room)
+    }
+    /// `quiet` says that no text in pieces may be sent now.
+    pub fn next(&mut self, slot: &Slot, quiet: bool, now: u64) -> Next {
+        if slot.is_in_pieces() && (!self.in_pieces || self.supply.is_some()) {
+            return match self.is_sending() && !quiet {
+                true => Next::Piece,
+                false => Next::Nothing,
+            };
+        }
         let hash = &slot.offer.hash;
         if self.offers(&slot.offer) {
             // Remembered, since its next offer takes the place of this one.
             self.has(hash);
         }
         let told = self.told_about(hash);
-        if let Some(told) = told.filter(|told| told.wanted) {
+        if let Some(told) = told.filter(|told| told.wanted && !slot.is_in_pieces()) {
             return match told.sends < MAX_SENDS && !(slot.is_long() && self.long) {
                 true => Next::Send,
                 false => Next::Nothing,
@@ -228,7 +315,7 @@ impl Exchange {
     pub fn did(&mut self, what: Next, slot: &Slot, now: u64) {
         let told = self.told_about_mut(&slot.offer.hash);
         match what {
-            Next::Nothing => {}
+            Next::Nothing | Next::Piece => {}
             Next::Offer => told.offered = Some(now),
             Next::Send => {
                 told.wanted = false;

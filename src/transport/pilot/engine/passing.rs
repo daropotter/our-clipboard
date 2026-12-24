@@ -1,6 +1,7 @@
 //! How a session passes on the winning event of another member, and gets it from one. See
 //! [`relay_slot`](super::super::relay_slot) for what is remembered about it.
 use super::super::relay_slot::{Next, Slot};
+use super::super::transfer;
 use super::*;
 use crate::transport::offer::{Answer as OfferAnswer, Offer, Wish};
 
@@ -28,7 +29,7 @@ impl Session<'_> {
         }
         let offer = Offer::of(event);
         if (self.slot.as_ref()).is_none_or(|slot| slot.offer != offer) {
-            self.slot = Slot::of(event);
+            self.slot = Some(Slot::of(event));
         }
         for channel in &mut self.peers.channels {
             if channel.exchange.offers(&offer) {
@@ -72,19 +73,46 @@ impl Session<'_> {
         }
         Ok(())
     }
+    /// Whether a text is on its way in pieces.
+    pub(super) fn is_busy(&self) -> bool {
+        let mut channels = self.peers.channels.iter();
+        channels.any(|channel| channel.exchange.is_sending())
+    }
+    /// Whether what is in the slot may go to this peer now. Asked again before each piece.
+    fn may_have_slot(&self, at: usize) -> bool {
+        let device = self.peers.channels[at].device;
+        self.passes_on() && (self.slot.as_ref()).is_some_and(|slot| slot.offer.source != device)
+    }
     fn offer_slot(&mut self, at: usize, now: u64) -> Result<()> {
-        let Some(slot) = self.slot.as_ref().filter(|_| self.passes_on()) else {
+        let may = self.may_have_slot(at);
+        let slot = self.slot.as_ref().filter(|_| may);
+        let channel = &mut self.peers.channels[at];
+        channel.exchange.serve(slot);
+        if let Some(number) = channel.exchange.ended() {
+            if !channel.queue(Kind::Chunk, transfer::end_of(number))? {
+                return Ok(());
+            }
+            channel.exchange.told_end();
+        }
+        let Some(slot) = slot else {
             return Ok(());
         };
-        let channel = &mut self.peers.channels[at];
-        if channel.device == slot.offer.source {
-            return Ok(());
-        }
-        let next = channel.exchange.next(slot, now);
+        let next = channel
+            .exchange
+            .next(slot, channel.probes.needs_quiet(), now);
         let queued = match next {
             Next::Nothing => return Ok(()),
             Next::Offer => channel.queue(Kind::Offer, slot.offer.to_wire())?,
             Next::Send => channel.queue(Kind::Forward, slot.wire())?,
+            Next::Piece => {
+                let Some((piece, end)) = channel.exchange.piece(slot) else {
+                    return Ok(());
+                };
+                if channel.queue(Kind::Chunk, piece)? && channel.exchange.sent_piece(slot, end) {
+                    channel.tell(slot.offer.lamport);
+                }
+                return Ok(());
+            }
         };
         if queued {
             channel.exchange.did(next, slot, now);

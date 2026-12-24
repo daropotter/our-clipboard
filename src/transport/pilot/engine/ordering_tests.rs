@@ -29,6 +29,7 @@ mod flood;
 mod gated;
 mod limits;
 mod passing;
+mod pieces;
 mod receipts;
 mod relayed;
 mod returning;
