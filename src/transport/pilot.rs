@@ -2,6 +2,9 @@
 mod channel;
 mod config;
 mod controls;
+// Nothing asks for a text in pieces yet.
+#[allow(dead_code)]
+mod download;
 mod engine;
 mod gate;
 mod group;
