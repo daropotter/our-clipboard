@@ -191,6 +191,9 @@ impl Link {
             _ => Some(Error::Frame),
         }
     }
+    pub fn has_room(&self) -> bool {
+        self.failure().is_none() && self.writer.has_room()
+    }
     /// See [`Writer::waits`].
     #[cfg(test)]
     pub fn waits(&self) -> bool {

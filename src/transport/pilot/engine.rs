@@ -4,6 +4,7 @@
 use super::super::chunks::{self, Fetch, Room};
 use super::super::peer_protocol::{Flaw, Protocol, Refused, Retried, Settings, Version};
 use super::channel::{Channel, Outcome, Own};
+use super::download::Download;
 use super::gate::SessionGate;
 use super::group::Roster;
 use super::limit::{self, Allowance};
@@ -33,6 +34,7 @@ use std::{
         mpsc,
     },
 };
+mod fetching;
 mod passing;
 // Bound network work per iteration so native observation/retries remain serviceable.
 const MAX_FRAMES_PER_TICK: usize = 8;
@@ -514,6 +516,8 @@ struct Session<'a> {
     outgoing: Option<Outgoing>,
     /// Group only: the event of another member which wins here, to be passed on.
     slot: Option<Slot>,
+    /// Group only: long texts of others which come here in pieces. At most one for each connection.
+    downloads: Vec<Download>,
     /// Group only: earlier copies, for receipts which are still on their way.
     ledger: DeliveryLedger,
     copies: u64,
@@ -565,6 +569,7 @@ impl<'a> Session<'a> {
             status,
             outgoing: None,
             slot: None,
+            downloads: Vec::new(),
             ledger: DeliveryLedger::default(),
             copies: 0,
             stated: 0,
@@ -856,6 +861,7 @@ impl<'a> Session<'a> {
         }
         discard(&mut self.protocol, &mut self.outgoing)?;
         self.slot = None;
+        self.downloads.clear();
         // Receipts are bound to the head as well, in both directions.
         self.ledger.clear();
         self.protocol.rebind_membership(head)?;
@@ -1185,8 +1191,7 @@ impl<'a> Session<'a> {
             Kind::Abilities => channel.exchange.is_able(chunks::abilities(bytes)?),
             Kind::Fetch => channel.exchange.requested(Fetch::from_wire(bytes)?),
             Kind::Room => channel.exchange.has_room(Room::from_wire(bytes)?),
-            // Nobody was asked for any.
-            Kind::Chunk => {}
+            Kind::Chunk => return self.piece(at, bytes),
             Kind::Ignored => {}
             Kind::Receipt => {
                 if let Some(receipt) = self.protocol.read_receipt(bytes, &peer)? {
@@ -1408,8 +1413,8 @@ impl<'a> Session<'a> {
     /// its clock replies. The first version has none for a text which waits. So the wait is short
     /// there, and an approved pair, which has only that version, has no such limit: there is no
     /// other member whose connections the peer could disturb.
-    fn large_every_ms(&self, from: usize, event: &SignedTextEvent, known: bool) -> Option<u64> {
-        let wins = event.context().lamport >= self.protocol.winner_clock();
+    fn large_every_ms(&self, from: usize, lamport: u64, known: bool) -> Option<u64> {
+        let wins = lamport >= self.protocol.winner_clock();
         let holds = self.peers.roster.is_some() && !self.idle && !known && wins;
         holds.then_some(match self.peers.channels[from].version {
             Version::First => limit::LARGE_UNANSWERED_EVERY_MS,
@@ -1425,7 +1430,7 @@ impl<'a> Session<'a> {
             return Ok(());
         };
         let known = self.protocol.seen(&held.context) != ReplayDecision::New;
-        let large = self.large_every_ms(at, &held.event, known);
+        let large = self.large_every_ms(at, held.event.context().lamport, known);
         let ttl = self.o.ttl;
         let arrival = held.arrival;
         let link = self.peers.link(arrival.link);
@@ -1590,7 +1595,7 @@ impl<'a> Session<'a> {
         }
         let (now, context) = (wire::now()?, self.protocol.receipt_context(event));
         let known = self.protocol.seen(&context) != ReplayDecision::New;
-        let large = self.large_every_ms(from, event, known);
+        let large = self.large_every_ms(from, lamport, known);
         let source = &self.peers.channels[from].source;
         let newer = |held: &Held| held.event.context().lamport > lamport;
         let newer = source.held.as_ref().is_some_and(newer);
