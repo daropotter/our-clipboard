@@ -2,8 +2,8 @@
 //!
 //! An event is judged with the key, session and clock of the device which has signed it. The link it
 //! arrives on decides only whether text may pass at all, and who is at fault for a frame which is
-//! invalid. Today every event arrives on the link of its own source, see [`Arrival::direct`], which is
-//! the only one that is made. How an event is judged does not count on that:
+//! invalid. An event arrives on the link of its own source, or on that of a member which passes it on:
+//! see [`Slot`](super::relay_slot::Slot). How it is judged does not depend on that:
 //!
 //! - Whoever passes on an event of somebody else has to check its signature first. So that is checked
 //!   here before anything else, and a wrong one always closes the link which has brought it.
@@ -69,13 +69,19 @@ pub(super) struct Arrival {
     pub source: DeviceId,
 }
 impl Arrival {
-    /// Of an event which the peer at the other end of this link has made itself. Nobody passes on
-    /// the events of others yet. Whatever an event says about its source, it is judged as one of the
-    /// peer, and one of anybody else therefore has the wrong signature.
+    /// Of an event which its peer has not said to pass on. Whatever it says about its source, it is
+    /// judged as one of the peer, and one of anybody else therefore has the wrong signature.
     pub fn direct(channel: &Channel) -> Self {
         Self {
             link: channel.id,
             source: channel.device,
+        }
+    }
+    /// Of an event in a frame which is for the events of others.
+    pub fn passed_on(channel: &Channel, event: &SignedTextEvent) -> Self {
+        Self {
+            link: channel.id,
+            source: event.source(),
         }
     }
 }

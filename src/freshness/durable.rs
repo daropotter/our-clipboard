@@ -183,6 +183,12 @@ impl DurableAdmission {
     pub fn winner_hash(&self) -> Option<[u8; 32]> {
         self.state.winner.as_ref().map(|winner| winner.hash)
     }
+    pub fn winner_order(&self) -> Option<(u64, DeviceId)> {
+        self.state.winner.as_ref().map(|winner| winner.order)
+    }
+    pub fn receiver(&self) -> &ReceiverSession {
+        &self.state.receiver
+    }
     /// See [`ReplayGuard::seen`].
     pub fn seen(&self, event: &EventKey, hash: &[u8; 32]) -> ReplayDecision {
         self.state.seen(event, hash)

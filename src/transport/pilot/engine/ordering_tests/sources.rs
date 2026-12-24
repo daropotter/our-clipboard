@@ -8,7 +8,7 @@ use crate::transport::pilot::group::tests::append;
 
 /// Everything which this device remembers about a member as a source.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Remembered {
+pub(super) struct Remembered {
     session: SessionId,
     ttl: u32,
     estimate: bool,
@@ -19,14 +19,14 @@ struct Remembered {
     others: u64,
     behind: bool,
     /// Its text waits here for the end of Idle.
-    buffered: bool,
+    pub(super) buffered: bool,
 }
 impl Steps<'_, '_> {
-    fn source(&mut self, seed: u8) -> &mut Source {
+    pub(super) fn source(&mut self, seed: u8) -> &mut Source {
         let at = self.at(seed);
         &mut self.session.peers.channels[at].source
     }
-    fn remembered(&mut self, seed: u8) -> Remembered {
+    pub(super) fn remembered(&mut self, seed: u8) -> Remembered {
         let device = DeviceId::from_public_key(&members::key(seed));
         let buffered = self.session.protocol.pending_source() == Some(device);
         let source = self.source(seed);
@@ -71,12 +71,12 @@ impl Steps<'_, '_> {
         assert_eq!(filled, expected);
         filled
     }
-    fn link_is_open(&self, seed: u8) -> bool {
+    pub(super) fn link_is_open(&self, seed: u8) -> bool {
         let link = &self.session.peers.channels[self.at(seed)].link;
         link.as_ref().is_some_and(|link| link.failure().is_none())
     }
     /// What the session does with what this link has brought.
-    fn receives_from(&mut self, seed: u8) -> Result<()> {
+    pub(super) fn receives_from(&mut self, seed: u8) -> Result<()> {
         let at = self.at(seed);
         let result = self.session.receive(at);
         let now = wire::now().unwrap();
@@ -601,13 +601,13 @@ fn an_event_which_nobody_may_pass_on_closes_the_link_and_not_that_of_its_source(
 }
 
 /// Longer than the bounds of a retained clock sample are apart.
-const LONG_TTL: u32 = 10_000;
+pub(super) const LONG_TTL: u32 = 10_000;
 /// Old enough to be judged by a retained clock sample as well.
 fn passed_on_later(peer: &Peer, clock: u64, text: &str) -> Arc<SignedTextEvent> {
     Arc::new(event_made(peer, clock, text, wire::now().unwrap() - 3_000))
 }
 impl Steps<'_, '_> {
-    fn loses(&mut self, seed: u8) {
+    pub(super) fn loses(&mut self, seed: u8) {
         let (at, now) = (self.at(seed), wire::now().unwrap());
         self.session.disconnected(at, now).unwrap();
     }

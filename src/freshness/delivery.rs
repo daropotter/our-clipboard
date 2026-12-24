@@ -60,6 +60,12 @@ impl DeliveryReceiver {
     pub fn winner_hash(&self) -> Option<[u8; 32]> {
         self.state.winner_hash()
     }
+    pub fn winner_order(&self) -> Option<(u64, DeviceId)> {
+        self.state.winner_order()
+    }
+    pub fn receiver(&self) -> &ReceiverSession {
+        self.state.receiver()
+    }
     pub fn has_applied(&self, hash: &[u8; 32]) -> bool {
         self.applied.as_ref() == Some(hash)
     }
