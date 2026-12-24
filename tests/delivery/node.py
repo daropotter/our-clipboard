@@ -38,13 +38,21 @@ log_path, status_path = runtime / "client.log", runtime / "client.jsonl"
 def set_clipboard(text):
     """xclip stays in the background and serves the selection, like an application which copied."""
     subprocess.run(["xclip", "-selection", "clipboard", "-i"], input=text.encode(), stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, timeout=5, check=True)
+                   stderr=subprocess.DEVNULL, timeout=20, check=True)
 
 
 def clipboard_is(text):
     result = subprocess.run(["xclip", "-selection", "clipboard", "-o"], stdin=subprocess.DEVNULL,
-                            capture_output=True, timeout=5)
+                            capture_output=True, timeout=20)
     return result.returncode == 0 and result.stdout == text.encode()
+
+
+def long_text(token, size):
+    """Synthetic text of so many bytes. The token is in each line, so it is not in the output of a client
+    which prints any part of the text."""
+    line = f"{token} {{:08}}\n"
+    count = size // len(line.format(0)) + 1
+    return "".join(line.format(n) for n in range(count))[:size]
 
 
 def command(args):
@@ -116,6 +124,12 @@ def handle(request):
     if operation == "copy":
         set_clipboard(request["text"])
         return {}
+    if operation in ("copy_long", "holds_long"):
+        text = long_text(request["token"], request["size"])
+        if operation == "copy_long":
+            set_clipboard(text)
+            return {}
+        return {"holds": clipboard_is(text)}
     if operation == "holds":
         return {"holds": clipboard_is(request["text"])}
     raise AssertionError("unknown request")
