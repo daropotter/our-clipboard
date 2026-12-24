@@ -32,18 +32,24 @@ pub(super) fn able() -> Frame {
 }
 /// Asks for the event, of which so many bytes are said to be there already.
 pub(super) fn fetch(number: u32, event: &SignedTextEvent, from: usize, room: usize) -> Frame {
+    let part = (from as u32, hash_of(&event.to_wire()[..from]));
     let fetch = Fetch {
         number,
         hash: event.envelope_hash(),
-        from: from as u32,
-        prefix: hash_of(&event.to_wire()[..from]),
         room: room as u32,
+        piece: CHUNK_BYTES as u32,
+        parts: Vec::from_iter((from > 0).then_some(part)),
     };
     (Kind::Fetch, fetch.to_wire())
 }
 pub(super) fn room(number: u32, until: usize) -> Frame {
-    let until = until as u32;
-    (Kind::Room, Room { number, until }.to_wire())
+    let (until, piece) = (until as u32, CHUNK_BYTES as u32);
+    let room = Room {
+        number,
+        until,
+        piece,
+    };
+    (Kind::Room, room.to_wire())
 }
 pub(super) fn piece(number: u32, offset: usize, bytes: &[u8]) -> Frame {
     let offset = offset as u32;
@@ -157,7 +163,7 @@ fn a_piece_is_sent_only_where_there_is_room_for_it() {
         }
         // Another request takes the place of the first one. This part is not of the same event.
         let (kind, mut bytes) = fetch(2, &event, 100_000, 5_000);
-        bytes[40] ^= 1;
+        *bytes.last_mut().unwrap() ^= 1;
         steps.gives(3, (kind, bytes)).unwrap();
         same(
             &passing(steps.says(3, c)),
@@ -166,22 +172,43 @@ fn a_piece_is_sent_only_where_there_is_room_for_it() {
         );
         steps.gives(3, room(1, 1_000_000)).unwrap();
         same(&passing(steps.says(3, c)), &[], "room for the old request");
-        // It was sent twice, so not once more.
-        steps.gives(3, fetch(3, &event, 0, 5_000)).unwrap();
-        same(&passing(steps.says(3, c)), &[end(3)], "too often");
-        steps.gives(3, room(2, 1_000_000)).unwrap();
+        // Members can take turns, so it is asked again, but not for ever.
+        for number in 3..=10 {
+            steps.gives(3, fetch(number, &event, 0, 5_000)).unwrap();
+            let expected = [part(number, &event, 0, 5_000)];
+            same(&passing(steps.says(3, c)), &expected, "once more");
+        }
+        steps.gives(3, fetch(11, &event, 0, 5_000)).unwrap();
+        same(&passing(steps.says(3, c)), &[end(11)], "too often");
+        steps.gives(3, room(10, 1_000_000)).unwrap();
         same(&passing(steps.says(3, c)), &[], "given up");
         // Nobody has offered this one.
         steps
-            .gives(3, fetch(4, &long(b, 9, 70_000), 0, 5_000))
+            .gives(3, fetch(12, &long(b, 9, 70_000), 0, 5_000))
             .unwrap();
-        same(&passing(steps.says(3, c)), &[end(4)], "unknown");
+        same(&passing(steps.says(3, c)), &[end(12)], "unknown");
         assert!(steps.link_is_open(3));
         for kind in [Kind::Fetch, Kind::Room, Kind::Abilities] {
             assert_eq!(steps.gives(3, (kind, vec![1])), Err(Error::Frame));
             assert!(steps.link_is_open(2) && !steps.link_is_open(3));
             steps.meet_third_again(c.protocol.own());
         }
+    });
+}
+/// All of it twice, however it was asked for.
+#[test]
+fn a_text_is_not_sent_more_than_twice_on_one_connection() {
+    let _alone = alone();
+    Steps::pass_on(|steps, b, c| {
+        let event = holds_long(steps, b, 300_000);
+        steps.says(3, c);
+        let mut sent = 0;
+        for number in 1..=4 {
+            steps.gives(3, fetch(number, &event, 0, 290_000)).unwrap();
+            let said = passing(steps.says(3, c));
+            sent += said.iter().map(|(_, bytes)| bytes.len() - 8).sum::<usize>();
+        }
+        assert_eq!(sent, 3 * 290_000);
     });
 }
 /// Whatever ends it, not one more piece leaves after that, and the peer hears of it so that it can ask

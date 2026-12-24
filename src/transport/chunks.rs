@@ -2,17 +2,16 @@
 //! room for.
 //!
 //! Who wants the event of an [`Offer`](super::offer::Offer) which does not fit in one frame asks for it
-//! with a [`Fetch`]. It says how much of it is here already, maybe from somebody else, and the hash of
-//! that part. Whoever answers has the whole event. It goes on after that part only if its own bytes have
-//! the same hash, and starts from the beginning otherwise. So whoever sends the end of an event is
-//! answerable for all of it.
+//! with a [`Fetch`]. It says how much of it is here already, maybe in several versions from several
+//! members, and the hash of each. Whoever answers has the whole event. It goes on after the longest part
+//! which is the same in its own copy, and starts from the beginning if there is none. So whoever sends the
+//! end of an event is answerable for all of it.
 //!
 //! Each [`Chunk`] answers one [`Fetch`], follows the one before it without a gap, and stays within the
 //! room which the receiver has given, first with the [`Fetch`] and then with each [`Room`]. A chunk
 //! without bytes says that no more will come. None of this is signed: the event is judged like every
 //! other one once all of it is here, and nothing before.
 use super::{Error, Result};
-use ring::digest::{SHA256, digest};
 
 /// What a [`Kind::Abilities`](super::peer_protocol::Kind::Abilities) frame holds. A bit which is not
 /// known here is ignored.
@@ -24,45 +23,68 @@ const HEADER_BYTES: usize = 4 + 4;
 pub(super) const CHUNK_BYTES: usize = 64 * 1024 - HEADER_BYTES;
 pub(super) const MIN_CHUNK_FRAME: usize = HEADER_BYTES;
 pub(super) const MAX_CHUNK_FRAME: usize = HEADER_BYTES + CHUNK_BYTES;
-pub(super) const FETCH_BYTES: usize = 4 + 32 + 4 + 4 + 32;
-pub(super) const ROOM_BYTES: usize = 4 + 4;
+/// Without the parts which are here.
+const FETCH_BYTES: usize = 4 + 32 + 4 + 4;
+const PART_BYTES: usize = 4 + 32;
+/// One from each other member of the largest group.
+pub(super) const MAX_PARTS: usize = 4;
+pub(super) const ROOM_BYTES: usize = 4 + 4 + 4;
+/// How often one event is asked for and sent on one connection. Members can take turns, so that is
+/// more often than for an event in one frame.
+pub(super) const MAX_REQUESTS: u8 = 10;
 
+pub(super) fn is_fetch(length: usize) -> bool {
+    let parts = length.checked_sub(FETCH_BYTES);
+    parts.is_some_and(|parts| parts % PART_BYTES == 0 && parts / PART_BYTES <= MAX_PARTS)
+}
+
+#[cfg(test)]
 pub(super) fn hash_of(part: &[u8]) -> [u8; 32] {
-    let hash = digest(&SHA256, part);
+    let hash = ring::digest::digest(&ring::digest::SHA256, part);
     hash.as_ref().try_into().expect("SHA256 has fixed size")
 }
 /// Asks for the event with this envelope hash.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Fetch {
     /// Counts up on each connection.
     pub number: u32,
     pub hash: [u8; 32],
-    /// So many bytes are here, and this is their hash.
-    pub from: u32,
-    pub prefix: [u8; 32],
     /// So many bytes may be sent, wherever they start.
     pub room: u32,
+    /// And at most so many in one piece, so that a message does not wait for long behind it.
+    pub piece: u32,
+    /// So many bytes from the start are here, and this is their hash.
+    pub parts: Vec<(u32, [u8; 32])>,
 }
 impl Fetch {
-    pub fn to_wire(self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(FETCH_BYTES);
+    pub fn to_wire(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(FETCH_BYTES + self.parts.len() * PART_BYTES);
         bytes.extend(self.number.to_be_bytes());
         bytes.extend(self.hash);
-        bytes.extend(self.from.to_be_bytes());
-        bytes.extend(self.prefix);
         bytes.extend(self.room.to_be_bytes());
+        bytes.extend(self.piece.to_be_bytes());
+        for (length, hash) in &self.parts {
+            bytes.extend(length.to_be_bytes());
+            bytes.extend(hash);
+        }
         bytes
     }
     pub fn from_wire(bytes: &[u8]) -> Result<Self> {
-        let bytes: &[u8; FETCH_BYTES] = bytes.try_into().map_err(|_| Error::Frame)?;
-        let mut rest = &bytes[..];
-        Ok(Self {
+        if !is_fetch(bytes.len()) {
+            return Err(Error::Frame);
+        }
+        let mut rest = bytes;
+        let mut fetch = Self {
             number: number(&mut rest)?,
             hash: take(&mut rest)?,
-            from: number(&mut rest)?,
-            prefix: take(&mut rest)?,
             room: number(&mut rest)?,
-        })
+            piece: number(&mut rest)?,
+            parts: Vec::new(),
+        };
+        while !rest.is_empty() {
+            fetch.parts.push((number(&mut rest)?, take(&mut rest)?));
+        }
+        Ok(fetch)
     }
 }
 /// The event may be sent up to this byte for the [`Fetch`] with this number.
@@ -70,10 +92,13 @@ impl Fetch {
 pub(super) struct Room {
     pub number: u32,
     pub until: u32,
+    /// As in a [`Fetch`].
+    pub piece: u32,
 }
 impl Room {
     pub fn to_wire(self) -> Vec<u8> {
-        [self.number.to_be_bytes(), self.until.to_be_bytes()].concat()
+        let numbers = [self.number, self.until, self.piece];
+        numbers.map(u32::to_be_bytes).concat()
     }
     pub fn from_wire(bytes: &[u8]) -> Result<Self> {
         let bytes: &[u8; ROOM_BYTES] = bytes.try_into().map_err(|_| Error::Frame)?;
@@ -81,6 +106,7 @@ impl Room {
         Ok(Self {
             number: number(&mut rest)?,
             until: number(&mut rest)?,
+            piece: number(&mut rest)?,
         })
     }
 }
@@ -131,32 +157,37 @@ mod tests {
         let fetch = Fetch {
             number: 0x0102,
             hash: [3; 32],
-            from: 0x0405,
-            prefix: [6; 32],
             room: 0x0708,
+            piece: 0x090a,
+            parts: vec![(0x0405, [6; 32]), (0x0b0c, [7; 32])],
         };
         let wire = fetch.to_wire();
         let expected = [
             [0, 0, 1, 2].as_slice(),
             &[3; 32],
+            &[0, 0, 7, 8],
+            &[0, 0, 9, 10],
             &[0, 0, 4, 5],
             &[6; 32],
-            &[0, 0, 7, 8],
+            &[0, 0, 11, 12],
+            &[7; 32],
         ];
         assert_eq!(wire, expected.concat());
         assert_eq!(Fetch::from_wire(&wire), Ok(fetch));
         let room = Room {
             number: 0x0102,
             until: 0x0304,
+            piece: 0x0506,
         };
-        assert_eq!(room.to_wire(), [0, 0, 1, 2, 0, 0, 3, 4]);
+        assert_eq!(room.to_wire(), [0, 0, 1, 2, 0, 0, 3, 4, 0, 0, 5, 6]);
         assert_eq!(Room::from_wire(&room.to_wire()), Ok(room));
         assert_eq!(abilities(&CHUNKS.to_be_bytes()), Ok(1));
         assert_eq!(abilities(&[255; 4]), Ok(u32::MAX));
-        for length in (0..100).filter(|length| *length != FETCH_BYTES) {
-            assert_eq!(Fetch::from_wire(&vec![0; length]), Err(Error::Frame));
+        for length in 0..250 {
+            let valid = [44, 80, 116, 152, 188].contains(&length);
+            assert_eq!(Fetch::from_wire(&vec![0; length]).is_ok(), valid);
         }
-        for length in (0..10).filter(|length| *length != ROOM_BYTES) {
+        for length in (0..15).filter(|length| *length != ROOM_BYTES) {
             assert_eq!(Room::from_wire(&vec![0; length]), Err(Error::Frame));
         }
         for length in (0..10).filter(|length| *length != ABILITIES_BYTES) {

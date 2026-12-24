@@ -1,5 +1,5 @@
 //! Bounded synthetic protocol; public signing keys/sessions come from trusted setup pipes.
-use super::chunks::{ABILITIES_BYTES, FETCH_BYTES, MAX_CHUNK_FRAME, MIN_CHUNK_FRAME, ROOM_BYTES};
+use super::chunks::{ABILITIES_BYTES, MAX_CHUNK_FRAME, MIN_CHUNK_FRAME, ROOM_BYTES, is_fetch};
 use super::offer::{ANSWER_BYTES, OFFER_BYTES, Offer};
 use super::*;
 use crate::freshness::{BufferError, BufferedDelivery};
@@ -126,7 +126,7 @@ fn valid(kind: Kind, n: usize) -> bool {
         Kind::Answer => n == ANSWER_BYTES,
         Kind::Forward => (TEXT_EVENT_WIRE_OVERHEAD + 1..=MAX_FORWARD_BYTES).contains(&n),
         Kind::Abilities => n == ABILITIES_BYTES,
-        Kind::Fetch => n == FETCH_BYTES,
+        Kind::Fetch => is_fetch(n),
         Kind::Room => n == ROOM_BYTES,
         Kind::Chunk => (MIN_CHUNK_FRAME..=MAX_CHUNK_FRAME).contains(&n),
         Kind::Retry | Kind::Rejected => n == 32,
@@ -666,10 +666,10 @@ impl Protocol {
         order > self.delivery.winner_order()
             && self.delivery.seen(&key, &offer.hash) == ReplayDecision::New
     }
-    /// Whether an event with this number and hash was admitted before.
-    pub fn has_seen(&self, offer: &Offer) -> bool {
+    /// Whether an event with this number and hash was admitted before, or a later one of its source.
+    pub fn seen_offered(&self, offer: &Offer) -> ReplayDecision {
         let key = offer.key(self.settings.group);
-        self.delivery.seen(&key, &offer.hash) != ReplayDecision::New
+        self.delivery.seen(&key, &offer.hash)
     }
     fn claim(&self, offer: &Offer) -> AgeClaim {
         AgeClaim {
@@ -1269,7 +1269,8 @@ mod tests {
                 ),
                 (Kind::PassedReceipt, RECEIPT_V2_BYTES..=RECEIPT_V2_BYTES),
                 (Kind::Abilities, ABILITIES_BYTES..=ABILITIES_BYTES),
-                (Kind::Fetch, FETCH_BYTES..=FETCH_BYTES),
+                (Kind::Fetch, 44..=44),
+                (Kind::Fetch, 188..=188),
                 (Kind::Room, ROOM_BYTES..=ROOM_BYTES),
                 (Kind::Chunk, MIN_CHUNK_FRAME..=MAX_CHUNK_FRAME),
             ] {

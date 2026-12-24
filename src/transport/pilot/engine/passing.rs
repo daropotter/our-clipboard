@@ -78,6 +78,7 @@ impl Session<'_> {
             let result = result.and_then(|()| self.offer_slot(at, false, now));
             self.contain(at, now, result)?;
         }
+        self.downloads.retain(|download| !download.is_empty());
         self.give_room(now)
     }
     /// Whether a text is on its way in pieces.
@@ -177,15 +178,21 @@ impl Session<'_> {
     /// One supplier at a time for each event. The others which offer it are asked if that one does not
     /// send it.
     fn asks(&self, at: usize, offer: &Offer, now: u64) -> bool {
+        if offer.is_in_pieces() {
+            return self.fetches(at, offer, now);
+        }
         let channels = &self.peers.channels;
-        let source = channels.iter().position(|c| c.device == offer.source);
-        let source_linked = source.is_some_and(|from| from != at && channels[from].ready());
         let mut others = channels.iter().enumerate();
         let another =
             others.any(|(i, other)| i != at && other.ready() && other.exchange.supplies(offer));
-        !another
-            && channels[at].exchange.may_be_asked(source_linked, now)
-            && (!offer.is_in_pieces() || self.may_fetch(at, offer, now))
+        let source_linked = self.source_linked(at, offer);
+        !another && channels[at].exchange.may_be_asked(source_linked, now)
+    }
+    /// Whether the source of the event is connected, and is somebody else than this peer.
+    pub(super) fn source_linked(&self, at: usize, offer: &Offer) -> bool {
+        let channels = &self.peers.channels;
+        let source = channels.iter().position(|c| c.device == offer.source);
+        source.is_some_and(|from| from != at && channels[from].ready())
     }
     pub(super) fn need(&self, offer: &Offer) -> Need {
         if self.protocol.is_own(offer.source) {
@@ -221,12 +228,10 @@ impl Session<'_> {
     pub(super) fn offered(&mut self, at: usize, bytes: &[u8]) -> Result<()> {
         let offer = Offer::from_wire(bytes)?;
         let now = wire::now()?;
-        let is_source = self.peers.channels[at].device == offer.source;
-        if is_source {
+        if self.peers.channels[at].device == offer.source {
             self.announced(at, offer)?;
         }
-        let exchange = &mut self.peers.channels[at].exchange;
-        exchange.offered(offer, is_source, now);
+        self.peers.channels[at].exchange.offered(offer, now);
         Ok(())
     }
     /// The peer offers an event of its own, which is too long to be sent without a question. What that says
@@ -259,7 +264,8 @@ impl Session<'_> {
         }
         for at in 0..self.peers.channels.len() {
             for offer in std::mem::take(&mut self.peers.channels[at].source.announced) {
-                if self.protocol.has_seen(&offer) {
+                let seen = self.protocol.seen_offered(&offer);
+                if seen != ReplayDecision::New {
                     continue;
                 }
                 let source = &self.peers.channels[at].source;
