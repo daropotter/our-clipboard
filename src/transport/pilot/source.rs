@@ -3,14 +3,20 @@
 //! An event is judged with the key, session and clock of the device which has signed it. The link it
 //! arrives on decides only whether text may pass at all, and who is at fault for a frame which is
 //! invalid. Today every event arrives on the link of its own source, see [`Arrival::direct`], which is
-//! the only one that is made. These rules still count on that:
+//! the only one that is made. How an event is judged does not count on that:
 //!
-//! - A buffered text is applied only while the link of its source is ready, and dropped if that link
-//!   brings invalid data, whatever link the text came on.
-//! - Receipts go out only on the link of the source.
-//! - A held event is dropped when the link of its source ends, also if another one has brought it.
-//! - An event which was admitted before is ignored if another link brings it again, even if its text
-//!   was lost here meanwhile. Nobody may use up the [`Limits`] of a source with its own old events.
+//! - Whoever passes on an event of somebody else has to check its signature first. So that is checked
+//!   here before anything else, and a wrong one always closes the link which has brought it.
+//! - The age is judged by the clock samples of the source alone. They stay usable for five minutes
+//!   after its link has ended, with wider bounds: see [`ClockEstimate::retain`]. On a connection of
+//!   the first version they are not kept for longer than before.
+//! - A buffered text is applied whether or not the link of its source is there, if that was of the
+//!   second version. It is dropped if that link brings invalid data, whatever link the text came on.
+//! - A held event ends with the link which has brought it, and not with that of its source.
+//! - An event which was admitted before is ignored if another link brings it again, unless its text was
+//!   lost here meanwhile. Nobody may use up the [`Limits`] of a source with its own old events.
+//!
+//! Receipts still go out only on the link of the source.
 //!
 //! What belongs to which, and how long it lives:
 //!
@@ -18,7 +24,7 @@
 //! | --- | --- |
 //! | `known`: session and TTL | replaced by the next hello |
 //! | `estimate`: its clock | a new session, a new membership head, or its own lifetime |
-//! | `held`: an event which cannot be judged yet | its TTL, the link it arrived on or that of the source, or a new head |
+//! | `held`: an event which cannot be judged yet | its TTL, the link it arrived on, invalid data from the source, a new session or a new head |
 //! | `limits`: what it may still make this device do | the member is removed |
 //! | `reports`: own receipts about its events | a new session or a new head |
 //! | `knows` | set anew by each hello |
@@ -122,9 +128,20 @@ impl Source {
         self.knows = told;
         self.reports.send_again();
     }
-    /// The link to it is gone or new.
-    pub fn link_ended(&mut self) {
+    /// The link to it is gone or new. An event which another one has brought still waits. Where text
+    /// can come over other links, the estimate is kept for that.
+    pub fn link_ended(&mut self, link: LinkId, version: wire::Version) {
+        self.held.take_if(|held| held.arrival.link == link);
+        if version == wire::Version::Second
+            && let Some(estimate) = &mut self.estimate
+        {
+            estimate.retain();
+        }
+    }
+    /// It has a new session. What the old one has signed is not valid any more, whoever brings it.
+    pub fn restarted(&mut self) {
         self.held = None;
+        self.reports.clear();
     }
     /// Clock samples and receipts are bound to the membership head.
     pub fn head_moved(&mut self) {

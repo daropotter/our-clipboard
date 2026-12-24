@@ -60,6 +60,9 @@ impl DeliveryReceiver {
     pub fn winner_hash(&self) -> Option<[u8; 32]> {
         self.state.winner_hash()
     }
+    pub fn has_applied(&self, hash: &[u8; 32]) -> bool {
+        self.applied.as_ref() == Some(hash)
+    }
     pub fn seen(&self, event: &EventKey, hash: &[u8; 32]) -> ReplayDecision {
         self.state.seen(event, hash)
     }

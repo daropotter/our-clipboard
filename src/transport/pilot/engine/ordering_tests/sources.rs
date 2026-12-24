@@ -1,6 +1,6 @@
 //! A member as the source of events, apart from the link which leads to it: what is remembered about
 //! it for how long, and what an event does which arrives on the link of somebody else.
-use super::flood::event_at;
+use super::flood::{event_at, event_made};
 use super::several::*;
 use super::*;
 use crate::events::EventContext;
@@ -331,9 +331,10 @@ fn an_event_is_judged_by_its_source_whatever_link_it_arrives_on() {
             (clock, clock, 0)
         );
         assert_eq!(second.reports, 1);
-        // It has heard of a copy which is not its own.
+        // It has heard of a copy which is not its own. Whoever passes it on knows its clock.
         let expected = Remembered {
             others: clock,
+            knows: clock,
             ..third
         };
         assert_eq!(steps.remembered(3), expected);
@@ -493,8 +494,17 @@ fn says_beyond(steps: &Steps) -> bool {
 #[test]
 fn an_event_which_nobody_may_pass_on_closes_the_link_and_not_that_of_its_source() {
     let _alone = alone();
+    const FORMER: [u8; 32] = [8; 32];
     type Forged = fn(EventContext) -> SignedTextEvent;
-    let cases: [(&str, Forged); 4] = [
+    let cases: [(&str, Forged); 5] = [
+        ("of a former head", |context| {
+            let membership = FORMER;
+            let context = EventContext {
+                membership,
+                ..context
+            };
+            SignedTextEvent::sign(context, "forged", &process(3).identity).unwrap()
+        }),
         ("of an unknown head as well", |context| {
             let membership = [9; 32];
             let context = EventContext {
@@ -520,25 +530,247 @@ fn an_event_which_nobody_may_pass_on_closes_the_link_and_not_that_of_its_source(
         }),
     ];
     Steps::run_ends(members_up_to(3), Version::Second, |steps, b, c| {
-        for (what, forged) in cases {
-            for (known, clock) in [(true, 1), (true, u64::MAX / 2), (false, 1)] {
-                let session = steps.source(2).known;
-                if !known {
-                    steps.source(2).known = None;
+        steps.session.protocol.add_former(FORMER);
+        // What this device knows or lacks when the event arrives changes nothing.
+        type State<'a> = &'a dyn Fn(&mut Steps);
+        let states: [(&str, State); 7] = [
+            ("ready", &|_| {}),
+            ("the source was not met", &|steps| {
+                steps.source(2).known = None;
+            }),
+            ("no clock sample of the source", &|steps| {
+                steps.source(2).estimate = None;
+            }),
+            ("the link is not ready", &|steps| {
+                let at = steps.at(3);
+                steps.session.peers.channels[at].peer_ready = false;
+            }),
+            ("no clipboard yet", &|_| {}),
+            ("Idle", &|steps| steps.session.set_idle(true).unwrap()),
+            ("an own copy which nobody could be sent", &|steps| {
+                for channel in &mut steps.session.peers.channels {
+                    channel.peer_ready = false;
                 }
-                let context = event_at(b, clock, "-").context();
-                let event = Arc::new(forged(context));
-                let (at, now) = (steps.at(3), wire::now().unwrap());
-                let result = steps.session.event(steps.passed_on(), &event);
-                assert_eq!(result, Err(Error::Frame), "{what}");
-                steps.session.contain(at, now, result).unwrap();
-                assert!(steps.link_is_open(2) && !steps.link_is_open(3), "{what}");
-                steps.source(2).known = session;
-                steps.meet_third_again(c.protocol.own());
+                steps.local_copy("unshown");
+            }),
+        ];
+        for (state, set) in states {
+            for (what, forged) in cases {
+                // An absurd clock is looked at before most of this.
+                let clocks: &[u64] = match state {
+                    "ready" => &[1, u64::MAX / 2],
+                    _ => &[1],
+                };
+                for &clock in clocks {
+                    let (known, estimate) = (steps.source(2).known, steps.source(2).estimate);
+                    let context = event_at(b, clock, "-").context();
+                    let event = Arc::new(forged(context));
+                    set(steps);
+                    let missing = state == "no clipboard yet";
+                    let clipboard = missing.then(|| steps.session.clipboard.take());
+                    let clocks = steps.session.protocol.watermark();
+                    let (at, now) = (steps.at(3), wire::now().unwrap());
+                    let result = steps.session.event(steps.passed_on(), &event);
+                    assert_eq!(result, Err(Error::Frame), "{what}, {state}");
+                    steps.session.contain(at, now, result).unwrap();
+                    assert!(steps.link_is_open(2) && !steps.link_is_open(3), "{what}");
+                    assert_eq!(steps.session.protocol.watermark(), clocks);
+                    (steps.source(2).known, steps.source(2).estimate) = (known, estimate);
+                    if let Some(clipboard) = clipboard {
+                        steps.session.clipboard = clipboard;
+                    }
+                    steps.session.set_idle(false).unwrap();
+                    let second = steps.at(2);
+                    steps.session.peers.channels[second].peer_ready = true;
+                    steps.meet_third_again(c.protocol.own());
+                }
             }
         }
-        assert_eq!(steps.session.protocol.winner_clock(), 0);
         assert_eq!(steps.remembered(2).copied, 0);
+        assert!(steps.applied.try_recv().is_err());
+        // An honest one under a former head is not blamed on whoever brought it.
+        let context = EventContext {
+            membership: FORMER,
+            ..event_at(b, 1, "-").context()
+        };
+        let late = SignedTextEvent::sign(context, "late", &process(2).identity).unwrap();
+        let result = steps.session.event(steps.passed_on(), &Arc::new(late));
+        assert_eq!(result, Ok(()));
+        assert!(steps.link_is_open(3) && steps.applied.try_recv().is_err());
+    });
+}
+
+/// Longer than the bounds of a retained clock sample are apart.
+const LONG_TTL: u32 = 10_000;
+/// Old enough to be judged by a retained clock sample as well.
+fn passed_on_later(peer: &Peer, clock: u64, text: &str) -> Arc<SignedTextEvent> {
+    Arc::new(event_made(peer, clock, text, wire::now().unwrap() - 3_000))
+}
+impl Steps<'_, '_> {
+    fn loses(&mut self, seed: u8) {
+        let (at, now) = (self.at(seed), wire::now().unwrap());
+        self.session.disconnected(at, now).unwrap();
+    }
+}
+/// The source is gone, and another member passes its text on.
+#[test]
+fn the_clock_sample_of_a_source_is_kept_for_five_minutes_after_its_link() {
+    let _alone = alone();
+    Steps::run_for(
+        LONG_TTL,
+        members_up_to(3),
+        Version::Second,
+        |steps, b, _| {
+            // No text is from before the session.
+            pass(5_000);
+            steps.loses(2);
+            for (clock, (wait, text)) in (1..).zip([
+                (0, Some("at once")),
+                (20_000, Some("after its lifetime on a link")),
+                (250_000, Some("minutes later")),
+            ]) {
+                pass(wait);
+                let event = passed_on_later(b, clock, text.unwrap());
+                steps.session.event(steps.passed_on(), &event).unwrap();
+                assert_eq!(steps.applied.try_recv().ok().as_deref(), text);
+                // Its receipt waits for the source.
+                assert_eq!(steps.remembered(2).reports, usize::try_from(clock).unwrap());
+                assert!(steps.session.outgoing.is_none());
+            }
+            // Expired for certain, by the same sample.
+            let expired = event_made(b, 4, "expired", wire::now().unwrap() - 12_500);
+            let arrival = steps.passed_on();
+            steps.session.event(arrival, &Arc::new(expired)).unwrap();
+            pass(50_000);
+            let event = passed_on_later(b, 5, "of unknown age");
+            steps.session.event(arrival, &event).unwrap();
+            assert!(steps.applied.try_recv().is_err());
+            assert_eq!(steps.session.protocol.winner_clock(), 3);
+            // Its clock is known nevertheless.
+            assert_eq!(steps.session.clock(), 5);
+            assert!(steps.link_is_open(3));
+        },
+    );
+}
+/// As before for a connection of the first version, where no text comes over another link.
+#[test]
+fn a_buffered_text_does_not_need_the_link_of_its_source() {
+    let _alone = alone();
+    for (version, applied) in [(Version::First, false), (Version::Second, true)] {
+        Steps::run_for(LONG_TTL, members_up_to(3), version, |steps, b, _| {
+            pass(5_000);
+            steps.session.set_idle(true).unwrap();
+            let event = event_at(b, 1, "buffered");
+            steps
+                .session
+                .event(steps.passed_on(), &Arc::new(event))
+                .unwrap();
+            assert!(steps.remembered(2).buffered);
+            // Nor that which has brought it.
+            steps.loses(2);
+            steps.loses(3);
+            steps.session.set_idle(false).unwrap();
+            for passed in [500, 1_000, 1_000] {
+                assert!(steps.applied.try_recv().is_err(), "too young");
+                pass(passed);
+                steps.session.maintain(wire::now().unwrap()).unwrap();
+            }
+            assert_eq!(steps.applied.try_recv().is_ok(), applied);
+            let reports = usize::from(applied);
+            assert_eq!(steps.remembered(2).reports, reports);
+        });
+    }
+}
+#[test]
+fn a_buffered_text_expires_without_the_link_of_its_source() {
+    let _alone = alone();
+    Steps::run_for(
+        LONG_TTL,
+        members_up_to(3),
+        Version::Second,
+        |steps, b, _| {
+            pass(5_000);
+            steps.session.set_idle(true).unwrap();
+            let event = event_at(b, 1, "buffered");
+            steps
+                .session
+                .event(steps.passed_on(), &Arc::new(event))
+                .unwrap();
+            steps.loses(2);
+            steps.session.set_idle(false).unwrap();
+            // It may be older than its TTL by now, but is not for certain.
+            pass(u64::from(LONG_TTL) - 1_500);
+            steps.session.maintain(wire::now().unwrap()).unwrap();
+            assert!(steps.applied.try_recv().is_err());
+            assert!(!steps.remembered(2).buffered);
+        },
+    );
+}
+/// It came over the link of device 3 and ends with that one.
+#[test]
+fn a_held_event_from_another_member_outlives_the_link_of_its_source() {
+    let _alone = alone();
+    Steps::run_for(
+        LONG_TTL,
+        members_up_to(3),
+        Version::Second,
+        |steps, b, _| {
+            pass(5_000);
+            for (clock, lost) in [(1, 2), (2, 3)] {
+                let event = Arc::new(event_made(b, clock, "held", wire::now().unwrap()));
+                let (at, arrival) = (steps.at(2), steps.passed_on());
+                steps.session.hold(at, arrival, &event).unwrap();
+                steps.loses(lost);
+                pass(2_500);
+                steps.session.maintain(wire::now().unwrap()).unwrap();
+                assert_eq!(steps.applied.try_recv().is_ok(), lost == 2);
+                assert!(!steps.remembered(2).held);
+            }
+            // Nor does it outlive the session of its source.
+            steps.source(2).restarted();
+            assert_eq!(steps.remembered(2).reports, 0);
+        },
+    );
+}
+/// Its text was dropped with the link of its source, or could not be written. The source may not be
+/// there to send it again.
+#[test]
+fn a_text_which_was_lost_here_is_taken_from_another_member() {
+    let _alone = alone();
+    Steps::run_ends(members_up_to(3), Version::Second, |steps, b, _| {
+        let arrival = steps.passed_on();
+        steps.session.set_idle(true).unwrap();
+        let event = Arc::new(event_at(b, 1, "lost"));
+        steps.session.event(arrival, &event).unwrap();
+        steps.session.protocol.drop_pending_from(&members::key(2));
+        steps.session.set_idle(false).unwrap();
+        steps.maintains();
+        assert!(steps.applied.try_recv().is_err());
+        for expected in [Some("lost"), None] {
+            steps.session.event(arrival, &event).unwrap();
+            assert_eq!(steps.applied.try_recv().ok().as_deref(), expected);
+        }
+        // It still counts for its source.
+        steps.session.set_idle(true).unwrap();
+        let events: Vec<_> = (2..=6)
+            .map(|clock| Arc::new(event_made(b, clock, "-", wire::now().unwrap() - 300)))
+            .collect();
+        for event in &events {
+            steps.session.event(arrival, event).unwrap();
+        }
+        assert!(steps.remembered(2).held, "above the limit");
+        steps.source(2).held = None;
+        let buffered = steps.session.protocol.pending_receipt_context().unwrap();
+        let last = events
+            .iter()
+            .find(|e| e.envelope_hash() == buffered.envelope_hash);
+        let last = last.unwrap();
+        steps.session.protocol.drop_pending_from(&members::key(2));
+        steps.session.event(arrival, last).unwrap();
+        assert!(steps.remembered(2).held && !steps.remembered(2).buffered);
+        pass(500);
+        steps.maintains();
+        assert!(steps.remembered(2).buffered);
     });
 }
 #[test]

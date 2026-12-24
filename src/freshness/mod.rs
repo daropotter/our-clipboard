@@ -68,12 +68,20 @@ impl ClockError {
         }
     }
 }
+/// How long a sample may still be used once the connection to its source has ended.
+const RETAINED_SAMPLE_AGE_MS: u64 = 300_000;
+/// What is added to each bound of an age then. The connection may have ended because one of the two
+/// computers was suspended, and this allows each of both clocks an error of one second for that. It is
+/// an assumption and not measured. More than one suspension of the same computer is not covered.
+const SUSPENSION_ERROR_MS: u64 = 2_000;
 #[derive(Clone, Copy)]
 pub struct ClockPolicy {
     max_rtt_ms: u64,
     max_sample_age_ms: u64,
     max_relative_drift_ppm: u32,
     granularity_ms: u64,
+    /// Zero as long as the connection to the source stands.
+    suspension_error_ms: u64,
 }
 impl ClockPolicy {
     pub fn new(
@@ -93,14 +101,16 @@ impl ClockPolicy {
             max_sample_age_ms,
             max_relative_drift_ppm,
             granularity_ms,
+            suspension_error_ms: 0,
         })
     }
-    /// What drift over this time and rounded clock readings can add to each bound of an age.
+    /// What drift over this time, rounded clock readings and a suspension can add to each bound of
+    /// an age.
     fn margin(&self, horizon_ms: u128) -> Result<i128, ClockError> {
         let drift = u128::from(self.max_relative_drift_ppm);
         let growth = (horizon_ms * drift).div_ceil(1_000_000 - drift);
         let growth = i128::try_from(growth).map_err(|_| ClockError::InvalidPolicy)?;
-        Ok(growth + 2 * i128::from(self.granularity_ms))
+        Ok(growth + 2 * i128::from(self.granularity_ms) + i128::from(self.suspension_error_ms))
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,13 +222,23 @@ impl ClockEstimate {
             best: sample,
         }
     }
+    /// The connection to the source has ended, so there will be no newer sample for a while. This one
+    /// may be used for longer, counted from when it was taken, and with wider bounds. That a text is
+    /// judged with it says nothing about who has brought the text: nobody else can say how old it is.
+    #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
+    pub(crate) fn retain(&mut self) {
+        self.policy.max_sample_age_ms = RETAINED_SAMPLE_AGE_MS;
+        self.policy.suspension_error_ms = SUSPENSION_ERROR_MS;
+    }
     /// Keep a narrower sample of the previous estimate beside this newer one, so that a single
-    /// slow reply does not widen a good calibration.
+    /// slow reply does not widen a good calibration. Not one from before a connection was lost, which
+    /// would need the wider bounds.
     #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
     pub(crate) fn keeping_best_of(mut self, previous: Option<&Self>) -> Self {
         let now = self.latest.sampled_at_ms;
         for sample in previous
             .filter(|previous| previous.binding == self.binding)
+            .filter(|previous| previous.policy.suspension_error_ms == 0)
             .into_iter()
             .flat_map(|previous| [previous.latest, previous.best])
             .filter(|sample| sample.usable(&self.policy, now))

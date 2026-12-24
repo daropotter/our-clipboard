@@ -724,3 +724,85 @@ fn a_calibration_ends_with_its_lifetime_and_a_suspend_counts_against_it() {
         Err(ClockError::ClockRegressed)
     );
 }
+
+/// Once the connection to the source is gone, there is no newer sample, and one of the computers may
+/// have been suspended.
+#[test]
+fn a_retained_sample_never_makes_expired_text_fresh_even_after_a_suspension_of_each_side() {
+    const TTL_MS: i64 = 30_000;
+    let f = Fixture::new();
+    let receiver = f.receiver(0);
+    let key = f.source.public_key();
+    let (mut fresh, mut sequence) = (0, 0);
+    for ppm in [-1000, 0, 1000] {
+        for request in [0, 500, 1000] {
+            let truth = Truth { ppm };
+            let legs = (request * 1000, (1000 - request) * 1000);
+            let mut sample = truth.sample(&f, 100_000_999, legs, 1000).unwrap();
+            sample.retain();
+            let sampled = 101_000_999;
+            // By how much the two clocks are wrong together since the sample was taken.
+            for jump in [-2000, 0, 2000] {
+                for later in [-20_000, 0, 19_000, 150_000, 269_000] {
+                    let created = sampled + later * 1000;
+                    let since = if later > 0 { jump } else { 0 };
+                    let shown = truth.source(created).saturating_add_signed(since);
+                    sequence += 1;
+                    let event = f.event(sequence, sequence, shown, 1);
+                    let event = event.verify_with_trusted_key(&key).unwrap();
+                    for age in (0..=TTL_MS + 6_000).step_by(499).chain([TTL_MS]) {
+                        let now = created + age * 1000;
+                        if !(sampled..sampled + 299_000_000).contains(&now) {
+                            continue;
+                        }
+                        let context = (ppm, request, jump, later, age);
+                        let result = sample.assess(&event, &receiver, Truth::local(now));
+                        let result = result.unwrap();
+                        if age >= TTL_MS {
+                            assert_ne!(result, Freshness::Fresh, "expired: {context:?}");
+                            assert_ne!(result, Freshness::TooYoung, "held: {context:?}");
+                        } else {
+                            assert_ne!(result, Freshness::Expired, "{context:?}");
+                        }
+                        // The documented width.
+                        if (6_200..TTL_MS - 6_200).contains(&age) {
+                            assert_eq!(result, Freshness::Fresh, "wasted: {context:?}");
+                            fresh += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(fresh > 500, "too few cases: {fresh}");
+}
+#[test]
+fn a_sample_is_retained_for_five_minutes_and_not_mixed_with_a_new_one() {
+    let f = Fixture::new();
+    let mut sample = documented_sample(&f, 60_000, 60_000, 70_000);
+    let receiver = f.receiver(0);
+    let assess = |sample: &ClockEstimate, now: u64| {
+        let event = f.event(now, now, now + 10_000 - 5_000, 1);
+        let event = event.verify_with_trusted_key(&f.source.public_key());
+        sample.assess(&event.unwrap(), &receiver, now)
+    };
+    let (fresh, stale) = (Ok(Freshness::Fresh), Err(ClockError::StaleCalibration));
+    assert_eq!(
+        [80_000, 80_001].map(|now| assess(&sample, now)),
+        [fresh, stale]
+    );
+    sample.retain();
+    // Counted from when it was taken, however often the connection ends.
+    sample.retain();
+    assert_eq!(
+        [80_001, 360_000, 360_001].map(|now| assess(&sample, now)),
+        [fresh, fresh, stale]
+    );
+    // 1 s of a slow sample, drift, granularity and twice 2 s for the suspensions.
+    let mut slow = documented_sample(&f, 60_000, 61_000, 70_500);
+    slow.retain();
+    let width = slow.uncertainty_ms(361_000).unwrap();
+    assert!((5_000..=6_250).contains(&width), "{width}");
+    let next = documented_sample(&f, 70_000, 70_900, 80_450).keeping_best_of(Some(&sample));
+    assert!(next.uncertainty_ms(70_900).unwrap() > 900);
+}

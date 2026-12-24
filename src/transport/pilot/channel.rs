@@ -193,7 +193,7 @@ impl Channel {
     /// clock estimate of the peer's session stays valid for its own lifetime.
     pub fn reset(&mut self, now: u64) {
         self.link = None;
-        self.source.link_ended();
+        self.source.link_ended(self.id, self.version);
         self.ahead = None;
         self.announced_short_ttl = false;
         (self.said_former, self.said_ahead) = (false, false);

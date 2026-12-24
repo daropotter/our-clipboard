@@ -607,6 +607,18 @@ impl Steps<'_, '_> {
         version: Version,
         test: impl FnOnce(&mut Steps, &mut Peer, &mut Peer),
     ) -> [Vec<(Kind, Vec<u8>)>; 2] {
+        Self::run_for(TTL, mode, version, test)
+    }
+    /// The same with this TTL everywhere.
+    pub(super) fn run_for(
+        ttl: u32,
+        mode: Mode,
+        version: Version,
+        test: impl FnOnce(&mut Steps, &mut Peer, &mut Peer),
+    ) -> [Vec<(Kind, Vec<u8>)>; 2] {
+        STEPS_TTL.set(ttl);
+        // Between two steps passes no time but that which the test lets pass.
+        let time = scenario::by_hand();
         let directory = tempfile::tempdir().unwrap();
         let signing = process(1);
         let store = mode.store(1, directory.path()).unwrap();
@@ -621,6 +633,7 @@ impl Steps<'_, '_> {
             let clock = scenario::clock();
             ends.push(thread::spawn(move || {
                 clock.enter();
+                STEPS_TTL.set(ttl);
                 let mut peer = Peer::meet(&mode, seed, theirs, || {});
                 peer.version = version;
                 peer.synchronize();
@@ -628,7 +641,7 @@ impl Steps<'_, '_> {
             }));
             let hello = Hello {
                 peer: own.peer,
-                ttl: TTL,
+                ttl,
                 watermark: 0,
             };
             let end = (member.clone(), members::key(seed));
@@ -678,6 +691,10 @@ impl Steps<'_, '_> {
                 session.receive(at).unwrap();
                 session.greet(at, wire::now().unwrap()).unwrap();
             }
+            // Only the quiet period is left.
+            if met.iter().all(|at| session.peers.channels[*at].calibrated) {
+                pass(100);
+            }
             thread::sleep(Duration::from_millis(1));
         }
         let mut ends = ends.into_iter().map(|end| {
@@ -695,8 +712,6 @@ impl Steps<'_, '_> {
             status: records,
             kept: Vec::new(),
         };
-        // Between two steps passes no time but that which the test lets pass.
-        let time = scenario::by_hand();
         test(&mut steps, &mut b, &mut c);
         drop(time);
         drop(steps);
