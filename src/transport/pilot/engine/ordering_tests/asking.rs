@@ -124,7 +124,7 @@ fn an_offer_which_is_of_no_use_changes_nothing() {
         let ceiling = steps.session.own.wall.ceiling();
         let own = steps.session.own.peer;
         let away = process(4).public();
-        let useless: [(&str, Offer, bool); 11] = [
+        let useless: [(&str, Offer, bool); 12] = [
             ("older", Offer::of(&made(b, 4, "older")), true),
             (
                 "another version of the same event",
@@ -147,6 +147,14 @@ fn an_offer_which_is_of_no_use_changes_nothing() {
             (
                 "of this device",
                 Offer::of(&steps.made_by(own, 1, 6, "own")),
+                true,
+            ),
+            // The order is told only by whoever is linked, see `clock_statement`.
+            (
+                "a clock statement",
+                Offer::of(&changed(&next, |c| {
+                    (c.created_boot_ms, c.ttl_ms) = (0, 1);
+                })),
                 true,
             ),
             // Not said, since any of these can change.
