@@ -504,6 +504,11 @@ fn a_flood_through_another_member_uses_up_only_the_allowance_of_its_source() {
             assert!(through(steps, c, &made(b, clock, "flood")));
         }
         assert_eq!(steps.is_applied().len(), 5);
+        // The last one waits here, so it is not needed again.
+        let held = steps.source(2).held.as_ref().unwrap().event.clone();
+        assert_eq!(held.context().lamport, 20);
+        steps.gives(3, offer(&held)).unwrap();
+        assert_eq!(passing(steps.says(3, c)), [answer(&held, Wish::Have)]);
         // Device 3 itself is not held up, and wins with what it has heard of.
         let event = made(c, 21, "from device 3");
         steps.gives(3, (Kind::Event, event.to_wire())).unwrap();
