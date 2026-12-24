@@ -997,6 +997,18 @@ impl Protocol {
             hash: event.envelope_hash(),
         })
     }
+    /// The same for an event which its source has offered.
+    pub fn offered_receipt_context(&self, offer: &Offer) -> ReceiptContext {
+        self.own_receipt(PendingEvent {
+            key: offer.key(self.settings.group),
+            membership: self.settings.membership,
+            hash: offer.hash,
+        })
+    }
+    /// Whether the event which wins here comes after this one in the order.
+    pub fn is_older(&self, offer: &Offer) -> bool {
+        self.delivery.winner_order() > Some((offer.lamport, offer.source))
+    }
     /// The same for the buffered event.
     pub fn pending_receipt_context(&self) -> Option<ReceiptContext> {
         self.delivery.pending_id().map(|id| self.own_receipt(id))

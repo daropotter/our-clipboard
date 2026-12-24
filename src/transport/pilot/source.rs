@@ -27,6 +27,7 @@
 //! | `estimate`: its clock | a new session, a new membership head, or its own lifetime |
 //! | `held`: an event which cannot be judged yet | its TTL, the link it arrived on, invalid data from the source, a new session or a new head |
 //! | `limits`: what it may still make this device do | the member is removed |
+//! | `announced`: long texts which it has offered itself | a receipt for each, a new session or a new head |
 //! | `reports`: own receipts about its events | a new session or a new head |
 //! | `passed`: receipts of others about its events | a new session, a new head, or the removal of who has signed it |
 //! | `knows` | set anew by each hello |
@@ -60,6 +61,7 @@ use crate::{
     freshness::ClockEstimate,
     identity::DeviceId,
     receipts::{PassedReceipts, ReceiptContext, ReceiptOutbox},
+    transport::offer::Offer,
 };
 
 /// Where an event came from. The two mean different things, even while they name the same member.
@@ -105,6 +107,8 @@ pub(super) struct Held {
     /// this one was judged, so that it cannot cause more receipts than its limit allows.
     pub replaced: Vec<ReceiptContext>,
 }
+/// How many texts of one source can wait for a word about what became of them. The oldest goes first.
+const MAX_ANNOUNCED: usize = 8;
 /// What is known about one member as the source of events.
 #[derive(Default)]
 pub(super) struct Source {
@@ -125,6 +129,9 @@ pub(super) struct Source {
     /// What this device has said and has yet to say about its events, on a connection of the second
     /// version.
     pub reports: ReceiptOutbox,
+    /// Its latest long texts, which it has offered itself and which were not judged yet. It has to hear
+    /// what becomes of one which is never fetched.
+    pub announced: Vec<Offer>,
     /// What others have said about its events, for the source or for who is nearer to it.
     pub passed: PassedReceipts,
     /// It outlives connections and sessions. A member could renew it otherwise.
@@ -141,6 +148,17 @@ impl Source {
         self.knows = told;
         self.reports.send_again();
     }
+    /// It has offered a text of its own.
+    pub fn announces(&mut self, offer: Offer) {
+        self.knows = self.knows.max(offer.lamport);
+        self.copied = self.copied.max(offer.lamport);
+        if !self.announced.contains(&offer) {
+            if self.announced.len() == MAX_ANNOUNCED {
+                self.announced.remove(0);
+            }
+            self.announced.push(offer);
+        }
+    }
     /// The link to it is gone or new. An event which another one has brought still waits. Where text
     /// can come over other links, the estimate is kept for that.
     pub fn link_ended(&mut self, link: LinkId) {
@@ -152,6 +170,7 @@ impl Source {
     /// It has a new session. What the old one has signed is not valid any more, whoever brings it.
     pub fn restarted(&mut self) {
         self.held = None;
+        self.announced.clear();
         self.reports.clear();
         self.passed.clear();
     }
@@ -159,6 +178,7 @@ impl Source {
     pub fn head_moved(&mut self) {
         self.estimate = None;
         self.held = None;
+        self.announced.clear();
         self.reports.clear();
         self.passed.clear();
     }

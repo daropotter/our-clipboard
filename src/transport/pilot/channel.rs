@@ -9,7 +9,7 @@ use super::relay_slot::Exchange;
 use super::source::Source;
 use super::*;
 use crate::{
-    events::SignedTextEvent,
+    events::{SignedTextEvent, TEXT_EVENT_WIRE_OVERHEAD},
     freshness::{Reach, WallClock},
     identity::DeviceId,
 };
@@ -31,6 +31,10 @@ pub(super) enum Outcome {
     Met(Link),
     /// It failed and is repeated after the delay which the policy gave.
     Failed(Failure),
+}
+/// Whether an event is too long for one frame between two members which understand pieces.
+pub(super) fn is_long(event: &SignedTextEvent) -> bool {
+    event.text_bytes() + TEXT_EVENT_WIRE_OVERHEAD > wire::MAX_FORWARD_BYTES
 }
 pub(super) struct Channel {
     /// Identifies this link to the retry policy and in the status, from 0 on.
@@ -57,6 +61,8 @@ pub(super) struct Channel {
     pub probes: ProbeSchedule,
     pub last_verified_clock: u64,
     pub calibrated: bool,
+    /// The peer was told what this device understands.
+    pub said_abilities: bool,
     pub sent_ready: bool,
     pub peer_ready: bool,
     /// When the current publication was last sent to the peer.
@@ -119,6 +125,7 @@ impl Channel {
             probes: ProbeSchedule::new(now),
             last_verified_clock: now,
             calibrated: false,
+            said_abilities: false,
             sent_ready: false,
             peer_ready: false,
             last_sent: None,
@@ -153,6 +160,11 @@ impl Channel {
     /// Whether [`Self::queue`] would take a message now.
     pub fn has_room(&self) -> bool {
         self.link.as_ref().is_some_and(Link::has_room)
+    }
+    /// Whether this event is offered to the peer or by it, and passes in pieces. Else its source sends it
+    /// in one frame, whatever its length.
+    pub fn takes_in_pieces(&self, event: &SignedTextEvent) -> bool {
+        is_long(event) && self.exchange.takes_pieces()
     }
     /// Send an own event, if the peer is ready for it.
     pub fn publish(&mut self, event: &SignedTextEvent) -> Result<bool> {
@@ -213,6 +225,7 @@ impl Channel {
         self.joined = false;
         self.probes.reset(now);
         self.calibrated = false;
+        self.said_abilities = false;
         self.sent_ready = false;
         self.peer_ready = false;
         self.next_attempt = now + link::delay_ms(0, 0);

@@ -185,7 +185,7 @@ has its own, so older and newer versions can be mixed, and the devices can be up
 
 | This connection | What passes |
 | --- | --- |
-| Both ends know `our-clipboard-group/2` | A receipt says applied, buffered, skipped or failed. A buffered or finally skipped text is not sent again. |
+| Both ends know `our-clipboard-group/2` | A receipt says applied, buffered, skipped or failed. A buffered or finally skipped text is not sent again. [Long copies](#long-copies) pass in pieces if both ends also know that, which they tell each other. |
 | One end is older, whichever it is | Exactly what it was before: only applied text is confirmed, and an unconfirmed one is sent again every half second until its TTL ends. An older member which is Idle counts as `unconfirmed`. |
 
 The names of the versions are part of the TLS handshake, which the device keys sign. A relay can
@@ -214,13 +214,13 @@ which the source itself has given to the receiver. So a copy comes this way only
   the copy was made until two to three seconds before its TTL ends. With `--ttl-ms` below about 6000
   nothing passes this way. The same holds for what was copied in the first three seconds
   after the quiet period of the receiver;
-- it has at most 65,314 bytes. Longer copies still reach only the members which are
-  connected to the source;
+- if it has more than 65,314 bytes: the members on the way know [pieces](#long-copies), and there is enough
+  time, since each of them has to have all of it before it passes on any of it;
 - the member in between is not Idle. A member which is Idle itself still receives copies this way.
 
 While the source is connected as well, it has a second to send the copy itself before somebody else is
 asked. A member which was asked and does not send the text within three seconds is not waited for
-any longer if another one offers it. Of copies above 4096 bytes, one is passed on over a connection and the next one
+any longer if another one offers it. Of copies above 4096 bytes which fit in one message, one is passed on over a connection and the next one
 only after a clock reply, five seconds later at most, so that they never cost the connection.
 
 The answers of the receiver come back in the same way: to the source itself if it is connected, and
@@ -240,11 +240,47 @@ every other copy, that is not so for what the decoder, the encryption or the cli
 have used: that memory is only released. What is passed on counts for the
 [limits](#limits-for-each-member) of its source, and not for whoever passes it on.
 
-What a malicious member can do in between is to keep a copy back, or to delay it by three seconds
-where others have it as well. It cannot change it, make it younger, or send it twice. A malicious
+What a malicious member can do in between is to keep a copy back, or to delay it where others have it as
+well: by three seconds, and a long one by up to half of the time which is left. It cannot change it, make it younger, or send it twice. A malicious
 source can sign two different texts as the same copy and send them to different members. Each of
 those keeps the one it got first, and nothing tells the user. They are the same again with the next copy which
 anybody makes, however long that takes. No connection between others is closed for it.
+
+### Long copies
+
+A copy of more than 65,314 bytes passes in pieces of at most 64 KiB if both ends of the connection are of a
+build which knows them, whether it comes from its source or from another member. The source also only
+offers it then, and sends it to who asks. Everything else on the connection, like clock replies and
+answers, goes between the pieces, so that a copy of 10 MB does not cost the connection. An older member
+still gets each copy of the source in one message, and nothing long through others.
+
+- **Only as much is on its way as arrives soon.** The receiver gives room for more, and measures how long
+  that takes: up to 1 MiB on a fast connection, and 16 KiB on a very slow one, so that a clock reply behind it
+  comes in time. If one does not, no piece is sent until the next one has.
+- **Nothing counts before all of it is here.** Then the receiver checks that it is what was offered, and the
+  signature, membership, order and age as for every copy. If it is not what was offered, the connection
+  to who has sent the last piece is closed.
+- **One member at a time sends it.** If that one stops for three seconds or its connection is lost, another
+  one which has the copy goes on where it has stopped. It compares a hash of what is there already with its
+  own copy and starts again if they differ, so it is answerable for the whole. If there is nobody else, the
+  receiver goes on waiting. If there is, a member other than the source has half of the time which is left.
+- **It stops at the next piece** when the copy expires, something newer is copied, the sender becomes Idle or
+  is paused, or the membership changes. A receiver in Idle goes on and keeps the text for later. What is there of a
+  text which is not needed any more is overwritten in memory.
+- **It has to come within the TTL**, which starts when the text is copied. With 30 seconds, 10 MB need about
+  3 Mbit/s for each receiver, and twice as much if they go through another member. A source sends to all
+  members at once, so its upload is divided among them. If it is plain that a copy cannot come in
+  time, it is not fetched, or not to the end, and its source is told `skipped` when it has expired.
+
+A device holds at most one unfinished text for each connection. An offer is not signed by the source, so with
+one for the whole device a single member could keep out the texts of all others: it would only have to
+promise something newer and send it slowly.
+
+What this can take in memory at worst, in a group of five and with 10 MB each: 40 MB for unfinished texts, 40
+MB for texts which wait for the [limits](#limits-for-each-member), 10 MB for a text buffered in Idle, 10 MB for
+the one which is passed on, 10 MB for the latest own copy, and for a moment three more copies while a text is
+checked. Usually there is one text on its way and one which is passed on. An older member can in addition
+have two messages of 10 MB on its connection.
 
 The relay sees neither offers nor text. It can notice that a connection carries about as many
 bytes as another one did shortly before.
@@ -285,8 +321,9 @@ source is told `skipped`, as for every copy which came after another one.
 - Whoever copies by hand does not notice this. A device sends a copy about 0.3 seconds after it was
   made and only if nothing newer was copied meanwhile. When a program goes on copying faster than the
   limit, the last copy arrives half a second late at most, and with a short TTL a quarter of it.
-- The third large copy within 30 seconds can arrive up to 15 seconds late. Its source is told
-  `buffered` meanwhile and does not send it again. A member with an older version cannot be told, and
+- The third large copy within 30 seconds can arrive up to 15 seconds late. If it comes in
+  [pieces](#long-copies), it is not fetched before its turn, and stays `unconfirmed` until then. Otherwise its
+  source is told `buffered` meanwhile and does not send it again. A member with an older version cannot be told, and
   sends all of it again and again for up to 5 seconds. On a slow connection that leaves no room for
   clock replies; if it lasts for 20 seconds, with the transfers before it, the connection is made again.
   If the source has a much shorter TTL than this device, its copies can expire here while they

@@ -174,7 +174,8 @@ client writes how many of all other members said what so far:
   stderr says why. If the age could not be judged, it is sent again and can still be applied.
 - `failed`: applying it went wrong at that device. It is sent again until its TTL ends.
 - `unconfirmed`: nothing was heard, also from a member which is away or has
-  [an older version](CLIENT.md#versions-in-a-group). A member which got the copy
+  [an older version](CLIENT.md#versions-in-a-group), or to which a [long copy](CLIENT.md#long-copies) is still
+  on its way. A member which got the copy
   [through another one](CLIENT.md#copies-through-another-member) answers in the same way back. If that
   way is gone, it stays `unconfirmed` although it may hold the text.
 - `later_copies`: how many copies were made here after this one; 0 is the latest one. Members have
