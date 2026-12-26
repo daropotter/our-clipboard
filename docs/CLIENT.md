@@ -691,7 +691,7 @@ one line with the reason to the journal. Meanwhile `client status` finds no clie
   seconds.
 - With data-control (Sway, KDE Plasma) it goes on as soon as the compositor answers. On X11 it does not wait: `graphical-session.target`
   comes after the X server.
-- `systemctl --user stop UNIT` and the logout end the wait.
+- `systemctl --user stop UNIT`, a Pause marker and the logout end the wait.
 - If the screen is locked in the moment between the wait and the start, the client is still refused, and stays off until
   the next login or `systemctl --user start UNIT`. The same happens after
   `client resume` on a locked screen.
