@@ -3,7 +3,7 @@
 //! GNOME has no data-control protocol, and an ordinary Wayland client needs input
 //! focus to copy. This interface lets a separate process own the selection.
 use super::Mode;
-use std::collections::HashMap;
+use std::{collections::HashMap, io::Write};
 use zbus::{
     blocking::{Connection, Proxy},
     zvariant::{OwnedFd, OwnedObjectPath, Value},
@@ -47,19 +47,31 @@ pub fn serve(mode: Mode, bytes: usize) {
     session
         .call::<_, _, ()>("EnableClipboard", &(options,))
         .unwrap();
-    super::ready();
+    if mode != Mode::Once {
+        super::ready();
+    }
+    let mut answered = false;
     for message in transfers {
         let (_, serial): (String, u32) = message.body().deserialize().unwrap();
         if mode == Mode::Silent {
             continue;
         }
         let fd: OwnedFd = session.call("SelectionWrite", &(serial,)).unwrap();
+        if mode == Mode::Once && std::mem::replace(&mut answered, true) {
+            let mut pipe = std::fs::File::from(std::os::fd::OwnedFd::from(fd));
+            pipe.write_all(&mode.fixed().unwrap()[..3]).unwrap();
+            session.call::<_, _, ()>("DisableClipboard", &()).unwrap();
+            continue;
+        }
         super::wayland::send(fd.into(), mode, bytes);
         if mode != Mode::StallMidTransfer {
             // The pipe carries the outcome; Mutter only uses this call for bookkeeping.
             session
                 .call::<_, _, ()>("SelectionWriteDone", &(serial, true))
                 .unwrap();
+        }
+        if mode == Mode::Once {
+            super::ready();
         }
     }
 }

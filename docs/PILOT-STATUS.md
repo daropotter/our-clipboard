@@ -160,6 +160,9 @@ something does not work, for [`client status`](CLIENT.md#reasons):
   or malicious device can be the reason, or a program there which copies all the time. Written once
   until there was no such copy for a minute. The record does not say which member it is. It is not
   among the reasons of `client status`: everything still works, and no connection ends it.
+- `clipboard_unavailable`: only on [GNOME](WAYLAND-PILOT.md#gnome). The Shell extension does not answer,
+  because the screen is locked or it was turned off. The state is `idle` until
+  `clipboard_available` follows; the session goes on.
 
 ### What became of a copy
 
