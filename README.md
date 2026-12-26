@@ -9,6 +9,8 @@ new text copies between X11 and macOS through a separately operated relay. Produ
 background operation remain under development. This repository grows through
 small, tested pull requests. Planned targets are Windows, macOS,
 and Linux (X11 and native Wayland); these are goals, not verified support claims.
+See [supported versions and architectures](docs/SUPPORT.md) for the reviewed
+version matrix, automated evidence and open gaps.
 
 ## Try X11 ↔ macOS
 
@@ -53,7 +55,7 @@ system credential store, and `client consent grant` remembers clipboard consent;
 `client relay forget` and `client consent revoke` remove them. See
 [what is stored where](docs/CLIENT.md#saved-relay-and-consent).
 `client status`, `pause`, `resume` and `stop` [control a running
-client](docs/CLIENT.md#status-and-control) of the same user on Linux and macOS.
+client](docs/CLIENT.md#status-and-control) of the same user on Linux, macOS and Windows.
 
 ## Direction
 
