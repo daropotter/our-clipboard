@@ -300,9 +300,12 @@ pub(crate) mod memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Processes which other tests are just starting inherit the lock of a profile for a moment.
+    use crate::membership::store::tests::serial;
     use memory::Memory;
     #[test]
     fn opening_a_profile_never_creates_a_key_or_recovers_a_missing_pin() {
+        let _serial = serial();
         let root = tempfile::tempdir().unwrap();
         let store = Memory::default();
         assert!(matches!(
@@ -323,6 +326,7 @@ mod tests {
     }
     #[test]
     fn reopening_does_not_repair_a_missing_lock_but_explicit_init_can() {
+        let _serial = serial();
         let root = tempfile::tempdir().unwrap();
         let store = Memory::default();
         let original = load(&store, root.path(), "pilot", true).unwrap().id();
@@ -342,6 +346,7 @@ mod tests {
     }
     #[test]
     fn initializes_once_and_reloads_the_same_identity() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let store = Memory::default();
         let a = load(&store, dir.path(), "default", true).unwrap();
@@ -359,6 +364,7 @@ mod tests {
     }
     #[test]
     fn missing_or_unavailable_credentials_never_replace_a_pinned_identity() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let store = Memory::default();
         load(&store, dir.path(), "default", true).unwrap();
@@ -376,6 +382,7 @@ mod tests {
     }
     #[test]
     fn corrupt_secret_or_public_pin_fails_closed() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let store = Memory::default();
         load(&store, dir.path(), "default", true).unwrap();
@@ -393,6 +400,7 @@ mod tests {
     }
     #[test]
     fn existing_credential_recovers_missing_pin_without_key_rotation() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let store = Memory::default();
@@ -403,6 +411,7 @@ mod tests {
     }
     #[test]
     fn concurrent_profile_access_is_rejected_before_storage_mutation() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let store = Memory::default();
         let (_lock, _) = lock(dir.path(), "default").unwrap();
@@ -415,6 +424,7 @@ mod tests {
     }
     #[test]
     fn replacement_key_is_detected_without_overwriting_it() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let store = Memory::default();
