@@ -914,21 +914,31 @@ impl MembershipStore {
         Ok(self.chain()?.trusted_members(self.head, &self.revoked))
     }
 
+    /// The revisions which follow the own head directly. Not what a device has signed which is out here: that
+    /// is no way on for anybody who knows it.
+    fn ways_on<'b>(&'b self, chain: &'b Chain<'_>) -> impl Iterator<Item = RevisionId> + 'b {
+        (self.revisions.iter())
+            .filter(|revision| revision.body().parents.contains(&self.head))
+            .map(id_of)
+            .filter(|next| !chain.is_by_revoked(*next, &self.revoked))
+    }
+    /// Whether this device stands where the history splits, before more than one way on.
+    #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+    pub(crate) fn is_undecided(&self) -> Result<bool, StoreError> {
+        let chain = self.chain()?;
+        Ok(self.ways_on(&chain).next().is_some())
+    }
+
     /// What another device at this head needs to apply the removals from other branches which are in
     /// force here: them and the revisions which lead to them. If this device stands where the history
-    /// splits, also those which follow directly, so that the other one stays there as well. Not what a device
-    /// has signed which is out here: that is no way on for anybody who knows it.
+    /// splits, also the ways on, so that the other one stays there as well.
     pub fn beside(&self) -> Result<Vec<&Revision>, StoreError> {
         let chain = self.chain()?;
         let history: BTreeSet<RevisionId> = chain.lineage(self.head).collect();
-        let next = (self.revisions.iter())
-            .filter(|revision| revision.body().parents.contains(&self.head))
-            .map(id_of)
-            .filter(|next| !chain.is_by_revoked(*next, &self.revoked));
         let removals = self.revoked.removals.iter().copied();
         let wanted: BTreeSet<RevisionId> = removals
             .filter(|id| chain.ends_at(self.head, *id))
-            .chain(next)
+            .chain(self.ways_on(&chain))
             .flat_map(|id| chain.lineage(id).take_while(|id| !history.contains(id)))
             .collect();
         let of_them = |revision: &&Revision| wanted.contains(&id_of(revision));

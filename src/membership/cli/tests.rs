@@ -342,3 +342,32 @@ fn the_last_changes_of_a_history_are_kept_for_removals() {
     let fingerprint = DeviceId::from_public_key(&members::key(2)).fingerprint();
     remove(directory.path(), &device(1), &fingerprint, |_, _| true).unwrap();
 }
+
+/// The removed device has signed another change after its removal elsewhere. That is nothing to decide.
+#[test]
+fn a_change_by_a_removed_device_does_not_stop_its_removal() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let third = members::join(&second, 1, 3, true);
+    let ours = members::join(&third, 1, 4, false);
+    let directory = group_of(&[first, second, third.clone(), ours.clone()]);
+    let own = members::key(1);
+    let mut store = MembershipStore::open(directory.path(), own).unwrap();
+    let branches = [
+        members::remove(&third, 2, 3),
+        members::remove(&ours, 3, 2),
+        members::join(&ours, 3, 5, true),
+    ];
+    for branch in &branches {
+        store.append(from_ref(branch)).unwrap();
+    }
+    let shown = describe(&LocalGroup::Member(store), &own).unwrap();
+    assert!(shown.contains("CONFLICT between 3 versions"));
+    let lost = DeviceId::from_public_key(&members::key(3)).fingerprint();
+    remove(directory.path(), &device(1), &lost, |_, _| true).unwrap();
+    let store = MembershipStore::open(directory.path(), own).unwrap();
+    let left = [1, 2, 4].map(members::key);
+    assert_eq!(store.trusted_members().unwrap(), left.into());
+    assert_eq!(store.history().unwrap().len(), 5);
+}
