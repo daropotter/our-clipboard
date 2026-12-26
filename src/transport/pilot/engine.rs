@@ -27,6 +27,7 @@ use crate::{
         SignedReceipt, SkipReason, VerifiedReceipt,
     },
     session::{ClipboardSession, NativeSession},
+    wait::{Bell, Changes},
 };
 use std::{
     path::Path,
@@ -42,6 +43,12 @@ const MAX_FRAMES_PER_TICK: usize = 8;
 const NATIVE_POLL_MS: u64 = 15;
 /// While a text passes in pieces, since each round moves only one of them on a connection.
 const BUSY_POLL_MS: u64 = 3;
+/// The loop goes on at its short intervals for this long after a frame or a change of the
+/// clipboard, for what takes more than one round, as a message which finds no room at once.
+const AWAKE_MS: u64 = 100;
+/// The longest the loop sleeps while nothing happens. Markers, commands, lost connections and
+/// everything which is timed in seconds are noticed this late at most.
+const REST: Duration = Duration::from_millis(100);
 // Lets the receiver be certain of the age at once on an ordinary link, without renewing TTL. The
 // reply of its clock probe took the same way as the event, so only a sample which was much slower
 // than the event can still make it wait; see Session::hold.
@@ -551,6 +558,9 @@ struct Session<'a> {
     idle: bool,
     next_retry: u64,
     announced_sync: bool,
+    /// Rung by the threads which read, while the loop may be asleep.
+    bell: Bell,
+    awake_until: u64,
 }
 impl<'a> Session<'a> {
     #[allow(clippy::too_many_arguments)]
@@ -570,6 +580,8 @@ impl<'a> Session<'a> {
         let admitted = protocol.admit_member(first.peer).map(|_| ());
         let stated = first.watermark;
         let channel = &mut peers.channels[at];
+        let bell = Bell::new().map_err(|_| Error::Setup)?;
+        let _ = first.bell.set(bell.clone());
         channel.attach(first, now);
         channel.since = now;
         if peers.roster.is_some() {
@@ -611,6 +623,8 @@ impl<'a> Session<'a> {
             idle: o.no_clipboard,
             next_retry: now,
             announced_sync: false,
+            bell,
+            awake_until: now + AWAKE_MS,
         };
         let admitted = admitted.and_then(|()| session.hear(at, stated));
         session.publish_clock();
@@ -676,15 +690,45 @@ impl<'a> Session<'a> {
                 self.maintain(now)?;
             } else {
                 self.maintain(now)?;
-                thread::sleep(Duration::from_millis(5));
             }
             let now = wire::now()?;
             if now >= self.own.end {
                 break;
             }
             self.send(now)?;
+            self.rest()?;
         }
         eprintln!("[{role}] Pilot duration ended; temporary session buffers discarded.");
+        Ok(())
+    }
+    /// Whether nothing is under way which the next round has to take further.
+    fn quiet(&self, now: u64) -> bool {
+        now >= self.awake_until
+            && !self.is_busy()
+            // Also a link which is not ready yet goes on by itself. One which is missing waits.
+            && (self.peers.channels.iter()).all(|c| c.link.is_none() || c.ready())
+            && self.outgoing.as_ref().is_none_or(|out| out.published)
+            && self.protocol.pending_source().is_none()
+    }
+    fn stay_awake(&mut self) -> Result<()> {
+        self.awake_until = wire::now()? + AWAKE_MS;
+        Ok(())
+    }
+    /// The pause between two rounds. While the clipboard is open and in use, the wait for its
+    /// next change is the pause of a round which is not quiet.
+    fn rest(&mut self) -> Result<()> {
+        let watched = self.clipboard.as_ref().filter(|_| !self.idle);
+        if !self.quiet(wire::now()?) {
+            if watched.is_none() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            return Ok(());
+        }
+        // While Idle a change is not taken, so it may not end the wait either.
+        let changes = watched.map_or(Changes::every(REST), |session| session.changes());
+        if self.bell.wait(changes, REST) {
+            self.stay_awake()?;
+        }
         Ok(())
     }
     /// Whether a text is buffered which can be applied without the link of its source.
@@ -962,6 +1006,7 @@ impl<'a> Session<'a> {
         };
         let (device, name) = (channel.device, channel.name.clone());
         let stated = link.watermark;
+        let _ = link.bell.set(self.bell.clone());
         channel.attach(link, now);
         channel.resumed = known;
         channel.announced_resume = false;
@@ -1175,6 +1220,7 @@ impl<'a> Session<'a> {
             };
             match link.incoming.try_recv() {
                 Ok(Ok((kind, bytes))) => {
+                    self.stay_awake()?;
                     let clock = self.protocol.watermark();
                     self.frame(at, kind, &bytes)?;
                     if self.protocol.watermark() != clock {
@@ -1941,8 +1987,11 @@ impl<'a> Session<'a> {
     }
     fn local_copy(&mut self) -> Result<()> {
         let (o, role) = (self.o, self.role);
+        // A quiet round does not wait here, but in [`Self::rest`], which a frame ends as well.
         let wait = if self.is_busy() {
             BUSY_POLL_MS
+        } else if self.quiet(wire::now()?) {
+            0
         } else {
             NATIVE_POLL_MS
         };
@@ -1964,6 +2013,7 @@ impl<'a> Session<'a> {
         let Some(text) = copy else {
             return Ok(());
         };
+        self.stay_awake()?;
         self.status.event(StatusEvent::LocalCopySelected)?;
         eprintln!("[{role}] New local copy selected.");
         self.retire()?;

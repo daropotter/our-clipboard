@@ -27,6 +27,7 @@ pub mod session;
 mod session_watch;
 pub mod text;
 pub mod transport;
+mod wait;
 #[cfg(feature = "clipboard")]
 pub mod watch;
 #[cfg(all(feature = "clipboard", any(windows, test)))]

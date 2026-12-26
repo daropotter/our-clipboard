@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::mpsc;
 fn dial(
     url: &str,
     room: Room,
@@ -593,4 +594,131 @@ fn controlled_outer_tls_deadline_is_a_timeout_not_an_auth_or_transport_failure()
     );
     assert!(matches!(result, Err(RelayError::Timeout)));
     worker.join().unwrap();
+}
+
+/// Longer than any test here may take, so that nothing passes because a reader looked again.
+const NEVER: Duration = Duration::from_secs(60);
+const SOON: Duration = Duration::from_secs(20);
+/// The same ends, whose reader only the socket can wake.
+fn patient((reader, writer, lifetime): RelayParts) -> RelayParts {
+    drop(writer);
+    let mut shared = Arc::into_inner(reader.0).unwrap();
+    shared.rest = NEVER;
+    let shared = Arc::new(shared);
+    (RelayReader(shared.clone()), RelayWriter(shared), lifetime)
+}
+fn patient_pair(h: &Harness) -> (RelayParts, RelayParts) {
+    let (a, b) = h.pair(false);
+    (patient(a.unwrap()), patient(b.unwrap()))
+}
+/// Reads this many bytes on another thread, a few at a time.
+fn reading(mut reader: RelayReader, length: usize) -> mpsc::Receiver<(RelayReader, Vec<u8>)> {
+    let (done, read) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut all = Vec::with_capacity(length);
+        let mut piece = [0; 7];
+        while all.len() < length {
+            let n = reader.read(&mut piece).unwrap();
+            assert!(n > 0);
+            all.extend(&piece[..n]);
+        }
+        let _ = done.send((reader, all));
+    });
+    read
+}
+fn send(writer: &mut RelayWriter, bytes: &[u8]) {
+    writer.write_all(bytes).unwrap();
+    writer.flush().unwrap();
+}
+#[test]
+fn what_has_arrived_already_is_read_without_waiting_for_more() {
+    let h = Harness::new();
+    let ((_, mut aw, _ag), (br, _bw, _bg)) = patient_pair(&h);
+    // Many messages which arrive together, and one which takes more than one record and buffer.
+    let mut sent = Vec::new();
+    for n in 0..200u8 {
+        send(&mut aw, &[n; 3]);
+        sent.extend([n; 3]);
+    }
+    let long = vec![7; 100_000];
+    send(&mut aw, &long);
+    sent.extend(long);
+    // Then the sender is silent.
+    thread::sleep(Duration::from_millis(200));
+    let (_, read) = reading(br, sent.len()).recv_timeout(SOON).unwrap();
+    assert!(read == sent);
+}
+#[test]
+fn a_writer_goes_on_while_the_reader_of_its_end_waits() {
+    let h = Harness::new();
+    let ((mut ar, mut aw, _ag), (mut br, mut bw, _bg)) = patient_pair(&h);
+    let started = Instant::now();
+    for n in 0..100u8 {
+        let read = reading(ar, 1);
+        // Sometimes it sleeps already, and sometimes it is just about to.
+        if n % 10 == 0 {
+            thread::sleep(Duration::from_millis(20));
+        }
+        send(&mut aw, &[n]);
+        let mut got = [0];
+        br.read_exact(&mut got).unwrap();
+        send(&mut bw, &got);
+        let (reader, got) = read.recv_timeout(SOON).unwrap();
+        assert_eq!(got, [n]);
+        ar = reader;
+    }
+    assert!(started.elapsed() < SOON);
+}
+#[test]
+fn a_waiting_reader_wakes_when_its_end_is_shut_down_and_when_the_peer_is() {
+    for own in [true, false] {
+        let h = Harness::new();
+        let ((mut ar, _aw, ag), (_br, _bw, bg)) = patient_pair(&h);
+        let (done, ended) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let _ = done.send(ar.read(&mut [0]));
+        });
+        assert!(ended.recv_timeout(Duration::from_millis(200)).is_err());
+        let kept = if own {
+            drop(ag);
+            bg
+        } else {
+            drop(bg);
+            ag
+        };
+        let read = ended.recv_timeout(SOON).expect("the reader sleeps on");
+        assert!(matches!(read, Ok(0) | Err(_)));
+        drop(kept);
+    }
+}
+#[test]
+fn output_which_was_left_behind_goes_out_before_the_reader_sleeps() {
+    let h = Harness::new();
+    let ((ar, _aw, _ag), (br, _bw, _bg)) = patient_pair(&h);
+    // As after a write which could not hand all of it to the socket.
+    match &mut *ar.0.stream.lock().unwrap() {
+        Secure::A(s) => s.conn.writer().write_all(b"left behind").unwrap(),
+        Secure::B(s) => s.conn.writer().write_all(b"left behind").unwrap(),
+    }
+    let _waiting = reading(ar, 1);
+    let (_, read) = reading(br, 11).recv_timeout(SOON).unwrap();
+    assert_eq!(read, b"left behind");
+}
+#[test]
+fn a_long_write_into_full_buffers_gets_out_while_the_reader_of_its_end_waits() {
+    let h = Harness::new();
+    let ((ar, mut aw, _ag), (mut br, _bw, _bg)) = patient_pair(&h);
+    let _waiting = reading(ar, 1);
+    let sent: Vec<u8> = (0..16 * 1024 * 1024).map(|n| (n % 251) as u8).collect();
+    let writing = sent.clone();
+    let writer = thread::spawn(move || {
+        send(&mut aw, &writing);
+        aw
+    });
+    // Longer than the buffers on the way can take, and shorter than a write may be stuck.
+    thread::sleep(Duration::from_millis(500));
+    let mut read = vec![0; sent.len()];
+    br.read_exact(&mut read).unwrap();
+    assert!(read == sent);
+    writer.join().unwrap();
 }
