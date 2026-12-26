@@ -462,7 +462,10 @@ fn receipts_of_a_member_removed_on_another_branch_are_not_passed_on() {
         steps.session.follow(wire::now().unwrap()).unwrap();
         assert_eq!(steps.session.protocol.membership(), head);
         assert_eq!(steps.waiting_receipts(4), 1);
-        // Nor is another one of it taken from somebody who does not know that yet.
+        // Device 2 is met again and told. Nor is another one taken from it, which it may have had from
+        // before.
+        let input = steps.meets(of_four(), 2, b.protocol.own());
+        b.input = Box::new(Taken::from(input));
         let receipt = applied_by(c.protocol.own(), 3, &event);
         steps.gives(2, pass_receipt(&receipt)).unwrap();
         assert_eq!(steps.waiting_receipts(4), 1);

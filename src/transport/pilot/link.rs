@@ -5,6 +5,7 @@ use super::wire::Version;
 use super::writer::{Queued, Writer};
 use super::*;
 use crate::freshness::{Reach, WallClock};
+use crate::membership::exchange::Contents;
 use outbound::{RelayError, RelayLifetime, RelayParts};
 use std::sync::{
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -23,6 +24,8 @@ fn code(error: Error) -> u8 {
 pub(super) struct Context {
     pub group: [u8; 32],
     pub membership: [u8; 32],
+    /// See [`crate::membership::exchange::Agreement`].
+    pub revoked: usize,
 }
 /// Bounds the membership exchange, which can carry a whole history.
 const MEET_LIMIT: Duration = Duration::from_secs(60);
@@ -146,7 +149,7 @@ impl Link {
         mut input: impl Read + Send + 'static,
         mut output: impl Write + Send + 'static,
         own: Hello,
-        (member, peer): (Arc<Member>, [u8; 32]),
+        (member, peer, contents): (Arc<Member>, [u8; 32], Contents),
         version: Version,
         guard: Option<RelayLifetime>,
         control: Option<&outbound::SetupControl>,
@@ -154,7 +157,7 @@ impl Link {
         let told = own.watermark;
         let (met_tx, met) = mpsc::sync_channel(1);
         thread::spawn(move || {
-            let result = member.meet(&peer, own, &mut input, &mut output);
+            let result = member.meet(&peer, own, contents, &mut input, &mut output);
             // Without a receiver the wait is over, and this closes the streams.
             let _ = met_tx.send(result.map(|agreed| (agreed, input, output)));
         });
@@ -501,11 +504,17 @@ impl Reconnector {
                 let (guard, setup) = (Some(guard), Some(&control));
                 let (link, hello) = match member {
                     Some((member, _)) => {
-                        let version = match outbound::second_group_version(&input)? {
-                            true => Version::Second,
-                            false => Version::First,
+                        let agreed = outbound::group_version(&input)?;
+                        let version = match agreed {
+                            0 | 1 => Version::First,
+                            _ => Version::Second,
                         };
-                        Link::open_member(input, output, own, member, version, guard, setup)?
+                        let contents = match agreed {
+                            0..=2 => Contents::History,
+                            _ => Contents::WithRemovals,
+                        };
+                        let end = (member.0, member.1, contents);
+                        Link::open_member(input, output, own, end, version, guard, setup)?
                     }
                     None => Link::open(input, output, own, Some(expected), guard, setup)
                         .map_err(Failure::of_hello)?,

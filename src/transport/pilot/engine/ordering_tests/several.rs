@@ -644,7 +644,7 @@ impl Steps<'_, '_> {
                 ttl,
                 watermark: 0,
             };
-            let end = (member.clone(), members::key(seed));
+            let end = (member.clone(), members::key(seed), Contents::History);
             let link = Link::open_member(input, output, hello, end, version, None, None);
             links.push(link.unwrap().0);
         }
@@ -822,6 +822,52 @@ fn no_text_passes_once_a_removal_is_stored_even_before_the_session_follows_it() 
         assert!(steps.applied.try_recv().is_err());
     });
     assert_eq!(sent, [["to members"], ["to members"]]);
+}
+
+/// The same if device 2 has removed device 3 on another branch, so that the head stays. The session goes
+/// on, but device 2 is met again: only a new connection tells it what is in force here.
+#[test]
+fn a_removal_on_another_branch_stops_text_at_once_and_renews_the_other_links() {
+    let _alone = alone();
+    let common = members_up_to(3);
+    let ours = next(&common, |head| members::join(head, 1, 4, false));
+    let Mode::Group(history) = &common else {
+        unreachable!()
+    };
+    let removal = members::remove(history.last().unwrap(), 2, 3);
+    Steps::run_in(ours, Version::Second, |steps, c| {
+        steps.local_copy("to members");
+        steps.pass_text();
+        let head = steps.session.protocol.membership();
+        let sent = steps.session.outgoing.as_ref().unwrap().event.to_wire();
+        append(&steps.member, std::slice::from_ref(&removal));
+        // Device 4 is away, or could not agree with this one.
+        let (now, away) = (wire::now().unwrap(), steps.at(4));
+        steps.session.peers.channels[away].next_attempt = now + 300_000;
+
+        let event = steps.text_of_third(c, "from a removed device");
+        steps.offer(&event);
+        steps.pass_text();
+        assert!(steps.applied.try_recv().is_err());
+        steps.session.follow(wire::now().unwrap()).unwrap();
+        assert!(steps.session.peers.at(&members::key(3)).is_none());
+        assert!(steps.applied.try_recv().is_err());
+
+        assert_eq!(steps.session.protocol.membership(), head);
+        // The own copy is still there for the others.
+        let kept = steps.session.outgoing.as_ref().unwrap().event.to_wire();
+        assert!(kept == sent);
+        let at = steps.at(2);
+        assert!(steps.session.peers.channels[at].link.is_none());
+        let away = steps.at(4);
+        let next = steps.session.peers.channels[away].next_attempt;
+        assert!(next < now + 200_000);
+        // Only once for each change.
+        steps.session.peers.channels[away].next_attempt = now + 300_000;
+        steps.session.follow(wire::now().unwrap()).unwrap();
+        let next = steps.session.peers.channels[away].next_attempt;
+        assert_eq!(next, now + 300_000);
+    });
 }
 
 /// The connection may be lost at any time after the session last looked at it.

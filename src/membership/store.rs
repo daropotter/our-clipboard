@@ -325,14 +325,14 @@ fn advance(revisions: &[Revision], mut head: RevisionId) -> RevisionId {
 }
 
 /// Where a device at `head` stands once it has all of `revisions`, which `chain` has judged, and what is
-/// revoked then.
+/// revoked then. The first `in_history` of them are the history to follow before the others.
 fn settle(
     chain: &Chain<'_>,
-    revisions: &[Revision],
+    (revisions, in_history): (&[Revision], usize),
     head: RevisionId,
     revoked: &Revoked,
 ) -> (RevisionId, Revoked) {
-    let next = advance(revisions, head);
+    let next = advance(revisions, advance(&revisions[..in_history], head));
     (next, chain.revoke(head, next, revoked))
 }
 
@@ -722,8 +722,26 @@ impl MembershipStore {
     /// stored are ignored. The head moves as far as the history allows without choosing between
     /// branches.
     pub fn append(&mut self, offered: &[Revision]) -> Result<(), StoreError> {
+        self.append_with(offered, &[])
+    }
+
+    /// Stores the history which a peer stands at, and in the same transaction revisions from beside it,
+    /// on which its removals from other branches rest. The head follows the history before the
+    /// others are looked at, so that they do not look like a second way on. What the removals do is
+    /// judged along the whole way of the head: see [`Chain::revoke`].
+    pub fn append_with(
+        &mut self,
+        history: &[Revision],
+        beside: &[Revision],
+    ) -> Result<(), StoreError> {
         self.healthy()?;
-        let new = unknown(offered, &self.ids)?;
+        let mut new = unknown(history, &self.ids)?;
+        let known = self.ids.iter().chain(new.keys()).copied().collect();
+        let others = unknown(beside, &known)?;
+        let in_history = self.revisions.len() + new.len();
+        let in_order = new.values().chain(others.values());
+        let added: Vec<Revision> = in_order.map(|revision| (*revision).clone()).collect();
+        new.extend(others);
         if new.is_empty() {
             return Ok(());
         }
@@ -734,7 +752,7 @@ impl MembershipStore {
         let mut ids = self.ids.clone();
         ids.extend(new.keys());
         let mut revisions = self.revisions.clone();
-        revisions.extend(new.values().map(|revision| (*revision).clone()));
+        revisions.extend(added.iter().cloned());
         let chain = match judge(self.group, &revisions) {
             Err(StoreError::Full) => {
                 self.revoke_only(&new)?;
@@ -743,15 +761,15 @@ impl MembershipStore {
             chain => chain?,
         };
         require_accepted(&chain, new.keys())?;
-        let (head, revoked) = settle(&chain, &revisions, self.head, &self.revoked);
+        let known = (&revisions[..], in_history);
+        let (head, revoked) = settle(&chain, known, self.head, &self.revoked);
         if !within_branch_limits(&chain, ids.len(), head) {
             self.revoke_only(&new)?;
             return Err(StoreError::TooManyBranches);
         }
         drop(chain);
 
-        let added = &revisions[self.revisions.len()..];
-        self.commit(added, head, &ids, &revoked)?;
+        self.commit(&added, head, &ids, &revoked)?;
         self.revisions = revisions;
         self.ids = ids;
         self.head = head;
@@ -764,8 +782,8 @@ impl MembershipStore {
     fn revoke_only(&mut self, new: &BTreeMap<RevisionId, &Revision>) -> Result<(), StoreError> {
         let mut revisions = self.revisions.clone();
         revisions.extend(new.values().map(|revision| (*revision).clone()));
-        // The stored ones and the offered ones are each within the limits of one history.
-        let chain = Chain::evaluate_histories(2, self.group, &revisions, POLICY)
+        // The stored ones, a history and what is beside it are each within the limits of one history.
+        let chain = Chain::evaluate_histories(3, self.group, &revisions, POLICY)
             .map_err(|_| StoreError::Full)?;
         let applied = chain.revoke(self.head, self.head, &self.revoked);
         let ended = chain.ended(self.head, &applied);
@@ -849,6 +867,25 @@ impl MembershipStore {
     /// The devices which this one trusts at its head: [`Chain::trusted_members`].
     pub fn trusted_members(&self) -> Result<BTreeSet<[u8; 32]>, StoreError> {
         Ok(self.chain()?.trusted_members(self.head, &self.revoked))
+    }
+
+    /// What another device at this head needs to apply the removals from other branches which are in
+    /// force here: them and the revisions which lead to them. If this device stands where the history
+    /// splits, also those which follow directly, so that the other one stays there as well.
+    pub fn beside(&self) -> Result<Vec<&Revision>, StoreError> {
+        let chain = self.chain()?;
+        let history: BTreeSet<RevisionId> = chain.lineage(self.head).collect();
+        let next = (self.revisions.iter())
+            .filter(|revision| revision.body().parents.contains(&self.head))
+            .map(id_of);
+        let removals = self.revoked.removals.iter().copied();
+        let wanted: BTreeSet<RevisionId> = removals
+            .filter(|id| chain.ends_at(self.head, *id))
+            .chain(next)
+            .flat_map(|id| chain.lineage(id).take_while(|id| !history.contains(id)))
+            .collect();
+        let of_them = |revision: &&Revision| wanted.contains(&id_of(revision));
+        Ok(self.revisions.iter().filter(of_them).collect())
     }
 
     /// The history of this device's head, oldest first. Other branches are left out.

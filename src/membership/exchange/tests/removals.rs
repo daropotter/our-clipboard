@@ -1,0 +1,287 @@
+//! Removals from other branches, which two devices at the same head can lack.
+use super::*;
+
+/// The members of [`Fork::history`] beside the two devices which meet. `LOST` is removed by `FRIEND`.
+const LOST: u8 = 3;
+const FRIEND: u8 = 4;
+
+/// The members' common history, the next change on it, and a removal which does not know of that.
+struct Fork {
+    history: Vec<Revision>,
+    ours: Revision,
+    removal: Revision,
+    /// It follows `ours`.
+    without_friend: Revision,
+}
+fn fork() -> Fork {
+    let history = with(pair(), |head| join(head, OWNER, LOST, false));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let base = history.last().unwrap();
+    let ours = join(base, OWNER, 5, false);
+    Fork {
+        removal: remove(base, FRIEND, LOST),
+        without_friend: remove(&ours, OWNER, FRIEND),
+        ours,
+        history,
+    }
+}
+impl Device {
+    /// Takes these one after the other.
+    fn learns(&mut self, revisions: &[&Revision]) {
+        for revision in revisions {
+            self.store()
+                .append(std::slice::from_ref(*revision))
+                .unwrap();
+        }
+    }
+    fn trusts(&mut self, seed: u8) -> bool {
+        self.store().trusted_members().unwrap().contains(&key(seed))
+    }
+}
+/// Whether both agree. They do not if they trust different devices in the end.
+fn meet_all(a: &mut Device, b: &mut Device) -> bool {
+    let (at_a, at_b) = run_with(Contents::WithRemovals, a, b);
+    if a.store().trusted_members() != b.store().trusted_members() {
+        let differs = Some(ExchangeError::TrustDiffers);
+        assert_eq!((at_a.err(), at_b.err()), (differs, differs));
+        return false;
+    }
+    let (at_a, at_b) = (at_a.unwrap(), at_b.unwrap());
+    assert_eq!(at_a.head, at_b.head);
+    for (met, device) in [(at_a, a), (at_b, b)] {
+        assert_eq!(met.revoked, device.store().revoked().unwrap().len());
+    }
+    true
+}
+
+#[test]
+fn members_at_the_same_head_tell_each_other_of_their_removals() {
+    let _serial = serial();
+    let fork = fork();
+    // Either end can be the one which knows it.
+    for knows_first in [true, false] {
+        let mut devices = [OWNER, PEER].map(|seed| Device::new(seed, &fork.history));
+        for device in &mut devices {
+            device.learns(&[&fork.ours]);
+        }
+        devices[usize::from(!knows_first)].learns(&[&fork.removal]);
+        let [a, b] = &mut devices;
+        // A member of an earlier version cannot be told, and would go on passing text to that device.
+        // So it gets none from the one which knows.
+        let (at_a, at_b) = run(a, b);
+        let (knows, other) = if knows_first {
+            (at_a, at_b)
+        } else {
+            (at_b, at_a)
+        };
+        assert_eq!(knows, Err(ExchangeError::TrustDiffers));
+        assert_eq!(other, Ok(id(&fork.ours)));
+        assert!(a.trusts(LOST) != b.trusts(LOST));
+
+        assert!(meet_all(a, b));
+        for device in [a, b] {
+            assert_eq!(device.stored_head(), id(&fork.ours));
+            assert!(!device.trusts(LOST) && device.trusts(FRIEND));
+        }
+    }
+}
+
+/// It is in force there although its signer is not trusted any more. A device which hears of both now
+/// decides like the one which had them one after the other.
+#[test]
+fn a_member_which_is_behind_learns_the_removals_with_the_history() {
+    let _serial = serial();
+    let fork = fork();
+    for behind in [OWNER, PEER] {
+        let mut a = Device::new(OWNER + PEER - behind, &fork.history);
+        a.learns(&[&fork.ours, &fork.removal, &fork.without_friend]);
+        let mut b = Device::new(behind, &fork.history);
+        assert!(meet_all(&mut a, &mut b));
+        assert_eq!(b.stored_head(), id(&fork.without_friend));
+        assert!(!b.trusts(LOST) && !b.trusts(FRIEND));
+    }
+    // One which knew that the signer was removed cannot tell this from its revenge. The two share
+    // nothing, or the one would hand on the text of the other to the lost device.
+    let [mut a, mut b] = [OWNER, PEER].map(|seed| Device::new(seed, &fork.history));
+    a.learns(&[&fork.ours, &fork.removal, &fork.without_friend]);
+    b.learns(&[&fork.ours, &fork.without_friend]);
+    for _ in 0..2 {
+        assert!(!meet_all(&mut a, &mut b));
+        assert!(!a.trusts(LOST) && b.trusts(LOST));
+    }
+    // An ordinary removal on the common branch settles it, whichever of them makes it.
+    b.learns(&[&remove(&fork.without_friend, PEER, LOST)]);
+    assert!(meet_all(&mut a, &mut b));
+    assert!(!a.trusts(LOST) && !b.trusts(LOST));
+}
+
+/// A removal which has no effect at the sender is not passed on.
+#[test]
+fn the_revenge_of_a_removed_device_is_not_spread() {
+    let _serial = serial();
+    let fork = fork();
+    let [mut a, mut b] = [OWNER, PEER].map(|seed| Device::new(seed, &fork.history));
+    a.learns(&[&fork.ours, &fork.without_friend, &fork.removal]);
+    assert!(a.trusts(LOST));
+    assert!(meet_all(&mut a, &mut b));
+    assert!(b.trusts(LOST) && !b.trusts(FRIEND));
+    assert_eq!(b.store().revisions().unwrap().len(), 6);
+}
+
+/// Where two changes arrived together, the device stays before them. Whoever learns of them from it
+/// has to stay there as well, or the two could not go on with each other.
+#[test]
+fn a_device_where_the_history_splits_keeps_its_peer_there() {
+    let _serial = serial();
+    let fork = fork();
+    let [mut a, mut b] = [OWNER, PEER].map(|seed| Device::new(seed, &fork.history));
+    a.store()
+        .append(&[fork.ours.clone(), fork.removal.clone()])
+        .unwrap();
+    let head = id(fork.history.last().unwrap());
+    assert_eq!(a.head(), head);
+    assert!(meet_all(&mut a, &mut b));
+    assert_eq!(b.stored_head(), head);
+    assert!(!a.trusts(LOST) && !b.trusts(LOST));
+}
+
+#[test]
+fn a_full_store_takes_the_history_and_the_effect_of_the_removals() {
+    let _serial = serial();
+    let fork = fork();
+    let [mut a, mut b] = [OWNER, PEER].map(|seed| Device::new(seed, &fork.history));
+    a.learns(&[&fork.ours, &fork.removal]);
+    let others: Vec<_> = (10..17)
+        .map(|new| join(&fork.history[0], OWNER, new, false))
+        .collect();
+    b.store().append(&others).unwrap();
+    let kept = b.store().revisions().unwrap().len();
+    assert!(meet_all(&mut a, &mut b));
+    assert_eq!(b.stored_head(), id(&fork.ours));
+    assert_eq!(b.store().revisions().unwrap().len(), kept + 1);
+    assert!(!b.trusts(LOST));
+    // It has nothing to show for it, and nobody is told what cannot be checked.
+    assert!(b.store().beside().unwrap().is_empty());
+}
+
+#[test]
+fn a_peer_cannot_remove_anybody_without_the_right() {
+    let _serial = serial();
+    let fork = fork();
+    let base = fork.history.last().unwrap();
+    let mut a = Device::new(
+        OWNER,
+        &[&fork.history[..], std::slice::from_ref(&fork.ours)].concat(),
+    );
+    let head = id(&fork.ours);
+    let mut script = |beside: &[Revision], trusted: &[u8]| {
+        let mut trusted: Vec<_> = trusted.iter().map(|seed| key(*seed)).collect();
+        trusted.sort();
+        let script = [
+            hello(PEER, &fork.ours).to_wire(),
+            batch(&[]),
+            batch(beside),
+            at(head),
+            hash(TRUSTED_DOMAIN, &trusted.concat()).to_vec(),
+        ]
+        .concat();
+        let from = introduction(OWNER);
+        let mut sent = Vec::new();
+        let store = a.shared();
+        let all = Contents::WithRemovals;
+        let met = meet_with(store, &key(PEER), from, all, &mut &script[..], &mut sent);
+        (met.map(|met| met.revoked), a.trusts(FRIEND))
+    };
+    let mut forged = remove(base, PEER, FRIEND).to_wire();
+    *forged.last_mut().unwrap() ^= 1;
+    let forged = Revision::from_wire(&forged).unwrap();
+    let refused = (Err(ExchangeError::InvalidHistory), true);
+    let everybody = [OWNER, PEER, LOST, FRIEND, 5];
+    assert_eq!(script(&[forged], &everybody), refused);
+    assert_eq!(script(&[remove(base, LOST, FRIEND)], &everybody), refused);
+    // The same limits hold as for a history.
+    let many = vec![fork.removal.clone(); MAX_CHAIN_REVISIONS + 1];
+    assert_eq!(
+        script(&many, &everybody),
+        (Err(ExchangeError::InvalidMessage), true)
+    );
+    let removal = [remove(base, PEER, FRIEND)];
+    // It has the right, but has to follow its own removal as well.
+    let differs = (Err(ExchangeError::TrustDiffers), false);
+    assert_eq!(script(&removal, &everybody), differs);
+    assert_eq!(script(&removal, &[OWNER, PEER, LOST, 5]), (Ok(1), false));
+}
+
+/// The peer was not told of a removal which another connection stores while this one waits.
+#[test]
+fn a_removal_stored_meanwhile_ends_the_exchange() {
+    let _serial = serial();
+    let fork = fork();
+    let own = [&fork.history[..], std::slice::from_ref(&fork.ours)].concat();
+    let script = [
+        hello(PEER, &fork.ours).to_wire(),
+        batch(&[]),
+        batch(&[]),
+        at(id(&fork.ours)),
+        vec![0; 32],
+    ]
+    .concat();
+    for after in [HELLO_BYTES, HELLO_BYTES + 2 * batch(&[]).len()] {
+        let a = Device::new(OWNER, &own);
+        let removal = std::slice::from_ref(&fork.removal);
+        let mut input = Interrupted {
+            script: &script,
+            after,
+            read: 0,
+            during: || a.shared().lock().unwrap().append(removal).unwrap(),
+        };
+        let from = introduction(OWNER);
+        let (all, mut sent) = (Contents::WithRemovals, Vec::new());
+        let met = meet_with(a.shared(), &key(PEER), from, all, &mut input, &mut sent);
+        assert_eq!(met.unwrap_err(), ExchangeError::Superseded, "{after}");
+    }
+}
+
+/// Three devices, which hear of the two branches in different orders and then meet at random.
+#[test]
+fn everybody_ends_at_the_same_place_once_all_have_met() {
+    let _serial = serial();
+    let fork = fork();
+    let history = with(fork.history.clone(), |head| join(head, OWNER, 6, true));
+    let base = history.last().unwrap();
+    let ours = join(base, OWNER, 5, false);
+    let removals = [remove(base, FRIEND, LOST), remove(base, 6, LOST)];
+    // The friend is removed on the common branch, and device 6 stays.
+    let gone = remove(&ours, OWNER, FRIEND);
+    for (removal, agree) in removals.iter().zip([false, true]) {
+        let mut devices = [OWNER, PEER, 6].map(|seed| Device::new(seed, &history));
+        devices[0].learns(&[&ours, removal, &gone]);
+        devices[1].learns(&[&ours, &gone]);
+        devices[2].learns(&[&ours]);
+        for _ in 0..2 {
+            for (one, other) in [(0, 1), (1, 2), (0, 2)] {
+                let [a, b] = devices.get_disjoint_mut([one, other]).unwrap();
+                meet_all(a, b);
+            }
+        }
+        let trusts: Vec<bool> = devices.iter_mut().map(|d| d.trusts(LOST)).collect();
+        assert_eq!(
+            trusts,
+            if agree {
+                [false; 3]
+            } else {
+                [false, true, true]
+            }
+        );
+        assert!(devices.iter_mut().all(|d| d.head() == id(&gone)));
+        if !agree {
+            // The first one is on its own until somebody removes the device once more.
+            devices[2].learns(&[&remove(&gone, 6, LOST)]);
+            for (one, other) in [(1, 2), (0, 1), (0, 2)] {
+                let [a, b] = devices.get_disjoint_mut([one, other]).unwrap();
+                assert!(meet_all(a, b));
+                assert!(!a.trusts(LOST) && !b.trusts(LOST));
+            }
+        }
+    }
+}

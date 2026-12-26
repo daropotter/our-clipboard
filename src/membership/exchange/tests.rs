@@ -4,6 +4,8 @@ use crate::membership::store::tests::{
 };
 use std::{io, sync::mpsc, thread};
 
+mod removals;
+
 /// The second device; it manages members, so either device can make a change.
 const PEER: u8 = 2;
 
@@ -69,6 +71,14 @@ impl Device {
 }
 /// Runs both devices over bounded pipes, so that a turn taken wrongly would block.
 fn run(a: &mut Device, b: &mut Device) -> (Result<RevisionId>, Result<RevisionId>) {
+    let (at_a, at_b) = run_with(Contents::History, a, b);
+    (at_a.map(|met| met.head), at_b.map(|met| met.head))
+}
+fn run_with(
+    contents: Contents,
+    a: &mut Device,
+    b: &mut Device,
+) -> (Result<Agreement>, Result<Agreement>) {
     let (mut from_b, mut to_a) = io::pipe().unwrap();
     let (mut from_a, mut to_b) = io::pipe().unwrap();
     let (key_a, key_b) = (key(a.seed), key(b.seed));
@@ -76,18 +86,12 @@ fn run(a: &mut Device, b: &mut Device) -> (Result<RevisionId>, Result<RevisionId
     let (store_a, store_b) = (a.shared(), b.shared());
     thread::scope(|scope| {
         let at_b = scope.spawn(move || {
-            let result = meet(store_b, &key_a, own_b, &mut from_a, &mut to_a);
-            result.map(|(hello, head)| {
-                assert_eq!(hello.from, own_a);
-                head
-            })
+            meet_with(store_b, &key_a, own_b, contents, &mut from_a, &mut to_a)
+                .inspect(|met| assert_eq!(met.hello.from, own_a))
         });
         let at_a = scope.spawn(move || {
-            let result = meet(store_a, &key_b, own_a, &mut from_b, &mut to_b);
-            result.map(|(hello, head)| {
-                assert_eq!(hello.from, own_b);
-                head
-            })
+            meet_with(store_a, &key_b, own_a, contents, &mut from_b, &mut to_b)
+                .inspect(|met| assert_eq!(met.hello.from, own_b))
         });
         (at_a.join().unwrap(), at_b.join().unwrap())
     })
