@@ -156,10 +156,12 @@ impl Session<'_> {
                 let Some((piece, end)) = channel.exchange.piece(slot) else {
                     return Ok(());
                 };
-                if channel.queue(Kind::Chunk, piece)? && channel.exchange.sent_piece(slot, end) {
-                    channel.tell(slot.offer.lamport);
+                if channel.queue(Kind::Chunk, piece)? {
+                    if channel.exchange.sent_piece(slot, end) {
+                        channel.tell(slot.offer.lamport);
+                    }
+                    self.count_passed(now);
                 }
-                self.count_passed(now);
                 return Ok(());
             }
         };
