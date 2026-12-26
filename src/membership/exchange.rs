@@ -607,7 +607,7 @@ fn puts_out(
         && (before.body().members.iter()).any(|member| member.key == *own)
         && body.members.iter().all(|member| member.key != *own)
         && is_later(own)
-        && (body.signers.iter()).all(|signer| may_remove(signer) && is_later(signer))
+        && matches!(&body.signers[..], [signer] if may_remove(signer) && is_later(signer))
         && removal.verify_signatures().is_ok())
 }
 
