@@ -6,8 +6,8 @@ use windows_sys::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
     System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-        RRF_RT_ANY, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
-        RegSetValueExW,
+        RRF_NOEXPAND, RRF_RT_ANY, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW,
+        RegOpenKeyExW, RegSetValueExW,
     },
 };
 
@@ -85,7 +85,8 @@ impl Key {
                 self.handle,
                 null(),
                 name.as_ptr(),
-                RRF_RT_ANY,
+                // Otherwise a text with variables comes back replaced, and as an ordinary one.
+                RRF_RT_ANY | RRF_NOEXPAND,
                 &mut kind,
                 buffer.as_mut_ptr().cast(),
                 &mut bytes,

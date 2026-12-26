@@ -52,6 +52,7 @@ fn resolved_windows_paths_get_their_usual_form() {
     for other in [
         r"\\?\UNC\server\share\x",
         r"\\?\Volume{1}\x",
+        r"\\?\UNC\server\C:\x",
         r"\\server\share\x",
         "/x",
     ] {
