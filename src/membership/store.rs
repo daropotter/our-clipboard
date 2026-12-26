@@ -396,7 +396,8 @@ fn advance(
 /// change which arrives together with the removal of its signer still counts, like one which came
 /// just before. If somebody is out after that, only one of two ways may be left, so it looks again.
 ///
-/// The memberships which `new` ends are over in the same way.
+/// For a device which has left by itself this does not hold, since its notice, one of `notices`, says up to
+/// where it knew the history. What it has signed later never counts, in whatever order that arrives.
 ///
 /// The first `in_history` of `kept` are the history which it follows before the removals and all others are
 /// looked at. What a peer says beside its history must not look like a second way on, nor like the only
@@ -406,17 +407,19 @@ fn settle(
     (kept, in_history): (&[Revision], usize),
     head: RevisionId,
     before: &Revoked,
-    new: &Notices,
+    notices: &Notices,
 ) -> (RevisionId, Revoked) {
     let ids: BTreeSet<RevisionId> = kept.iter().map(id_of).collect();
+    let before = &Revoked {
+        left: ends_of(notices, &ids),
+        ..before.clone()
+    };
     // As it can be written down, because the next start has nothing else to judge by.
     let revoke = |at| {
         let mut revoked = chain.revoke(head, at, before);
         let unkept = chain.unkept(&ids, revoked.removals.difference(&ids));
         revoked.unkept.extend(unkept);
         revoked.removals.retain(|id| ids.contains(id));
-        let left = new.iter().map(|(id, notice)| (*id, notice.last_head));
-        revoked.left.extend(left);
         revoked
     };
     let mut at = advance(chain, &kept[..in_history], head, before);
@@ -462,6 +465,16 @@ fn no_room(chain: &Chain<'_>, kept: &[Revision], head: RevisionId) -> Option<Sto
 /// The verified notices, by the admission which each of them ends.
 type Notices = BTreeMap<RevisionId, LeaveNotice>;
 
+/// In the form for [`Revoked::left`], for a device which keeps only `kept`.
+fn ends_of(
+    notices: &Notices,
+    kept: &BTreeSet<RevisionId>,
+) -> BTreeMap<RevisionId, Option<RevisionId>> {
+    let last = |notice: &LeaveNotice| Some(notice.last_head).filter(|id| kept.contains(id));
+    (notices.iter())
+        .map(|(admission, notice)| (*admission, last(notice)))
+        .collect()
+}
 /// Reads and checks the notices again.
 fn read_notices(
     connection: &Connection,
@@ -634,9 +647,7 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
         _ => Revoked {
             removals: read_ids(connection, "SELECT id FROM removals")?,
             unkept: read_unkept(connection)?,
-            left: (notices.iter())
-                .map(|(id, notice)| (*id, notice.last_head))
-                .collect(),
+            left: ends_of(&notices, &ids),
         },
     };
     let expected = match version {
@@ -799,9 +810,8 @@ impl MembershipStore {
         }
         let embedded = chain.embedded_notices(group, ids.iter().copied());
         let notices = first_notices(embedded.into_iter(), &Notices::new());
-        let left = notices.iter().map(|(id, notice)| (*id, notice.last_head));
         let revoked = Revoked {
-            left: left.collect(),
+            left: ends_of(&notices, &ids),
             ..Revoked::default()
         };
         drop(chain);
@@ -1016,7 +1026,9 @@ impl MembershipStore {
         };
         let settled = |kept: usize| {
             let part = (&all[..kept], kept.min(in_history));
-            settle(&chain, part, self.head, &self.revoked, &left_of(kept))
+            let mut notices = self.notices.clone();
+            notices.extend(left_of(kept));
+            settle(&chain, part, self.head, &self.revoked, &notices)
         };
         let too_many = |kept: usize| no_room(&chain, &all[..kept], settled(kept).0);
         // Everything, or the history alone, or nothing but whom the removals take out.
@@ -1038,6 +1050,13 @@ impl MembershipStore {
             self.commit(&all[stored..kept], head, revoked, left)?;
         }
         refused.map_or(Ok(true), Err)
+    }
+
+    /// Whether this notice, or another one for the same membership, has ended the last membership of its
+    /// device.
+    pub fn is_over(&self, notice: &LeaveNotice) -> Result<bool, StoreError> {
+        let trusted = self.trusted_members()?.contains(&notice.device);
+        Ok(!trusted && self.notices.contains_key(&notice.admitted_at))
     }
 
     /// The members of the list which have left, each with its own word for it.

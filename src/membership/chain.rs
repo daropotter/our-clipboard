@@ -125,8 +125,9 @@ pub struct Revoked {
     /// and on which changes they build.
     pub unkept: BTreeSet<([u8; 32], RevisionId)>,
     /// The memberships which their own devices have ended by leaving, by the revision which has added the
-    /// device, each with the last head which the device names.
-    pub left: BTreeMap<RevisionId, RevisionId>,
+    /// device, each with the last head which the device says it has known. None if that head is not known
+    /// here: then nobody can tell which of its changes are later than that.
+    pub left: BTreeMap<RevisionId, Option<RevisionId>>,
 }
 impl Revoked {
     pub fn len(&self) -> usize {
@@ -525,10 +526,8 @@ impl<'a> Chain<'a> {
         let counts = |end| signed.is_none_or(|change| !self.is_ancestor(change, end));
         if !revoked.left.is_empty()
             && let Some(admission) = self.admission(at, key)
-            && revoked
-                .left
-                .get(&admission)
-                .is_some_and(|last| counts(*last))
+            && let Some(last) = revoked.left.get(&admission)
+            && (signed.is_none() || last.is_some_and(counts))
         {
             return true;
         }

@@ -57,6 +57,25 @@ fn told(
         (teller.join().unwrap(), met)
     })
 }
+/// Shows this to a member, by a member which claims to stand at the last one, or at `claimed`.
+fn shown(
+    member: &Device,
+    by: u8,
+    (history, beside): (&[Revision], &[Revision]),
+    claimed: Option<&Revision>,
+) -> ExchangeError {
+    let claimed = claimed.or(history.last()).unwrap();
+    let script = [
+        hello(by, claimed).to_wire(),
+        batch(history),
+        batch(beside),
+        notices_message(&[]),
+    ]
+    .concat();
+    let (from, all) = (introduction(member.seed), Contents::WithRemovals);
+    let (input, output) = (&mut &script[..], &mut vec![]);
+    meet_with(member.shared(), &key(by), from, all, input, output).unwrap_err()
+}
 /// Both only tell each other that they were removed.
 fn both_tell(one: (&Device, &Revision), other: (&Device, &Revision)) -> [Answer; 2] {
     let (mut from_one, mut to_other) = io::pipe().unwrap();
@@ -140,21 +159,53 @@ fn only_a_removal_by_who_may_do_that_is_believed() {
     let _serial = serial();
     let base = with(pair(), |head| join(head, OWNER, LOST, false));
     let base = with(base, |head| join(head, OWNER, 4, false));
-    let unknown = join(base.last().unwrap(), OWNER, 5, false);
+    // With only one missed change, the device could check everything.
+    let missed = join(base.last().unwrap(), OWNER, 5, false);
+    let unknown = join(&missed, PEER, 8, false);
     let mut forged = remove(&unknown, PEER, LOST).to_wire();
     *forged.last_mut().unwrap() ^= 1;
-    for (what, revision, removed) in [
-        ("by a manager", remove(&unknown, PEER, LOST), true),
-        ("by another member", remove(&unknown, 4, LOST), false),
-        ("by nobody here", remove(&unknown, 5, LOST), false),
-        ("of another device", remove(&unknown, PEER, 4), false),
-        ("forged", Revision::from_wire(&forged).unwrap(), false),
-        ("no removal", join(&unknown, OWNER, 6, false), false),
+    // Device 5 has never been on this way.
+    let elsewhere = with(pair(), |head| join(head, OWNER, 5, false));
+    let elsewhere = with(elsewhere, |head| join(head, OWNER, 6, false));
+    let elsewhere = with(elsewhere, |head| join(head, OWNER, 7, false));
+    let elsewhere = elsewhere.last().unwrap();
+    for (what, before, revision, removed) in [
+        ("by a manager", &unknown, remove(&unknown, PEER, LOST), true),
+        (
+            "by another member",
+            &unknown,
+            remove(&unknown, 4, LOST),
+            false,
+        ),
+        ("by nobody here", &unknown, remove(&unknown, 5, LOST), false),
+        (
+            "of another device",
+            &unknown,
+            remove(&unknown, PEER, 4),
+            false,
+        ),
+        ("without it", elsewhere, remove(elsewhere, PEER, 5), false),
+        (
+            "after another one",
+            &unknown,
+            remove(elsewhere, PEER, 5),
+            false,
+        ),
+        (
+            "forged",
+            &unknown,
+            Revision::from_wire(&forged).unwrap(),
+            false,
+        ),
+        (
+            "no removal",
+            &unknown,
+            join(&unknown, OWNER, 6, false),
+            false,
+        ),
     ] {
         let mut lost = Device::new(LOST, &base);
-        let owner = Device::new(OWNER, &base);
-        let (_, met) = told(&owner, &lost, &revision, Contents::WithRemovals);
-        let error = met.unwrap_err();
+        let error = shown(&lost, OWNER, (&[before.clone(), revision], &[]), None);
         assert_eq!(error == ExchangeError::Removed, removed, "{what}");
         assert!(removed || error == ExchangeError::InvalidHistory, "{what}");
         assert!(lost.trusts(LOST));
@@ -163,7 +214,7 @@ fn only_a_removal_by_who_may_do_that_is_believed() {
 
 /// The connection is only for telling: it neither says that there is more nor anything of the session.
 #[test]
-fn whoever_tells_shows_only_the_removal() {
+fn whoever_tells_shows_only_the_removal_and_the_change_before() {
     let _serial = serial();
     let Story {
         known,
@@ -202,7 +253,10 @@ fn whoever_tells_shows_only_the_removal() {
         (id(&removal), removal.body().height)
     );
     assert_eq!(said.from.watermark, 0);
-    assert_eq!(receive_revisions(&mut sent), Ok(vec![removal.clone()]));
+    assert_eq!(
+        receive_revisions(&mut sent),
+        Ok(vec![known.last().unwrap().clone(), removal.clone()])
+    );
     assert_eq!(receive_revisions(&mut sent), Ok(vec![]));
     assert_eq!(receive_notices(&mut sent), Ok(vec![]));
     assert_eq!(sent, message(TOLD));
@@ -393,38 +447,36 @@ fn an_old_removal_does_not_say_that_this_device_was_removed() {
     let base = with(base, |head| join(head, OWNER, LOST, false));
     let junk = join(base.last().unwrap(), 4, 9, false);
     // These are of the time before the device was paired, and it does not know them.
-    let elsewhere = with(pair(), |head| join(head, OWNER, 6, false));
-    let elsewhere = remove(elsewhere.last().unwrap(), OWNER, 6);
+    let elsewhere = with(pair(), |head| join(head, OWNER, 7, false));
+    let elsewhere = with(elsewhere, |head| join(head, OWNER, 6, false));
+    let elsewhere = with(elsewhere, |head| remove(head, OWNER, 6));
+    // This one is of the device itself, on another way, and older than its membership.
+    let earlier = with(pair(), |head| join(head, OWNER, 7, false));
+    let earlier = with(earlier, |head| join(head, OWNER, LOST, false));
+    let earlier = with(earlier, |head| remove(head, OWNER, LOST));
     let mut member = Device::new(LOST, &base);
-    let mut shown = |history: &[Revision], claimed: &Revision| {
-        let script = [
-            hello(4, claimed).to_wire(),
-            batch(history),
-            batch(&[]),
-            notices_message(&[]),
-        ]
-        .concat();
-        let (from, all) = (introduction(LOST), Contents::WithRemovals);
-        let store = member.shared();
-        let mut sent = Vec::new();
-        let met = meet_with(store, &key(4), from, all, &mut &script[..], &mut sent);
+    let mut refuses = |history: &[Revision], claimed: Option<&Revision>| {
+        let error = shown(&member, 4, (history, &[]), claimed);
         assert!(member.trusts(LOST));
-        met.unwrap_err()
+        assert_eq!(error, ExchangeError::InvalidHistory);
     };
-    for old in [&base[4], &base[6], &elsewhere] {
-        let error = shown(&[old.clone(), junk.clone()], &junk);
-        assert_eq!(error, ExchangeError::InvalidHistory);
-        let error = shown(&[old.clone(), junk.clone()], old);
-        assert_eq!(error, ExchangeError::InvalidHistory);
+    for old in [&base[3..5], &base[5..7], &elsewhere[3..]] {
+        let with_junk = [old, from_ref(&junk)].concat();
+        refuses(&with_junk, None);
+        refuses(&with_junk, old.last());
     }
-    let refused = ExchangeError::InvalidHistory;
-    assert_eq!(shown(from_ref(&elsewhere), &elsewhere), refused);
+    refuses(&elsewhere[3..], None);
+    refuses(&earlier[3..], None);
     // A real one, but not as a device shows it which has only that to tell.
     let missed = join(base.last().unwrap(), OWNER, 7, false);
-    let real = remove(&missed, OWNER, LOST);
-    assert_eq!(shown(&[real.clone(), junk.clone()], &real), refused);
-    assert_eq!(shown(from_ref(&real), &junk), refused);
-    assert_eq!(shown(from_ref(&real), &real), ExchangeError::Removed);
+    let missed = join(&missed, OWNER, 8, false);
+    let real = [missed.clone(), remove(&missed, OWNER, LOST)];
+    let with_junk = [&real[..], from_ref(&junk)].concat();
+    refuses(&with_junk, real.last());
+    refuses(&real, Some(&junk));
+    refuses(&real[1..], None);
+    let error = shown(&member, 4, (&real, &[]), None);
+    assert_eq!(error, ExchangeError::Removed);
 }
 
 /// The signer of these is a member and may remove others, but it signed them in an earlier membership.
@@ -435,41 +487,24 @@ fn a_removal_of_an_earlier_membership_of_its_signer_does_not_say_that_either() {
     let base = with(base, |head| join(head, OWNER, LOST, false));
     let mut elsewhere = vec![join(base.last().unwrap(), OWNER, 5, false)];
     elsewhere = with(elsewhere, |head| join(head, OWNER, 6, false));
-    let lower = remove(&elsewhere[0], 4, LOST);
+    let lower = [elsewhere[1].clone(), remove(&elsewhere[1], 4, LOST)];
     elsewhere = with(elsewhere, |head| remove(head, OWNER, 6));
+    elsewhere = with(elsewhere, |head| join(head, OWNER, 6, false));
     elsewhere = with(elsewhere, |head| remove(head, 4, LOST));
-    let higher = elsewhere.last().unwrap().clone();
     let mut again = with(base.clone(), |head| join(head, OWNER, 7, false));
+    again = with(again, |head| remove(head, OWNER, 7));
     again = with(again, |head| remove(head, OWNER, 4));
     again = with(again, |head| join(head, OWNER, 4, true));
-    let junk = join(&higher, 5, 9, false);
+    let junk = join(elsewhere.last().unwrap(), 5, 9, false);
     let mut member = Device::new(LOST, &again);
-    let shown = |member: &mut Device, old: &Revision, beside: &[Revision]| {
-        let script = [
-            hello(4, old).to_wire(),
-            batch(from_ref(old)),
-            batch(beside),
-            notices_message(&[]),
-        ]
-        .concat();
-        let (from, all) = (introduction(LOST), Contents::WithRemovals);
-        let met = meet_with(
-            member.shared(),
-            &key(4),
-            from,
-            all,
-            &mut &script[..],
-            &mut vec![],
-        );
-        assert!(member.trusts(LOST) && member.trusts(4));
-        met.unwrap_err()
-    };
-    // Older than the present membership of the signer.
     let refused = ExchangeError::InvalidHistory;
-    assert_eq!(shown(&mut member, &lower, &[]), refused);
+    // Older than the present membership of the signer.
+    assert_eq!(shown(&member, 4, (&lower, &[]), None), refused);
     // Known already, and without effect.
     member.store().append(&elsewhere).unwrap();
-    assert_eq!(shown(&mut member, &higher, &[junk]), refused);
+    let known = (&elsewhere[3..], from_ref(&junk));
+    assert_eq!(shown(&member, 4, known, None), refused);
+    assert!(member.trusts(LOST) && member.trusts(4));
 }
 
 /// The lost device has removed the owner on a branch, then left by itself, and was paired again. What it did

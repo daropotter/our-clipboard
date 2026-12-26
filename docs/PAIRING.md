@@ -127,9 +127,9 @@ So it also works for a computer which is lost or switched off.
 - **What was sent before cannot be recalled.** That includes a text which was already handed to a connection, and
   everything the device has stored: its key, the member list and its history.
 - **A removed device which was away learns it when it comes back**, from any running member. Its client then says
-  `membership_refused` and why. The member shows it only the change which removes it, with the list of
-  that moment, and nothing about later changes or the session. If the device had missed other changes before
-  that one, it cannot check the way there; it then says so at each start, and its own list stays as it is.
+  `membership_refused` and why. The member shows it only the change which removes it and the one before, with the lists
+  of that moment, and nothing about later changes or the session. If the device had missed even more changes,
+  it cannot check the way there; it then says so at each start, and its own list stays as it is.
   A group of which only one device is left has no client which could tell it.
 - If the device was paired again and the member had not heard of that, it is the member which learns it.
 - The device returns only by a new pairing.
