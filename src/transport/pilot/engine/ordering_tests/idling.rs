@@ -11,7 +11,7 @@ use crate::transport::{chunks::CHUNK_BYTES, offer::Wish, pilot::group::tests::ap
 
 impl Steps<'_, '_> {
     /// Idle since the start, so that there is not even a clipboard which could be used.
-    fn starts_idle(&mut self) {
+    pub(super) fn starts_idle(&mut self) {
         self.session.clipboard = None;
         self.session.set_idle(true).unwrap();
     }

@@ -41,6 +41,7 @@ mod several;
 mod sources;
 mod stopping;
 mod turns;
+mod uncertain;
 mod waiting;
 mod without_clipboard;
 
