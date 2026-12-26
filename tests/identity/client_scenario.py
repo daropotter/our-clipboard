@@ -823,6 +823,12 @@ def gnome_scenario(env):
     step("gnome-extension-is-needed")
     sessions["a"].enable(False)
     config = str(launch_file("a-refused", "a"))
+
+    def stored():
+        places = Path(envs["a"]["OUR_CLIPBOARD_CONFIG_DIR"]), Path(envs["a"]["HOME"], ".local/share/keyrings")
+        return {path: path.read_bytes() if path.is_file() else None for place in places for path in place.rglob("*")}
+    before = stored()
+    assert before, "no credential store"
     # Neither an identity nor a token is there yet, and nobody has asked for one.
     no_token = {key: value for key, value in envs["a"].items() if key != "OUR_CLIPBOARD_RELAY_TOKEN"}
     refused = subprocess.run(["strace", "-f", "-qq", "-e", "trace=connect", "-o", str(root / "refused.trace"),
@@ -830,6 +836,7 @@ def gnome_scenario(env):
                              env=no_token, capture_output=True, text=True, timeout=20)
     assert refused.returncode == 2 and "Shell extension does not answer" in refused.stderr, refused.stderr
     assert not refused.stdout and "AF_INET" not in (root / "refused.trace").read_text(), "it went on"
+    assert stored() == before, "it changed an identity, an approval or a credential"
     sessions["a"].enable()
 
     room = secrets.token_hex(32)
@@ -853,8 +860,10 @@ def gnome_scenario(env):
         idle, away = client.states().count("idle"), events(client, "clipboard_unavailable")
         buffered, applied = client.log("Peer event buffered while Idle"), client.log("Applied p")
         action()
+        # Either can come first where login1 is asked, too.
         client.wait_state("idle", times=idle + 1)
-        assert events(client, "clipboard_unavailable") == away + 1, f"{current_step}: no reason was given"
+        wait_for(lambda: events(client, "clipboard_unavailable") > away, "the reason")
+        assert events(client, "clipboard_unavailable") == away + 1, f"{current_step}: the reason was repeated"
         assert reasons(client) == ["clipboard_unavailable"], f"{current_step}: {reasons(client)}"
         seed(other.side, "seed-request")
         client.wait_log("Peer event buffered while Idle", buffered + 1)
