@@ -384,14 +384,22 @@ def scenario():
     refused = cli("client", "run", "--config", str(LAUNCH), code=2, WAYLAND_DISPLAY="wayland-late",
                   XDG_SESSION_TYPE="wayland")
     assert "WAITING" not in refused, f"{current_step}: an ordinary client waited"
+    # What waiting cannot mend is refused at once.
+    settings = launch(HOME / "seconds.json", "a", seconds=100)
+    refused = cli("client", "autostart", "start", "--config", settings, code=2, WAYLAND_DISPLAY="wayland-late",
+                  XDG_SESSION_TYPE="wayland")
+    assert "no duration" in refused and "WAITING" not in refused, refused
     systemctl("unset-environment", "WAYLAND_DISPLAY")
+    launch(LAUNCH, "a", logind_idle=None)
     time.sleep(100)
     assert status()["running"] is False and unit()["MainPID"] == process, unit()
-    # Then the same process becomes a client, which says what is wrong. That is no crash.
+    # Then the same process looks at the launch file again. It is an error, no crash.
     wait_for(lambda: unit()["SubState"] == "failed", "the end of the wait", 40)
     assert time.monotonic() - waiting > 115, f"{current_step}: gave up early"
     assert (unit()["ExecMainPID"], unit()["ExecMainStatus"], unit()["NRestarts"]) == (process, "2", "0"), unit()
     assert "not waiting any longer" in journal(), journal()
+    wait_for(lambda: journal().count("has to stay Idle while the screen is locked") == 1, "the lost gate")
+    launch(LAUNCH, "a")
     logout()
     login()
     wait_state("ready")
@@ -419,7 +427,7 @@ def scenario():
     login()
     wait_for(lambda: unit()["SubState"] == "failed", "a start without the gate")
     assert (unit()["ExecMainStatus"], unit()["NRestarts"]) == ("2", "0"), unit()
-    wait_for(lambda: "has to stay Idle while the screen is locked" in journal(), "the reason in the journal")
+    wait_for(lambda: journal().count("has to stay Idle while the screen is locked") == 2, "the reason in the journal")
     launch(LAUNCH, "a")
     logout()
 

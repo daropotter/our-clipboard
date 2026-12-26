@@ -42,7 +42,10 @@ pub(crate) fn clipboard(
 ) -> std::result::Result<impl Fn() -> std::result::Result<bool, &'static str> + use<>, &'static str>
 {
     let mut args = launch.to_vec();
-    if !args.iter().any(|a| a == "--no-clipboard") {
+    if !["--no-clipboard", "--replace-clipboard"]
+        .iter()
+        .any(|known| args.iter().any(|a| a == known))
+    {
         args.push("--replace-clipboard".into());
     }
     let o = options(&args)?;
@@ -177,6 +180,7 @@ mod tests {
     #[test]
     fn asking_for_the_clipboard_needs_no_consent_but_right_options() {
         assert!(clipboard(&args(&[GATE])).is_ok());
+        assert!(clipboard(&args(&[GATE, "--replace-clipboard"])).is_ok());
         assert_eq!(clipboard(&args(&["--no-clipboard"])).unwrap()(), Ok(false));
         assert!(clipboard(&args(&["--unknown"])).is_err());
         assert_eq!(clipboard(&args(&[])).err(), Some(NEEDS_GATE));
