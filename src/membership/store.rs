@@ -553,8 +553,13 @@ fn is_consistent(chain: &Chain<'_>, head: RevisionId, revoked: &Revoked) -> bool
             .revision(id)
             .is_some_and(|body| body.kind == RevisionKind::Remove)
     };
+    // Not always at that revision itself: that can be an earlier removal of the same device.
+    let was_member = |id, key: &[u8; 32]| {
+        (chain.revision(id)).is_some_and(|body| body.members.iter().any(|m| m.key == *key))
+    };
     revoked.removals.iter().all(|id| is_removal(*id))
-        && (revoked.unkept.iter()).all(|(gone, known)| chain.admission(*known, gone).is_some())
+        && (revoked.unkept.iter())
+            .all(|(gone, known)| chain.lineage(*known).any(|id| was_member(id, gone)))
         && chain.revoke(head, head, revoked) == *revoked
 }
 
@@ -960,7 +965,8 @@ impl MembershipStore {
     }
 
     /// Takes over what devices have said about their own leaving. All of them have to be signed by their
-    /// devices, for this group. One which names no admission known here has no effect and is not kept.
+    /// devices, for this group. One which names no admission known here, or an earlier one of a device which
+    /// is listed again, has no effect and is not kept.
     pub fn depart(&mut self, notices: &[LeaveNotice]) -> Result<(), StoreError> {
         self.append_with(&[], &[], notices)
     }
@@ -995,6 +1001,13 @@ impl MembershipStore {
         let embedded = chain.embedded_notices(self.group, all[stored..].iter().map(id_of));
         let good = notices.iter();
         let good = good.filter(|notice| chain.admits(notice.admitted_at, &notice.device));
+        // Whoever repeats an old one changes nothing, not even what is stored.
+        let good = good.filter(|notice| {
+            let now = chain.admission(self.head, &notice.device);
+            now.is_none_or(|now| {
+                now == notice.admitted_at || !chain.is_ancestor(notice.admitted_at, now)
+            })
+        });
         let left = first_notices(good.chain(embedded), &self.notices);
         let left_of = |kept: usize| -> Notices {
             let known = |id: &RevisionId| all[..kept].iter().any(|known| id_of(known) == *id);
@@ -1062,7 +1075,20 @@ impl MembershipStore {
         self.head = head;
         self.revoked = revoked;
         self.notices.extend(left);
+        #[cfg(test)]
+        self.assert_it_opens_again();
         Ok(())
+    }
+
+    /// Nothing may be written which the next start would refuse.
+    #[cfg(test)]
+    fn assert_it_opens_again(&self) {
+        let owner = (self.connection)
+            .query_row("SELECT owner FROM local", [], |row| row.get(0))
+            .expect("an owner");
+        let saved = load(&self.connection, &owner).expect("what was written is accepted");
+        assert!(saved.head == self.head && saved.revoked == self.revoked);
+        assert!(saved.notices == self.notices);
     }
 
     #[cfg(test)]

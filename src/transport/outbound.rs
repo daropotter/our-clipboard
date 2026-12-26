@@ -559,7 +559,7 @@ fn relay_request(url: &str) -> R<tungstenite::http::Request<()>> {
     Ok(request)
 }
 /// Static address validation only: no DNS, socket, credential or clipboard access.
-#[cfg(feature = "clipboard")]
+#[cfg(any(feature = "clipboard", feature = "os-keyring"))]
 pub(crate) fn validate_relay_address(url: &str) -> R<()> {
     relay_request(url).map(|_| ())
 }
