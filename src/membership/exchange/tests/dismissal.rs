@@ -259,7 +259,7 @@ fn a_device_which_was_paired_again_corrects_whoever_counts_it_as_removed() {
             .unwrap();
         let mut back = Device::new(LOST, &again);
         let (said, met) = told(&owner, &back, removal, contents);
-        assert_eq!(said, Ok(Answer::Nothing));
+        assert_eq!(said, Ok(Answer::NoEffect));
         let error = met.unwrap_err();
         assert_eq!(
             error == ExchangeError::NothingNew,
@@ -282,11 +282,11 @@ fn a_removed_device_cannot_bring_in_anything_when_it_is_told() {
     own_changes = with(own_changes, |head| join(head, 9, LOST, true));
     // For itself it has removed the owner before that. Everybody else can still tell it.
     let revenge = with(base.clone(), |head| remove(head, LOST, OWNER));
-    for (changes, answer) in [(revenge, Answer::Nothing), (own_changes, Answer::Stored)] {
+    for (changes, answer) in [(revenge, Answer::NoEffect), (own_changes, Answer::Stored)] {
         let mut lost = Device::new(LOST, &changes);
         let (said, _) = told(&owner, &lost, &removal, Contents::WithRemovals);
         assert_eq!(said, Ok(answer));
-        assert_eq!(lost.trusts(LOST), answer == Answer::Nothing);
+        assert_eq!(lost.trusts(LOST), answer == Answer::NoEffect);
         let store = owner.shared().lock().unwrap();
         assert_eq!(store.head(), Ok(id(&removal)));
         assert_eq!(store.revisions().unwrap().len(), base.len() + 1);

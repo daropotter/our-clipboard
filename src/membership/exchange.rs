@@ -649,11 +649,13 @@ fn puts_out(
 /// What came of telling a device something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
-    /// It has stored it, and does as it says.
+    /// It has stored it, and does as it says. Or it knew that already.
     Stored,
     /// It has heard it, but could not store it.
     Refused,
-    /// It does not count as told: it had nothing to judge that by, knows better, or only tells as well.
+    /// It has judged it, and it changes nothing: that membership was over, and there is a later one.
+    NoEffect,
+    /// It does not count as told, because it only tells as well or was the one to learn something.
     Nothing,
 }
 
@@ -838,7 +840,7 @@ fn tell(
     };
     Ok(match stored {
         true => Answer::Stored,
-        false => Answer::Nothing,
+        false => Answer::NoEffect,
     })
 }
 

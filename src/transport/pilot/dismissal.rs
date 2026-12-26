@@ -92,7 +92,7 @@ impl Dismissal {
             let first = match answer {
                 Some(Answer::Stored) => self.told.insert(search.end),
                 Some(Answer::Refused) => self.refused.insert(search.end),
-                Some(Answer::Nothing) | None => false,
+                Some(Answer::NoEffect | Answer::Nothing) | None => false,
             };
             if first
                 && (self.due.iter())

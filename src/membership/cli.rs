@@ -365,11 +365,12 @@ fn told(
 ) -> Result<(String, Option<&'static str>), &'static str> {
     let rest = Farewell::heard(profile, own, notice, &met.told).map_err(|e| e.message())?;
     let line = |key: &[u8; 32]| {
-        let why = match met.older.contains(key) {
-            true => {
-                "  (has an earlier version, which cannot be told; use 'group remove' on a member)"
-            }
-            false => "",
+        let why = if met.older.contains(key) {
+            "  (has an earlier version, which cannot be told; use 'group remove' on a member)"
+        } else if met.later.contains(key) {
+            "  (says that this device was paired again since)"
+        } else {
+            ""
         };
         format!("\n  {}{why}", DeviceId::from_public_key(key).fingerprint())
     };

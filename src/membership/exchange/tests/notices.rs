@@ -176,7 +176,7 @@ fn an_old_goodbye_is_not_taken_for_a_new_one() {
     let again = with(again, |head| join(head, OWNER, LEAVER, false));
     let mut member = Device::new(PEER, &again);
     let (said, met) = goodbye(&mut member, &notice);
-    assert_eq!(said, Ok(Answer::Nothing));
+    assert_eq!(said, Ok(Answer::NoEffect));
     assert_eq!(met.unwrap_err(), ExchangeError::NothingNew);
     assert!(member.trusts(LEAVER));
     // One which lacks the pairing cannot judge it.
