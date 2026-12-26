@@ -8,7 +8,7 @@ use super::*;
 use crate::{
     identity::{DeviceId, DeviceIdentity},
     membership::{
-        GroupId, MAX_GROUP_DEVICES,
+        GroupId, MAX_GROUP_DEVICES, Revision,
         exchange::{self, Contents, ExchangeError, Introduction},
         store::MembershipStore,
     },
@@ -116,6 +116,18 @@ impl Member {
             return store.dismissed().map_err(|_| Error::Worker);
         }
         Ok(Vec::new())
+    }
+    /// See [`exchange::dismiss`].
+    pub fn dismiss(
+        &self,
+        peer: &[u8; 32],
+        removal: &Revision,
+        contents: exchange::Contents,
+        input: &mut impl std::io::Read,
+        output: &mut impl std::io::Write,
+    ) -> std::result::Result<exchange::Answer, ExchangeError> {
+        let ends = (&self.key(), peer);
+        exchange::dismiss(&self.store, ends, removal, contents, input, output)
     }
     /// One end of a connection which only tells `key` that it was removed. None if it is trusted.
     pub fn pair_with_removed(&self, key: &[u8; 32]) -> Option<ApprovedPair> {
@@ -281,6 +293,8 @@ fn refused(error: ExchangeError) -> Failure {
     let failure = match error {
         // A device whose head has just moved connects again at once.
         ExchangeError::Transport | ExchangeError::Superseded => return Failure::Transport,
+        // Nothing is wrong with this device. The other one will find out, or go away.
+        ExchangeError::NothingNew => Failure::Transport,
         ExchangeError::InvalidMessage => Failure::Protocol,
         ExchangeError::OtherDevice => Failure::PeerRejected,
         ExchangeError::Conflict | ExchangeError::TrustDiffers => Failure::MembershipConflict,

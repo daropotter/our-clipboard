@@ -1,5 +1,6 @@
 //! A removed device which comes back learns that, and nothing else.
 use super::*;
+use std::slice::from_ref;
 
 /// The removed device. Its peer is the owner, or whoever else is still a member.
 const LOST: u8 = 3;
@@ -25,25 +26,54 @@ fn story(missed: usize) -> Story {
         removal,
     }
 }
-/// The lost device meets the owner as always, and the owner tells it. Returns what each has made of it.
+impl Story {
+    /// The owner, who knows everything.
+    fn owner(&self) -> Device {
+        let after = [self.removal.clone(), self.later.clone()];
+        Device::new(OWNER, &[&self.known[..], &self.missed, &after].concat())
+    }
+}
+/// A member meets the owner as always, and the owner tells it. Returns what each has made of it.
 fn told(
-    lost: &mut Device,
+    owner: &Device,
+    member: &Device,
     removal: &Revision,
     contents: Contents,
-) -> (Result<bool>, Result<Agreement>) {
-    let (mut from_owner, mut to_lost) = io::pipe().unwrap();
-    let (mut from_lost, mut to_owner) = io::pipe().unwrap();
-    let store = lost.shared();
+) -> (Result<Answer>, Result<Agreement>) {
+    let (mut from_teller, mut to_member) = io::pipe().unwrap();
+    let (mut from_member, mut to_teller) = io::pipe().unwrap();
+    let (own, peer) = (key(owner.seed), key(member.seed));
+    let store = owner.shared();
     thread::scope(|scope| {
-        let owner = scope.spawn(move || {
-            let ends = ((group(), key(OWNER)), &key(LOST));
-            dismiss(ends, removal, contents, &mut from_lost, &mut to_lost)
+        let teller = scope.spawn(move || {
+            let (input, output) = (&mut from_member, &mut to_member);
+            dismiss(store, (&own, &peer), removal, contents, input, output)
         });
-        let own = introduction(LOST);
-        let (input, output) = (&mut from_owner, &mut to_owner);
-        let met = meet_with(store, &key(OWNER), own, contents, input, output);
-        drop((from_owner, to_owner));
-        (owner.join().unwrap(), met)
+        let from = introduction(member.seed);
+        let (input, output) = (&mut from_teller, &mut to_teller);
+        let met = meet_with(member.shared(), &own, from, contents, input, output);
+        drop((from_teller, to_teller));
+        (teller.join().unwrap(), met)
+    })
+}
+/// Both only tell each other that they were removed.
+fn both_tell(one: (&Device, &Revision), other: (&Device, &Revision)) -> [Answer; 2] {
+    let (mut from_one, mut to_other) = io::pipe().unwrap();
+    let (mut from_other, mut to_one) = io::pipe().unwrap();
+    let keys = [one.0, other.0].map(|device| key(device.seed));
+    let all = Contents::WithRemovals;
+    let [ours, theirs] = [one.0.shared(), other.0.shared()];
+    thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            let (input, output) = (&mut from_other, &mut to_other);
+            dismiss(ours, (&keys[0], &keys[1]), one.1, all, input, output)
+        });
+        let (input, output) = (&mut from_one, &mut to_one);
+        let second = dismiss(theirs, (&keys[1], &keys[0]), other.1, all, input, output);
+        drop((from_one, to_one));
+        // One of them can have hung up, because it has learned something.
+        let answer = |result: Result<Answer>| result.unwrap_or(Answer::Nothing);
+        [answer(first.join().unwrap()), answer(second)]
     })
 }
 
@@ -53,8 +83,8 @@ fn a_removed_device_stores_its_removal_and_nothing_else() {
     for contents in [Contents::History, Contents::WithRemovals] {
         let story = story(0);
         let mut lost = Device::new(LOST, &story.known);
-        let (said, met) = told(&mut lost, &story.removal, contents);
-        assert_eq!(said, Ok(true));
+        let (said, met) = told(&story.owner(), &lost, &story.removal, contents);
+        assert_eq!(said, Ok(Answer::Stored));
         assert_eq!(met.unwrap_err(), ExchangeError::NotAMember);
         assert_eq!(lost.stored_head(), id(&story.removal));
         assert_eq!(
@@ -74,8 +104,8 @@ fn a_removed_device_which_has_missed_more_is_told_and_changes_nothing() {
         let story = story(2);
         assert_eq!(story.missed.len(), 2);
         let mut lost = Device::new(LOST, &story.known);
-        let (said, met) = told(&mut lost, &story.removal, contents);
-        assert_eq!(said, Ok(false));
+        let (said, met) = told(&story.owner(), &lost, &story.removal, contents);
+        assert_eq!(said, Ok(Answer::Refused));
         assert_eq!(met.unwrap_err(), ExchangeError::Removed);
         assert_eq!(lost.stored_head(), id(story.known.last().unwrap()));
         assert_eq!(lost.store().revisions().unwrap().len(), story.known.len());
@@ -88,9 +118,10 @@ fn a_removal_beside_a_change_of_the_removed_device_itself_counts_there_too() {
     let _serial = serial();
     let base = with(pair(), |head| join(head, OWNER, LOST, true));
     let removal = remove(base.last().unwrap(), PEER, LOST);
+    let owner = Device::new(OWNER, &[&base[..], from_ref(&removal)].concat());
     let mut lost = Device::new(LOST, &with(base, |head| join(head, LOST, 9, false)));
-    let (said, met) = told(&mut lost, &removal, Contents::WithRemovals);
-    assert_eq!(said, Ok(true));
+    let (said, met) = told(&owner, &lost, &removal, Contents::WithRemovals);
+    assert_eq!(said, Ok(Answer::Stored));
     assert!(met.is_err());
     assert!(!lost.trusts(LOST));
 }
@@ -113,7 +144,8 @@ fn only_a_removal_by_who_may_do_that_is_believed() {
         ("no removal", join(&unknown, OWNER, 6, false), false),
     ] {
         let mut lost = Device::new(LOST, &base);
-        let (_, met) = told(&mut lost, &revision, Contents::WithRemovals);
+        let owner = Device::new(OWNER, &base);
+        let (_, met) = told(&owner, &lost, &revision, Contents::WithRemovals);
         let error = met.unwrap_err();
         assert_eq!(error == ExchangeError::Removed, removed, "{what}");
         assert!(removed || error == ExchangeError::InvalidHistory, "{what}");
@@ -131,14 +163,23 @@ fn whoever_tells_shows_only_the_removal() {
         later,
         ..
     } = story(0);
-    let ends = ((group(), key(OWNER)), &key(LOST));
+    let owner = Device::new(OWNER, &[&known[..], from_ref(&removal)].concat());
+    let ends = (&key(OWNER), &key(LOST));
     // The lost device claims everything it could to get more.
     let mut claim = hello(LOST, &later);
     claim.height = 0;
     let script = [claim.to_wire(), batch(&known), batch(&[]), message(REFUSED)].concat();
     let mut sent = Vec::new();
     let all = Contents::WithRemovals;
-    dismiss(ends, &removal, all, &mut &script[..], &mut sent).unwrap();
+    let answer = dismiss(
+        owner.shared(),
+        ends,
+        &removal,
+        all,
+        &mut &script[..],
+        &mut sent,
+    );
+    assert_eq!(answer, Ok(Answer::Refused));
     let mut sent = &sent[..];
     let said = GroupHello::receive(&mut sent).unwrap();
     assert_eq!(
@@ -148,8 +189,7 @@ fn whoever_tells_shows_only_the_removal() {
     assert_eq!(said.from.watermark, 0);
     assert_eq!(receive_revisions(&mut sent), Ok(vec![removal.clone()]));
     assert_eq!(receive_revisions(&mut sent), Ok(vec![]));
-    assert_eq!(sent.len(), 5 + 1 + 32 + 32);
-    assert_eq!(&sent[6..38], id(&removal).0);
+    assert_eq!(sent, message(TOLD));
 
     // Not to another device or group.
     let mut elsewhere = hello(LOST, &later);
@@ -160,8 +200,162 @@ fn whoever_tells_shows_only_the_removal() {
     ] {
         let mut sent = Vec::new();
         let script = [wrong.to_wire(), batch(&known), batch(&[])].concat();
-        let result = dismiss(ends, &removal, all, &mut &script[..], &mut sent);
+        let result = dismiss(
+            owner.shared(),
+            ends,
+            &removal,
+            all,
+            &mut &script[..],
+            &mut sent,
+        );
         assert_eq!(result, Err(error));
         assert_eq!(sent.len(), HELLO_BYTES);
     }
+}
+
+/// The owner has not heard that the device was paired again. It learns that from it, and nobody is told
+/// anything false.
+#[test]
+fn a_device_which_was_paired_again_corrects_whoever_counts_it_as_removed() {
+    let _serial = serial();
+    let known = with(pair(), |head| join(head, OWNER, LOST, true));
+    let gone = with(known.clone(), |head| remove(head, OWNER, LOST));
+    let again = with(gone.clone(), |head| join(head, PEER, LOST, true));
+    let removal = gone.last().unwrap();
+    for contents in [Contents::History, Contents::WithRemovals] {
+        let mut owner = Device::new(OWNER, &gone);
+        let mut back = Device::new(LOST, &again);
+        let (said, met) = told(&owner, &back, removal, contents);
+        assert_eq!(said, Ok(Answer::Nothing));
+        // It connects again at once, and finds a member.
+        assert_eq!(met.unwrap_err(), ExchangeError::Transport);
+        assert!(back.trusts(LOST) && owner.trusts(LOST));
+        assert_eq!(owner.stored_head(), id(again.last().unwrap()));
+        let (at_owner, at_back) = run_with(contents, &mut owner, &mut back);
+        assert!(at_owner.is_ok() && at_back.is_ok());
+    }
+
+    // It can be that the owner cannot follow. Then the device is still not told anything false.
+    let mut owner = Device::new(OWNER, &gone);
+    owner
+        .store()
+        .append(&[join(removal, OWNER, 9, false)])
+        .unwrap();
+    let mut back = Device::new(LOST, &again);
+    let (said, met) = told(&owner, &back, removal, Contents::WithRemovals);
+    assert_eq!(said, Ok(Answer::Nothing));
+    assert_eq!(met.unwrap_err(), ExchangeError::NothingNew);
+    assert!(back.trusts(LOST) && !owner.trusts(LOST));
+    assert_eq!(owner.store().revisions().unwrap().len(), gone.len() + 1);
+}
+
+/// Whatever the removed device says of itself, a member which tells it so keeps nothing of it.
+#[test]
+fn a_removed_device_cannot_bring_in_anything_when_it_is_told() {
+    let _serial = serial();
+    let base = with(pair(), |head| join(head, OWNER, LOST, true));
+    let removal = remove(base.last().unwrap(), OWNER, LOST);
+    let owner = Device::new(OWNER, &[&base[..], from_ref(&removal)].concat());
+    let mut own_changes = with(base.clone(), |head| join(head, LOST, 9, true));
+    own_changes = with(own_changes, |head| remove(head, 9, LOST));
+    own_changes = with(own_changes, |head| join(head, 9, LOST, true));
+    // For itself it has removed the owner before that. Everybody else can still tell it.
+    let revenge = with(base.clone(), |head| remove(head, LOST, OWNER));
+    for (changes, answer) in [(revenge, Answer::Nothing), (own_changes, Answer::Stored)] {
+        let mut lost = Device::new(LOST, &changes);
+        let (said, _) = told(&owner, &lost, &removal, Contents::WithRemovals);
+        assert_eq!(said, Ok(answer));
+        assert_eq!(lost.trusts(LOST), answer == Answer::Nothing);
+        let store = owner.shared().lock().unwrap();
+        assert_eq!(store.head(), Ok(id(&removal)));
+        assert_eq!(store.revisions().unwrap().len(), base.len() + 1);
+    }
+}
+
+/// Each has heard that the other one was removed. Neither takes the talk of the other one for an answer.
+#[test]
+fn two_devices_which_both_only_tell_do_not_count_as_told() {
+    let _serial = serial();
+    let base = with(pair(), |head| join(head, OWNER, 4, true));
+    let last = base.last().unwrap();
+    let without_peer = remove(last, OWNER, PEER);
+    let without_owner = remove(last, 4, OWNER);
+    let mut owner = Device::new(OWNER, &[&base[..], from_ref(&without_peer)].concat());
+    let mut peer = Device::new(PEER, &[&base[..], from_ref(&without_owner)].concat());
+    let answers = both_tell((&owner, &without_peer), (&peer, &without_owner));
+    assert_eq!(answers, [Answer::Nothing; 2]);
+    // The owner has learned that a member which it trusts has removed it.
+    assert!(!owner.trusts(OWNER));
+    // That was signed by the owner before, so the peer learns the same if it was not gone already.
+    let all = Contents::WithRemovals;
+    peer.store().append(from_ref(&without_peer)).unwrap();
+    assert!(peer.trusts(PEER));
+    assert!(told(&peer, &owner, &without_owner, all).0.is_ok());
+}
+
+/// The lost device has removed the owner, and was removed by it, while they were apart. A friend goes on
+/// telling the owner so. The owner has paired the device again.
+#[test]
+fn the_revenge_of_a_device_puts_nobody_out_who_has_paired_it_again() {
+    let _serial = serial();
+    let base = with(pair(), |head| join(head, OWNER, 4, false));
+    let base = with(base, |head| join(head, OWNER, LOST, true));
+    let revenge = remove(base.last().unwrap(), LOST, OWNER);
+    let gone = with(base.clone(), |head| remove(head, OWNER, LOST));
+    let again = with(gone.clone(), |head| join(head, OWNER, LOST, true));
+    let mut friend = Device::new(PEER, &[&base[..], from_ref(&revenge)].concat());
+    assert_eq!(
+        friend.store().dismissed(),
+        Ok(vec![(key(OWNER), revenge.clone())])
+    );
+    for own in [&gone, &again] {
+        let mut owner = Device::new(OWNER, own);
+        for contents in [Contents::History, Contents::WithRemovals] {
+            let friend = Device::new(PEER, &[&base[..], from_ref(&revenge)].concat());
+            told(&friend, &owner, &revenge, contents).1.unwrap_err();
+            assert!(owner.trusts(OWNER));
+            assert_eq!(owner.stored_head(), id(own.last().unwrap()));
+            assert!(owner.trusts(OWNER));
+        }
+        // Nor by the ordinary way.
+        let mut friend = Device::new(PEER, &[&base[..], from_ref(&revenge)].concat());
+        let _ = run_with(Contents::WithRemovals, &mut friend, &mut owner);
+        assert!(owner.trusts(OWNER));
+    }
+}
+
+/// Any member can repeat what everybody has seen, together with something wrong.
+#[test]
+fn an_old_removal_does_not_say_that_this_device_was_removed() {
+    let _serial = serial();
+    let base = with(pair(), |head| join(head, OWNER, 4, false));
+    let base = with(base, |head| join(head, OWNER, 5, false));
+    let base = with(base, |head| remove(head, OWNER, 5));
+    let base = with(base, |head| join(head, OWNER, LOST, false));
+    let base = with(base, |head| remove(head, OWNER, LOST));
+    let base = with(base, |head| join(head, OWNER, LOST, false));
+    let junk = join(base.last().unwrap(), 4, 9, false);
+    // These are of the time before the device was paired, and it does not know them.
+    let elsewhere = with(pair(), |head| join(head, OWNER, 6, false));
+    let elsewhere = remove(elsewhere.last().unwrap(), OWNER, 6);
+    let mut member = Device::new(LOST, &base);
+    let mut shown = |history: &[Revision], claimed: &Revision| {
+        let script = [hello(4, claimed).to_wire(), batch(history), batch(&[])].concat();
+        let (from, all) = (introduction(LOST), Contents::WithRemovals);
+        let store = member.shared();
+        let mut sent = Vec::new();
+        let met = meet_with(store, &key(4), from, all, &mut &script[..], &mut sent);
+        assert!(member.trusts(LOST));
+        met.unwrap_err()
+    };
+    for old in [&base[4], &base[6], &elsewhere] {
+        let error = shown(&[old.clone(), junk.clone()], &junk);
+        assert_eq!(error, ExchangeError::InvalidHistory);
+        let error = shown(&[old.clone(), junk.clone()], old);
+        assert_eq!(error, ExchangeError::InvalidHistory);
+    }
+    assert_eq!(
+        shown(from_ref(&elsewhere), &elsewhere),
+        ExchangeError::InvalidHistory
+    );
 }

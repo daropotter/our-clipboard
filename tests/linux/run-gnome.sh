@@ -3,10 +3,12 @@ set -euo pipefail
 ulimit -c 0
 if [ "${OUR_CLIPBOARD_PRIVATE_BUS:-}" != 1 ]; then
     export OUR_CLIPBOARD_PRIVATE_BUS=1
+    # Before the bus starts, for the settings service which it starts: the Shell notices
+    # changed settings through a file there.
+    export XDG_RUNTIME_DIR="$(mktemp -d)"
     exec dbus-run-session -- bash "$0" "$@"
 fi
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
-export XDG_RUNTIME_DIR="$(mktemp -d)"
 export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME
 export LIBGL_ALWAYS_SOFTWARE=1
 export MUTTER_DEBUG_DUMMY_MODE_SPECS=1280x720
