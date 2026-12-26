@@ -768,13 +768,13 @@ def group_scenario(env):
     old_notice = farewell.read_bytes()
     at_relay = ["--relay", relay_url(), "--relay-ca", str(root / "relay.pem"), "--profile", "group-b"]
 
-    def notify():
+    def notify(expected):
         result = subprocess.run([binary, "group", "notify", *at_relay], env=env, capture_output=True, text=True,
                                 timeout=180)
-        assert result.returncode == 0, f"{current_step}: notify exit {result.returncode}: {result.stderr}"
+        assert result.returncode == expected, f"{current_step}: notify exit {result.returncode}: {result.stderr}"
         return result.stdout
 
-    assert "A member was told" in notify(), f"{current_step}: nobody was told"
+    assert notify(0).split("Told:")[1].split()[0] == fingerprints["a"], f"{current_step}: a was not told"
     assert not farewell.exists(), "a delivered notice was kept"
     a.wait_log("The other device has left the group.")
     a.wait_state("membership_refused")
@@ -791,7 +791,9 @@ def group_scenario(env):
     shutil.copytree(config / "group-b", present, copy_function=shutil.copy2)
     confirmed("leave-b-again", "leave", "--profile", "group-b")
     farewell.write_bytes(old_notice)
-    notify()
+    # a has got it, and says that it is about the earlier membership.
+    assert "paired again since" in notify(2), f"{current_step}: the old notice did not arrive"
+    assert farewell.read_bytes() == old_notice, "a notice which nobody has taken was given up"
     shutil.rmtree(config / "group-b")
     present.rename(config / "group-b")
     b = Client("group-b-again", "b", env, group="group")
