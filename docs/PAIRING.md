@@ -222,7 +222,9 @@ It stores each removal together with whether it has applied it, because the orde
 | of a removal which was signed by a device before that one was removed and paired again | stays a member here; the removal ended with the membership of its signer |
 
 - A removal which finds no room, because there are too many versions of the list already, is not
-  kept, but still applied. What else the other device has to say counts as usual.
+  kept, but still applied. What else the other device has to say counts as usual. Any member can use up that
+  room with changes of its own, and nothing frees it again. Removals still count then, and so does the common
+  list, but another split cannot be kept. A new group is the only way out of that.
 - **A new pairing counts only if it is approved by somebody independent of the removed device**: a member which
   the one who removed it knew as well, or one which such a member has added.
 - **A change by a removed device is not followed** where its removal is known. It is kept as another version
