@@ -1,4 +1,5 @@
 //! Content-free native clipboard notifications. Observing a change never reads text.
+use crate::wait::Changes;
 use std::{
     marker::PhantomData,
     rc::Rc,
@@ -36,6 +37,10 @@ pub(crate) fn needs_gnome() -> Result<bool, &'static str> {
         Err(error) => Err(error),
     }
 }
+
+/// How often the counter of a system is looked at which does not tell of a change by itself.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const SAMPLE: Duration = Duration::from_millis(30);
 
 pub struct Watcher {
     backend: Backend,
@@ -158,6 +163,23 @@ impl Watcher {
             Backend::Gnome(w) => w.superseded(),
             #[cfg(not(target_os = "linux"))]
             _ => Ok(false),
+        }
+    }
+
+    /// How one who waits longer than [`Self::wait`] does learns of a change.
+    pub(crate) fn changes(&self) -> Changes<'_> {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => Changes::Signalled(w.signal()),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => Changes::Signalled(w.signal()),
+            // Its counter is asked no more often than this.
+            #[cfg(target_os = "linux")]
+            Backend::Gnome(_) => Changes::every(Duration::from_millis(100)),
+            #[cfg(target_os = "windows")]
+            Backend::Windows(_) => Changes::every(SAMPLE),
+            #[cfg(target_os = "macos")]
+            Backend::Macos(_) => Changes::every(SAMPLE),
         }
     }
 

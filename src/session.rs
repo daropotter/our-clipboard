@@ -2,6 +2,7 @@
 use crate::{
     clipboard::TextClipboard,
     origin::{BUSY, TaggedClipboard, UNREAD},
+    wait::Changes,
     watch::Watcher,
 };
 use std::time::{Duration, Instant};
@@ -20,6 +21,10 @@ pub(crate) trait NativeSession {
     fn rebaseline_observer(&mut self) -> Result<(), &'static str>;
     fn apply_received_text(&mut self, text: &str) -> Result<(), &'static str>;
     fn next_local_text(&mut self, timeout: Duration) -> Result<Option<String>, &'static str>;
+    /// How to learn that a call of [`Self::next_local_text`] may find something.
+    fn changes(&self) -> Changes<'_> {
+        Changes::every(Duration::from_millis(15))
+    }
     /// Whether the latest local copy was above the text limit and was not sent.
     fn take_too_large(&mut self) -> bool {
         false
@@ -44,6 +49,9 @@ impl NativeSession for ClipboardSession {
     }
     fn take_too_large(&mut self) -> bool {
         ClipboardSession::take_too_large(self)
+    }
+    fn changes(&self) -> Changes<'_> {
+        self.native.watcher.changes()
     }
 }
 
@@ -238,7 +246,8 @@ fn observe(
         return Err(error);
     }
     let deadline = native.now() + timeout;
-    while let Some(remaining) = deadline.checked_duration_since(native.now()) {
+    let mut remaining = timeout;
+    loop {
         if retry.unread {
             // One read covers every change seen so far.
             for _ in 0..64 {
@@ -267,6 +276,11 @@ fn observe(
                     return Ok(Some(text));
                 }
             }
+        }
+        // Also a caller which gives no time at all has looked once.
+        match deadline.checked_duration_since(native.now()) {
+            Some(left) if !timeout.is_zero() => remaining = left,
+            _ => break,
         }
     }
     Ok(None)

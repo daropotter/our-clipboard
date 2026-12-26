@@ -25,6 +25,12 @@ const MAX_FRAME: usize = 64 * 1024;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(120);
 const SESSION_LIMIT: Duration = Duration::from_secs(3600);
+/// Longest a reader waits for its socket before it looks at it again anyway. It normally wakes as
+/// soon as there is something to read. This bounds the delay where it would not: a failure which
+/// only the writer has seen, or a system which does not report that the socket was shut down.
+const READ_REST: Duration = Duration::from_millis(250);
+/// The same before the peers are connected, where the deadline and cancellation are looked at.
+const SETUP_REST: Duration = Duration::from_millis(100);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_WAITING: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,7 +244,7 @@ impl Read for Network {
             }
             match self.socket.read(b) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && !self.poll => {
-                    thread::sleep(Duration::from_millis(1))
+                    crate::wait::readable(&self.socket, SETUP_REST)
                 }
                 r => return r,
             }
@@ -415,6 +421,10 @@ impl Write for Secure {
 }
 struct Shared {
     stream: Mutex<Secure>,
+    /// The socket under `stream`, to wait for it without the lock.
+    socket: TcpStream,
+    /// [`READ_REST`], or longer in a test which must not depend on it.
+    rest: Duration,
     failed: AtomicBool,
 }
 pub struct RelayReader(Arc<Shared>);
@@ -437,19 +447,24 @@ impl Read for RelayReader {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             let result = {
-                self.0
+                let mut stream = self
+                    .0
                     .stream
                     .lock()
-                    .map_err(|_| io::ErrorKind::BrokenPipe)?
-                    .read(b)
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                match stream.read(b) {
+                    // All which had arrived is used up, so only the socket can bring more. A
+                    // write of the other thread does not read from it. What a read or an earlier
+                    // write has left to send goes out first, as nobody else may come to do it.
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => stream.flush().and(Err(e)),
+                    result => result,
+                }
             };
             match result {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    crate::wait::readable(&self.0.socket, self.0.rest)
+                }
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                     thread::sleep(Duration::from_millis(2))
                 }
                 r => {
@@ -761,8 +776,11 @@ fn connect_patiently(
         network.setup_finished = Some(c.finished.clone());
         network.deadline = Some(c.until);
     }
+    let socket = guard.0.try_clone().map_err(|_| RelayError::Transport)?;
     let shared = Arc::new(Shared {
         stream: Mutex::new(secure),
+        socket,
+        rest: READ_REST,
         failed: AtomicBool::new(false),
     });
     Ok((RelayReader(shared.clone()), RelayWriter(shared), guard))
