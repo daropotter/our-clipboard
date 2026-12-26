@@ -1,6 +1,6 @@
-//! `client autostart start`: what the unit of systemd runs for a client with a clipboard. The desktop
-//! may not have its clipboard ready at login, and GNOME has none while the screen is locked. `client
-//! run` refuses both, rightly for somebody who can try again. Here nobody can, so this waits first.
+//! `client autostart start`: what the unit of systemd runs. The desktop may not have its clipboard ready
+//! at login, and GNOME has none while the screen is locked. `client run` refuses both, rightly for
+//! somebody who can try again. Here nobody can, so this waits first.
 //!
 //! It is no command before the start of the unit: the start would be pending meanwhile, and systemd
 //! would then refuse to end the session of the desktop.
@@ -15,24 +15,22 @@ const STEADY: u32 = 3;
 
 /// Becomes `client run`, which knows best what is wrong if the clipboard is still missing.
 #[cfg(target_os = "linux")]
-pub(super) fn run(file: &str) -> &'static str {
+pub(super) fn run(file: &str) -> Result<String, &'static str> {
     use crate::logind::{State, probe};
-    let options = super::launch_options(file.as_ref());
-    if let Ok(usable) = options.and_then(|options| super::unattended::clipboard(&options)) {
-        let began = std::time::Instant::now();
-        until_usable(
-            usable,
-            || probe() == State::Idle,
-            || began.elapsed(),
-            std::thread::sleep,
-        );
-    }
+    let usable = super::unattended::clipboard(&super::launch_options(file.as_ref())?)?;
+    let began = std::time::Instant::now();
+    until_usable(
+        usable,
+        || probe() == State::Idle,
+        || began.elapsed(),
+        std::thread::sleep,
+    );
     // By its path, because the program may have been replaced by a new version meanwhile.
     let program = std::env::args_os().next().unwrap_or_default();
     let mut client = std::process::Command::new(program);
     client.args(["client", "run", "--config", file]);
     let _ = std::os::unix::process::CommandExt::exec(&mut client);
-    super::PROGRAM
+    Err(super::PROGRAM)
 }
 /// `usable` says whether the clipboard is that of GNOME.
 fn until_usable(

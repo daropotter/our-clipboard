@@ -638,7 +638,9 @@ has to say `"no_clipboard": true`.
 
 The paths are written as they are now. If the program or the launch file moves, the client does not start any more:
 `status` says so, and `enable` from the new place repairs it. Everything else is read at each start, so changes of
-the launch file, `relay set`, `consent revoke` and so on need no new `enable`. `status` checks the launch file and the
+the launch file, `relay set`, `consent revoke` and so on need no new `enable`. Only after a change of `identity_profile` or
+`no_clipboard` run `enable` again, because they decide what is started and when; for another profile `disable` the old one
+first. A launch file which has lost the session gate is refused at the next start. `status` checks the launch file and the
 consent record, but does not open the credential store.
 
 `disable` removes what `enable` has written, and leaves a running client alone; `client stop` ends that. Neither

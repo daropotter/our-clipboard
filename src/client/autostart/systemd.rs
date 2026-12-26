@@ -6,8 +6,7 @@ pub(super) const DESKTOP: &str = "graphical-session.target";
 /// The user manager itself, which needs no desktop.
 pub(super) const MANAGER: &str = "default.target";
 
-const RUN: &str = "client run";
-/// The same after waiting for the clipboard of the desktop.
+/// `client run` after a check of the launch file and a wait for the clipboard of the desktop.
 const START: &str = "client autostart start";
 
 pub(super) fn target(entry: &Entry) -> &'static str {
@@ -34,10 +33,10 @@ pub(super) fn content(entry: &Entry) -> Result<String, &'static str> {
     }
     let (seal, profile, target) = (sealed::SEAL, &entry.profile, target(entry));
     let (program, launch) = (quoted(&entry.program), quoted(&entry.launch));
-    let (session, command) = if entry.without_clipboard {
-        (String::new(), RUN)
+    let session = if entry.without_clipboard {
+        String::new()
     } else {
-        (format!("PartOf={target}\nAfter={target}\n"), START)
+        format!("PartOf={target}\nAfter={target}\n")
     };
     // `:` turns off the variables in the command, and no core dump may put text on the disk.
     Ok(sealed::seal(&format!(
@@ -51,7 +50,7 @@ pub(super) fn content(entry: &Entry) -> Result<String, &'static str> {
          \n\
          [Service]\n\
          Type=exec\n\
-         ExecStart=:{program} {command} --config {launch}\n\
+         ExecStart=:{program} {START} --config {launch}\n\
          Restart=on-abnormal\n\
          RestartForceExitStatus=101\n\
          RestartSec=60\n\
@@ -74,9 +73,7 @@ pub(super) fn started(content: &str) -> Option<Started> {
     let line = content
         .lines()
         .find_map(|l| l.strip_prefix("ExecStart=:\""))?;
-    let (program, launch) = [START, RUN]
-        .iter()
-        .find_map(|command| line.split_once(&format!("\" {command} --config \"")))?;
+    let (program, launch) = line.split_once(&format!("\" {START} --config \""))?;
     let plain = |text: &str| {
         text.replace("%%", "%")
             .replace("\\\"", "\"")

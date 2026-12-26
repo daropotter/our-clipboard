@@ -45,10 +45,6 @@ fn a_member_without_a_clipboard_does_not_wait_for_a_desktop() {
     let text = content(&entry).unwrap();
     assert!(text.ends_with("[Install]\nWantedBy=default.target\n"));
     assert!(!text.contains("graphical-session"));
-    assert!(
-        text.contains("our-clipboard\" client run --config"),
-        "{text}"
-    );
     let paths = (entry.program, entry.launch);
     assert_eq!(started(&text), Some(paths));
 }
