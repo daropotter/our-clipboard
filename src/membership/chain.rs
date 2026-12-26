@@ -471,12 +471,20 @@ impl<'a> Chain<'a> {
         }
         self.admission(at, key).is_some_and(|admission| {
             revoked.admissions.contains(&admission)
-                || revoked.removals.iter().any(|removal| {
-                    let node = self.accepted.get(removal);
-                    node.is_some_and(|node| node.removed == Some(*key))
-                        && self.is_ancestor(admission, *removal)
-                })
+                || (revoked.removals.iter()).any(|removal| self.ends(*removal, key, admission))
         })
+    }
+
+    fn ends(&self, removal: RevisionId, key: &[u8; 32], admission: RevisionId) -> bool {
+        let node = self.accepted.get(&removal);
+        node.is_some_and(|node| node.removed == Some(*key)) && self.is_ancestor(admission, removal)
+    }
+    /// Whether this removal ends the membership which its device has at `at`.
+    pub(super) fn ends_at(&self, at: RevisionId, removal: RevisionId) -> bool {
+        (self.accepted.get(&removal))
+            .and_then(|node| node.removed)
+            .and_then(|key| Some((key, self.admission(at, &key)?)))
+            .is_some_and(|(key, admission)| self.ends(removal, &key, admission))
     }
 
     /// What is revoked after this device has moved from `from` to `to`, a descendant or the same
@@ -486,7 +494,8 @@ impl<'a> Chain<'a> {
     /// revision on that way, and was not put out itself `before`. So one which arrives **together**
     /// with the removal of its signer counts, as if it had come first: it only narrows access, and
     /// whoever delivers the two could have delivered them one after the other. A removal by a device
-    /// which was out before it arrived has no effect.
+    /// which was out before it arrived has no effect. Nor has one which ends no membership at `to`, and
+    /// it never can: a later membership is not meant.
     ///
     /// Removals which were known but had no effect are judged again each time, because their signer
     /// may have got the right meanwhile. This makes the result the same as if they came now.
@@ -505,9 +514,9 @@ impl<'a> Chain<'a> {
         };
         let mut revoked = before.clone();
         for (id, node) in &self.accepted {
-            if node.removed.is_some()
-                && !history.contains(id)
+            if !history.contains(id)
                 && !before.removals.contains(id)
+                && self.ends_at(to, *id)
                 && could_remove(&node.body.signers[0])
             {
                 revoked.removals.insert(*id);

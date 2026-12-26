@@ -154,7 +154,8 @@ fn a_new_pairing_is_not_undone_by_an_earlier_removal() {
             }
         }
         assert!(trusts(&store, LOST), "{before}");
-        assert_eq!(store.revoked().unwrap().removals.len(), 1);
+        let applied = store.revoked().unwrap().removals.len();
+        assert_eq!(applied, usize::from(before == 1));
         drop(store);
         assert!(trusts(&open(directory.path()).unwrap(), LOST), "{before}");
     }
@@ -190,6 +191,24 @@ fn a_removal_ends_only_the_membership_which_its_signer_knew() {
         .append(&[gone, back.clone(), remove(&back, OTHER, LOST)])
         .unwrap();
     assert!(!trusts(&store, LOST));
+}
+
+/// A removal of a device which is no member here has nothing to do.
+#[test]
+fn a_removal_of_somebody_else_is_kept_only_as_a_revision() {
+    let _serial = serial();
+    let fork = fork();
+    let theirs = join(fork.history.last().unwrap(), OTHER, 6, false);
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    let without = remove(&fork.ours, OWNER, LOST);
+    store.append(&[fork.ours.clone(), without]).unwrap();
+    store
+        .append(&[theirs.clone(), remove(&theirs, OTHER, 6), fork.removal])
+        .unwrap();
+    assert!(store.revoked().unwrap().is_empty());
+    drop(store);
+    open(directory.path()).unwrap();
 }
 
 /// Turns the store into one of the first version, whose application kept only the revisions.
