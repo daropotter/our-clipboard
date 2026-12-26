@@ -759,36 +759,18 @@ impl MembershipStore {
         Ok(())
     }
 
-    /// There is no room for these revisions. Writes down whom the removals among them take out,
-    /// after judging them beside the history of this device alone. If not even these two fit
-    /// together, nothing is known about them.
+    /// There is no room for these revisions. Writes down whom the removals among them take out, judged
+    /// beside everything that is stored. That is what they would have done if there had been room.
     fn revoke_only(&mut self, new: &BTreeMap<RevisionId, &Revision>) -> Result<(), StoreError> {
-        let mut wanted: BTreeMap<RevisionId, &Revision> = new.clone();
-        wanted.extend(
-            self.history()?
-                .into_iter()
-                .map(|known| (id_of(known), known)),
-        );
-        // The offered revisions can follow one which is stored on another branch.
-        let mut parents: Vec<RevisionId> = (new.values())
-            .flat_map(|revision| revision.body().parents.clone())
-            .collect();
-        while let Some(parent) = parents.pop() {
-            let known = self.revisions.iter().find(|known| id_of(known) == parent);
-            if let Some(known) = known
-                && wanted.insert(parent, known).is_none()
-            {
-                parents.extend(&known.body().parents);
-            }
-        }
-        let revisions: Vec<Revision> = wanted.into_values().cloned().collect();
-        let Ok(chain) = judge(self.group, &revisions) else {
-            return Ok(());
-        };
+        let mut revisions = self.revisions.clone();
+        revisions.extend(new.values().map(|revision| (*revision).clone()));
+        // The stored ones and the offered ones are each within the limits of one history.
+        let chain = Chain::evaluate_histories(2, self.group, &revisions, POLICY)
+            .map_err(|_| StoreError::Full)?;
         let applied = chain.revoke(self.head, self.head, &self.revoked);
         let ended = chain.ended(self.head, &applied);
         // Those which are ended by a removal that is kept need nothing else.
-        let known = self.chain()?.ended(self.head, &self.revoked);
+        let known = chain.ended(self.head, &self.revoked);
         let mut revoked = self.revoked.clone();
         revoked.admissions.extend(ended.difference(&known));
         drop(chain);

@@ -273,13 +273,24 @@ impl<'a> Chain<'a> {
         revisions: &'a [Revision],
         policy: ChainPolicy,
     ) -> Result<Self, ChainError> {
-        if revisions.len() > MAX_CHAIN_REVISIONS {
+        Self::evaluate_histories(1, group, revisions, policy)
+    }
+
+    /// The same for revisions which are not to be kept together: `histories` times as many may be
+    /// judged as one history may have.
+    pub(super) fn evaluate_histories(
+        histories: usize,
+        group: GroupId,
+        revisions: &'a [Revision],
+        policy: ChainPolicy,
+    ) -> Result<Self, ChainError> {
+        if revisions.len() > histories * MAX_CHAIN_REVISIONS {
             return Err(ChainError::TooManyRevisions);
         }
         let mut size = 0;
         for revision in revisions {
             size += revision.to_wire().len();
-            if size > MAX_CHAIN_BYTES {
+            if size > histories * MAX_CHAIN_BYTES {
                 return Err(ChainError::TooLarge);
             }
         }

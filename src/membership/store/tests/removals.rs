@@ -423,19 +423,50 @@ fn a_removal_takes_effect_although_there_is_no_room_for_it() {
 fn a_removal_takes_effect_although_the_history_is_full() {
     let _serial = serial();
     let fork = fork();
+    let mut history = fork.history.clone();
+    history.push(fork.ours.clone());
+    while history.len() < MAX_REVISIONS {
+        let tip = history.last().unwrap();
+        history.push(match history.len() % 2 {
+            1 => join(tip, OWNER, 11, false),
+            _ => remove(tip, OWNER, 11),
+        });
+    }
     let directory = profile();
-    let mut store = create(directory.path(), &fork.history).unwrap();
-    // Stand in for a full history, as in `a_full_history_takes_nothing_more`.
-    let real = store.revisions.clone();
-    store.revisions.resize(MAX_REVISIONS, real[0].clone());
+    let mut store = create(directory.path(), &history).unwrap();
+    assert_eq!(store.revisions().unwrap().len(), MAX_REVISIONS);
     assert_eq!(
         store.append(std::slice::from_ref(&fork.removal)),
         Err(E::Full)
     );
-    store.revisions = real;
     assert!(!trusts(&store, LOST));
     drop(store);
     assert!(!trusts(&open(directory.path()).unwrap(), LOST));
+}
+
+/// A removal in force counts against its target also when there is no room for that one's revenge.
+#[test]
+fn the_revenge_of_a_removed_device_has_no_effect_without_room_either() {
+    let _serial = serial();
+    let fork = fork();
+    let base = fork.history.last().unwrap();
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    store.append(std::slice::from_ref(&fork.ours)).unwrap();
+    store.append(&[remove(base, FRIEND, OTHER)]).unwrap();
+    assert!(!trusts(&store, OTHER));
+    let others: Vec<_> = (10..16)
+        .map(|new| join(&fork.history[0], OWNER, new, false))
+        .collect();
+    store.append(&others).unwrap();
+    let entries = store.entries();
+    // The removal is signed by OTHER.
+    assert_eq!(
+        store.append(std::slice::from_ref(&fork.removal)),
+        Err(E::TooManyBranches)
+    );
+    assert!(trusts(&store, LOST));
+    assert_eq!(store.entries(), entries);
 }
 
 /// What a device knows, without a disk.
