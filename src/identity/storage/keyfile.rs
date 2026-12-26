@@ -194,10 +194,23 @@ impl SecretStore for FileStore {
         self.refuse_metadata_directory()?;
         create_key(&self.path, secret)
     }
+    fn sync(&self) -> Result<(), IdentityError> {
+        let directory = self.path.parent().ok_or(IdentityError::StorageFailed)?;
+        sync_directory(directory).map_err(|_| IdentityError::StorageFailed)
+    }
     fn delete(&self) -> Result<(), IdentityError> {
         // Removing the explicit key file is never part of an identity command.
         Err(IdentityError::Configuration)
     }
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    File::open(directory).and_then(|file| file.sync_all())
+}
+#[cfg(not(unix))]
+fn sync_directory(_: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn read_bounded(file: File, limit: u64, error: IdentityError) -> Result<Vec<u8>, IdentityError> {
@@ -274,10 +287,7 @@ fn create_key(path: &Path, secret: &[u8]) -> Result<(), IdentityError> {
         .map_err(|_| IdentityError::StorageFailed)?;
     file.persist_noclobber(path)
         .map_err(|_| IdentityError::StorageFailed)?;
-    #[cfg(unix)]
-    File::open(directory)
-        .and_then(|directory_file| directory_file.sync_all())
-        .map_err(|_| IdentityError::StorageFailed)?;
+    sync_directory(directory).map_err(|_| IdentityError::StorageFailed)?;
     Ok(())
 }
 
@@ -382,14 +392,14 @@ pub(super) fn write_marker(
 ) -> Result<(), IdentityError> {
     let value = key_file.to_str().ok_or(IdentityError::Configuration)?;
     check_key_text(value)?;
-    if let Some(existing) = read_marker(root, profile)? {
-        return if same_path(&existing, key_file)? {
-            Ok(())
-        } else {
-            Err(IdentityError::Configuration)
-        };
-    }
     let directory = root.join(profile);
+    if let Some(existing) = read_marker(root, profile)? {
+        if !same_path(&existing, key_file)? {
+            return Err(IdentityError::Configuration);
+        }
+        sync_directory(&directory).map_err(|_| IdentityError::Configuration)?;
+        return Ok(());
+    }
     let content = format!("{MARKER_HEADER}\n{value}");
     let mut file = crate::private::temp_in(&directory).map_err(|_| IdentityError::Configuration)?;
     file.write_all(content.as_bytes())
@@ -398,14 +408,14 @@ pub(super) fn write_marker(
     let path = directory.join(MARKER);
     match file.persist_noclobber(&path) {
         Ok(_) => {
-            #[cfg(unix)]
-            File::open(&directory)
-                .and_then(|directory_file| directory_file.sync_all())
-                .map_err(|_| IdentityError::Configuration)?;
+            sync_directory(&directory).map_err(|_| IdentityError::Configuration)?;
             Ok(())
         }
         Err(_) => match read_marker(root, profile)? {
-            Some(existing) if same_path(&existing, key_file)? => Ok(()),
+            Some(existing) if same_path(&existing, key_file)? => {
+                sync_directory(&directory).map_err(|_| IdentityError::Configuration)?;
+                Ok(())
+            }
             _ => Err(IdentityError::Configuration),
         },
     }

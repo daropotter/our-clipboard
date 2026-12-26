@@ -98,6 +98,9 @@ fn identity_command(args: &[&str]) -> Result<String, &'static str> {
                 let Some((&value, tail)) = rest.split_first() else {
                     return Err(USAGE);
                 };
+                if value.starts_with('-') {
+                    return Err(USAGE);
+                }
                 profile = Some(value);
                 rest = tail;
             }
@@ -105,6 +108,9 @@ fn identity_command(args: &[&str]) -> Result<String, &'static str> {
                 let Some((&value, tail)) = rest.split_first() else {
                     return Err(USAGE);
                 };
+                if value.starts_with('-') {
+                    return Err(USAGE);
+                }
                 key_file = Some(std::path::PathBuf::from(value));
                 rest = tail;
             }

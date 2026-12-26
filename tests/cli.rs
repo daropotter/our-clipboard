@@ -1148,6 +1148,7 @@ fn an_explicit_key_file_initializes_and_opens_a_profile() {
     let call = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_our-clipboard"))
             .args(args)
+            .current_dir(root.path())
             .env("OUR_CLIPBOARD_CONFIG_DIR", &config)
             .output()
             .unwrap();
@@ -1157,6 +1158,19 @@ fn an_explicit_key_file_initializes_and_opens_a_profile() {
             String::from_utf8(output.stderr).unwrap(),
         )
     };
+    let (code, stdout, stderr) = call(&[
+        "identity",
+        "init",
+        "--profile",
+        "server",
+        "--key-file",
+        "--help",
+    ]);
+    assert_eq!(code, Some(2));
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("Usage: our-clipboard identity"), "{stderr}");
+    assert!(!root.path().join("--help").exists());
+    assert!(!config.join("server").exists());
     let key_text = key.to_str().unwrap().to_owned();
     let init = [
         "identity",

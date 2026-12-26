@@ -17,6 +17,10 @@ mod linux;
 pub(crate) trait SecretStore {
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, IdentityError>;
     fn save(&self, secret: &[u8]) -> Result<(), IdentityError>;
+    /// Confirm a newly created or adopted store entry is durable.
+    fn sync(&self) -> Result<(), IdentityError> {
+        Ok(())
+    }
     /// Removing an absent item succeeds.
     #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
     fn delete(&self) -> Result<(), IdentityError>;
@@ -148,13 +152,18 @@ fn load_complete(
     let pin = read_pin(&path)?;
     if let Some(secret) = store.load()? {
         let identity = stored_identity(&secret)?;
-        match pin {
+        let pinned = match pin {
             Some(public) if public != identity.public_key() => {
                 return Err(IdentityError::PinMismatch);
             }
-            None if initialize => write_pin(&path, &identity.public_key())?,
-            None => return Err(IdentityError::Missing),
-            _ => {}
+            None if !initialize => return Err(IdentityError::Missing),
+            _ => pin.is_some(),
+        };
+        if initialize {
+            store.sync()?;
+            if !pinned {
+                write_pin(&path, &identity.public_key())?;
+            }
         }
         complete()?;
         return Ok(identity);
