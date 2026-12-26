@@ -2,6 +2,7 @@
 //! of devices through a loopback relay.
 use super::*;
 use crate::transport::pilot::group::tests::append;
+use crate::wait::Changes;
 use std::{collections::BTreeMap, sync::MutexGuard};
 
 /// Each of these tests runs several devices with many threads and timed exchanges. Together they
@@ -30,6 +31,7 @@ pub(super) const PATIENT: How = How {
     first_version_only: false,
     ttl: None,
     window: None,
+    sampled_clipboard: false,
 };
 pub(super) fn start(mode: &Mode, seed: u8, relay: &Harness) -> Device {
     start_with(mode, seed, relay, How::default())
@@ -685,6 +687,7 @@ impl Steps<'_, '_> {
             follows_baseline: false,
             opened: Default::default(),
             too_large: Default::default(),
+            sampled: false,
         }));
         let until = Instant::now() + WAIT;
         let met = [2, 3].map(|seed| session.peers.at(&members::key(seed)).unwrap());
@@ -933,5 +936,58 @@ fn a_member_which_drops_every_connection_before_text_can_pass_is_met_less_and_le
         // The first one loses a link which was ready.
         let delays = [true, false, false, false, false, false, false].map(&mut delay);
         assert_eq!(delays, [250, 250, 500, 1000, 2000, 4000, 4000]);
+    });
+}
+
+/// A frame after a pause, or the end of the stream which `output` writes, ends a rest which
+/// nothing else would end.
+fn ends_the_rest(
+    steps: &mut Steps,
+    seed: u8,
+    mut output: Box<dyn Write + Send>,
+    frame: bool,
+) -> Box<dyn Write + Send> {
+    /// Far longer than anything here may take, unless nothing ends the wait.
+    const NEVER: Duration = Duration::from_secs(60);
+    const SOON: Duration = Duration::from_secs(20);
+    // Nothing is left from before.
+    while steps.link(seed).incoming.try_recv().is_ok() {}
+    let bell = steps.session.bell.clone();
+    bell.wait(Changes::every(NEVER), Duration::ZERO);
+    let sender = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        if frame {
+            wire::send(&mut output, Kind::Ready, &[1]).unwrap();
+            return output;
+        }
+        // Dropping the old end is what ends the stream.
+        drop(output);
+        Box::new(std::io::sink())
+    });
+    let started = Instant::now();
+    bell.wait(Changes::every(NEVER), NEVER);
+    assert!(
+        started.elapsed() < SOON,
+        "device {seed}, frame {frame}: nothing ends the rest"
+    );
+    let taken = steps.link(seed).incoming.recv_timeout(SOON).unwrap();
+    assert_eq!(taken.is_ok(), frame);
+    sender.join().unwrap()
+}
+
+/// Without this a session which rests would not learn of a frame before the rest is over. The link
+/// to device 2 is the first of the session, that to device 3 is taken over, and then replaced.
+#[test]
+fn every_link_of_a_session_ends_its_rest() {
+    Steps::run_ends(members_up_to(3), Version::First, |steps, b, c| {
+        for (seed, peer) in [(2, b), (3, &mut *c)] {
+            let output = std::mem::replace(&mut peer.output, Box::new(std::io::sink()));
+            let output = ends_the_rest(steps, seed, output, true);
+            ends_the_rest(steps, seed, output, false);
+        }
+        let _reads = steps.meet_third_again(c.protocol.own());
+        let output = steps.kept.pop().unwrap();
+        let output = ends_the_rest(steps, 3, output, true);
+        ends_the_rest(steps, 3, output, false);
     });
 }

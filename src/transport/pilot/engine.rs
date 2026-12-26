@@ -635,6 +635,7 @@ impl<'a> Session<'a> {
     fn run(mut self) -> Result<()> {
         let (o, role) = (self.o, self.role);
         let mut gate = SessionGate::open(o.session_idle);
+        let mut rested = false;
         while wire::now()? < self.own.end {
             let now = wire::now()?;
             if let Some(state) = o.interruption()? {
@@ -662,6 +663,11 @@ impl<'a> Session<'a> {
             self.publish_clock();
             // Publish control changes before processing any resulting clipboard application.
             self.report()?;
+            // A frame ends a rest, and a copy does not where nothing tells of it: it can be older
+            // than the last sample. Unseen, the text of a peer would overwrite it.
+            if std::mem::take(&mut rested) && !self.idle && self.clipboard.is_some() {
+                self.local_copy()?;
+            }
             for at in 0..self.peers.channels.len() {
                 let result = self.receive(at);
                 self.contain(at, now, result)?;
@@ -696,7 +702,7 @@ impl<'a> Session<'a> {
                 break;
             }
             self.send(now)?;
-            self.rest()?;
+            rested = self.rest()?;
         }
         eprintln!("[{role}] Pilot duration ended; temporary session buffers discarded.");
         Ok(())
@@ -715,21 +721,22 @@ impl<'a> Session<'a> {
         Ok(())
     }
     /// The pause between two rounds. While the clipboard is open and in use, the wait for its
-    /// next change is the pause of a round which is not quiet.
-    fn rest(&mut self) -> Result<()> {
+    /// next change is the pause of a round which is not quiet. True after a rest of a quiet round,
+    /// which can be long enough for a change to go unseen.
+    fn rest(&mut self) -> Result<bool> {
         let watched = self.clipboard.as_ref().filter(|_| !self.idle);
         if !self.quiet(wire::now()?) {
             if watched.is_none() {
                 thread::sleep(Duration::from_millis(5));
             }
-            return Ok(());
+            return Ok(false);
         }
         // While Idle a change is not taken, so it may not end the wait either.
         let changes = watched.map_or(Changes::every(REST), |session| session.changes());
         if self.bell.wait(changes, REST) {
             self.stay_awake()?;
         }
-        Ok(())
+        Ok(true)
     }
     /// Whether a text is buffered which can be applied without the link of its source.
     fn has_usable_text(&self) -> bool {

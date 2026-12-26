@@ -454,8 +454,9 @@ impl Read for RelayReader {
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
                 match stream.read(b) {
                     // All which had arrived is used up, so only the socket can bring more. A
-                    // write of the other thread does not read from it. What a read or an earlier
-                    // write has left to send goes out first, as nobody else may come to do it.
+                    // write of the other thread does not read from it. What is left to send has to
+                    // go out first, as nobody else may come to do it. rustls 0.23 does that in the
+                    // read above already; the flush does not rely on it.
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => stream.flush().and(Err(e)),
                     result => result,
                 }

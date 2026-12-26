@@ -652,22 +652,27 @@ fn what_has_arrived_already_is_read_without_waiting_for_more() {
 fn a_writer_goes_on_while_the_reader_of_its_end_waits() {
     let h = Harness::new();
     let ((mut ar, mut aw, _ag), (mut br, mut bw, _bg)) = patient_pair(&h);
-    let started = Instant::now();
-    for n in 0..100u8 {
-        let read = reading(ar, 1);
-        // Sometimes it sleeps already, and sometimes it is just about to.
-        if n % 10 == 0 {
-            thread::sleep(Duration::from_millis(20));
+    // On a thread of its own: a writer which waits for the reader would be stuck here for NEVER.
+    let (done, finished) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        for n in 0..100u8 {
+            let read = reading(ar, 1);
+            // Sometimes it sleeps already, and sometimes it is just about to.
+            if n % 10 == 0 {
+                thread::sleep(Duration::from_millis(20));
+            }
+            send(&mut aw, &[n]);
+            let mut got = [0];
+            br.read_exact(&mut got).unwrap();
+            send(&mut bw, &got);
+            let (reader, got) = read.recv_timeout(SOON).unwrap();
+            assert_eq!(got, [n]);
+            ar = reader;
         }
-        send(&mut aw, &[n]);
-        let mut got = [0];
-        br.read_exact(&mut got).unwrap();
-        send(&mut bw, &got);
-        let (reader, got) = read.recv_timeout(SOON).unwrap();
-        assert_eq!(got, [n]);
-        ar = reader;
-    }
-    assert!(started.elapsed() < SOON);
+        let _ = done.send(());
+    });
+    let finished = finished.recv_timeout(SOON);
+    finished.expect("a writer waits for the reader of its end");
 }
 #[test]
 fn a_waiting_reader_wakes_when_its_end_is_shut_down_and_when_the_peer_is() {
@@ -717,8 +722,16 @@ fn a_long_write_into_full_buffers_gets_out_while_the_reader_of_its_end_waits() {
     });
     // Longer than the buffers on the way can take, and shorter than a write may be stuck.
     thread::sleep(Duration::from_millis(500));
-    let mut read = vec![0; sent.len()];
-    br.read_exact(&mut read).unwrap();
+    let (done, finished) = mpsc::sync_channel(1);
+    let length = sent.len();
+    thread::spawn(move || {
+        let mut read = vec![0; length];
+        br.read_exact(&mut read).unwrap();
+        let _ = done.send((br, read));
+    });
+    // Well below NEVER, after which also a writer which waits for the reader would get on.
+    let finished = finished.recv_timeout(NEVER / 2);
+    let (_br, read) = finished.expect("a writer waits for the reader of its end");
     assert!(read == sent);
     writer.join().unwrap();
 }

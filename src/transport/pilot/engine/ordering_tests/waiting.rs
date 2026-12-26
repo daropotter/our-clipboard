@@ -119,6 +119,7 @@ fn waits(session: &mut Session, at: usize, end: &mut Peer, back_after: Option<u6
         follows_baseline: false,
         opened: Default::default(),
         too_large: Default::default(),
+        sampled: false,
     }));
     pass(APPLY_RETRY_INTERVAL_MS);
     session.maintain(wire::now().unwrap()).unwrap();
