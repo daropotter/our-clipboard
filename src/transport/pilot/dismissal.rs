@@ -83,6 +83,11 @@ impl Dismissal {
         }
     }
     pub fn go_on(&mut self, member: &Arc<Member>, relay: &Relay, now: u64) {
+        self.go_on_with(now, |key, end, id| {
+            search(member.clone(), relay.clone(), key, end, id)
+        });
+    }
+    fn go_on_with(&mut self, now: u64, search: impl FnOnce([u8; 32], End, RevisionId) -> Search) {
         if let Some(search) = &self.search {
             let answer = match search.result.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return,
@@ -125,7 +130,7 @@ impl Dismissal {
         }
         let (key, end, id) = waiting[self.turns % waiting.len()];
         self.turns += 1;
-        self.search = Some(search(member.clone(), relay.clone(), *key, end.clone(), id));
+        self.search = Some(search(*key, end.clone(), id));
     }
 }
 fn search(member: Arc<Member>, relay: Relay, key: [u8; 32], end: End, id: RevisionId) -> Search {
@@ -215,5 +220,54 @@ mod tests {
         assert!(!cancel.load(Ordering::Relaxed));
         dismissal.follow(vec![], &BTreeSet::from([members::key(2), key]));
         assert!(dismissal.search.is_none() && cancel.load(Ordering::Relaxed));
+    }
+
+    /// One at a time, in turn, with a pause, and until it has said that it has stored it.
+    #[test]
+    fn each_device_has_its_turn_until_it_knows() {
+        let base = members::join(&members::genesis(), 1, 3, false);
+        let base = members::join(&base, 1, 4, false);
+        // One was removed, and one has left by itself.
+        let removal = members::remove(&base, 1, 3);
+        let notice = members::leaves(4, &base, &base);
+        let due: Vec<Dismissed> = vec![
+            (members::key(3), End::Removed(removal)),
+            (members::key(4), End::Left(notice)),
+        ];
+        let mut dismissal = Dismissal::default();
+        dismissal.follow(due, &BTreeSet::new());
+        let mut now = 0;
+        // Whom it looks for next, and what that one answers then.
+        for (seed, answer) in [
+            (3, None),
+            (4, Some(Answer::Stored)),
+            (3, Some(Answer::Nothing)),
+            (3, Some(Answer::Refused)),
+            (3, Some(Answer::Refused)),
+            (3, Some(Answer::Stored)),
+        ] {
+            let (sender, result) = mpsc::sync_channel(1);
+            let mut found = None;
+            dismissal.go_on_with(now, |key, _, end| {
+                found = Some(key);
+                Search {
+                    key,
+                    end,
+                    result,
+                    cancel: Arc::default(),
+                }
+            });
+            assert_eq!(found, Some(members::key(seed)));
+            let nobody = |dismissal: &mut Dismissal, now| {
+                dismissal.go_on_with(now, |_, _, _| panic!("looks for two or without a pause"));
+            };
+            nobody(&mut dismissal, now + 10 * PAUSE_MS);
+            sender.send(answer).unwrap();
+            now += 20 * PAUSE_MS;
+            nobody(&mut dismissal, now);
+            nobody(&mut dismissal, now + PAUSE_MS - 1);
+            now += PAUSE_MS;
+        }
+        dismissal.go_on_with(now, |_, _, _| panic!("both know it"));
     }
 }
