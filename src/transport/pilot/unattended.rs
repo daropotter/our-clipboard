@@ -165,6 +165,12 @@ mod tests {
         assert!(clipboard(&args(&[GATE])).is_ok());
         assert_eq!(clipboard(&args(&["--no-clipboard"])).unwrap()(), Ok(false));
         assert!(clipboard(&args(&["--unknown"])).is_err());
+        let other = if cfg!(windows) {
+            "--logind-idle"
+        } else {
+            "--windows-session-idle"
+        };
+        assert!(clipboard(&args(&[other])).is_err());
     }
     #[test]
     fn a_pause_marker_is_told_and_an_unusable_ca_refused() {

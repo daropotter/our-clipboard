@@ -684,7 +684,8 @@ one line with the reason to the journal. Meanwhile `client status` finds no clie
 
 - After two minutes the client starts anyway and says what is wrong. That is then an error, as above.
 - **Time with a locked screen does not count.** So a client which crashes in the evening is back after the unlock.
-- GNOME has to answer three times in a row, because the Shell is busy early in its start. That takes four seconds.
+- GNOME has to answer three times in a row, as a precaution: the Shell can be busy early in its start. That takes four
+  seconds.
 - With data-control (Sway, KDE Plasma) it goes on as soon as the compositor answers. On X11 it does not wait: `graphical-session.target`
   comes after the X server.
 - `systemctl --user stop UNIT` and the logout end the wait.
