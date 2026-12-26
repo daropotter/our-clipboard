@@ -43,16 +43,16 @@ const LONG_BYTES: usize = 4 * 1024;
 pub(super) struct Slot {
     pub offer: Offer,
     wire: Zeroizing<Vec<u8>>,
-    /// It was judged while Idle, where the limit for large texts does not hold, and was not found yet to
-    /// be within that for what is passed on.
-    pub waits: bool,
+    /// It was judged while Idle, where the limit for large texts does not hold, and has not counted yet for
+    /// that of what is passed on.
+    pub uncounted: bool,
 }
 impl Slot {
     pub fn of(event: &SignedTextEvent) -> Self {
         Self {
             offer: Offer::of(event),
             wire: Zeroizing::new(event.to_wire()),
-            waits: false,
+            uncounted: false,
         }
     }
     /// The bytes which the source has signed.

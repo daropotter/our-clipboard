@@ -28,7 +28,7 @@ impl Session<'_> {
         let offer = Offer::of(event);
         if (self.slot.as_ref()).is_none_or(|slot| slot.offer != offer) {
             let mut slot = Slot::of(event);
-            slot.waits = self.idle;
+            slot.uncounted = self.idle;
             self.slot = Some(slot);
         }
         for channel in &mut self.peers.channels {
@@ -59,21 +59,33 @@ impl Session<'_> {
             self.slot = None;
         }
     }
-    /// What was judged while Idle is offered once its source is within its limit for large texts. Any other
-    /// text at once.
-    fn release_slot(&mut self, now: u64) {
-        let Some(slot) = self.slot.as_mut().filter(|slot| slot.waits) else {
+    /// Whether the source is over the limit for large texts, for one which was judged while Idle. Every other
+    /// text passes at once.
+    fn is_held_up(&self, slot: &Slot, now: u64) -> bool {
+        let from = self
+            .peers
+            .source(slot.offer.source)
+            .filter(|_| slot.uncounted);
+        from.is_some_and(|from| {
+            let limits = &self.peers.channels[from].source.limits;
+            !limits.may_pass_on(slot.offer.text_bytes(), self.o.ttl, now)
+        })
+    }
+    /// Somebody was offered what is in the slot, or sent a part of it. Before that it does not count: maybe
+    /// nobody is there who needs it.
+    fn count_passed(&mut self, now: u64) {
+        let Some(slot) = self.slot.as_mut().filter(|slot| slot.uncounted) else {
             return;
         };
+        slot.uncounted = false;
         if let Some(from) = self.peers.source(slot.offer.source) {
             let limits = &mut self.peers.channels[from].source.limits;
-            slot.waits = !limits.passes_on(slot.offer.text_bytes(), self.o.ttl, now);
+            limits.passed_on(slot.offer.text_bytes(), self.o.ttl, now);
         }
     }
     /// Ask for what is needed here, and offer or send what others may need.
     pub(super) fn pass_on(&mut self, now: u64) -> Result<()> {
         self.check_slot();
-        self.release_slot(now);
         for channel in &mut self.peers.channels {
             channel.exchange.check_supply(now);
         }
@@ -107,7 +119,7 @@ impl Session<'_> {
             return false;
         };
         if !self.protocol.is_own(slot.offer.source) {
-            return !slot.waits && slot.offer.source != channel.device;
+            return slot.offer.source != channel.device && !self.is_held_up(slot, now);
         }
         self.outgoing.as_ref().is_some_and(|out| {
             let outcome = out.tracker.outcome(channel.device);
@@ -147,6 +159,7 @@ impl Session<'_> {
                 if channel.queue(Kind::Chunk, piece)? && channel.exchange.sent_piece(slot, end) {
                     channel.tell(slot.offer.lamport);
                 }
+                self.count_passed(now);
                 return Ok(());
             }
         };
@@ -161,6 +174,7 @@ impl Session<'_> {
                 out.published = true;
                 expect(&mut out.tracker, channel)?;
             }
+            self.count_passed(now);
         }
         Ok(())
     }

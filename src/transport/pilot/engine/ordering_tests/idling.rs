@@ -230,6 +230,35 @@ fn an_idle_member_passes_on_only_as_many_large_texts_of_a_source_as_an_active_on
     );
 }
 
+/// As long as nobody is there who could need them, they use up nothing.
+#[test]
+fn large_texts_which_nobody_was_offered_do_not_hold_up_the_next_one() {
+    let _alone = alone();
+    Steps::run_for(
+        fetching::LASTING,
+        members_up_to(3),
+        Version::Second,
+        |steps, b, c| {
+            pass(5_000);
+            steps.starts_idle();
+            steps.loses(3);
+            let mut latest = None;
+            for clock in 1..=4 {
+                pass(500);
+                let event = made(b, clock, &text_for(1_001_000));
+                steps.gives(2, (Kind::Event, event.to_wire())).unwrap();
+                assert_eq!(passing(steps.says(2, b)), []);
+                latest = Some(event);
+            }
+            let input = steps.meet_third_again(c.protocol.own());
+            c.input = Box::new(Taken::from(input));
+            steps.gives(3, able()).unwrap();
+            let expected = [offer(&latest.unwrap())];
+            same(&passing(steps.says(3, c)), &expected, "at once");
+        },
+    );
+}
+
 fn has(device: &Device, text: &str, what: &str) {
     device.until(what, |device| device.content() == text);
 }
