@@ -58,17 +58,27 @@ fn profile() -> tempfile::TempDir {
 fn read(root: &tempfile::TempDir) -> String {
     std::fs::read_to_string(root.path().join(LOG)).unwrap()
 }
+/// None on Windows.
+#[cfg_attr(windows, allow(unused_variables))]
+fn signals(ended: &str) -> Vec<ExitStatus> {
+    #[cfg(unix)]
+    return match ended {
+        // `kill`, the end of the session or Ctrl+C.
+        "by somebody" => [libc::SIGTERM, libc::SIGHUP, libc::SIGINT],
+        _ => [libc::SIGKILL, libc::SIGSEGV, libc::SIGABRT],
+    }
+    .map(ExitStatus::from_raw)
+    .into();
+    #[cfg(windows)]
+    Vec::new()
+}
 fn starts(root: &tempfile::TempDir) -> usize {
     read(root).matches("--- client started").count()
 }
 #[test]
 fn a_client_which_ends_or_is_ended_is_not_started_again() {
-    let mut ends = vec![(code(0), true), (code(2), false)];
-    // By `kill`, the end of the session or Ctrl+C.
-    #[cfg(unix)]
-    ends.extend(
-        [libc::SIGTERM, libc::SIGHUP, libc::SIGINT].map(|s| (ExitStatus::from_raw(s), false)),
-    );
+    let ended = signals("by somebody").into_iter().map(|s| (s, false));
+    let ends = [(code(0), true), (code(2), false)].into_iter().chain(ended);
     for (status, good) in ends {
         let root = profile();
         let mut log = Log::open(root.path(), MAX_LOG).unwrap();
@@ -79,9 +89,7 @@ fn a_client_which_ends_or_is_ended_is_not_started_again() {
 }
 #[test]
 fn a_crash_is_followed_by_few_and_slow_starts() {
-    let mut crashes = vec![code(101)];
-    #[cfg(unix)]
-    crashes.extend([libc::SIGKILL, libc::SIGSEGV, libc::SIGABRT].map(ExitStatus::from_raw));
+    let crashes = [code(101)].into_iter().chain(signals("by itself"));
     for status in crashes {
         let (root, waits) = (profile(), Cell::new(0));
         let mut log = Log::open(root.path(), MAX_LOG).unwrap();
