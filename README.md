@@ -19,7 +19,7 @@ fingerprint confirmations are required. Signed events, original TTL and receiver
 ACKs remain active. Wait for both READY statuses before copying.
 In a [Wayland session](docs/WAYLAND-PILOT.md) it uses the compositor's data-control
 protocol, tested with headless Sway and KWin. GNOME offers none: there you have to install
-this project's [Shell extension](gnome/README.md) first.
+this project's [Shell extension](gnome/README.md) first, tested with headless GNOME 46 and 50.
 The optional [SSH pilot](docs/PILOT.md) is available only where policy allows it.
 A limited [Windows relay pilot](docs/WINDOWS-PILOT.md) runs, including identity
 profiles, saved peers and launch files. It reacts to screen lock only with
