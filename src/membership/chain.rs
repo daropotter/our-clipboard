@@ -35,6 +35,14 @@ pub const MAX_CHAIN_REVISIONS: usize = 1024;
 /// Most bytes of revisions, signatures included, one evaluation takes.
 pub const MAX_CHAIN_BYTES: usize = 4 * 1024 * 1024;
 
+/// The last change which may add a device. After it there is still room to remove every other member, and for
+/// as many revisions of other versions as a store keeps. So no member can fill the history to stay in it.
+///
+/// It is a rule for all members, not only for the own offer: whoever does not know it could follow a
+/// join which the others refuse.
+pub const MAX_JOIN_HEIGHT: u64 =
+    (MAX_CHAIN_REVISIONS - super::store::MAX_BRANCH_REVISIONS - MAX_MEMBERS) as u64;
+
 /// Which rights the approver of a join may give to the new device. This is not settled, so every
 /// caller has to choose. Members with different choices can disagree about the same revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +101,11 @@ pub enum Rejection {
     SignerLacksRight,
     /// The new device gets a right the policy does not let this approver give.
     RightsNotGrantable,
+    /// A join after [`MAX_JOIN_HEIGHT`].
+    TooLateToJoin,
+    /// A leave notice in a join, or more than one in a removal. Nothing needs them there, and they could fill
+    /// the history long before the number of changes does.
+    UnexpectedNotice,
 }
 impl Rejection {
     pub fn message(self) -> &'static str {
@@ -110,6 +123,10 @@ impl Rejection {
             Self::SignerNotAMember => "Membership revision is approved by a non-member.",
             Self::SignerLacksRight => "Membership revision is approved without the needed right.",
             Self::RightsNotGrantable => "Membership revision grants rights it may not grant.",
+            Self::TooLateToJoin => {
+                "The group has had too many changes to take another device; members can still be removed."
+            }
+            Self::UnexpectedNotice => "Membership revision carries leave notices without need.",
         }
     }
 }
@@ -244,6 +261,12 @@ pub(super) fn judge(
             {
                 return Err(Rejection::RightsNotGrantable);
             }
+            if !child.leave_notices.is_empty() {
+                return Err(Rejection::UnexpectedNotice);
+            }
+            if child.height > MAX_JOIN_HEIGHT {
+                return Err(Rejection::TooLateToJoin);
+            }
             Ok(None)
         }
         RevisionKind::Remove => {
@@ -262,6 +285,9 @@ pub(super) fn judge(
             let approver = find(parent, signer).ok_or(Rejection::SignerNotAMember)?;
             if !approver.rights.may_remove {
                 return Err(Rejection::SignerLacksRight);
+            }
+            if child.leave_notices.len() > 1 {
+                return Err(Rejection::UnexpectedNotice);
             }
             Ok(Some(gone.key))
         }
@@ -480,7 +506,7 @@ impl<'a> Chain<'a> {
 
     /// The member which has approved this join or removal. The new device signs a join as well, but is no
     /// member before it.
-    fn approver(&self, change: RevisionId) -> Option<([u8; 32], RevisionId)> {
+    pub(super) fn approver(&self, change: RevisionId) -> Option<([u8; 32], RevisionId)> {
         let body = self.revision(change)?;
         let parent = *body.parents.first()?;
         let before = self.revision(parent)?;

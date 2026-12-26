@@ -159,6 +159,32 @@ pub(crate) fn describe(local: &LocalGroup, own: &[u8; 32]) -> Result<String, Sto
     if !left.is_empty() {
         write!(text, "\n{}", departures(left)).expect("String write cannot fail");
     }
+    text.push_str(&undecided(store, &body.members, own)?);
+    Ok(text)
+}
+/// Whose changes keep this device where it is. Several of them can be by one person with several devices.
+fn undecided(
+    store: &MembershipStore,
+    members: &[Member],
+    own: &[u8; 32],
+) -> Result<String, StoreError> {
+    let by = store.undecided_by()?;
+    let mut text = String::new();
+    for (index, key) in by.iter().enumerate() {
+        if index == 0 {
+            text.push_str(
+                "\nSTOPPED here: more than one change of this list is known, and nobody chooses between them. Signed by:",
+            );
+        }
+        let fingerprint = DeviceId::from_public_key(key).fingerprint();
+        write!(text, "\n  {fingerprint}").expect("String write cannot fail");
+        if let Some(member) = members.iter().find(|member| member.key == *key) {
+            write!(text, " {:?}", member.label).expect("String write cannot fail");
+        }
+        if key == own {
+            text.push_str(" (this device)");
+        }
+    }
     Ok(text)
 }
 /// Who has left, and that the next change says so in the list.
@@ -226,6 +252,11 @@ fn find_member(members: &[Member], device: &str) -> Result<[u8; 32], &'static st
 /// What a removal does, after its exact result.
 const REMOVAL: &str = "The removed device gets no more text from this device, and from every other member as soon as that one has heard of the change. What it has received already stays there. It can return only by a new pairing.";
 
+/// The removal counts here, but it is in no version of the list which all others could follow.
+const STOPPED: &str = "The device is out here, although the list above still names it: other changes of the same list are known, so this device cannot go on to the new one. If they were signed by another device of the same owner, remove that one as well. Otherwise the group has split, and only a new group ends that.";
+const REMOVED_ALREADY: &str = "This device has removed that one already, so it is out here; see 'group show'. The list still names it, because other changes of the same list are known.";
+const NOT_KEPT: &str = "The device is out here, but nobody else learns of it: too many conflicting changes of the list are known to keep the removal. See 'group show' for who has signed those. If it was another device of the same owner, remove that one as well, and then repeat this command.";
+
 fn remove(
     profile: &Path,
     identity: &DeviceIdentity,
@@ -241,11 +272,19 @@ fn remove(
         }
     };
     let (bodies, shown) = {
-        let head = store.head().map_err(|e| e.message())?;
         let chain = store.chain().map_err(|e| e.message())?;
-        let parent = chain.revision(head);
-        let parent = parent.ok_or(StoreError::InvalidState.message())?;
-        let target = find_member(&parent.members, device)?;
+        let list = |at: Result<RevisionId, StoreError>| {
+            let body = at.map(|at| chain.revision(at)).map_err(|e| e.message())?;
+            body.ok_or(StoreError::InvalidState.message())
+        };
+        let parent = list(store.own_tip(&own))?;
+        let followed = list(store.head())?;
+        let target = find_member(&parent.members, device).map_err(|error| {
+            match find_member(&followed.members, device) {
+                Ok(_) => REMOVED_ALREADY,
+                Err(_) => error,
+            }
+        })?;
         let bodies = change::removal(&store, own, target).map_err(|e| e.message())?;
         let (body, before) = bodies
             .split_last()
@@ -274,14 +313,29 @@ fn remove(
     if !confirm(&shown, "Remove the device, with EXACTLY this result?") {
         return Err("Nothing was changed.");
     }
+    let last = bodies.last().ok_or(StoreError::InvalidState.message())?;
+    let new = last.id().map_err(|e| e.message())?;
+    let is_last = last.members.len() == 1;
     let revisions: Result<Vec<_>, _> = (bodies.into_iter())
         .map(|body| change::sign_alone(body, identity).map_err(|e| e.message()))
         .collect();
-    store.append(&revisions?).map_err(|e| e.message())?;
+    store.append(&revisions?).map_err(|error| match error {
+        StoreError::TooManyBranches => NOT_KEPT,
+        error => error.message(),
+    })?;
+    let followed = store.head().map_err(|e| e.message())? == new;
     let text = describe(&LocalGroup::Member(store), &own).map_err(|e| e.message())?;
-    Ok(format!(
-        "Device removed.\n{text}\nThe other members learn of it when this device next runs 'our-clipboard client run --group' together with them. Until then they still trust the removed device."
-    ))
+    let mut done = format!("Device removed.\n{text}\n");
+    if !followed {
+        done += STOPPED;
+        done.push('\n');
+    }
+    done += if is_last {
+        "This device is the only member now. Its client can run with the group again once another device was added."
+    } else {
+        "The other members learn of it when this device next runs 'our-clipboard client run --group' together with them. Until then they still trust the removed device."
+    };
+    Ok(done)
 }
 
 const STILL_LISTED: &str = "If the other device had already stored the join, its member list still names this device, and joining that group again is refused until a member removes it with 'group remove'.";

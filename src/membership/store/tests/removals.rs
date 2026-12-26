@@ -472,18 +472,10 @@ fn a_removal_takes_effect_although_there_is_no_room_for_it() {
 fn a_removal_takes_effect_although_the_history_is_full() {
     let _serial = serial();
     let fork = fork();
-    let mut history = fork.history.clone();
-    history.push(fork.ours.clone());
-    while history.len() < MAX_REVISIONS {
-        let tip = history.last().unwrap();
-        history.push(match history.len() % 2 {
-            1 => join(tip, OWNER, 11, false),
-            _ => remove(tip, OWNER, 11),
-        });
-    }
     let directory = profile();
-    let mut store = create(directory.path(), &history).unwrap();
-    assert_eq!(store.revisions().unwrap().len(), MAX_REVISIONS);
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    store.append(std::slice::from_ref(&fork.ours)).unwrap();
+    fill(&mut store);
     assert_eq!(
         store.append(std::slice::from_ref(&fork.removal)),
         Err(E::Full)
@@ -526,9 +518,8 @@ fn a_removal_without_room_stops_pairing_only_until_the_list_agrees() {
     let directory = profile();
     let mut store = create(directory.path(), &fork.history).unwrap();
     let offer = |store: &_| JoinOffer::new(store, key(OWNER), NO_RIGHTS).map(|_| ());
-    // The history stands in for one which leaves no room for the branch. That one is not kept.
-    let real = store.revisions.clone();
-    store.revisions.resize(MAX_REVISIONS, real[0].clone());
+    // There is no room for the branch, so that one is not kept.
+    let real = fill(&mut store);
     let removal = std::slice::from_ref(&fork.removal);
     assert_eq!(store.append(removal), Err(E::Full));
     store.revisions = real;
