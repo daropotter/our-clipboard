@@ -69,15 +69,6 @@ thread_local! {
     static CUTS: RefCell<Cuts> = RefCell::default();
     static STEPS_TTL: Cell<u32> = const { Cell::new(TTL) };
 }
-thread_local! {
-    static TOO_LARGE_DEVICE: Cell<Option<u8>> = const { Cell::new(None) };
-}
-/// The next local clipboard read of device 1 is above the text limit. Only the too-large test sets it.
-static TOO_LARGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The next local clipboard read of device 1 is above the text limit.
-pub(super) fn too_large_copy() {
-    TOO_LARGE.store(true, std::sync::atomic::Ordering::Relaxed);
-}
 /// The members which a device cannot reach at the moment.
 type Cuts = Arc<Mutex<std::collections::BTreeSet<[u8; 32]>>>;
 pub(super) fn cut_links(channels: &mut [Channel], now: u64) {
@@ -119,6 +110,8 @@ struct Fake {
     /// Copies which wait at a new baseline are never reported, as with a real clipboard.
     follows_baseline: bool,
     opened: Arc<AtomicBool>,
+    /// The next local clipboard read is above the text limit.
+    too_large: Arc<AtomicBool>,
 }
 impl NativeSession for Fake {
     fn rebaseline_observer(&mut self) -> std::result::Result<(), &'static str> {
@@ -149,8 +142,7 @@ impl NativeSession for Fake {
         Ok(copy.map(String::from))
     }
     fn take_too_large(&mut self) -> bool {
-        TOO_LARGE_DEVICE.with(Cell::get) == Some(1)
-            && TOO_LARGE.swap(false, std::sync::atomic::Ordering::Relaxed)
+        self.too_large.swap(false, Ordering::Relaxed)
     }
 }
 
@@ -338,6 +330,8 @@ struct Device {
     content: Arc<Mutex<String>>,
     /// Whether the session has opened its clipboard.
     opened: Arc<AtomicBool>,
+    /// The next local clipboard read is above the text limit.
+    too_large: Arc<AtomicBool>,
     /// The date and time of this computer.
     wall: WallClock,
     /// The logical clock of a group session, as its next hello would state it.
@@ -416,6 +410,7 @@ impl Device {
         let content = Arc::new(Mutex::new(String::new()));
         let held = content.clone();
         let opened = Arc::new(AtomicBool::new(false));
+        let too_large = Arc::new(AtomicBool::new(false));
         let logical_clock = Arc::new(AtomicU64::new(0));
         let shown = logical_clock.clone();
         let fake = Fake {
@@ -426,6 +421,7 @@ impl Device {
             unreported: false,
             follows_baseline: how.extension.is_some(),
             opened: opened.clone(),
+            too_large: too_large.clone(),
         };
         let clock = scenario::clock();
         let (counted, commits) = channel();
@@ -433,7 +429,6 @@ impl Device {
         let shared_cuts = cuts.clone();
         let thread = thread::spawn(move || {
             clock.enter();
-            TOO_LARGE_DEVICE.set(Some(seed));
             CUTS.set(shared_cuts);
             counted.send(scenario::count_writes()).unwrap();
             if let Some(extension) = how.extension {
@@ -497,6 +492,7 @@ impl Device {
             logical_clock,
             commits: commits.recv().unwrap(),
             cuts,
+            too_large,
             thread: Some(thread),
         }
     }
@@ -581,6 +577,10 @@ impl Device {
     fn copy(&self, text: &'static str) {
         self.copies.send(text).unwrap();
         self.taken.recv_timeout(WAIT).unwrap();
+    }
+    /// The next local clipboard read is above the text limit.
+    fn too_large_copy(&self) {
+        self.too_large.store(true, Ordering::Relaxed);
     }
     /// What the session next writes to this clipboard.
     fn receives(&self) -> Option<String> {

@@ -10,11 +10,11 @@ fn a_too_large_local_copy_is_noted_and_ordinary_copies_go_on() {
         a.wait("ready", 1);
         b.wait("ready", 1);
 
-        too_large_copy();
+        a.too_large_copy();
         a.wait("local_copy_too_large", 1);
         assert_eq!(a.said("local_copy_too_large"), 1);
         // Repeated too-large copies within the minute do not write another one.
-        too_large_copy();
+        a.too_large_copy();
         b.copy("fresh");
         assert_eq!(a.receives().as_deref(), Some("fresh"));
         a.copy("answer");
