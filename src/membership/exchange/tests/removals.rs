@@ -361,3 +361,31 @@ fn what_a_removed_device_signs_moves_nobody_who_knows_of_the_removal() {
     assert!(!c.trusts(LOST));
     assert_eq!(c.store().revisions().unwrap().len(), history.len() + 2);
 }
+
+/// The removal leaves only one way on from the split. The device which had more of that way goes further than
+/// it has told, so they do not agree at once. They do as soon as they meet again, as after any change.
+#[test]
+fn a_split_which_a_removal_settles_needs_one_more_meeting() {
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let removal = remove(history.last().unwrap(), FRIEND, LOST);
+    let history = with(history, |head| join(head, OWNER, 5, false));
+    let base = history.last().unwrap();
+    let by_lost = join(base, LOST, 6, false);
+    let way_on = join(base, OWNER, 7, false);
+    let further = join(&way_on, OWNER, 8, false);
+    for knows_more in [0, 1] {
+        let mut devices = [OWNER, PEER].map(|seed| Device::new(seed, &history));
+        let both = [by_lost.clone(), way_on.clone(), further.clone()];
+        devices[knows_more].store().append(&both).unwrap();
+        devices[1 - knows_more].learns(&[&removal]);
+        let [a, b] = &mut devices;
+        let (at_a, at_b) = run_with(Contents::WithRemovals, a, b);
+        assert_eq!(at_a.is_ok(), at_b.is_ok());
+        assert!(meet_all(a, b));
+        assert_eq!(a.stored_head(), id(&further));
+        assert_eq!(b.stored_head(), id(&further));
+        assert!(!a.trusts(LOST) && !b.trusts(LOST));
+    }
+}

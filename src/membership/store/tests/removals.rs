@@ -541,6 +541,22 @@ fn a_removal_without_room_stops_pairing_only_until_the_list_agrees() {
     assert_eq!(offer(&store), Ok(()));
 }
 
+/// Also if everybody is trusted everywhere: the other side could not learn of the new device.
+#[test]
+fn nobody_can_be_added_while_the_history_is_split() {
+    let _serial = serial();
+    let fork = fork();
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    let offer = |store: &_| JoinOffer::new(store, key(OWNER), NO_RIGHTS).map(|_| ());
+    store.append(std::slice::from_ref(&fork.ours)).unwrap();
+    assert_eq!(offer(&store), Ok(()));
+    let base = fork.history.last().unwrap();
+    store.append(&[join(base, OWNER, 9, false)]).unwrap();
+    assert!(store.revoked().unwrap().is_empty());
+    assert_eq!(offer(&store), Err(ChangeError::Conflict));
+}
+
 /// Whom the members look for, and what they show it.
 #[test]
 fn the_latest_removal_of_each_device_which_is_out_can_be_shown_to_it() {

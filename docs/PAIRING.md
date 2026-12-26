@@ -126,13 +126,14 @@ So it also works for a computer which is lost or switched off.
   links to it at once, also while a long text is on its way.
 - **What was sent before cannot be recalled.** That includes a text which was already handed to a connection, and
   everything the device has stored: its key, the member list and its history.
-- **A removed device which was away learns it when it comes back**, from any running member. Its client then says
-  `membership_refused` and why. The member shows it only the change which removes it and the one before, with the lists
-  of that moment, and nothing about later changes or the session. If the device had missed even more changes,
-  it cannot check the way there; it then says so at each start, and its own list stays as it is.
+- **A removed device which was away learns it when it comes back**, from any running member, within a minute or
+  two. If several were removed, the members look for one after another, which takes longer. Its client then says
+  `membership_refused` and why. The member shows it only the change which removes it and the one before, with the
+  lists of that moment, and nothing about later changes or the session. If the device had missed even more
+  changes, it cannot check the way there; it then says so at each start, and its own list stays as it is.
   A group of which only one device is left has no client which could tell it.
 - If the device was paired again and the member had not heard of that, it is the member which learns it.
-- The device returns only by a new pairing.
+- The device returns only by a new pairing. As long as the history of a group is split, nobody can be added to it.
 - If two members change the list without knowing of each other's change, the group splits, as when two members
   [add devices](#what-joining-means). A removal still counts on both sides.
 - No device can remove itself: it [leaves](#leaving-a-group). One which may not manage members can remove nobody.
@@ -221,7 +222,10 @@ It stores each removal together with whether it has applied it, because the orde
 | of a removal which was signed by a device before that one was removed and paired again | stays a member here; the removal ended with the membership of its signer |
 
 - A removal which finds no room, because there are too many versions of the list already, is not
-  kept, but still applied. What else the other device has to say counts as usual.
+  kept, but still applied. What else the other device has to say counts as usual. Any member which
+  may manage members can use up that room with changes of its own, and nothing frees it again. Removals still
+  count then, and so does the common list, but another split cannot be kept. A new group is the only way
+  out of that.
 - **A new pairing counts only if it is approved by somebody independent of the removed device**: a member which
   the one who removed it knew as well, or one which such a member has added.
 - **A change by a removed device is not followed** where its removal is known. It is kept as another version
