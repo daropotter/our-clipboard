@@ -82,9 +82,12 @@ impl Units<'_> {
         let (file, link) = (self.file(profile), self.link(target(entry), profile));
         sealed::directory(&self.directory)?;
         sealed::directory(link.parent().unwrap_or(&self.directory))?;
-        if !self.linked(&link, profile) && link.symlink_metadata().is_ok() {
-            eprintln!("{}", link.display());
-            return Err(sealed::FOREIGN);
+        // One for the other target would start the unit as well.
+        for link in [DESKTOP, MANAGER].map(|target| self.link(target, profile)) {
+            if !self.linked(&link, profile) && link.symlink_metadata().is_ok() {
+                eprintln!("{}", link.display());
+                return Err(sealed::FOREIGN);
+            }
         }
         sealed::write(&file, &content)?;
         // One which an earlier launch file needed, for the other target, goes away.

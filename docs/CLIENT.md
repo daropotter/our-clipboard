@@ -617,7 +617,9 @@ refuses with the reason before it writes anything:
 - the consent is remembered (`client consent grant`), and valid for this device;
 - the launch file has the session gate of the system, on Linux `"logind_idle": true`, so that the client is
   Idle while the screen is locked. `client run` itself does not ask for that on Linux;
-- the peer is approved, or the profile is in a group with another device, and the clipboard of this session can be used;
+- the peer is approved, or the profile is in a group with another device. A client or a pairing which uses the group
+  has to end first;
+- the clipboard of this session can be used;
 - the program and the launch file are not in a temporary directory. A program in a build directory of Cargo
   only gives a warning;
 - `OUR_CLIPBOARD_CONFIG_DIR` is not set, because it would not be at login.

@@ -112,8 +112,11 @@ fn what_others_wrote_stays() {
         fs::remove_file(&file).unwrap();
         fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink("/elsewhere", &link).unwrap();
-        assert_eq!(units.enable(&entry(false)), Err(sealed::FOREIGN));
-        assert_eq!(fixture.files(), [FOR_DESKTOP]);
+        for without_clipboard in [false, true] {
+            let refused = units.enable(&entry(without_clipboard));
+            assert_eq!(refused, Err(sealed::FOREIGN));
+            assert_eq!(fixture.files(), [FOR_DESKTOP]);
+        }
         units.disable("work").unwrap();
         assert_eq!(fs::read_link(&link).unwrap(), Path::new("/elsewhere"));
     });

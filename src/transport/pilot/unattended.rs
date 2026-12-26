@@ -36,10 +36,14 @@ pub(crate) fn credentials(args: &[String]) -> std::result::Result<(), &'static s
     {
         let profile = o.identity_profile.as_deref().unwrap_or_default();
         let owner = Arc::new(crate::identity::open_existing(profile).map_err(|e| e.message())?);
+        let directory = crate::identity::profile_directory(profile).map_err(|e| e.message())?;
         if let Some(name) = o.peer_name.as_deref() {
-            crate::identity::load_peer(profile, name, &owner).map_err(|e| e.message())?;
+            let peer =
+                crate::identity::load_peer(profile, name, &owner).map_err(|e| e.message())?;
+            ApprovedPair::new(owner.clone(), peer).map_err(|_| NOT_ANOTHER_DEVICE)?;
+            PeerState::inspect(&directory, owner.public_key(), peer)
+                .map_err(wire::state_message)?;
         } else {
-            let directory = crate::identity::profile_directory(profile).map_err(|e| e.message())?;
             in_a_group(&directory, owner.clone())?;
         }
         if !o.no_clipboard {
@@ -57,6 +61,8 @@ pub(crate) fn credentials(args: &[String]) -> std::result::Result<(), &'static s
     #[cfg(not(feature = "os-keyring"))]
     Err("Starting at login needs a stored relay token, and this build has no os-keyring feature.")
 }
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+const GROUP_IN_USE: &str = "The group of this profile is in use, so it could not be checked. End the client or the pairing which uses it, and run this again.";
 /// Whether the profile is a member of a group with another device. A pairing which was approved here
 /// but never completed is no membership.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
@@ -67,8 +73,8 @@ fn in_a_group(
     use crate::membership::store::{MembershipStore, StoreError};
     match MembershipStore::open(directory, owner.public_key()) {
         Ok(store) => group::Member::new(owner, store).map(drop),
-        // Most likely a client which runs with it, so it can be used.
-        Err(StoreError::Busy) => Ok(()),
+        // By a client, or by a pairing which can still be cancelled.
+        Err(StoreError::Busy) => Err(GROUP_IN_USE),
         Err(error) => Err(error.message()),
     }
 }
@@ -148,7 +154,7 @@ mod tests {
         for (history, member) in [(vec![genesis.clone()], false), (vec![genesis, join], true)] {
             let profile = members::profile();
             let store = members::create(profile.path(), &history).unwrap();
-            assert_eq!(in_a_group(profile.path(), owner()), Ok(()), "in use");
+            assert_eq!(in_a_group(profile.path(), owner()), Err(GROUP_IN_USE));
             drop(store);
             let alone = in_a_group(profile.path(), owner());
             assert_eq!(alone.is_ok(), member, "{alone:?}");
