@@ -82,5 +82,6 @@ fn a_start_which_fails_leaves_its_reason_in_the_log() {
     assert!(text.contains("may be left out only after `client consent grant`"));
     assert!(text.contains("--- client ended (exit status: 2)"));
     let (_, text) = home.autostart(&["status", "--profile", "work"]);
-    assert!(text.contains(log.to_str().unwrap()), "{text}");
+    let output = format!("Output: {0} and {0}.old\n", log.display());
+    assert!(text.contains(&output), "{text}");
 }

@@ -7,7 +7,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const LOG: &str = "autostart.log";
@@ -41,7 +41,11 @@ fn directory(_: &str) -> Result<PathBuf, &'static str> {
 /// Where the user finds the output of a started client.
 pub(super) fn place(profile: &str) -> String {
     match directory(profile) {
-        Ok(path) => format!("Output: {} and {OLD_LOG}", path.join(LOG).display()),
+        Ok(path) => format!(
+            "Output: {} and {}",
+            path.join(LOG).display(),
+            path.join(OLD_LOG).display()
+        ),
         Err(reason) => reason.into(),
     }
 }
@@ -84,9 +88,9 @@ fn supervise(
     wait: impl Fn(Duration) -> bool,
 ) -> Result<String, &'static str> {
     const FAILED: &str = "The client could not be started.";
-    let mut starts: Vec<SystemTime> = Vec::new();
+    let mut starts: Vec<Instant> = Vec::new();
     loop {
-        starts.push(SystemTime::now());
+        starts.push(Instant::now());
         log.line("--- client started");
         let status = watch(log, client()).map_err(|_| {
             log.line("--- the client could not be started");
@@ -100,7 +104,7 @@ fn supervise(
                 Err("The client ended with an error; see its log.")
             };
         }
-        let recent = |at: &&SystemTime| at.elapsed().is_ok_and(|age| age < WITHIN);
+        let recent = |at: &&Instant| at.elapsed() < WITHIN;
         if starts.iter().filter(recent).count() >= STARTS {
             log.line("--- too many crashes; not started again");
             return Err(FAILED);
@@ -158,12 +162,19 @@ impl Log {
         }
         let mut file = crate::private::open_lock(&path, true).map_err(|_| NO_LOG)?;
         let size = file.seek(SeekFrom::End(0)).map_err(|_| NO_LOG)?;
+        // The last line may have been cut off. Reading its end leaves the position at the end.
+        let mut last = *b"\n";
+        if size > 0 {
+            file.seek(SeekFrom::End(-1))
+                .and_then(|_| file.read_exact(&mut last))
+                .map_err(|_| NO_LOG)?;
+        }
         Ok(Self {
             directory: directory.into(),
             file,
             size,
             limit,
-            at_start: true,
+            at_start: last == *b"\n",
         })
     }
     fn line(&mut self, text: &str) {
@@ -174,34 +185,39 @@ impl Log {
     }
     fn write(&mut self, bytes: &[u8]) {
         for part in bytes.split_inclusive(|b| *b == b'\n') {
-            let mut entry = Vec::with_capacity(part.len() + 21);
+            if self.size + (STAMP + part.len()) as u64 > self.limit {
+                self.turn(crate::private::create_new);
+            }
+            let mut entry = Vec::with_capacity(STAMP + part.len());
             if self.at_start {
                 entry.extend(format!("{} ", timestamp(SystemTime::now())).bytes());
             }
             entry.extend(part);
             self.at_start = part.ends_with(b"\n");
-            if self.size + entry.len() as u64 > self.limit {
-                self.turn();
-            }
             // Counted even if it fails, so that a full disk is not tried without end.
             self.size += entry.len() as u64;
             let _ = self.file.write_all(&entry);
         }
     }
-    /// Begin a new file. If that fails, the present one starts over.
-    fn turn(&mut self) {
-        let path = self.directory.join(LOG);
-        let fresh = std::fs::rename(&path, self.directory.join(OLD_LOG))
-            .and_then(|()| crate::private::create_new(&path));
-        match fresh {
-            Ok(file) => self.file = file,
-            Err(_) => {
+    /// Begin a new file. If that fails, the present one starts over under its own name.
+    fn turn(&mut self, create: impl Fn(&Path) -> std::io::Result<File>) {
+        let (path, old) = (self.directory.join(LOG), self.directory.join(OLD_LOG));
+        let renamed = std::fs::rename(&path, &old).is_ok();
+        match renamed.then(|| create(&path)) {
+            Some(Ok(file)) => self.file = file,
+            failed => {
+                if failed.is_some() {
+                    let _ = std::fs::rename(&old, &path);
+                }
                 let _ = self.file.set_len(0).and_then(|()| self.file.rewind());
             }
         }
         self.size = 0;
+        self.at_start = true;
     }
 }
+/// The length of [`timestamp`] and a space.
+const STAMP: usize = 21;
 /// UTC, as `2026-12-26T13:30:03Z`.
 fn timestamp(at: SystemTime) -> String {
     let seconds = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());

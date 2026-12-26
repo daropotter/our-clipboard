@@ -107,6 +107,35 @@ fn the_log_is_private_continued_and_bounded() {
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
 }
 #[test]
+fn every_line_of_the_log_begins_with_the_time() {
+    let root = profile();
+    // One line without an end, over several files.
+    let mut log = Log::open(root.path(), 200).unwrap();
+    for _ in 0..30 {
+        log.write(b"0123456789");
+    }
+    drop(log);
+    let mut log = Log::open(root.path(), 200).unwrap();
+    log.line("next");
+    let old = std::fs::read_to_string(root.path().join(OLD_LOG)).unwrap();
+    let text = old + "\n" + &read(&root);
+    assert!(text.lines().all(|l| l.as_bytes()[19] == b'Z'), "{text}");
+    assert_eq!(text.lines().last().unwrap().len(), STAMP + 4, "{text}");
+}
+#[test]
+fn a_new_file_which_cannot_be_made_leaves_the_log_in_its_place() {
+    let root = profile();
+    let mut log = Log::open(root.path(), 200).unwrap();
+    log.line("before");
+    log.turn(|_| Err(std::io::ErrorKind::StorageFull.into()));
+    log.line("after");
+    let text = read(&root);
+    assert!(
+        text.ends_with("Z after\n") && text.lines().count() == 1,
+        "{text}"
+    );
+}
+#[test]
 fn one_start_at_a_time_and_only_in_a_private_directory() {
     let root = profile();
     let _serial = serial();
