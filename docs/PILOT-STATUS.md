@@ -163,6 +163,9 @@ something does not work, for [`client status`](CLIENT.md#reasons):
 - `clipboard_unavailable`: only on [GNOME](WAYLAND-PILOT.md#gnome). The Shell extension does not answer,
   because the screen is locked or it was turned off. The state is `idle` until
   `clipboard_available` follows; the session goes on.
+- `clipboard_available`: only on GNOME, after `clipboard_unavailable`. The extension answers again.
+  What the clipboard holds now is not sent; a text which arrived meanwhile is applied if its TTL has
+  not passed. The state can stay `idle` for another reason, such as an Idle marker.
 
 ### What became of a copy
 
