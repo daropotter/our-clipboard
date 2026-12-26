@@ -214,7 +214,8 @@ which the source itself has given to the receiver. So a copy comes this way only
   computer which was suspended meanwhile, and is certain of the age only from two to three seconds after
   the copy was made until two to three seconds before its TTL ends. With `--ttl-ms` below about 6000
   nothing passes this way. The same holds for what was copied in the first three seconds
-  after the quiet period of the receiver;
+  after the quiet period of the receiver. A member in between which has such a copy already keeps it, tells
+  nobody about it, and passes it on if the connection to the source is back in time;
 - if it has more than 65,314 bytes: the members on the way know [pieces](#long-copies), and there is enough
   time, since each of them has to have all of it before it passes on any of it.
 
@@ -242,7 +243,8 @@ connection. So nobody can keep back, by sending many, what a member brings itsel
 through another member can still be lost if somebody sends many older ones of the same member just before.
 
 The text is held in memory only, at most one for the whole device in addition to the others. That copy is
-overwritten when its TTL ends, something newer is copied, or the membership changes. One which was
+overwritten when its TTL ends, something newer is copied, or the membership changes. If its age is not certain,
+that is one TTL after it arrived at the latest. One which was
 already handed to a connection is overwritten when it was sent, or when that connection ends. As for
 every other copy, that is not so for what the decoder, the encryption or the clipboard of the system
 have used: that memory is only released. What is passed on counts for the

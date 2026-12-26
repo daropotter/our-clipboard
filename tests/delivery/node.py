@@ -110,10 +110,9 @@ def handle(request):
         settings.chmod(0o600)
         clipboard, env = "--replace-clipboard", dict(os.environ)
         if request.get("without_clipboard"):
-            # Not even the display is known, as on a server.
-            clipboard = "--no-clipboard"
-            for name in ("DISPLAY", "XDG_SESSION_TYPE"):
-                env.pop(name)
+            # A Wayland session without a compositor, where every other client refuses to start.
+            clipboard, env["XDG_SESSION_TYPE"] = "--no-clipboard", "wayland"
+            del env["DISPLAY"]
         with open(log_path, "wb") as log, open(status_path, "wb") as status:
             client = subprocess.Popen([BINARY, "client", "run", "--config", str(settings), clipboard],
                                       stdin=subprocess.DEVNULL, stdout=status, stderr=log, env=env)
