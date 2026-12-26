@@ -11,7 +11,7 @@ use super::limit::{self, Allowance};
 use super::link::{self, Failure, Link, Reconnector, Supervision};
 use super::relay_slot::Slot;
 use super::source::{Arrival, Held};
-use super::status::{Event as StatusEvent, Reporter, State as StatusState};
+use super::status::{Event as StatusEvent, Reporter, State as StatusState, TooLargeNotice};
 use super::turns::Turns;
 use super::*;
 use crate::{
@@ -547,6 +547,7 @@ struct Session<'a> {
     clipboard: Option<Box<dyn NativeSession>>,
     /// GNOME only. While the extension is away the session is Idle.
     extension: Option<ExtensionGate>,
+    too_large: TooLargeNotice,
     idle: bool,
     next_retry: u64,
     announced_sync: bool,
@@ -606,6 +607,7 @@ impl<'a> Session<'a> {
             clock_writes: Allowance::default(),
             clipboard: None,
             extension: ExtensionGate::open(o.gnome && !o.no_clipboard)?,
+            too_large: TooLargeNotice::default(),
             idle: o.no_clipboard,
             next_retry: now,
             announced_sync: false,
@@ -1948,12 +1950,17 @@ impl<'a> Session<'a> {
             return Ok(());
         };
         let copy = session.next_local_text(Duration::from_millis(wait));
+        let too_large = session.take_too_large();
         let Ok(copy) = copy else {
             if self.extension.is_none() {
                 eprintln!("[{role}] Native clipboard observation failed.");
             }
             return self.clipboard_failed(Error::Worker);
         };
+        if too_large && self.too_large.due(wire::now()?) {
+            self.status.event(StatusEvent::LocalCopyTooLarge)?;
+            eprintln!("[{role}] Local copy exceeds 10,000,000 UTF-8 bytes; not sent.");
+        }
         let Some(text) = copy else {
             return Ok(());
         };
