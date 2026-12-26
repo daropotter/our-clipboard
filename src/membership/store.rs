@@ -397,7 +397,8 @@ fn advance(
 /// just before. If somebody is out after that, only one of two ways may be left, so it looks again.
 ///
 /// For a device which has left by itself this does not hold, since its notice, one of `notices`, says up to
-/// where it knew the history. What it has signed later never counts, in whatever order that arrives.
+/// where it knew the history. What it has signed later does not count, unless this device had applied or
+/// followed that before it heard of the notice: neither is ever taken back.
 ///
 /// The first `in_history` of `kept` are the history which it follows before the removals and all others are
 /// looked at. What a peer says beside its history must not look like a second way on, nor like the only
