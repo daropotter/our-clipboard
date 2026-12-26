@@ -48,6 +48,7 @@ const TEMPORARY: &str = "is in a temporary directory and may be gone at the next
 struct Entry {
     profile: String,
     /// The launch file says so, so it needs no desktop session.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     without_clipboard: bool,
     program: String,
     launch: String,
