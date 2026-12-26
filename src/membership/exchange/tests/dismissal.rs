@@ -330,6 +330,26 @@ fn two_devices_which_both_only_tell_do_not_count_as_told() {
     assert!(told(&peer, &owner, &without_owner, all).0.is_ok());
 }
 
+/// The removed device knows of a removal on another branch which the owner has not heard of: its own.
+#[test]
+fn whoever_tells_can_hear_that_it_was_removed_itself_on_another_branch() {
+    let _serial = serial();
+    let base = with(pair(), |head| join(head, OWNER, 4, true));
+    let base = with(base, |head| join(head, OWNER, LOST, false));
+    let last = base.last().unwrap();
+    let removal = remove(last, OWNER, LOST);
+    let mut owner = Device::new(OWNER, &[&base[..], from_ref(&removal)].concat());
+    let mut lost = Device::new(LOST, &with(base.clone(), |head| join(head, PEER, 9, false)));
+    lost.store().append(&[remove(last, 4, OWNER)]).unwrap();
+    assert!(lost.trusts(LOST) && !lost.trusts(OWNER));
+    let ends = Contents::WithRemovals;
+    let (said, _) = told(&owner, &lost, &removal, ends);
+    assert_ne!(said, Ok(Answer::Stored));
+    assert!(!owner.trusts(OWNER) && !owner.trusts(LOST));
+    assert_eq!(owner.stored_head(), id(&removal));
+    assert!(!owner.trusts(OWNER));
+}
+
 /// The lost device has removed the owner, and was removed by it, while they were apart. A friend goes on
 /// telling the owner so. The owner has paired the device again.
 #[test]

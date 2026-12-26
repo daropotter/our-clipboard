@@ -201,6 +201,9 @@ A member which does not know `our-clipboard-group/3` cannot be told of a removal
 split, or that a member has left. It would go on passing text to the removed device. So a device which knows of such a thing
 shares nothing with it, and says `membership_conflict`, until the older member is updated or the device is
 removed from the list which both have.
+It cannot say either that it knows of such a removal itself. While it stands at the same member list, this
+device goes on passing its text to the device which only the older member counts as removed, as
+earlier versions do among themselves. Update all members, or remove the device from the common list.
 
 The names of the versions are part of the TLS handshake, which the device keys sign. A relay can
 read them, but if it changes them, there is no connection. An approved pair and the upgrade of a

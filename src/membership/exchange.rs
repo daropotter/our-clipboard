@@ -721,7 +721,8 @@ fn learn(
     told: &Told,
 ) -> Result<bool> {
     let news = |trusted: &BTreeSet<_>| trusted.contains(peer) || !trusted.contains(own);
-    let learned = lock(store)?.append_if((&told.history, &[], &[]), news);
+    let told = (&told.history[..], &told.beside[..], &told.notices[..]);
+    let learned = lock(store)?.append_if(told, news);
     match learned.map_err(ExchangeError::from) {
         // Whatever is wrong with it is no reason not to tell the device.
         Err(ExchangeError::InvalidHistory) => Ok(false),
