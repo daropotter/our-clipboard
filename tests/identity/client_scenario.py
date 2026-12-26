@@ -835,7 +835,9 @@ def gnome_scenario(env):
                               binary, "client", "run", "--config", config, "--replace-clipboard"],
                              env=no_token, capture_output=True, text=True, timeout=20)
     assert refused.returncode == 2 and "Shell extension does not answer" in refused.stderr, refused.stderr
-    assert not refused.stdout and "AF_INET" not in (root / "refused.trace").read_text(), "it went on"
+    trace = (root / "refused.trace").read_text()
+    assert not refused.stdout and "AF_INET" not in trace, "it went on"
+    assert "X11-unix" not in trace, "it tried X11 instead"
     assert stored() == before, "it changed an identity, an approval or a credential"
     sessions["a"].enable()
 
