@@ -798,10 +798,11 @@ fn work_is_bounded_by_count_and_bytes() {
     );
 }
 
+/// One version up to the last join, and another one for the rest.
 #[test]
 fn a_history_at_the_revision_limit_is_evaluated() {
     let mut set = vec![genesis()];
-    while set.len() < MAX_CHAIN_REVISIONS {
+    while set.len() as u64 <= MAX_JOIN_HEIGHT {
         let last = set.last().unwrap();
         let next = if set.len() % 2 == 1 {
             join(last, 1, 2, NONE)
@@ -810,8 +811,74 @@ fn a_history_at_the_revision_limit_is_evaluated() {
         };
         set.push(next);
     }
-    let chain = evaluate(&set);
     let head = id(set.last().unwrap());
-    assert_eq!(chain.status(), Status::Head(head));
-    assert!(chain.is_ancestor(id(&set[0]), head));
+    let start = set[0].clone();
+    assert_eq!(evaluate(&set).status(), Status::Head(head));
+    let mut tip = start.clone();
+    while set.len() < MAX_CHAIN_REVISIONS {
+        tip = match tip.body().members.len() {
+            1 => join(&tip, 1, 3, NONE),
+            _ => remove(&tip, 1, 3),
+        };
+        set.push(tip.clone());
+    }
+    let chain = evaluate(&set);
+    assert!(chain.is_ancestor(id(&start), head));
+    let Status::Conflict { heads, .. } = chain.status() else {
+        panic!("one head");
+    };
+    assert!(heads.contains(&head) && heads.contains(&id(&tip)));
+}
+
+/// Every member judges alike when a history takes no more devices. Whoever is in it can still be removed.
+#[test]
+fn a_join_has_to_come_in_time() {
+    let head = &base()[3];
+    let verdict = |height: u64, mut child: RevisionBody| {
+        let mut parent = head.body().clone();
+        (parent.height, child.height) = (height - 1, height);
+        judge(&child, &parent, HELD).map(|_| ())
+    };
+    let late = Err(Rejection::TooLateToJoin);
+    for (height, join) in [
+        (MAX_JOIN_HEIGHT - 1, Ok(())),
+        (MAX_JOIN_HEIGHT, Ok(())),
+        (MAX_JOIN_HEIGHT + 1, late),
+        (u64::MAX, late),
+    ] {
+        assert_eq!(
+            verdict(height, join_body(head, 1, 5, NONE)),
+            join,
+            "{height}"
+        );
+        assert_eq!(verdict(height, remove_body(head, 1, 4)), Ok(()), "{height}");
+    }
+}
+
+/// Whatever a notice says: they would only take the room which is needed for removals.
+#[test]
+fn a_change_carries_no_notices_without_need() {
+    let head = &base()[3];
+    let notice = |seed| LeaveNotice {
+        group: group(),
+        device: key(seed),
+        admitted_at: id(head),
+        last_head: id(head),
+        signature: [0; 64],
+    };
+    let mut notices = [notice(4), notice(5)];
+    notices.sort_by_key(|notice| notice.device);
+    let verdict = |mut body: RevisionBody, count: usize| {
+        body.leave_notices = notices[..count].to_vec();
+        judge(&body, head.body(), HELD).map(|_| ())
+    };
+    let unexpected = Err(Rejection::UnexpectedNotice);
+    for (count, in_join, in_removal) in [
+        (0, Ok(()), Ok(())),
+        (1, unexpected, Ok(())),
+        (2, unexpected, unexpected),
+    ] {
+        assert_eq!(verdict(join_body(head, 1, 5, NONE), count), in_join);
+        assert_eq!(verdict(remove_body(head, 1, 4), count), in_removal);
+    }
 }

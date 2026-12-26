@@ -9,14 +9,12 @@
 //! application insist on that. So the change is preceded by one removal for each device which has left,
 //! with its notice as evidence. They are stored together with it or not at all.
 use super::{
-    chain::{Rejection, Status},
+    chain::{MAX_JOIN_HEIGHT, Rejection, Status},
     store::{MembershipStore, StoreError, check_change},
     *,
 };
 use std::collections::BTreeSet;
 
-/// The last revisions of a history take no new device, so that each member can still be removed.
-const KEPT_FOR_REMOVALS: usize = MAX_MEMBERS;
 const CHANGE_DOMAIN: &[u8] = b"our-clipboard/pairing-change/v1\0";
 
 /// The product has one right, managing members: adding and removing together.
@@ -36,8 +34,6 @@ pub enum ChangeError {
     RandomUnavailable,
     /// The membership history has forked; a person has to resolve that first.
     Conflict,
-    /// There are several versions of what follows, and this device follows none of them.
-    Undecided,
     /// A device cannot remove itself.
     OwnDevice,
     /// This device may not make the change at its own head.
@@ -52,9 +48,6 @@ impl ChangeError {
             }
             Self::RandomUnavailable => "Secure random numbers are unavailable.",
             Self::Conflict => "The group has conflicting membership changes; nobody can be added.",
-            Self::Undecided => {
-                "The group has conflicting membership changes, and this device stands before them; it cannot change the list."
-            }
             Self::OwnDevice => "This is this device itself, which only another member can remove.",
             Self::Refused(Rejection::SignerLacksRight) => {
                 "This device may not manage members of its group."
@@ -167,9 +160,7 @@ impl JoinOffer {
                 .map_err(|_| ChangeError::Store(StoreError::InvalidState))?,
             rights,
             members: body.members.iter().map(|member| member.key).collect(),
-            full: body.members.len() >= MAX_MEMBERS
-                || store.revisions()?.len() + departures.len()
-                    >= chain::MAX_CHAIN_REVISIONS - KEPT_FOR_REMOVALS,
+            full: body.members.len() >= MAX_MEMBERS || body.height >= MAX_JOIN_HEIGHT,
             departures,
         })
     }
@@ -245,10 +236,16 @@ fn without_departed(
     other: Option<[u8; 32]>,
 ) -> Result<(Vec<RevisionBody>, RevisionBody), ChangeError> {
     let chain = store.chain()?;
-    let mut body = (chain.revision(store.head()?).cloned()).ok_or(StoreError::InvalidState)?;
+    let tip = store.own_tip(&own)?;
+    let mut body = chain
+        .revision(tip)
+        .cloned()
+        .ok_or(StoreError::InvalidState)?;
     let mut departures = Vec::new();
     for notice in store.departed()? {
-        if ![Some(own), other].contains(&Some(notice.device)) {
+        // An own change which this device could not follow may have taken it out already.
+        let is_listed = (body.members.iter()).any(|member| member.key == notice.device);
+        if is_listed && ![Some(own), other].contains(&Some(notice.device)) {
             body = without(store.group(), &body, own, notice.device, Some(notice))?;
             departures.push(body.clone());
         }
@@ -289,19 +286,19 @@ fn without(
     Ok(body)
 }
 
-/// The bodies which take `target` out of the list at the own head: the last one, after those for whoever
-/// has left. Other versions of the list are no reason to refuse it, as long as this device follows one:
-/// it is the common way to make all members agree on who is out. So `target` may also be one which
-/// another version has already put out here.
+/// The bodies which take `target` out of the list at [`MembershipStore::own_tip`]: the last one, after those
+/// for whoever has left. Other versions of the list are no reason to refuse it: it is the common way to make all members agree on who is out. So `target` may
+/// also be one which another version has already put out here.
+///
+/// Nor is it one that this device stands before several of them. Otherwise a member could show two changes at
+/// once and nobody could remove it any more. The removal counts from the moment when it is stored, also if
+/// the device still cannot follow any of them after that.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 pub(crate) fn removal(
     store: &MembershipStore,
     own: [u8; 32],
     target: [u8; 32],
 ) -> Result<Vec<RevisionBody>, ChangeError> {
-    if store.is_undecided()? {
-        return Err(ChangeError::Undecided);
-    }
     if target == own {
         return Err(ChangeError::OwnDevice);
     }
