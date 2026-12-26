@@ -412,13 +412,14 @@ impl Endpoint {
     pub fn open(directory: &Path, control: Control) -> Result<Self, &'static str> {
         let lock = claim(directory)?;
         let name = pipe_name(directory).map_err(|_| DIRECTORY)?;
+        let event = WaitEvent::new().map_err(|_| FAILED)?;
         let pipe = Arc::new(create_pipe(&name).map_err(|_| FAILED)?);
         let ended = Arc::new(AtomicBool::new(false));
         let stop = ended.clone();
         let serving = pipe.clone();
         let thread = thread::Builder::new()
             .name("control".into())
-            .spawn(move || serve(&serving, &control, &stop))
+            .spawn(move || serve(&serving, &event, &control, &stop))
             .map_err(|_| FAILED)?;
         Ok(Self {
             _listening: Listening {
@@ -431,14 +432,10 @@ impl Endpoint {
     }
 }
 /// One caller at a time; a second is refused as busy by the single pipe instance.
-fn serve(pipe: &OwnedHandle, control: &Control, ended: &AtomicBool) {
-    let event = match WaitEvent::new() {
-        Ok(event) => event,
-        Err(_) => return,
-    };
+fn serve(pipe: &OwnedHandle, event: &WaitEvent, control: &Control, ended: &AtomicBool) {
     let handle = pipe.as_raw_handle();
     while !ended.load(Ordering::Relaxed) {
-        match connect(handle, &event, ended) {
+        match connect(handle, event, ended) {
             Ok(true) => {}
             Ok(false) => break,
             Err(_) => {
@@ -448,7 +445,7 @@ fn serve(pipe: &OwnedHandle, control: &Control, ended: &AtomicBool) {
         }
         // Another user is refused before anything it sent is read.
         if client_is_ours(handle) {
-            let _ = answer(handle, &event, control);
+            let _ = answer(handle, event, control);
         }
         // SAFETY: `handle` is this instance of the server end of the pipe.
         let _ = unsafe { DisconnectNamedPipe(handle) };

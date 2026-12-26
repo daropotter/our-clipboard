@@ -42,13 +42,13 @@ fn until_usable(
     let (mut steady, mut told, mut waited) = (0, false, Duration::ZERO);
     loop {
         let began = now();
-        let mut counts = false;
-        match usable() {
+        let counts = match usable() {
             Ok(gnome) => {
                 steady += 1;
                 if !gnome || steady == STEADY {
                     return;
                 }
+                true
             }
             Err(reason) => {
                 steady = 0;
@@ -56,9 +56,9 @@ fn until_usable(
                     eprintln!("WAITING for the clipboard of this desktop. {reason}");
                     told = true;
                 }
-                counts = !locked();
+                !locked()
             }
-        }
+        };
         sleep(PAUSE);
         if counts {
             waited += now().saturating_sub(began);
@@ -118,6 +118,6 @@ mod tests {
         assert_eq!(pauses(busy, |_| false), 5);
         // One which comes and goes has an end, too.
         let flapping = |n| if n % 2 == 0 { Ok(true) } else { Err("gone") };
-        assert_eq!(pauses(flapping, |_| false), 80);
+        assert_eq!(pauses(flapping, |_| false), 40);
     }
 }
