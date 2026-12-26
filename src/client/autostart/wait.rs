@@ -42,13 +42,14 @@ fn until_usable(
     let (mut steady, mut told, mut waited) = (0, false, Duration::ZERO);
     loop {
         let began = now();
-        let mut counts = false;
+        let counts;
         match usable() {
             Ok(gnome) => {
                 steady += 1;
                 if !gnome || steady == STEADY {
                     return;
                 }
+                counts = true;
             }
             Err(reason) => {
                 steady = 0;
@@ -118,6 +119,6 @@ mod tests {
         assert_eq!(pauses(busy, |_| false), 5);
         // One which comes and goes has an end, too.
         let flapping = |n| if n % 2 == 0 { Ok(true) } else { Err("gone") };
-        assert_eq!(pauses(flapping, |_| false), 80);
+        assert_eq!(pauses(flapping, |_| false), 40);
     }
 }

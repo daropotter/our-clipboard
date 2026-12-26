@@ -60,6 +60,10 @@ def as_user(*args, data=None, **extra):
                           stdin=subprocess.DEVNULL if data is None else None, capture_output=True, timeout=60)
 
 
+# Where `enable` is run. This X server is there without a login, too.
+DESKTOP = {"DISPLAY": ":92", "XDG_SESSION_TYPE": "x11"}
+
+
 def cli(*args, code=0, data=None, program=PROGRAM, **extra):
     result = as_user(str(program), *args, data=data, **extra)
     output = result.stdout.decode() + result.stderr.decode()
@@ -236,11 +240,13 @@ def refusals():
     assert root.returncode == 2 and b"administrator" in root.stderr, root.stderr.decode()
     def refused(reason, *, path=LAUNCH, program=PROGRAM, side="a", env={}, **changes):
         launch(path, side, **changes)
-        output = cli("client", "autostart", "enable", "--config", str(path), code=2, program=program, **env)
+        output = cli("client", "autostart", "enable", "--config", str(path), code=2, program=program,
+                     **{**DESKTOP, **env})
         assert reason in output, f"{current_step}: {output}"
         assert nothing_written(), f"{current_step}: something was written"
     refused("client consent grant")
     confirm(["client", "consent", "grant", "--profile", "pilot-a"])
+    refused("X server", env={"DISPLAY": ":93"})
     refused("logind_idle", logind_idle=None)
     refused("temporary directory", path=Path("/tmp/client.json"))
     Path("/tmp/client.json").unlink()
@@ -255,7 +261,8 @@ def refusals():
     launch(LAUNCH, "a")
     shutil.copytree(CONFIG, HOME / "other/our-clipboard", copy_function=shutil.copy2)
     subprocess.run(["chown", "-R", f"{USER}:{USER}", str(HOME / "other")], check=True)
-    output = cli("client", "autostart", "enable", "--config", str(LAUNCH), code=2, XDG_CONFIG_HOME=str(HOME / "other"))
+    output = cli("client", "autostart", "enable", "--config", str(LAUNCH), code=2, **DESKTOP,
+                 XDG_CONFIG_HOME=str(HOME / "other"))
     assert "did not take the unit" in output, output
     assert not list((HOME / "other").rglob("*.service")), f"{current_step}: unit left behind"
     # The token of this shell is not there at login.
@@ -275,7 +282,7 @@ def refusals():
 def scenario():
     step("enable-starts-nothing-now")
     launch(LAUNCH, "a")
-    output = cli("client", "autostart", "enable", "--config", str(LAUNCH))
+    output = cli("client", "autostart", "enable", "--config", str(LAUNCH), **DESKTOP)
     file = UNITS / UNIT
     text = file.read_text()
     assert text in output and str(file) in output, f"{current_step}: not all was shown"
@@ -363,8 +370,16 @@ def scenario():
     ended = unit()
     assert (ended["SubState"], ended["Result"], ended["NRestarts"]) == ("dead", "success", "0"), ended
     login()
-    waiting = time.monotonic()
     wait_for(lambda: journal().count("WAITING for the clipboard") == 2, "the reason of the wait")
+    marker = LAUNCH.with_name(LAUNCH.name + ".pause")
+    marker.touch()
+    wait_for(lambda: unit()["SubState"] == "dead", "end of the wait by the marker", 10)
+    assert unit()["Result"] == "success", unit()
+    marker.unlink()
+    logout()
+    login()
+    waiting = time.monotonic()
+    wait_for(lambda: journal().count("WAITING for the clipboard") == 3, "the reason of the wait")
     process = unit()["MainPID"]
     refused = cli("client", "run", "--config", str(LAUNCH), code=2, WAYLAND_DISPLAY="wayland-late",
                   XDG_SESSION_TYPE="wayland")
@@ -382,7 +397,6 @@ def scenario():
     wait_state("ready")
 
     step("pause-marker-is-not-restarted")
-    marker = LAUNCH.with_name(LAUNCH.name + ".pause")
     marker.touch()
     wait_for(lambda: unit()["SubState"] == "dead", "end by the marker")
     assert unit()["Result"] == "success", unit()
@@ -424,7 +438,7 @@ def scenario():
     text = file.read_text()
     file.write_text(text.replace("RestartSec=60", "RestartSec=61"))
     assert "did not write" in cli("client", "autostart", "disable", "--profile", "pilot-a", code=2)
-    assert "did not write" in cli("client", "autostart", "enable", "--config", str(LAUNCH), code=2)
+    assert "did not write" in cli("client", "autostart", "enable", "--config", str(LAUNCH), code=2, **DESKTOP)
     file.write_text(text)
     cli("client", "autostart", "disable", "--profile", "pilot-a")
     assert nothing_written() and other.exists(), f"{current_step}: wrong files removed"

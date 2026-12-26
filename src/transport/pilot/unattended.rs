@@ -10,6 +10,8 @@ const NEEDS_GATE: &str = if cfg!(target_os = "macos") {
 } else {
     "A client which starts by itself has to stay Idle while the screen is locked; add \"logind_idle\": true to the launch file."
 };
+#[cfg(target_os = "linux")]
+const NO_DISPLAY: &str = "The X server of this session cannot be reached. Run this in the desktop session, with its DISPLAY.";
 #[cfg(feature = "os-keyring")]
 const NO_TOKEN: &str = "No relay token is stored for this profile, and at login nobody provides OUR_CLIPBOARD_RELAY_TOKEN. Run `client relay set` first.";
 
@@ -31,7 +33,8 @@ fn gated(o: &Options) -> std::result::Result<(), &'static str> {
     Ok(())
 }
 /// To be called at each start, because the launch file can have changed since [`settings`]. The result
-/// asks whether the clipboard of this desktop can be used now; true if it is that of GNOME. Fails for
+/// asks whether the clipboard of this desktop can be used now; true if it is that of GNOME. With a
+/// Pause marker the answer does not matter, because it ends the client before that. Fails for
 /// options which waiting does not change, and without the gate, which `client run` alone does not ask
 /// for everywhere. The consent is left to the client, because this reads nothing.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -47,7 +50,7 @@ pub(crate) fn clipboard(
     platform_options(&o)?;
     gated(&o)?;
     Ok(move || {
-        if o.no_clipboard {
+        if o.no_clipboard || host::pause_marker(o.pause_file.as_deref()) != Ok(false) {
             Ok(false)
         } else {
             backend_options(&o)
@@ -60,6 +63,11 @@ pub(crate) fn credentials(args: &[String]) -> std::result::Result<(), &'static s
     let o = options(args)?;
     if !o.no_clipboard {
         backend_options(&o)?;
+        // Not asked there, because the client finds out when it opens the clipboard.
+        #[cfg(target_os = "linux")]
+        if !crate::clipboard::wayland_selected() && x11rb::connect(None).is_err() {
+            return Err(NO_DISPLAY);
+        }
     }
     #[cfg(feature = "os-keyring")]
     {
