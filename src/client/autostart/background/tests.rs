@@ -149,6 +149,7 @@ fn every_line_of_the_log_begins_with_the_time() {
 #[test]
 fn a_new_file_which_cannot_be_made_leaves_the_log_in_its_place() {
     let root = profile();
+    std::fs::write(root.path().join(OLD_LOG), "older").unwrap();
     let mut log = Log::open(root.path(), 200).unwrap();
     log.line("before");
     log.turn(|_| Err(std::io::ErrorKind::StorageFull.into()));
@@ -158,6 +159,8 @@ fn a_new_file_which_cannot_be_made_leaves_the_log_in_its_place() {
         text.ends_with("Z after\n") && text.lines().count() == 1,
         "{text}"
     );
+    let old = std::fs::read_to_string(root.path().join(OLD_LOG)).unwrap();
+    assert_eq!(old, "older");
 }
 #[test]
 fn one_start_at_a_time_and_only_in_a_private_directory() {

@@ -12,6 +12,7 @@ use std::{
 
 const LOG: &str = "autostart.log";
 const OLD_LOG: &str = "autostart.log.old";
+const NEW_LOG: &str = "autostart.log.new";
 const LOCK: &str = "autostart.lock";
 /// Of each of the two log files.
 const MAX_LOG: u64 = 256 * 1024;
@@ -60,19 +61,21 @@ pub(super) fn run(
     let directory = directory(profile)?;
     let _guard = lock(&directory)?;
     let mut log = Log::open(&directory, MAX_LOG)?;
-    let client = || {
+    let client = |log: &mut Log| {
+        // At each start, because the launch file can have changed.
+        let options = super::launch_options(launch.as_ref());
+        if let Err(reason) = options.and_then(|o| super::unattended::clipboard(&o).map(drop)) {
+            log.line(reason);
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
         let mut command = Command::new(&program);
         command.args(["client", "run", "--config", launch]);
-        command
+        watch(log, command)
     };
-    supervise(
-        &mut log,
-        |log| watch(log, client()),
-        |time| {
-            std::thread::sleep(time);
-            wanted()
-        },
-    )
+    supervise(&mut log, client, |time| {
+        std::thread::sleep(time);
+        wanted()
+    })
 }
 /// One at a time for a profile, so that nobody else writes to the log.
 fn lock(directory: &Path) -> Result<File, &'static str> {
@@ -203,16 +206,21 @@ impl Log {
             let _ = self.file.write_all(&entry);
         }
     }
-    /// Begin a new file. If that fails, the present one starts over under its own name.
+    /// Begin a new file. If that fails, the present one starts over, and the older one stays.
     fn turn(&mut self, create: impl Fn(&Path) -> std::io::Result<File>) {
-        let (path, old) = (self.directory.join(LOG), self.directory.join(OLD_LOG));
-        let renamed = std::fs::rename(&path, &old).is_ok();
-        match renamed.then(|| create(&path)) {
-            Some(Ok(file)) => self.file = file,
-            failed => {
-                if failed.is_some() {
-                    let _ = std::fs::rename(&old, &path);
-                }
+        let [path, old, new] = [LOG, OLD_LOG, NEW_LOG].map(|name| self.directory.join(name));
+        // One which an earlier attempt has left.
+        let _ = std::fs::remove_file(&new);
+        let fresh = create(&new).and_then(|file| {
+            std::fs::rename(&path, &old)?;
+            std::fs::rename(&new, &path).inspect_err(|_| {
+                let _ = std::fs::rename(&old, &path);
+            })?;
+            Ok(file)
+        });
+        match fresh {
+            Ok(file) => self.file = file,
+            Err(_) => {
                 let _ = self.file.set_len(0).and_then(|()| self.file.rewind());
             }
         }

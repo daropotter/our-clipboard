@@ -8,6 +8,9 @@ use std::{
     process::Command,
 };
 
+#[cfg(target_os = "macos")]
+const GATE: &str = r#","macos_session_idle":true"#;
+
 struct Home(tempfile::TempDir);
 impl Home {
     fn new() -> Self {
@@ -72,11 +75,22 @@ fn nothing_is_written_for_a_client_which_could_not_run_alone() {
 #[cfg(target_os = "macos")]
 fn a_start_which_fails_leaves_its_reason_in_the_log() {
     let home = Home::new();
+    let log = home.path().join("config/work/autostart.log");
+    // The gate can be gone since `enable`, and `client run` itself does not ask for it on macOS.
     let launch = home.launch("");
     let run = ["run", "--profile", "work", "--config", &launch];
+    assert_eq!(home.autostart(&run).0, Some(2));
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(
+        text.contains("has to stay Idle while the screen is locked"),
+        "{text}"
+    );
+    assert!(!text.contains("--- client ended"), "{text}");
+    fs::remove_file(&log).unwrap();
+
+    home.launch(GATE);
     let (code, text) = home.autostart(&run);
     assert_eq!(code, Some(2), "{text}");
-    let log = home.path().join("config/work/autostart.log");
     let text = fs::read_to_string(&log).unwrap();
     assert_eq!(text.lines().count(), 3, "{text}");
     assert!(text.contains("may be left out only after `client consent grant`"));
