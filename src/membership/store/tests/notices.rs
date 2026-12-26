@@ -191,7 +191,7 @@ fn a_store_of_the_second_version_takes_over_the_notices_which_it_has() {
             .unwrap();
         let ids = read_ids(&connection, "SELECT id FROM revisions").unwrap();
         connection
-            .execute_batch("DROP TABLE notices; DELETE FROM ended; PRAGMA user_version=2;")
+            .execute_batch("DROP TABLE notices; PRAGMA user_version=2;")
             .unwrap();
         let digest = second_digest_of(RevisionId(head), &ids, revoked);
         connection
@@ -203,7 +203,7 @@ fn a_store_of_the_second_version_takes_over_the_notices_which_it_has() {
     store.append(&[ours]).unwrap();
     store.append(&[carried]).unwrap();
     let revoked = Revoked {
-        admissions: BTreeSet::new(),
+        left: BTreeMap::new(),
         ..store.revoked().unwrap().clone()
     };
     drop(store);
@@ -232,7 +232,6 @@ fn a_stored_notice_cannot_be_lost_or_changed_unnoticed() {
     let saved = std::fs::read(database(directory.path())).unwrap();
     for change in [
         "DELETE FROM notices",
-        "DELETE FROM ended",
         "UPDATE notices SET wire=zeroblob(197)",
         "UPDATE notices SET admission=zeroblob(32)",
     ] {
@@ -260,4 +259,97 @@ fn nobody_looks_for_a_device_which_has_left() {
     let gone = remove_with(&history[4], OWNER, LEAVER, notice);
     store.append(&[gone]).unwrap();
     assert_eq!(store.dismissed(), Ok(vec![]));
+}
+
+/// Whoever signs a removal can put anything into it. Only the word of the device about this membership
+/// shows that it knows.
+#[test]
+fn a_notice_which_ends_nothing_does_not_hide_that_a_device_was_removed() {
+    let _serial = serial();
+    let mut history = base();
+    let outdated = leaves(LEAVER, &history[2], &history[2]);
+    history.push(remove(&history[2], OWNER, LEAVER));
+    history.push(join(&history[3], OWNER, LEAVER, false));
+    let good = leaves(LEAVER, &history[4], &history[4]);
+    let mut forged = good.clone();
+    forged.signature[0] ^= 1;
+    for (notice, told) in [(outdated, true), (forged, true), (good, false)] {
+        let gone = remove_with(&history[4], OWNER, LEAVER, notice);
+        let ours = join(&history[4], OWNER, 9, false);
+        // In the own history, and beside it.
+        for first in [vec![], vec![ours]] {
+            let directory = profile();
+            let mut store = of(&directory, &history);
+            store.append(&first).unwrap();
+            store.append(std::slice::from_ref(&gone)).unwrap();
+            assert!(!trusts(&store, LEAVER));
+            let expected = told.then(|| (key(LEAVER), gone.clone()));
+            assert_eq!(store.dismissed(), Ok(Vec::from_iter(expected)));
+        }
+    }
+}
+
+/// The device says up to where it knew the history, so it does not matter which of the two comes first.
+#[test]
+fn what_a_device_has_signed_before_it_left_counts_in_every_order() {
+    let _serial = serial();
+    let history = base();
+    let base = &history[2];
+    // Device 2 has gone on alone, and then left.
+    let own = join(base, MANAGER, 6, false);
+    let own_removal = remove(&own, MANAGER, LEAVER);
+    let notice = leaves(MANAGER, &history[1], &own_removal);
+    let ours = join(base, OWNER, 5, false);
+    let changes = [own.clone(), own_removal.clone()];
+    for notice_first in [false, true] {
+        for on_our_own in [false, true] {
+            let directory = profile();
+            let mut store = of(&directory, &history);
+            if on_our_own {
+                store.append(std::slice::from_ref(&ours)).unwrap();
+            }
+            if notice_first {
+                store.depart(std::slice::from_ref(&notice)).unwrap();
+            }
+            store.append(&changes).unwrap();
+            store.depart(std::slice::from_ref(&notice)).unwrap();
+            assert!(!trusts(&store, MANAGER) && !trusts(&store, LEAVER));
+            let head = if on_our_own { &ours } else { &own_removal };
+            assert_eq!(store.head(), Ok(id_of(head)));
+            // Nothing which it signs after that.
+            store
+                .append(&[join(&own_removal, MANAGER, 7, false)])
+                .unwrap();
+            assert_eq!(store.head(), Ok(id_of(head)));
+            drop(store);
+            assert_eq!(open(directory.path()).unwrap().head(), Ok(id_of(head)));
+        }
+    }
+}
+
+/// It has left once, and was removed after it had come back. Only the last end is told.
+#[test]
+fn a_device_is_told_only_how_its_last_membership_has_ended() {
+    let _serial = serial();
+    let mut history = base();
+    let notice = leaves(LEAVER, &history[2], &history[2]);
+    history.push(remove_with(&history[2], OWNER, LEAVER, notice.clone()));
+    let directory = profile();
+    let mut store = of(&directory, &history);
+    assert_eq!(store.farewells(), Ok(vec![&notice]));
+    assert_eq!(store.dismissed(), Ok(vec![]));
+    let back = join(&history[3], OWNER, LEAVER, false);
+    store.append(std::slice::from_ref(&back)).unwrap();
+    assert_eq!(store.farewells(), Ok(vec![]));
+    let gone = remove(&back, OWNER, LEAVER);
+    store.append(std::slice::from_ref(&gone)).unwrap();
+    assert_eq!(store.farewells(), Ok(vec![]));
+    assert_eq!(store.dismissed(), Ok(vec![(key(LEAVER), gone)]));
+    // Or it has left twice.
+    let directory = profile();
+    let mut store = of(&directory, &history);
+    let again = leaves(LEAVER, &back, &back);
+    store.append(&[back]).unwrap();
+    store.depart(std::slice::from_ref(&again)).unwrap();
+    assert_eq!(store.farewells(), Ok(vec![&again]));
 }

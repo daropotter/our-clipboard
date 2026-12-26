@@ -27,10 +27,12 @@ impl TextClipboard {
             LinuxSession::Wayland => {
                 // Validates compositor/data-control access without reading clipboard contents.
                 if wl_clipboard_rs::utils::is_primary_selection_supported().is_err() {
-                    if let Ok(adapter) = crate::gnome::Adapter::new() {
-                        return Ok(Self {
-                            backend: Backend::Gnome(adapter),
-                        });
+                    match crate::gnome::Adapter::new() {
+                        Ok(adapter) => return Ok(Self::new_gnome(adapter)),
+                        Err(crate::gnome::OTHER_VERSION) => {
+                            return Err(crate::gnome::OTHER_VERSION);
+                        }
+                        Err(_) => {}
                     }
                     return Err(
                         "Native Wayland clipboard unavailable. A data-control protocol or GNOME Shell adapter is required; XWayland fallback is disabled.",
@@ -45,6 +47,13 @@ impl TextClipboard {
         Ok(Self {
             backend: Backend::Native(arboard::Clipboard::new().map_err(|_| UNAVAILABLE)?),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn new_gnome(adapter: crate::gnome::Adapter) -> Self {
+        Self {
+            backend: Backend::Gnome(adapter),
+        }
     }
 
     /// Native data-control only: no GNOME adapter or X11 fallback, even on failure.

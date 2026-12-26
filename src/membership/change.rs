@@ -299,9 +299,7 @@ pub(crate) fn removal(
     own: [u8; 32],
     target: [u8; 32],
 ) -> Result<Vec<RevisionBody>, ChangeError> {
-    let head = store.head()?;
-    let follows = |revision: &Revision| revision.body().parents.contains(&head);
-    if store.revisions()?.iter().any(follows) {
+    if store.is_undecided()? {
         return Err(ChangeError::Undecided);
     }
     if target == own {
