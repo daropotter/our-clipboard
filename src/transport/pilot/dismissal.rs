@@ -94,12 +94,18 @@ impl Dismissal {
                 Some(Answer::Refused) => self.refused.insert(search.end),
                 Some(Answer::NoEffect | Answer::Nothing) | None => false,
             };
-            if first
-                && (self.due.iter())
-                    .any(|(_, end)| matches!(end, End::Removed(_)) && end.id() == Some(search.end))
-            {
+            // One which has left knows it, so that is no news to the user here.
+            let was_removed = (self.due.iter())
+                .any(|(_, end)| matches!(end, End::Removed(_)) && end.id() == Some(search.end));
+            if first && was_removed {
+                let but = match answer {
+                    Some(Answer::Refused) => {
+                        ", but cannot check it, since it has missed other changes"
+                    }
+                    _ => "",
+                };
                 eprintln!(
-                    "GROUP MEMBERSHIP: a removed device came back and was told so: {}",
+                    "GROUP MEMBERSHIP: a removed device came back and was told so{but}: {}",
                     DeviceId::from_public_key(&search.key).fingerprint()
                 );
             }
@@ -162,6 +168,8 @@ fn find_and_tell(
         Some(&patience),
     )
     .ok()?;
+    // From here on it has its own limit, below.
+    control.finished.store(true, Ordering::Relaxed);
     let contents = contents_of(outbound::group_version(&input).ok()?);
     // It may have been paired again while this waited.
     member.pair_with_removed(&key)?;
