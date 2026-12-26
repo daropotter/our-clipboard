@@ -147,6 +147,28 @@ fn every_line_of_the_log_begins_with_the_time() {
     assert_eq!(text.lines().last().unwrap().len(), STAMP + 4, "{text}");
 }
 #[test]
+fn a_line_after_a_failed_write_has_its_own_time() {
+    for (before, lost) in [("whole\n", "lo"), ("cut", "st\n")] {
+        let root = profile();
+        let mut log = Log::open(root.path(), 1000).unwrap();
+        log.write(before.as_bytes());
+        // As on a full disk.
+        let read_only = File::open(root.path().join(LOG)).unwrap();
+        let file = std::mem::replace(&mut log.file, read_only);
+        log.write(lost.as_bytes());
+        log.file = file;
+        log.write(b"after\n");
+        let text = read(&root);
+        let lines: Vec<_> = text.lines().map(|line| &line[STAMP - 1..]).collect();
+        assert_eq!(
+            lines,
+            [&format!(" {}", before.trim_end()), " after"],
+            "{text}"
+        );
+        assert_eq!(log.size, text.len() as u64);
+    }
+}
+#[test]
 fn a_new_file_which_cannot_be_made_leaves_the_log_in_its_place() {
     let root = profile();
     std::fs::write(root.path().join(OLD_LOG), "older").unwrap();

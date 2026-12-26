@@ -64,10 +64,9 @@ pub(super) fn run(
     let client = |log: &mut Log| {
         // At each start, because the launch file can have changed.
         let options = super::launch_options(launch.as_ref());
-        if let Err(reason) = options.and_then(|o| super::unattended::clipboard(&o).map(drop)) {
-            log.line(reason);
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
+        options
+            .and_then(|o| super::unattended::clipboard(&o).map(drop))
+            .map_err(std::io::Error::other)?;
         let mut command = Command::new(&program);
         command.args(["client", "run", "--config", launch]);
         watch(log, command)
@@ -99,8 +98,8 @@ fn supervise(
     loop {
         starts.push(Instant::now());
         log.line("--- client started");
-        let status = client(log).map_err(|_| {
-            log.line("--- the client could not be started");
+        let status = client(log).map_err(|error| {
+            log.line(&format!("--- the client could not be started: {error}"));
             FAILED
         })?;
         log.line(&format!("--- client ended ({status})"));
@@ -153,13 +152,15 @@ fn crashed(status: ExitStatus) -> bool {
 }
 
 /// Two files of a limited size, the older one renamed. Each line gets the time. What cannot be
-/// written is lost; the client does not wait for it.
+/// written is lost as a whole; the client does not wait for it.
 struct Log {
     directory: PathBuf,
     file: File,
     size: u64,
     limit: u64,
     at_start: bool,
+    /// The last part could not be written.
+    lost: bool,
 }
 impl Log {
     fn open(directory: &Path, limit: u64) -> Result<Self, &'static str> {
@@ -182,6 +183,7 @@ impl Log {
             size,
             limit,
             at_start: last == *b"\n",
+            lost: false,
         })
     }
     fn line(&mut self, text: &str) {
@@ -192,18 +194,27 @@ impl Log {
     }
     fn write(&mut self, bytes: &[u8]) {
         for part in bytes.split_inclusive(|b| *b == b'\n') {
-            if self.size + (STAMP + part.len()) as u64 > self.limit {
+            if self.size + (1 + STAMP + part.len()) as u64 > self.limit {
                 self.turn(crate::private::create_new);
             }
-            let mut entry = Vec::with_capacity(STAMP + part.len());
-            if self.at_start {
+            let mut entry = Vec::with_capacity(1 + STAMP + part.len());
+            // What comes after a gap does not belong to the line before it.
+            if self.lost && !self.at_start {
+                entry.push(b'\n');
+            }
+            if self.lost || self.at_start {
                 entry.extend(format!("{} ", timestamp(SystemTime::now())).bytes());
             }
             entry.extend(part);
-            self.at_start = part.ends_with(b"\n");
-            // Counted even if it fails, so that a full disk is not tried without end.
-            self.size += entry.len() as u64;
-            let _ = self.file.write_all(&entry);
+            self.lost = self.file.write_all(&entry).is_err();
+            if self.lost {
+                // A part of it may be there.
+                let _ = self.file.set_len(self.size);
+                let _ = self.file.seek(SeekFrom::Start(self.size));
+            } else {
+                self.size += entry.len() as u64;
+                self.at_start = part.ends_with(b"\n");
+            }
         }
     }
     /// Begin a new file. If that fails, the present one starts over, and the older one stays.
