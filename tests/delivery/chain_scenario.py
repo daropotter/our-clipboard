@@ -56,16 +56,21 @@ def main(fixture):
     fixture.wait_holds("d", text)
     wait_for(lambda: deliveries(a)[-1:] == [(3, 0, 0)], "the last receipt at a", 10)
 
-    fixture.step("idle-member-in-between-passes-nothing-on")
+    fixture.step("idle-member-in-between-passes-on-without-its-clipboard")
     go_idle(b)
-    before, text = text, fixture.text("while-b-idle")
-    fixture.copy("a", text)
-    wait_for(lambda: deliveries(a)[-1:] == [(0, 1, 2)], "the buffered receipt of b", 10)
-    time.sleep(3)
-    assert all(fixture.holds(name, before) for name in "bcd"), "an Idle member passed on a copy"
+    held = text
+    for source, other in ("ad", "da"):
+        applied = b.events("local_applied")
+        text = fixture.text(f"from-{source}-while-b-idle")
+        fixture.copy(source, text)
+        for name in ("c", other):
+            fixture.wait_holds(name, text)
+        wait_for(lambda: deliveries(fixture[source])[-1:] == [(2, 1, 0)], f"what all have said at {source}", 10)
+        assert fixture.holds("b", held), "an Idle member changed its clipboard"
+        assert b.events("local_applied") == applied, "an Idle member applied a copy"
     b.idle(False)
-    for name in "bcd":
-        fixture.wait_holds(name, text)
+    fixture.wait_holds("b", text)
+    wait_for(lambda: deliveries(d)[-1:] == [(3, 0, 0)], "the last receipt at d", 10)
 
     fixture.step("copy-goes-on-after-its-source-has-left")
     text = fixture.text("last-word")
