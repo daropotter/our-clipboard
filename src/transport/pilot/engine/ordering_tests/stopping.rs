@@ -448,7 +448,7 @@ fn a_member_which_stops_is_waited_for_as_long_as_there_is_nobody_else() {
         assert_eq!(steps.here(), FIRST + 9);
     });
 }
-/// It has become Idle, or only says so.
+/// An older build does so when it becomes Idle. Another one may only say so.
 #[test]
 fn a_member_which_ends_a_text_is_asked_again_only_if_it_offers_it_again_and_not_for_ever() {
     let _alone = alone();

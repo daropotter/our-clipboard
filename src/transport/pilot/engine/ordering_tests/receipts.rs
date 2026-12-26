@@ -26,7 +26,7 @@ impl Device {
     pub(super) fn deliveries(&self) -> Vec<Counts> {
         deliveries(self.records())
     }
-    fn wait_delivery(&self, counts: Counts) {
+    pub(super) fn wait_delivery(&self, counts: Counts) {
         self.until(&format!("{counts:?}"), |d| {
             d.deliveries().last() == Some(&counts)
         });

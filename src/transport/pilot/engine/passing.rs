@@ -15,13 +15,11 @@ pub(super) enum Need {
     Unknown,
 }
 impl Session<'_> {
-    /// Whether this device passes on what others have made. The only place which decides that: a
-    /// device in Idle keeps the event, but does not pass it on yet. It is still a receiver.
-    fn passes_on(&self) -> bool {
-        self.peers.roster.is_some() && !self.idle
-    }
     /// The event has just been admitted or found to be here already, and it wins. Whoever has brought it
     /// is its source or has offered it, like others which have it as well.
+    ///
+    /// A device in Idle does all of this too. Idle is about the native clipboard, which nothing here
+    /// touches, and about new copies of this device.
     pub(super) fn keep_for_others(&mut self, from: usize, event: &SignedTextEvent) {
         if self.peers.roster.is_none() || self.peers.channels[from].version != Version::Second {
             self.slot = None;
@@ -29,7 +27,9 @@ impl Session<'_> {
         }
         let offer = Offer::of(event);
         if (self.slot.as_ref()).is_none_or(|slot| slot.offer != offer) {
-            self.slot = Some(Slot::of(event));
+            let mut slot = Slot::of(event);
+            slot.waits = self.idle;
+            self.slot = Some(slot);
         }
         for channel in &mut self.peers.channels {
             if channel.exchange.offers(&offer) {
@@ -59,9 +59,21 @@ impl Session<'_> {
             self.slot = None;
         }
     }
+    /// What was judged while Idle is offered once its source is within its limit for large texts. Any other
+    /// text at once.
+    fn release_slot(&mut self, now: u64) {
+        let Some(slot) = self.slot.as_mut().filter(|slot| slot.waits) else {
+            return;
+        };
+        if let Some(from) = self.peers.source(slot.offer.source) {
+            let limits = &mut self.peers.channels[from].source.limits;
+            slot.waits = !limits.passes_on(slot.offer.text_bytes(), self.o.ttl, now);
+        }
+    }
     /// Ask for what is needed here, and offer or send what others may need.
     pub(super) fn pass_on(&mut self, now: u64) -> Result<()> {
         self.check_slot();
+        self.release_slot(now);
         for channel in &mut self.peers.channels {
             channel.exchange.check_supply(now);
         }
@@ -95,7 +107,7 @@ impl Session<'_> {
             return false;
         };
         if !self.protocol.is_own(slot.offer.source) {
-            return self.passes_on() && slot.offer.source != channel.device;
+            return !slot.waits && slot.offer.source != channel.device;
         }
         self.outgoing.as_ref().is_some_and(|out| {
             let outcome = out.tracker.outcome(channel.device);
@@ -411,7 +423,6 @@ impl Session<'_> {
     }
     /// One receipt about the events of each source. False if there is nothing more, or no room.
     fn pass_receipts_to(&mut self, to: usize) -> Result<bool> {
-        let passes_on = self.passes_on();
         let channels = &mut self.peers.channels;
         let count = channels.len();
         let last = channels[to].exchange.receipts_of;
@@ -430,7 +441,7 @@ impl Session<'_> {
                 true => Ok(None),
                 false => source.reports.pass(link, send),
             };
-            if sent == Ok(None) && passes_on {
+            if sent == Ok(None) {
                 sent = source.passed.pass(link, reader, send);
             }
             channels[from].source = source;

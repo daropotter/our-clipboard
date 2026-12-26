@@ -192,26 +192,6 @@ fn nothing_is_offered_on_a_connection_of_the_first_version() {
         });
     }
 }
-/// It receives as before. What it got meanwhile is offered when Idle ends.
-#[test]
-fn a_device_in_idle_passes_nothing_on() {
-    let _alone = alone();
-    Steps::pass_on(|steps, b, c| {
-        let first = made(b, 1, "before Idle");
-        steps.gives(2, (Kind::Event, first.to_wire())).unwrap();
-        assert_eq!(passing(steps.says(3, c)), [offer(&first)]);
-        steps.session.set_idle(true).unwrap();
-        steps.gives(3, answer(&first, Wish::Want)).unwrap();
-        assert_eq!(passing(steps.says(3, c)), []);
-        let event = made(b, 2, "buffered");
-        steps.gives(2, (Kind::Event, event.to_wire())).unwrap();
-        pass(2_500);
-        assert_eq!(passing(steps.says(3, c)), []);
-        steps.session.set_idle(false).unwrap();
-        assert_eq!(passing(steps.says(3, c)), [offer(&event)]);
-        assert_eq!(steps.is_applied(), ["before Idle", "buffered"]);
-    });
-}
 #[test]
 fn an_event_is_wiped_when_it_is_no_longer_valid_or_the_latest_one() {
     let _alone = alone();
