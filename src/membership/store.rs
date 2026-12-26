@@ -316,8 +316,9 @@ fn id_of(revision: &Revision) -> RevisionId {
 }
 
 /// The revisions which follow each revision directly.
-fn successors(revisions: &[Revision]) -> BTreeMap<RevisionId, Vec<RevisionId>> {
-    let mut successors: BTreeMap<RevisionId, Vec<RevisionId>> = BTreeMap::new();
+type Successors = BTreeMap<RevisionId, Vec<RevisionId>>;
+fn successors(revisions: &[Revision]) -> Successors {
+    let mut successors = Successors::new();
     for revision in revisions {
         for parent in &revision.body().parents {
             successors.entry(*parent).or_default().push(id_of(revision));
@@ -946,19 +947,44 @@ impl MembershipStore {
         Ok(self.chain()?.trusted_members(self.head, &self.revoked))
     }
 
-    /// The revisions which follow the own head directly. Not what a device has signed which is out here: that
-    /// is no way on for anybody who knows it.
-    fn ways_on<'b>(&'b self, chain: &'b Chain<'_>) -> impl Iterator<Item = RevisionId> + 'b {
-        (self.revisions.iter())
-            .filter(|revision| revision.body().parents.contains(&self.head))
-            .map(id_of)
-            .filter(|next| !chain.is_by_revoked(*next, &self.revoked))
+    /// The revisions which follow this one directly. Not what a device has signed which is out here: that is no
+    /// way on for anybody who knows it.
+    fn ways_on(
+        &self,
+        chain: &Chain<'_>,
+        successors: &Successors,
+        from: RevisionId,
+    ) -> Vec<RevisionId> {
+        let next = successors.get(&from).into_iter().flatten().copied();
+        next.filter(|next| !chain.is_by_revoked(*next, &self.revoked))
+            .collect()
     }
-    /// Whether this device stands where the history splits, before more than one way on.
+
+    /// Whoever has signed the changes among which this device does not choose, so that it stays before them.
     #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
-    pub(crate) fn is_undecided(&self) -> Result<bool, StoreError> {
+    pub(crate) fn undecided_by(&self) -> Result<BTreeSet<[u8; 32]>, StoreError> {
         let chain = self.chain()?;
-        Ok(self.ways_on(&chain).next().is_some())
+        let ways = self.ways_on(&chain, &successors(&self.revisions), self.head);
+        let signers = ways.into_iter().filter_map(|way| chain.approver(way));
+        Ok(signers.map(|(key, _)| key).collect())
+    }
+
+    /// The version of the list which the next change of `own`, this device, has to follow. That is the own head,
+    /// unless this device stands before several ways on and one of them is a change of its own. A second
+    /// one beside that would only be one more way, and the device could never go on.
+    pub(crate) fn own_tip(&self, own: &[u8; 32]) -> Result<RevisionId, StoreError> {
+        let (chain, successors) = (self.chain()?, successors(&self.revisions));
+        let is_own =
+            |change: &RevisionId| chain.approver(*change).is_some_and(|(by, _)| by == *own);
+        let mut tip = self.head;
+        loop {
+            let ways = self.ways_on(&chain, &successors, tip);
+            let mut ours = ways.into_iter().filter(is_own);
+            let (Some(next), None) = (ours.next(), ours.next()) else {
+                return Ok(tip);
+            };
+            tip = advance(&chain, &self.revisions, next, &self.revoked);
+        }
     }
 
     /// What another device at this head needs to apply the removals from other branches which are in
@@ -971,11 +997,8 @@ impl MembershipStore {
         let chain = self.chain()?;
         let history: BTreeSet<RevisionId> = chain.lineage(self.head).collect();
         let successors = successors(&self.revisions);
-        let ways_on = |from: RevisionId| {
-            let next = successors.get(&from).into_iter().flatten().copied();
-            next.filter(|next| !chain.is_by_revoked(*next, &self.revoked))
-        };
-        let mut follows: Vec<RevisionId> = ways_on(self.head).collect();
+        let ways_on = |from| self.ways_on(&chain, &successors, from);
+        let mut follows = ways_on(self.head);
         let mut at = 0;
         while let Some(from) = follows.get(at) {
             follows.extend(ways_on(*from));

@@ -469,18 +469,10 @@ fn a_removal_takes_effect_although_there_is_no_room_for_it() {
 fn a_removal_takes_effect_although_the_history_is_full() {
     let _serial = serial();
     let fork = fork();
-    let mut history = fork.history.clone();
-    history.push(fork.ours.clone());
-    while history.len() < MAX_REVISIONS {
-        let tip = history.last().unwrap();
-        history.push(match history.len() % 2 {
-            1 => join(tip, OWNER, 11, false),
-            _ => remove(tip, OWNER, 11),
-        });
-    }
     let directory = profile();
-    let mut store = create(directory.path(), &history).unwrap();
-    assert_eq!(store.revisions().unwrap().len(), MAX_REVISIONS);
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    store.append(std::slice::from_ref(&fork.ours)).unwrap();
+    fill(&mut store);
     assert_eq!(
         store.append(std::slice::from_ref(&fork.removal)),
         Err(E::Full)

@@ -33,16 +33,13 @@ pub(crate) fn key(seed: u8) -> [u8; 32] {
 pub(crate) const OWNER: u8 = 1;
 
 pub(crate) fn sign(body: RevisionBody) -> Revision {
+    // Deriving a key takes longer than signing with it.
+    static SEEDS: std::sync::LazyLock<BTreeMap<[u8; 32], u8>> =
+        std::sync::LazyLock::new(|| (1..=100).map(|seed| (key(seed), seed)).collect());
     let signatures = body
         .signers
         .iter()
-        .map(|wanted| {
-            let identity = (1..=100)
-                .map(device)
-                .find(|identity| identity.public_key() == *wanted)
-                .unwrap();
-            body.sign(&identity).unwrap()
-        })
+        .map(|wanted| body.sign(&device(SEEDS[wanted])).unwrap())
         .collect();
     Revision::assemble(body, signatures).unwrap()
 }
@@ -83,6 +80,7 @@ fn child(parent: &Revision, kind: RevisionKind) -> RevisionBody {
         height: body.height + 1,
         parents: vec![id_of(parent)],
         entropy: None,
+        leave_notices: vec![],
         signers: vec![],
         ..body.clone()
     }

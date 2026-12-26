@@ -130,7 +130,15 @@ So it also works for a computer which is lost or switched off.
 - If two members change the list without knowing of each other's change, the group splits, as when two members
   [add devices](#what-joining-means). A removal still counts on both sides.
 - No device can remove itself, and one which may not manage members can remove nobody.
-- The last 32 of the 1,024 changes which a group can have are kept for removals.
+- **No member can prevent its removal by changing the list as well.** If more than one change of the same list is
+  known, nobody chooses between them, and this device stays at that list. The removal counts nevertheless,
+  here and on every member which hears of it. `group remove` then says that the list still names the device, and
+  `group show` who has signed the other changes. If that was another device of the same owner, remove that
+  one as well: then the list goes on. If the changes are by members which you trust, the group has
+  split.
+- After 928 changes a group takes no more devices. What is left of the 1,024 which a computer keeps is for
+  removing every other member and for other versions of the list. All members have to follow the same
+  rule, so one which runs an older build and adds a device after that is on its own.
 
 ## If a join is interrupted
 
