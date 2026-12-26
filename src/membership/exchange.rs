@@ -503,7 +503,11 @@ fn agree(
     }
     send(output, &bytes)?;
     if contents == Contents::WithRemovals && expect_one_of(input, [HEAD, TOLD])? == TOLD {
-        return Err(answer(&*lock_at(store, place)?, &own.from.key, output)?);
+        let in_force = {
+            let store = lock_at(store, place)?;
+            !store.trusted_members()?.contains(&own.from.key)
+        };
+        return Err(answer(in_force, output)?);
     } else if contents == Contents::History {
         expect(input, HEAD)?;
     }
@@ -550,14 +554,9 @@ impl Told {
     }
 }
 
-/// Answers a peer which only tells something, once that is judged and stored. The result says what it
-/// means for this device, which cannot agree on anything with that peer now.
-fn answer(
-    store: &MembershipStore,
-    own: &[u8; 32],
-    output: &mut impl Write,
-) -> Result<ExchangeError> {
-    let in_force = !store.trusted_members()?.contains(own);
+/// Answers a peer which only tells something, once that is judged and stored: whether it is in force. The
+/// result says what it means for this device, which cannot agree on anything with that peer now.
+fn answer(in_force: bool, output: &mut impl Write) -> Result<ExchangeError> {
     let mut bytes = message(ANSWER);
     bytes.push(u8::from(in_force));
     send(output, &bytes)?;

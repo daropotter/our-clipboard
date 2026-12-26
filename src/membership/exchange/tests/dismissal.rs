@@ -108,6 +108,61 @@ fn a_removed_device_stores_its_removal_and_nothing_else() {
     }
 }
 
+/// A peer which does not read must not keep the store from the other connections.
+#[test]
+fn nothing_is_sent_while_the_store_is_locked() {
+    struct Unlocked<'a>(&'a Mutex<MembershipStore>, usize);
+    impl Write for Unlocked<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(self.0.try_lock().is_ok(), "locked at write {}", self.1);
+            self.1 += 1;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let _serial = serial();
+    let story = story(0);
+    let last = story.known.last().unwrap();
+    let lost = Device::new(LOST, &story.known);
+    let shown = [last.clone(), story.removal.clone()];
+    let script = [
+        hello(OWNER, &story.removal).to_wire(),
+        batch(&shown),
+        batch(&[]),
+        message(TOLD),
+    ]
+    .concat();
+    let (from, all) = (introduction(LOST), Contents::WithRemovals);
+    let mut output = Unlocked(lost.shared(), 0);
+    let (peer, input) = (key(OWNER), &mut &script[..]);
+    let met = meet_with(lost.shared(), &peer, from, all, input, &mut output);
+    assert_eq!(met.unwrap_err(), ExchangeError::NotAMember);
+    assert!(output.1 >= 3);
+
+    let owner = story.owner();
+    let script = [
+        hello(LOST, last).to_wire(),
+        batch(&[]),
+        batch(&[]),
+        message(TOLD),
+    ]
+    .concat();
+    let mut output = Unlocked(owner.shared(), 0);
+    let (ends, input) = ((&key(OWNER), &key(LOST)), &mut &script[..]);
+    let told = dismiss(
+        owner.shared(),
+        ends,
+        &story.removal,
+        all,
+        input,
+        &mut output,
+    );
+    assert_eq!(told, Ok(Answer::Nothing));
+    assert!(output.1 >= 3);
+}
+
 /// It has missed only the change which it is shown as well.
 #[test]
 fn a_removed_device_which_has_missed_one_change_can_still_check_its_removal() {
