@@ -597,6 +597,77 @@ no client runs.
 A socket path can have only about 100 bytes. With a longer one the client prints `CONTROL:`
 and runs without a socket.
 
+## Start at login
+
+```sh
+our-clipboard client autostart enable --config client.json
+our-clipboard client autostart status  [--profile workstation]
+our-clipboard client autostart disable [--profile workstation]
+```
+
+`enable` lets the system start `client run --config FILE` whenever you log in. It is for your user only,
+needs no administrator, starts nothing at once, and prints exactly what it writes and where. There is one
+entry for each identity profile; running it again replaces that. Only Linux with systemd is supported so far.
+
+Nobody can type or confirm anything at login. So `enable` first checks what the client would need, and
+refuses with the reason before it writes anything:
+
+- the relay address and token are [saved](#saved-relay-and-consent) (`client relay set`). A token in
+  `OUR_CLIPBOARD_RELAY_TOKEN` does not count;
+- the consent is remembered (`client consent grant`), and valid for this device;
+- the launch file has the session gate of the system, on Linux `"logind_idle": true`, so that the client is
+  Idle while the screen is locked. `client run` itself does not ask for that on Linux;
+- the peer is approved, or the profile is in a group, and the clipboard of this session can be used;
+- the program and the launch file are not in a temporary directory. A program in a build directory of Cargo
+  only gives a warning;
+- `OUR_CLIPBOARD_CONFIG_DIR` is not set, because it would not be at login.
+
+A [member without a clipboard](#a-member-without-a-clipboard) needs neither consent nor gate; its launch file
+has to say `"no_clipboard": true`.
+
+The paths are written as they are now. If the program or the launch file moves, the client does not start any more:
+`status` says so, and `enable` from the new place repairs it. Everything else is read at each start, so changes of
+the launch file, `relay set`, `consent revoke` and so on need no new `enable`. `status` checks the launch file and the
+consent record, but does not open the credential store.
+
+`disable` removes what `enable` has written, and leaves a running client alone; `client stop` ends that. Neither
+replaces or removes a file which this program did not write, or which was changed since: they name it and fail.
+
+### Linux
+
+`enable` writes the unit `our-clipboard-client-PROFILE.service` for the systemd user manager, mode 0600, under
+`~/.config/systemd/user`, and the link in `graphical-session.target.wants` there which `systemctl --user enable` would
+create. The unit holds two paths and no secret.
+
+| Event | What happens |
+| --- | --- |
+| Login to the desktop | The client starts once the desktop has set up its session, so with its display. |
+| Lock | The client becomes Idle and goes on, as with every [session gate](OUTBOUND-PILOT.md#optional-linuxx11-session-observation). |
+| Suspend | It goes on afterwards, as described [above](#while-it-runs). |
+| Logout | The client ends with the desktop session. |
+| `client stop`, a Pause marker | It ends with exit code 0 and stays off until the next login, or `systemctl --user start UNIT`. |
+| An error, like a wrong launch file or a locked credential store | It ends with exit code 2 and stays off likewise. |
+| A crash (signal or panic) | It is started again after a minute, at most three times in ten minutes. |
+
+What the client writes goes to the journal, which limits its own size: `journalctl --user -u UNIT`. It holds no clipboard
+text and no token. `client status` asks a running client.
+
+- The desktop has to use `graphical-session.target`, as GNOME and KDE Plasma do. Others, for example Xfce or a
+  plain Sway, may not. There `enable` refuses, and so it does outside a desktop session.
+- A unit does not belong to a login session itself, so the gate takes the session of the display server. If the X server
+  runs outside the login session, as some display managers start it, the client stays Idle. `client status` then shows
+  `idle` although the screen is not locked.
+- A client **without a clipboard** starts with the user manager (`default.target`) instead and needs no desktop. That is
+  the first login of the user, or the start of the computer if an administrator allows it with
+  `loginctl enable-linger USER`. The Secret Service has to be there and unlocked by then; otherwise the client
+  ends with an error, and stays off. This program does not provide that.
+
+CI runs `tests/linux/run-autostart.sh`: real systemd, logind, user manager and Secret Service in a container, with
+an X server in a real login session as the desktop. It checks the refusals, a start by login alone, copies both
+ways over a real relay process, Idle by the lock hint, and each row of the table except suspend. **It was not
+tried on a real desktop**: neither GNOME nor Plasma, no real lock screen, no suspend, and no
+Secret Service which is unlocked by the login.
+
 ## Retries
 
 | Cause | Status | First delay | Longest delay |
@@ -613,7 +684,8 @@ A successful connection resets them. The constants are in
 pass, the next ones also wait longer, from 250 ms up to 4 s.
 
 A clipboard, local state or protocol failure inside an established session
-still ends the client with `failed` and exit code 2; nothing restarts it.
+still ends the client with `failed` and exit code 2; nothing restarts it, also not after a
+[start at login](#start-at-login).
 
 ## Limits
 
@@ -635,7 +707,7 @@ still ends the client with `failed` and exit code 2; nothing restarts it.
   to notice that its connection is dead.
 - A Pause marker is not noticed during a TCP connect (at most 5 seconds per
   relay address).
-- Nothing starts at login, and on Windows there is no control socket.
+- On Windows there is no control socket. [Start at login](#start-at-login) works only on Linux.
 - Saved consent and the stored token are protected only against other users:
   any program running as you can use an unlocked credential store.
 - Saving the token in the macOS Keychain has been tested only with an in-memory

@@ -1,0 +1,115 @@
+//! Whether a client could start with its settings while nobody is there to type or to confirm
+//! anything. Nothing is started, connected or written, and the clipboard is not opened.
+use super::*;
+
+const NEEDS_GATE: &str = if cfg!(target_os = "macos") {
+    "A client which starts by itself has to stay Idle while the screen is locked; add \"macos_session_idle\": true to the launch file."
+} else if cfg!(windows) {
+    "A client which starts by itself has to stay Idle while the screen is locked; add \"windows_session_idle\": true to the launch file."
+} else {
+    "A client which starts by itself has to stay Idle while the screen is locked; add \"logind_idle\": true to the launch file."
+};
+#[cfg(feature = "os-keyring")]
+const NO_TOKEN: &str = "No relay token is stored for this profile, and at login nobody provides OUR_CLIPBOARD_RELAY_TOKEN. Run `client relay set` first.";
+#[cfg(feature = "os-keyring")]
+const NO_GROUP: &str =
+    "This profile is in no group, so the client could not run; see our-clipboard pair --help.";
+
+/// What the options alone say, without the credential store. True if a Pause marker exists, which
+/// would end the client at once.
+pub(crate) fn settings(args: &[String]) -> std::result::Result<bool, &'static str> {
+    let o = options(args)?;
+    platform_options(&o)?;
+    // `platform_options` has refused the gates of the other systems.
+    let gate = o.logind_idle || o.macos_session_idle || o.windows_session_idle;
+    if !o.no_clipboard && !gate {
+        return Err(NEEDS_GATE);
+    }
+    outbound::relay_roots(o.relay_ca.as_deref().map(Path::new)).map_err(|e| e.message())?;
+    host::pause_marker(o.pause_file.as_deref())
+}
+/// The rest of what a start needs: a usable clipboard, the identity, whom to connect to, the
+/// remembered consent and the stored token. The system may ask to unlock its credential store.
+pub(crate) fn credentials(args: &[String]) -> std::result::Result<(), &'static str> {
+    let o = options(args)?;
+    if !o.no_clipboard {
+        backend_options(&o)?;
+    }
+    #[cfg(feature = "os-keyring")]
+    {
+        let profile = o.identity_profile.as_deref().unwrap_or_default();
+        let owner = crate::identity::open_existing(profile).map_err(|e| e.message())?;
+        if let Some(name) = o.peer_name.as_deref() {
+            crate::identity::load_peer(profile, name, &owner).map_err(|e| e.message())?;
+        } else {
+            // Only whether there is one: a running client keeps it to itself.
+            let directory = crate::identity::profile_directory(profile).map_err(|e| e.message())?;
+            if !directory.join(crate::membership::store::DIRECTORY).is_dir() {
+                return Err(NO_GROUP);
+            }
+        }
+        if !o.no_clipboard {
+            crate::client::verify_consent(profile, &owner.public_key())?;
+        }
+        // Without a saved relay the client asks only the environment.
+        let url = o.relay.as_deref().unwrap_or_default();
+        if !crate::client::has_saved_relay(profile)
+            || crate::client::stored_token(profile, &owner.public_key(), url)?.is_none()
+        {
+            return Err(NO_TOKEN);
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "os-keyring"))]
+    Err("Starting at login needs a stored relay token, and this build has no os-keyring feature.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const GATE: &str = if cfg!(target_os = "macos") {
+        "--macos-session-idle"
+    } else if cfg!(windows) {
+        "--windows-session-idle"
+    } else {
+        "--logind-idle"
+    };
+    fn args(extra: &[&str]) -> Vec<String> {
+        let common = "--relay wss://relay.invalid/our-clipboard/v1 --group --identity-profile p --max-drift-ppm 1000 --clock-granularity-ms 1";
+        common
+            .split(' ')
+            .chain(extra.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    }
+    #[test]
+    fn a_clipboard_needs_the_gate_of_this_system() {
+        let consent = "--replace-clipboard";
+        assert_eq!(settings(&args(&[consent])), Err(NEEDS_GATE));
+        assert_eq!(settings(&args(&[consent, GATE])), Ok(false));
+        // An Idle marker is set by hand, and nobody is there.
+        assert_eq!(
+            settings(&args(&[consent, "--idle-file", "i"])),
+            Err(NEEDS_GATE)
+        );
+        assert_eq!(settings(&args(&["--no-clipboard"])), Ok(false));
+        let other = if cfg!(windows) {
+            "--logind-idle"
+        } else {
+            "--windows-session-idle"
+        };
+        assert!(settings(&args(&[consent, other])).is_err());
+        assert!(settings(&args(&[GATE])).is_err(), "no consent");
+    }
+    #[test]
+    fn a_pause_marker_is_told_and_an_unusable_ca_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("pause");
+        let file = marker.to_str().unwrap();
+        let paused = || settings(&args(&["--no-clipboard", "--pause-file", file]));
+        assert_eq!(paused(), Ok(false));
+        std::fs::write(&marker, b"").unwrap();
+        assert_eq!(paused(), Ok(true));
+        assert!(settings(&args(&["--no-clipboard", "--relay-ca", file])).is_err());
+    }
+}
