@@ -58,19 +58,21 @@ fn profile() -> tempfile::TempDir {
 fn read(root: &tempfile::TempDir) -> String {
     std::fs::read_to_string(root.path().join(LOG)).unwrap()
 }
-/// None on Windows.
-#[cfg_attr(windows, allow(unused_variables))]
 fn signals(ended: &str) -> Vec<ExitStatus> {
     #[cfg(unix)]
-    return match ended {
+    let numbers = match ended {
         // `kill`, the end of the session or Ctrl+C.
         "by somebody" => [libc::SIGTERM, libc::SIGHUP, libc::SIGINT],
         _ => [libc::SIGKILL, libc::SIGSEGV, libc::SIGABRT],
-    }
-    .map(ExitStatus::from_raw)
-    .into();
+    };
     #[cfg(windows)]
-    Vec::new()
+    let numbers = match ended {
+        // Ctrl+C or the logout, and the Task Manager.
+        "by somebody" => [0xC000_013A, 1],
+        // An access violation, and an abort.
+        _ => [0xC000_0005, 0xC000_0409],
+    };
+    numbers.map(ExitStatus::from_raw).into()
 }
 fn starts(root: &tempfile::TempDir) -> usize {
     read(root).matches("--- client started").count()
