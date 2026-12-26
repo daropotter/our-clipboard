@@ -166,9 +166,10 @@ fn crashed(status: ExitStatus) -> bool {
         .is_some_and(|code| code == 101 || (cfg!(windows) && exception(code)))
 }
 
-/// An NTSTATUS of severity "error", but for STATUS_CONTROL_C_EXIT.
+/// An NTSTATUS of severity "error", but for STATUS_CONTROL_C_EXIT, and for the -1 with which
+/// `Stop-Process` of PowerShell ends a program.
 fn exception(code: i32) -> bool {
-    code as u32 >= 0xC000_0000 && code as u32 != 0xC000_013A
+    code as u32 >= 0xC000_0000 && ![0xC000_013A, u32::MAX].contains(&(code as u32))
 }
 
 /// Two files of a limited size, the older one renamed. Each line gets the time. What cannot be

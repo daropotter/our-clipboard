@@ -744,7 +744,8 @@ which Windows starts when you log in, without more rights. It holds two paths an
 recognised by its exact form, so `disable` also removes one of this form with other paths.
 
 As on [macOS](#macos) it starts `client autostart run`, with the same log in the profile directory, the same limits and
-the same rules for another start. An exception of Windows counts as a crash; the end by the Task Manager does not.
+the same rules for another start. An exception of Windows counts as a crash; the end by the Task Manager or by
+`Stop-Process` of PowerShell does not.
 
 - **A console window can show for a moment** at login. The program closes it at once, and `client run` gets none.
 - The client has no window, so `client status`, `pause`, `resume` and `stop` are the way to reach it. After `client stop`
