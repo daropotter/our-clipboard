@@ -12,7 +12,7 @@ supervised pilot, tested with headless compositors rather than real desktops.
 | KDE Plasma, KWin 6.6 | `ext-data-control-v1` | Tested in CI, KWin only |
 | KDE Plasma, KWin 6.3 | `wlr-data-control-unstable-v1` | Tested in CI, KWin only |
 | Others offering either protocol | `ext` preferred, else `wlr` | Should work, not tested |
-| GNOME Shell 46 and 50 | none; this project's Shell extension | Extension tested in CI, pilot not yet; needs [installation](#gnome) |
+| GNOME Shell 46 and 50 | none; this project's Shell extension | Tested in CI, needs [installation](#gnome) |
 | Other GNOME versions | none | The Shell does not load the extension, so refused |
 
 `our-clipboard watch-probe --observe-clipboard 1` prints the protocol in use.
@@ -54,7 +54,7 @@ read credentials or publish an offer. They stop if
 - the compositor cannot be reached or offers neither protocol, except on GNOME with the running
   extension of this release;
 - there are several seats: each has a clipboard of its own. A second seat which
-  appears later ends the session;
+  appears later ends the session. GNOME has only one seat, so this is not checked there;
 - `WAYLAND_SOCKET` is set: it passes a single connection, and each read needs one.
 
 XWayland never replaces the missing access, even if `DISPLAY` names a reachable X11
@@ -94,11 +94,13 @@ A session started from a text console can have the type `tty` and then stays Idl
 `loginctl show-session` shows the type.
 
 These statements about Plasma and Sway come from their source code. CI uses a private
-synthetic login1 service with the real compositors, not a real lock screen.
+synthetic login1 service with the real compositors, not a real lock screen. On GNOME it
+uses the Shell's own lock screen, but a synthetic login1 and GDM, and unlocks without a
+password.
 
 ## Validation scope
 
-CI runs four disposable compositor fixtures and checks which protocol each one uses:
+CI runs disposable compositor fixtures and checks which protocol each one uses:
 
 | Compositor | From | Offers | Used |
 | --- | --- | --- | --- |
@@ -106,6 +108,8 @@ CI runs four disposable compositor fixtures and checks which protocol each one u
 | Sway 1.11 / wlroots 0.19 | Ubuntu 26.04 | ext and wlr | `ext-data-control-v1` |
 | KWin 6.3 | Debian 13 (trixie) | wlr | `wlr-data-control-unstable-v1` |
 | KWin 6.6 | Ubuntu 26.04 | ext | `ext-data-control-v1` |
+| GNOME Shell 46 | Ubuntu 24.04 | none | the extension |
+| GNOME Shell 50 | Ubuntu 26.04 | none | the extension |
 
 Each exchanges text with an independent Xvfb clipboard through a private WSS relay. KWin uses
 a virtual output and its own D-Bus session; this is not a Plasma lock-screen test.
@@ -117,9 +121,13 @@ A reachable X11 server remains in the Wayland client's environment; syscall trac
 assert that client never connects to X11 or listens. Missing Wayland access is
 also checked with reachable X11 to prove there is no fallback.
 
-The pilot on GNOME has no such fixture yet. Not verified either: a real login session of
-GNOME (with GDM, its password prompt, other extensions and real programs which copy), Zorin
-OS, suspend and resume on any desktop, physical Wayland↔macOS runs, system lock
-certification and background operation. Other data-control
+For GNOME a second fixture connects two clients, each in a headless GNOME session of its own.
+It adds the refusal without the extension, the lock screen on either side, the extension
+turned off and on during the session, a program which ends after it copied, and the end of
+the Shell.
+
+Not verified: a real login session of GNOME (with GDM, its password prompt, other extensions
+and real programs which copy), Zorin OS, suspend and resume on any desktop, physical
+Wayland↔macOS runs, system lock certification and background operation. Other data-control
 compositors may work but are not certified here. A compositor can deny or revoke
 access; do not treat a successful preflight as clipboard readiness.
