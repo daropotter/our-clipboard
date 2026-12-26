@@ -141,9 +141,11 @@ fn only_a_notice_about_the_last_membership_of_its_device_is_in_force() {
     let mut store = of(&directory, &history);
     store.depart(from_ref(&old)).unwrap();
     assert_eq!(store.is_over(&old), Ok(true));
-    // Somebody else names the same membership.
-    let foreign = leaves(MANAGER, &history[2], &history[2]);
-    assert_eq!(store.is_over(&foreign), Ok(false));
+    // Others name the same membership: a member, and a device which has never been one.
+    for seed in [MANAGER, 50] {
+        let foreign = leaves(seed, &history[2], &history[2]);
+        assert_eq!(store.is_over(&foreign), Ok(false));
+    }
     history.push(remove(&history[2], OWNER, LEAVER));
     store.append(&history).unwrap();
     assert_eq!(store.is_over(&old), Ok(true));
@@ -154,6 +156,16 @@ fn only_a_notice_about_the_last_membership_of_its_device_is_in_force() {
     store.append(&history).unwrap();
     assert!(!trusts(&store, LEAVER));
     assert_eq!(store.is_over(&old), Ok(false));
+
+    // On another branch it has left, but it still is a member here.
+    let elsewhere = join(&history[1], MANAGER, LEAVER, false);
+    let notice = leaves(LEAVER, &elsewhere, &elsewhere);
+    let directory = profile();
+    let mut store = of(&directory, &history[..3]);
+    store.append(&[elsewhere]).unwrap();
+    store.depart(from_ref(&notice)).unwrap();
+    assert!(trusts(&store, LEAVER));
+    assert_eq!(store.is_over(&notice), Ok(false));
 }
 
 /// Whoever makes a revision can put anything into it. A notice counts by its own signature, and its
