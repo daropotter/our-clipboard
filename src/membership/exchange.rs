@@ -32,7 +32,7 @@
 //!
 //! The caller sets the time limit, by making the streams fail when it has passed.
 use super::{
-    chain::{Chain, HeadRelation, MAX_CHAIN_BYTES, MAX_CHAIN_REVISIONS},
+    chain::{Chain, HeadRelation, MAX_CHAIN_BYTES, MAX_CHAIN_REVISIONS, Revoked},
     store::{MembershipStore, StoreError},
     *,
 };
@@ -122,7 +122,7 @@ fn transport(_: std::io::Error) -> ExchangeError {
 /// This is the only source of peer keys in a group; it has to be asked again for every
 /// connection, since a removal takes effect here.
 pub fn peers(store: &MembershipStore, own: &[u8; 32]) -> Result<BTreeSet<[u8; 32]>> {
-    let mut members = store.chain()?.trusted_members(store.head()?);
+    let mut members = store.trusted_members()?;
     if !members.remove(own) {
         return Err(ExchangeError::NotAMember);
     }
@@ -375,22 +375,21 @@ fn agree(
     let store = lock_at(store, head)?;
     judge(
         &store.chain()?,
-        head,
-        &own.from.key,
-        peer_head,
-        &peer.from.key,
+        store.revoked()?,
+        (head, &own.from.key),
+        (peer_head, &peer.from.key),
     )?;
     Ok((peer, head))
 }
 
+/// `own` and `peer` are a head and a key each.
 fn judge(
     chain: &Chain<'_>,
-    head: RevisionId,
-    own: &[u8; 32],
-    peer_head: RevisionId,
-    peer: &[u8; 32],
+    revoked: &Revoked,
+    own: (RevisionId, &[u8; 32]),
+    peer: (RevisionId, &[u8; 32]),
 ) -> Result<()> {
-    match chain.relation(head, peer_head) {
+    match chain.relation(own.0, peer.0) {
         HeadRelation::Same => {}
         HeadRelation::Unknown => return Err(ExchangeError::UnknownHead),
         // A device which has seen the whole history stays behind only where it has forked.
@@ -398,9 +397,9 @@ fn judge(
             return Err(ExchangeError::Conflict);
         }
     }
-    if chain.may_exchange(head, own, peer_head, peer) {
+    if chain.may_exchange(own, peer, revoked) {
         Ok(())
-    } else if chain.trusted_members(head).contains(own) {
+    } else if chain.trusted_members(own.0, revoked).contains(own.1) {
         Err(ExchangeError::PeerNotAMember)
     } else {
         Err(ExchangeError::NotAMember)

@@ -461,8 +461,7 @@ pub(crate) fn plan(
 }
 
 fn is_member(store: &MembershipStore, key: &[u8; 32]) -> Result<bool, StoreError> {
-    let head = store.head()?;
-    Ok(store.chain()?.trusted_members(head).contains(key))
+    Ok(store.trusted_members()?.contains(key))
 }
 
 /// The membership change which follows the dialogue, on this device's side.
