@@ -1,5 +1,6 @@
 //! Which copy wins after a restart, an outage or Idle: the real session loop over
 //! a loopback relay or memory pipes, with a clipboard that only exists in the test.
+use super::super::gate::injected::{self, Extension};
 use super::super::source::Source;
 use super::super::{group::Member, outbound::tests::Harness};
 use super::*;
@@ -25,6 +26,7 @@ use std::{
 
 mod asking;
 mod ceiling;
+mod extension;
 mod fetching;
 mod flood;
 mod gated;
@@ -90,6 +92,7 @@ pub(super) fn sample_lifetime_ms() -> Option<u64> {
 }
 /// The clipboard installed for the session on this thread, if a test did so.
 pub(super) fn fake_clipboard() -> Option<Box<dyn NativeSession>> {
+    injected::call().ok()?;
     FAKE.with_borrow_mut(Option::take).map(|fake| {
         fake.opened.store(true, Ordering::Relaxed);
         Box::new(fake) as Box<dyn NativeSession>
@@ -103,13 +106,20 @@ struct Fake {
     /// What the clipboard holds: the latest of its copies and applied texts.
     content: Arc<Mutex<String>>,
     unreported: bool,
+    /// Copies which wait at a new baseline are never reported, as with a real clipboard.
+    follows_baseline: bool,
     opened: Arc<AtomicBool>,
 }
 impl NativeSession for Fake {
     fn rebaseline_observer(&mut self) -> std::result::Result<(), &'static str> {
+        injected::call()?;
+        if self.follows_baseline {
+            while self.copies.try_recv().is_ok() {}
+        }
         Ok(())
     }
     fn apply_received_text(&mut self, text: &str) -> std::result::Result<(), &'static str> {
+        injected::call()?;
         *self.content.lock().unwrap() = text.into();
         self.applied.send(text.into()).map_err(|_| "test ended")
     }
@@ -117,6 +127,7 @@ impl NativeSession for Fake {
         &mut self,
         timeout: Duration,
     ) -> std::result::Result<Option<String>, &'static str> {
+        injected::call()?;
         if std::mem::take(&mut self.unreported) {
             let _ = self.taken.send(());
         }
@@ -242,6 +253,8 @@ struct How {
     cut_off: Option<u8>,
     gate: Gate,
     no_clipboard: bool,
+    /// Whether GNOME's extension is there, chosen by the test, if this device needs it.
+    extension: Option<&'static Mutex<Extension>>,
     /// Whether this is a device from before the second version of the group protocol.
     first_version_only: bool,
     /// Instead of [`TTL`], also for the quiet period.
@@ -259,6 +272,7 @@ const COPIES_WHILE_MEETING: How = How {
     cut_off: None,
     gate: Gate::Off,
     no_clipboard: false,
+    extension: None,
     first_version_only: false,
     ttl: None,
     window: Some(Duration::from_secs(60)),
@@ -352,6 +366,7 @@ impl Device {
             control: None,
             session_idle: !matches!(how.gate, Gate::Off),
             no_clipboard: how.no_clipboard,
+            gnome: how.extension.is_some(),
             wall: WallClock::at(date(how.wrong_by_ms)),
         };
         let wall = config.wall.clone();
@@ -395,6 +410,7 @@ impl Device {
             applied: applied_tx,
             content: held,
             unreported: false,
+            follows_baseline: how.extension.is_some(),
             opened: opened.clone(),
         };
         let clock = scenario::clock();
@@ -405,6 +421,9 @@ impl Device {
             clock.enter();
             CUTS.set(shared_cuts);
             counted.send(scenario::count_writes()).unwrap();
+            if let Some(extension) = how.extension {
+                injected::set_extension(extension);
+            }
             match how.gate {
                 Gate::Off => FAKE.set(Some(fake)),
                 Gate::Injected(state) => {
@@ -578,6 +597,7 @@ fn by_hand() -> Config {
         control: None,
         session_idle: false,
         no_clipboard: false,
+        gnome: false,
         wall: WallClock::at(date(0)),
     }
 }

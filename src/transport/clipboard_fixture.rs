@@ -698,7 +698,7 @@ pub fn run(mode: &str) -> std::result::Result<String, String> {
             }
             "check-data-control" => {
                 progress.enter(Stage::NativeSession);
-                ClipboardSession::for_pilot()
+                ClipboardSession::for_pilot(false)
                     .map(|_| ())
                     .map_err(|_| Error::Worker)
             }

@@ -1,4 +1,6 @@
-FROM ubuntu:24.04
+# 24.04: GNOME 46. 26.04: GNOME 50.
+ARG BASE=ubuntu:24.04
+FROM ${BASE}
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gnome-shell dbus-x11 libglib2.0-bin libgl1-mesa-dri \
     && rm -rf /var/lib/apt/lists/*

@@ -17,7 +17,7 @@ use wayland_protocols_wlr::data_control::v1::client::{
 
 const UNREACHABLE: &str =
     "Native Wayland compositor not reachable, or it has no seat; XWayland fallback is disabled.";
-const NO_PROTOCOL: &str = "This Wayland compositor offers neither ext-data-control-v1 nor wlr-data-control-unstable-v1 (GNOME offers none); XWayland fallback is disabled.";
+pub const NO_PROTOCOL: &str = "This Wayland compositor offers neither ext-data-control-v1 nor wlr-data-control-unstable-v1 (GNOME offers none); XWayland fallback is disabled.";
 const SEVERAL_SEATS: &str =
     "Several Wayland seats have separate clipboards; only one seat is supported.";
 const INHERITED: &str =

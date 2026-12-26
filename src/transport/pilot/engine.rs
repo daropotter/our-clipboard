@@ -5,7 +5,7 @@ use super::super::chunks::{self, Fetch, Room};
 use super::super::peer_protocol::{Flaw, Protocol, Refused, Retried, Settings, Version};
 use super::channel::{self, Channel, Outcome, Own};
 use super::download::Download;
-use super::gate::SessionGate;
+use super::gate::{ExtensionGate, SessionGate};
 use super::group::Roster;
 use super::limit::{self, Allowance};
 use super::link::{self, Failure, Link, Reconnector, Supervision};
@@ -89,6 +89,8 @@ pub(super) struct Config {
     /// Group only: never open a clipboard. The session is like one which is Idle for its whole life, but
     /// says that it will not apply anything, and keeps a text only to pass it on.
     pub no_clipboard: bool,
+    /// The clipboard is that of GNOME, whose extension can go away and come back.
+    pub gnome: bool,
     /// See [`Own::wall`].
     pub wall: WallClock,
 }
@@ -229,6 +231,10 @@ pub(super) fn idle_requested(path: Option<&str>) -> Result<bool> {
             match std::fs::symlink_metadata(path) {
                 Ok(_) => Ok(true),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                // Windows refuses to open a file which is being deleted, and std's second look,
+                // by name, then finds nothing: ERROR_ACCESS_DENIED. The entry was there.
+                #[cfg(windows)]
+                Err(e) if e.raw_os_error() == Some(5) => Ok(true),
                 Err(_) => Err(Error::Worker),
             }
         }
@@ -247,7 +253,7 @@ fn open_clipboard(o: &Config) -> Result<Box<dyn NativeSession>> {
         eprintln!("[{}] This test has no clipboard.", o.role);
         return Err(Error::Worker);
     }
-    let session = ClipboardSession::for_pilot().map_err(|message| {
+    let session = ClipboardSession::for_pilot(o.gnome).map_err(|message| {
         eprintln!("[{}] {message}", o.role);
         Error::Worker
     })?;
@@ -539,6 +545,8 @@ struct Session<'a> {
     stated: u64,
     clock_writes: Allowance,
     clipboard: Option<Box<dyn NativeSession>>,
+    /// GNOME only. While the extension is away the session is Idle.
+    extension: Option<ExtensionGate>,
     idle: bool,
     next_retry: u64,
     announced_sync: bool,
@@ -597,6 +605,7 @@ impl<'a> Session<'a> {
             stated: 0,
             clock_writes: Allowance::default(),
             clipboard: None,
+            extension: ExtensionGate::open(o.gnome && !o.no_clipboard)?,
             idle: o.no_clipboard,
             next_retry: now,
             announced_sync: false,
@@ -631,7 +640,8 @@ impl<'a> Session<'a> {
                 );
             })?;
             let system_idle = gate.as_mut().is_some_and(|gate| gate.idle(role));
-            self.set_idle(marker_idle || system_idle || o.no_clipboard)?;
+            let away = self.extension_away()?;
+            self.set_idle(marker_idle || system_idle || away || o.no_clipboard)?;
             // Admissions, local copies and peer watermarks all move the clock.
             self.publish_clock();
             // Publish control changes before processing any resulting clipboard application.
@@ -647,10 +657,15 @@ impl<'a> Session<'a> {
             // A text which was buffered since the start does not need a link any more.
             let usable = ready || self.has_usable_text();
             if !self.idle && self.clipboard.is_none() && usable {
-                self.clipboard = Some(open_clipboard(o)?);
-                eprintln!(
-                    "[{role}] READY: copy new text now. Pilot changes the peer clipboard; contents are never logged."
-                );
+                match open_clipboard(o) {
+                    Ok(clipboard) => {
+                        self.clipboard = Some(clipboard);
+                        eprintln!(
+                            "[{role}] READY: copy new text now. Pilot changes the peer clipboard; contents are never logged."
+                        );
+                    }
+                    Err(error) => self.clipboard_failed(error)?,
+                }
             }
             self.report()?;
             if !self.idle && self.clipboard.is_some() {
@@ -1077,8 +1092,11 @@ impl<'a> Session<'a> {
         if requested == self.idle {
             return Ok(());
         }
-        if !requested && let Some(session) = &mut self.clipboard {
-            session.rebaseline_observer().map_err(|_| Error::Worker)?;
+        if !requested
+            && let Some(session) = &mut self.clipboard
+            && session.rebaseline_observer().is_err()
+        {
+            return self.clipboard_failed(Error::Worker);
         }
         self.protocol.set_idle(requested)?;
         self.idle = requested;
@@ -1102,6 +1120,27 @@ impl<'a> Session<'a> {
             }
         );
         Ok(())
+    }
+    /// Whether GNOME's extension is away. It says so once each time.
+    fn extension_away(&mut self) -> Result<bool> {
+        let Some(gate) = &mut self.extension else {
+            return Ok(false);
+        };
+        if let Some(event) = gate.observe(self.role)? {
+            self.status.event(event)?;
+        }
+        Ok(gate.away())
+    }
+    /// A native call has failed. This ends the session, but not if it can go on later: when the screen
+    /// of GNOME is locked, its extension goes away before anything else tells so.
+    fn clipboard_failed(&mut self, error: Error) -> Result<()> {
+        let Some(gate) = &mut self.extension else {
+            return Err(error);
+        };
+        if let Some(event) = gate.lost(self.role)? {
+            self.status.event(event)?;
+        }
+        self.set_idle(true)
     }
     /// Everything which applies or sends text goes through here. Connections move the membership
     /// from their own threads, at any time after the session last followed it. So the store is
@@ -1908,12 +1947,13 @@ impl<'a> Session<'a> {
         let Some(session) = &mut self.clipboard else {
             return Ok(());
         };
-        let copy = session
-            .next_local_text(Duration::from_millis(wait))
-            .map_err(|_| {
+        let copy = session.next_local_text(Duration::from_millis(wait));
+        let Ok(copy) = copy else {
+            if self.extension.is_none() {
                 eprintln!("[{role}] Native clipboard observation failed.");
-                Error::Worker
-            })?;
+            }
+            return self.clipboard_failed(Error::Worker);
+        };
         let Some(text) = copy else {
             return Ok(());
         };
@@ -2260,6 +2300,7 @@ mod tests {
             control: None,
             session_idle: false,
             no_clipboard: false,
+            gnome: false,
             wall: WallClock::at(1_800_000_000_000),
         });
         let (input, mut to_engine) = std::io::pipe().unwrap();
