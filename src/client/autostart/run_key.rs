@@ -22,6 +22,10 @@ fn command_line(entry: &Entry) -> Result<String, &'static str> {
             "Paths with % cannot be started at login on Windows. Move or rename them first.",
         );
     }
+    // `enable` has none, and a value with one is not ours.
+    if !paths.iter().all(|path| super::on_drive(path)) {
+        return Err(super::NOT_LOCAL);
+    }
     let words = background::arguments(entry).into_iter();
     let quoted = words.map(|word| {
         if paths.contains(&&word) {
@@ -84,6 +88,8 @@ mod tests {
         );
         assert_eq!(started(&line, "other"), None);
         assert!(started(&line, "Work").is_some());
+        let share = line.replace(r"C:\", r"\\server\share\");
+        assert_eq!(started(&share, "work"), None);
         for other in [
             "",
             "\"",
@@ -103,16 +109,22 @@ mod tests {
             "C:\\a\"b",
             "C:\\a\nb",
             r"C:\a\",
+            r"\\server\share\x",
+            r"\\?\C:\x",
+            r"C:x",
+            "x",
+            "",
         ] {
             assert!(command_line(&entry(odd, r"C:\ok")).is_err(), "{odd:?}");
             assert!(command_line(&entry(r"C:\ok", odd)).is_err(), "{odd:?}");
         }
-        let fixed = command_line(&entry("p", "")).unwrap().len();
+        let line = |rest: &str| command_line(&entry(r"C:\p", &format!(r"C:\{rest}")));
+        let fixed = line("a").unwrap().len() - 1;
         // Counted in UTF-16, as Windows does.
         for letter in ["a", "ż"] {
             let fits = letter.repeat(MAX_UNITS - fixed);
-            assert!(command_line(&entry("p", &fits)).is_ok());
-            assert!(command_line(&entry("p", &(fits + letter))).is_err());
+            assert!(line(&fits).is_ok());
+            assert!(line(&(fits + letter)).is_err());
         }
     }
 }

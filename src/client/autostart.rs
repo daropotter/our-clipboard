@@ -173,8 +173,10 @@ fn permanent(path: &Path) -> Result<String, &'static str> {
 /// computer may not be there at login.
 fn plain(resolved: &str) -> Option<String> {
     let path = resolved.strip_prefix(r"\\?\")?;
-    let drive = path.split_once(r":\")?.0;
-    (drive.len() == 1 && drive.starts_with(|c: char| c.is_ascii_alphabetic())).then(|| path.into())
+    on_drive(path).then(|| path.into())
+}
+fn on_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic())
 }
 fn within(path: &Path, mut directories: impl Iterator<Item = PathBuf>) -> bool {
     directories.any(|directory| {
