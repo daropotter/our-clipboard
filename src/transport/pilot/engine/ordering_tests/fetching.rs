@@ -177,6 +177,50 @@ fn a_long_text_is_fetched_in_pieces_and_counts_only_once_all_of_it_is_here() {
         });
     }
 }
+/// Its window never fills within a turn, so only the end of the turn can show how slow the connection is. If
+/// nobody learned from it, each turn would again ask for much which comes too late and is lost.
+#[test]
+fn a_member_whose_turn_ends_before_its_window_has_come_is_given_less_room_in_the_next_one() {
+    let _alone = alone();
+    const TICK_MS: u64 = 100;
+    /// 160 kbit/s.
+    const IN_A_TICK: usize = 2_000;
+    Steps::fetches(|steps, ends, away| {
+        let event = steps.long_by(away, 1, MEGABYTE);
+        for seed in [2, 3] {
+            steps.gives(seed, offer(&event)).unwrap();
+        }
+        // Of each device: its request, where it goes on, and the room of all of its requests.
+        let mut turns = [2, 3].map(|seed| (seed, 0, 0, Vec::new()));
+        for _ in 0..80 {
+            for (seed, number, at, rooms) in &mut turns {
+                for (kind, bytes) in ends.hears(steps, *seed) {
+                    if kind != Kind::Fetch {
+                        // More room, although it does not even use up the first one.
+                        assert_eq!(kind, Kind::Room);
+                        continue;
+                    }
+                    let fetch = Fetch::from_wire(&bytes).unwrap();
+                    let parts = fetch.parts.iter().map(|(length, _)| *length as usize);
+                    (*number, *at) = (fetch.number, parts.max().unwrap_or(0));
+                    rooms.push(fetch.room as usize);
+                }
+                if *number > 0 {
+                    let to = *at + IN_A_TICK;
+                    steps.sends(*seed, *number, &event, (*at, to)).unwrap();
+                    *at = to;
+                }
+            }
+            pass(TICK_MS);
+        }
+        let [(.., one), (.., other)] = turns;
+        assert_eq!((one.len(), other.len()), (2, 1), "{one:?} {other:?}");
+        assert_eq!((one[0], other[0]), (FIRST, FIRST));
+        // No more than comes in the turn, which was not even half of it.
+        let turn = 30 * IN_A_TICK;
+        assert!(one[1] <= turn && turn < FIRST / 2, "{one:?}");
+    });
+}
 /// An honest member never does this, so the link of who does it is closed, and only that one.
 #[test]
 fn a_piece_out_of_its_place_closes_only_the_link_which_has_brought_it() {

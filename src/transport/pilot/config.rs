@@ -23,6 +23,9 @@ struct Launch {
     /// Client only.
     #[serde(default)]
     group: bool,
+    /// Client in group mode only.
+    #[serde(default)]
+    no_clipboard: bool,
     max_drift_ppm: u32,
     clock_granularity_ms: u64,
     seconds: Option<u64>,
@@ -193,6 +196,7 @@ pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str
     for (key, enabled) in [
         ("--approved-pair", data.approved_pair),
         ("--group", data.group),
+        (no_clipboard::OPTION, data.no_clipboard),
         ("--reconnect", data.reconnect),
         ("--status-json", data.status_json),
         ("--experimental-wayland", data.experimental_wayland),
@@ -206,9 +210,7 @@ pub(super) fn load(path: &Path) -> std::result::Result<Vec<String>, &'static str
     }
     // Pure parser validation only. This temporary flag is discarded; neither the
     // returned settings nor the JSON can authorize clipboard access.
-    let mut validation = args.clone();
-    validation.push("--replace-clipboard".into());
-    options(&validation)?;
+    options(&no_clipboard::consented(args.clone()))?;
     Ok(args)
 }
 pub(super) fn check_command(args: &[String]) -> Option<std::result::Result<String, &'static str>> {
@@ -243,9 +245,8 @@ pub(super) fn expand(args: &[String]) -> std::result::Result<Option<Vec<String>>
             );
         }
     };
-    let mut expanded = load(Path::new(&file))?;
-    expanded.push("--replace-clipboard".into()); // Present explicitly in the caller's argv above.
-    Ok(Some(expanded))
+    // The consent is present explicitly in the caller's argv above.
+    Ok(Some(no_clipboard::consented(load(Path::new(&file))?)))
 }
 #[cfg(test)]
 mod tests {
@@ -419,6 +420,16 @@ mod tests {
             vec!["preflight".into(), "--file".into(), file],
         ] {
             assert_eq!(super::super::run(&args).unwrap_err(), CLIENT_ONLY);
+        }
+        for refused in [false, true] {
+            // Without a clipboard there is nothing for Idle to protect.
+            let mut forwarder = group.clone();
+            forwarder["no_clipboard"] = true.into();
+            forwarder["windows_session_idle"] = refused.into();
+            save(&path, forwarder.to_string()).unwrap();
+            let args = load(&path);
+            assert_eq!(args.is_err(), refused);
+            assert!(args.is_ok_and(|a| a.iter().any(|s| s == no_clipboard::OPTION)) != refused);
         }
         for (field, value) in [("peer_name", "remote"), ("room", &"1".repeat(64))] {
             let mut mixed = group.clone();

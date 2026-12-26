@@ -544,9 +544,12 @@ impl DeliveryTracker {
         *known = Some(receipt.answer);
         Ok(ReceiptDecision::New)
     }
+    /// Whoever has said that it has no clipboard is not expected to apply the event any more.
     pub fn progress(&self) -> DeliveryProgress {
+        const NEVER: DeliveryOutcome = DeliveryOutcome::Skipped(SkipReason::NoClipboard);
+        let can = |answer: &Option<Answer>| answer.is_none_or(|answer| answer.outcome != NEVER);
         DeliveryProgress {
-            expected: self.targets.len(),
+            expected: self.targets.iter().filter(|(_, a)| can(a)).count(),
             applied: self.targets.iter().filter(|(_, a)| is_applied(a)).count(),
         }
     }
@@ -554,8 +557,8 @@ impl DeliveryTracker {
     /// which had applied it before it was withdrawn is enough.
     pub fn confirmed(&self) -> bool {
         let applied = |(_, outcome): &(_, DeliveryOutcome)| *outcome == DeliveryOutcome::Applied;
-        self.progress().complete()
-            || (self.targets.is_empty() && self.withdrawn.iter().any(applied))
+        let progress = self.progress();
+        progress.complete() || (progress.expected == 0 && self.withdrawn.iter().any(applied))
     }
     /// The last word of the receiver; None if it is not expected or said nothing yet.
     pub fn outcome(&self, device: DeviceId) -> Option<DeliveryOutcome> {

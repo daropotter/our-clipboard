@@ -355,7 +355,9 @@ under development.
 `group create` founds a group of trusted devices. `pair start` and `pair join` add a computer to
 it over the relay: a six-digit code confirms the two devices, then both users approve the exact
 member list. `group show` prints it. `client run --group` then synchronizes the clipboards of
-up to five devices; see [group sessions](docs/CLIENT.md#group-session-experimental). `peer upgrade`
+up to five devices; see [group sessions](docs/CLIENT.md#group-session-experimental). With
+`--no-clipboard` a computer without a display, or whose clipboard is not to be touched, only
+[passes on](docs/CLIENT.md#a-member-without-a-clipboard) what the others copy. `peer upgrade`
 makes a group of two computers which have approved each other, without a code. Approvals
 do not change. See [the guide](docs/PAIRING.md) for use, limits, interrupted
 joins and what is checked.

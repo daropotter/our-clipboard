@@ -32,7 +32,7 @@ impl Steps<'_, '_> {
         }
     }
     /// From device 3 itself, in a round of its own.
-    fn arrives(&mut self, event: &Arc<SignedTextEvent>) {
+    pub(super) fn arrives(&mut self, event: &Arc<SignedTextEvent>) {
         self.offer(event);
         let at = self.at(3);
         self.session.receive(at).unwrap();
@@ -58,7 +58,7 @@ impl Steps<'_, '_> {
         assert_eq!(self.texts().len(), 5);
     }
     /// Sends the receipts, for which a link may first need some room.
-    fn answers_all(&mut self) {
+    pub(super) fn answers_all(&mut self) {
         let until = Instant::now() + WAIT;
         let now = wire::now().unwrap();
         while self.session.peers.channels.iter_mut().any(|channel| {

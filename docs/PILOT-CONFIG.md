@@ -89,6 +89,8 @@ The JSON object requires `version: 1`, `relay` (which a [foreground client with 
 `offer` and `peer_offer`, unless `approved_pair` is true, which forbids them.
 A [group session](CLIENT.md#group-session-experimental) sets `group: true` instead of
 `approved_pair` and forbids `peer_name` and the offer fields; only `client run` accepts it.
+With it, `no_clipboard: true` makes a [member without a clipboard](CLIENT.md#a-member-without-a-clipboard),
+which forbids `idle_file` and the session idle fields.
 Otherwise, only signed mode with an explicitly selected peer approval is supported by launch
 files. The existing ephemeral/interactive/SSH command-line modes remain available
 separately; configuration files cannot select them.

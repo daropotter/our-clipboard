@@ -50,7 +50,7 @@ behaviour of desktop Windows are untested.
 ## What works
 
 [`client run`, `client relay` and `client consent`](CLIENT.md#windows) work too,
-`client run` only with the session gate.
+`client run` only with the session gate, or [without a clipboard](CLIENT.md#a-member-without-a-clipboard).
 
 `our-clipboard pilot --replace-clipboard --relay ...` as in [the outbound
 pilot](OUTBOUND-PILOT.md): fresh unsigned or device-signed offers, saved peers,
@@ -149,7 +149,7 @@ example in Task Manager, leaves echo off.
 | Request | Reason |
 | --- | --- |
 | `--ssh`, `--stdio` | SSH mode supports Linux and macOS only. |
-| `client run` without `--windows-session-idle` | A client which keeps running needs the [session gate](#session-gate). |
+| `client run` without `--windows-session-idle` | A client which keeps running needs the [session gate](#session-gate). One with `--no-clipboard` has nothing to protect with it, and refuses it. |
 | `--logind-idle`, `--macos-session-idle` | Other systems' session gates; use `--windows-session-idle`. |
 
 ## What CI checks

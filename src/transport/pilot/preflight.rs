@@ -3,10 +3,8 @@ use super::*;
 #[cfg(feature = "os-keyring")]
 use crate::freshness::PeerStateStatus;
 fn check(path: &Path) -> std::result::Result<String, &'static str> {
-    let mut args = config::load(path)?;
     // Pure option validation is not consent to run; this function never calls run/session.
-    args.push("--replace-clipboard".into());
-    let o = options(&args)?;
+    let o = options(&no_clipboard::consented(config::load(path)?))?;
     if o.group {
         return Err(CLIENT_ONLY);
     }

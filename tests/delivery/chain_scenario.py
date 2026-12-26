@@ -84,6 +84,25 @@ def main(fixture):
     for name in "bc":
         fixture.wait_holds(name, answer)
 
+    fixture.step("member-in-between-without-a-clipboard")
+    c.stop()
+    fixture.start("c", without_clipboard=True)
+    fixture.wait_links_ready("bcd", but=cuts)
+    time.sleep(3)
+    held = fixture.text("copied-at-c")
+    fixture.copy("c", held)
+    for source, other in ("bd", "db"):
+        text = fixture.text(f"from-{source}-through-c")
+        fixture.copy(source, text)
+        fixture.wait_holds(other, text)
+        # c says that it has no clipboard, and a is away.
+        wait_for(lambda: deliveries(fixture[source])[-1:] == [(1, 0, 1)], f"what all have said at {source}", 10)
+        assert [r["skipped"] for r in fixture[source].records() if "skipped" in r][-1] == 1
+        assert not fixture.holds(source, held) and fixture.holds("c", held), "the clipboard of c was used"
+    states = [r["state"] for r in c.records() if "state" in r]
+    assert states[-1] == "ready" and "idle" not in states, "c does not say that it works"
+    assert c.events("local_copy_selected") == c.events("local_applied") == 0
+
     fixture.step("content-free-output")
     fixture.check_content_free()
     for node in (b, c, d):

@@ -62,7 +62,8 @@ State changes are deduplicated. The states are:
   the configured marker/system monitor. This does not certify calibration or peer
   readiness. Disconnection takes precedence over Idle in this stream.
 - `ready`: the authenticated transport, clock calibration and both ready frames
-  have passed, the local native clipboard session exists, and local Idle is off.
+  have passed, the local native clipboard session exists, and local Idle is off. A member
+  [without a clipboard](CLIENT.md#a-member-without-a-clipboard) says it without the last two.
   It is a local snapshot, not a delivery receipt or guarantee of continued reachability.
 - `paused`: a Pause marker ended/prevented the session. This is terminal; pending
   text is discarded and a new run needs fresh offers unless it uses an approved pair.
@@ -112,7 +113,8 @@ something does not work, for [`client status`](CLIENT.md#reasons):
   `{"version":1,"event":"peer_application_confirmed","applied":1,"expected":2}`: `applied` members of
   the `expected` ones to which the text was sent. A member which was away is not expected; it
   is once it returns in time to get the text, or once its receipt comes
-  [through another member](CLIENT.md#copies-through-another-member).
+  [through another member](CLIENT.md#copies-through-another-member). One which has said that it works
+  [without a clipboard](CLIENT.md#a-member-without-a-clipboard) is not expected any more.
 - `delivery_progress` (client with `--group` only): a member said something new about one of the
   latest copies made here, see [below](#what-became-of-a-copy).
 - `local_event_expired`: the outstanding local event reached its original TTL
@@ -170,7 +172,8 @@ client writes how many of all other members said what so far:
 - `buffered`: held in memory of an Idle device, or of one which was just sent several
   [large texts](CLIENT.md#limits-for-each-member). It is **not applied**; it will be if Idle ends, or
   its turn comes, in time and nothing newer is copied.
-- `skipped`: it will not be applied, for example because it expired or something newer was copied.
+- `skipped`: it will not be applied, for example because it expired, something newer was copied or that
+  member works [without a clipboard](CLIENT.md#a-member-without-a-clipboard).
   stderr says why. If the age could not be judged, it is sent again and can still be applied.
 - `failed`: applying it went wrong at that device. It is sent again until its TTL ends.
 - `unconfirmed`: nothing was heard, also from a member which is away or has

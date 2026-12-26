@@ -43,10 +43,8 @@ fn marker_state(path: Option<&str>) -> std::result::Result<&'static str, &'stati
     }
 }
 fn execute(action: &str, path: &Path) -> std::result::Result<String, &'static str> {
-    let mut args = config::load(path)?;
     // Option validation only, not clipboard consent: this module never calls run/session.
-    args.push("--replace-clipboard".into());
-    let options = options(&args)?;
+    let options = options(&no_clipboard::consented(config::load(path)?))?;
     if action == "pause" {
         let marker = options.pause_file.as_deref().ok_or(
             "Launch file has no pause_file; no marker was created. Configure it before starting a pilot.",

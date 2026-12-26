@@ -31,7 +31,7 @@ const PEER_WAIT: Duration = Duration::from_secs(110);
 /// Bound of one TCP connect; a Pause marker is not noticed during it.
 const TCP_WAIT: Duration = Duration::from_secs(5);
 
-const HELP: &str = "Usage: our-clipboard client run --config FILE [--replace-clipboard]\n       our-clipboard client run [--replace-clipboard] [--relay wss://HOST/our-clipboard/v1] --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N [--ttl-ms 30000] [--relay-ca FILE] [--idle-file FILE] [--pause-file FILE] [--logind-idle] [--macos-session-idle] [--windows-session-idle] [--status-json]\n       our-clipboard client run --group ... (EXPERIMENTAL; the same options without --peer-name)\n       our-clipboard client status|pause|resume|stop [--profile PROFILE] [--json]\n       our-clipboard client relay set|show|forget [--profile PROFILE] ...\n       our-clipboard client consent grant|show|revoke [--profile PROFILE]\n\nRuns one approved pair in the foreground until interrupted. Requires an initialized identity profile and a saved peer approval on both computers; there are no offers and no duration. The relay token is OUR_CLIPBOARD_RELAY_TOKEN, or the one saved by client relay set. --replace-clipboard is required unless remembered by client consent grant. On Windows --windows-session-idle is required. The first connection and lost transport are retried; a refused relay credential or peer is retried slowly. --config takes a pilot launch file with \"approved_pair\": true and without \"seconds\"; its \"relay\" may be left out when one is saved. A Pause marker ends the client; client pause ends only its session, until client resume. --group, or \"group\": true instead of \"approved_pair\" and \"peer_name\" in a launch file, connects to the other member of the profile's group (see our-clipboard pair --help) instead of an approved peer; both computers must use it, and the devices first agree on the group's membership. It is experimental until an external security review. See docs/CLIENT.md.";
+const HELP: &str = "Usage: our-clipboard client run --config FILE [--replace-clipboard]\n       our-clipboard client run [--replace-clipboard] [--relay wss://HOST/our-clipboard/v1] --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N [--ttl-ms 30000] [--relay-ca FILE] [--idle-file FILE] [--pause-file FILE] [--logind-idle] [--macos-session-idle] [--windows-session-idle] [--status-json]\n       our-clipboard client run --group ... (EXPERIMENTAL; the same options without --peer-name)\n       our-clipboard client run --group --no-clipboard ... (without --replace-clipboard, --idle-file and the session idle options)\n       our-clipboard client status|pause|resume|stop [--profile PROFILE] [--json]\n       our-clipboard client relay set|show|forget [--profile PROFILE] ...\n       our-clipboard client consent grant|show|revoke [--profile PROFILE]\n\nRuns one approved pair in the foreground until interrupted. Requires an initialized identity profile and a saved peer approval on both computers; there are no offers and no duration. The relay token is OUR_CLIPBOARD_RELAY_TOKEN, or the one saved by client relay set. --replace-clipboard is required unless remembered by client consent grant. On Windows --windows-session-idle is required. The first connection and lost transport are retried; a refused relay credential or peer is retried slowly. --config takes a pilot launch file with \"approved_pair\": true and without \"seconds\"; its \"relay\" may be left out when one is saved. A Pause marker ends the client; client pause ends only its session, until client resume. --group, or \"group\": true instead of \"approved_pair\" and \"peer_name\" in a launch file, connects to the other member of the profile's group (see our-clipboard pair --help) instead of an approved peer; both computers must use it, and the devices first agree on the group's membership. It is experimental until an external security review. --no-clipboard, or \"no_clipboard\": true in a launch file, never opens the clipboard of this computer and needs no display: the device only passes on what other members of the group copy. See docs/CLIENT.md.";
 
 pub fn run(args: &[String]) -> Result<String, &'static str> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -146,6 +146,9 @@ trait Saved {
     fn consent(&self, profile: &str) -> bool;
     fn relay(&self, profile: &str) -> Result<Option<stored::Relay>, &'static str>;
 }
+fn without_clipboard(options: &[String]) -> bool {
+    options.iter().any(|o| o == "--no-clipboard")
+}
 fn value<'a>(options: &'a [String], name: &str) -> Option<&'a str> {
     let at = options.iter().position(|o| o == name)?;
     options.get(at + 1).map(String::as_str)
@@ -154,11 +157,11 @@ fn value<'a>(options: &'a [String], name: &str) -> Option<&'a str> {
 /// remembered one. Modes, offers and durations are not client settings, whether
 /// typed or read from a launch file.
 fn session_options(args: &[&str], saved: &dyn Saved) -> Result<(Vec<String>, bool), &'static str> {
-    const CONFIG_ONLY: &str = "Client --config takes only FILE and --replace-clipboard, which may be left out only after `client consent grant`.";
+    const CONFIG_ONLY: &str = "Client --config takes only FILE and --replace-clipboard, which may be left out only after `client consent grant`, or --no-clipboard instead.";
     let explicit = args.contains(&"--replace-clipboard");
     let file = match args {
-        ["--config", file, "--replace-clipboard"]
-        | ["--replace-clipboard", "--config", file]
+        ["--config", file, "--replace-clipboard" | "--no-clipboard"]
+        | ["--replace-clipboard" | "--no-clipboard", "--config", file]
         | ["--config", file] => Some(*file),
         _ if args.contains(&"--config") => return Err(CONFIG_ONLY),
         _ => None,
@@ -177,15 +180,22 @@ fn session_options(args: &[&str], saved: &dyn Saved) -> Result<(Vec<String>, boo
                 return Err("The client has no duration; remove \"seconds\" from the launch file.");
             }
             options.retain(|o| o != "--reconnect");
-            if !explicit {
+            if args.contains(&"--no-clipboard") && !without_clipboard(&options) {
+                options.push("--no-clipboard".into());
+            }
+            // Nothing is replaced, so nobody is asked. Consent which was given anyway is refused later.
+            let without = without_clipboard(&options);
+            if !explicit && !without {
                 remembered = value(&options, "--identity-profile")
                     .is_some_and(|profile| saved.consent(profile));
                 if !remembered {
                     return Err(CONFIG_ONLY);
                 }
             }
-            // Present in the caller's arguments above, or remembered.
-            options.push("--replace-clipboard".into());
+            if explicit || !without {
+                // Present in the caller's arguments above, or remembered.
+                options.push("--replace-clipboard".into());
+            }
             options
         }
         None => {
@@ -208,6 +218,7 @@ fn session_options(args: &[&str], saved: &dyn Saved) -> Result<(Vec<String>, boo
             }
             let mut options: Vec<String> = args.iter().map(|a| a.to_string()).collect();
             if !explicit
+                && !without_clipboard(&options)
                 && value(&options, "--identity-profile")
                     .is_some_and(|profile| saved.consent(profile))
             {
@@ -349,6 +360,51 @@ mod tests {
         let options = session_options(&args).unwrap();
         assert!(options.iter().any(|o| o == "--group"));
         assert!(!options.iter().any(|o| o == "--approved-pair"));
+    }
+    /// Whatever was remembered: nothing is replaced, so consent is neither needed nor taken.
+    #[test]
+    fn a_member_without_a_clipboard_is_asked_for_no_consent() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("client.json");
+        let file = path.to_str().unwrap();
+        let typed = [&DIRECT[1..DIRECT.len() - 2], &["--group"]].concat();
+        for in_file in [false, true] {
+            let settings = serde_json::json!({"version":1,"relay":"wss://relay.invalid/our-clipboard/v1","group":true,"identity_profile":"workstation","max_drift_ppm":1000,"clock_granularity_ms":1,"no_clipboard":in_file});
+            std::fs::write(&path, settings.to_string()).unwrap();
+            crate::private::restrict(&path).unwrap();
+            for consent in [false, true] {
+                let saved = Fake {
+                    consent,
+                    relay: None,
+                };
+                let options = |args: &[&str]| super::session_options(args, &saved);
+                let mut runs = vec![
+                    options(&["--config", file, "--no-clipboard"]),
+                    options(&["--no-clipboard", "--config", file]),
+                    options(&[&typed[..], &["--no-clipboard"]].concat()),
+                ];
+                if in_file {
+                    runs.push(options(&["--config", file]));
+                }
+                for run in runs {
+                    let (options, remembered) = run.unwrap();
+                    assert!(!remembered);
+                    let count = |name| options.iter().filter(|o| *o == name).count();
+                    assert_eq!(
+                        (count("--no-clipboard"), count("--replace-clipboard")),
+                        (1, 0)
+                    );
+                }
+                // The parser of all options says what is wrong with it.
+                let both =
+                    options(&[&typed[..], &["--no-clipboard", "--replace-clipboard"]].concat());
+                assert!(both.unwrap().0.iter().any(|o| o == "--replace-clipboard"));
+                let both = options(&["--config", file, "--replace-clipboard"]);
+                assert!(both.unwrap().0.iter().any(|o| o == "--replace-clipboard"));
+                let both = ["--config", file, "--no-clipboard", "--replace-clipboard"];
+                assert!(options(&both).is_err());
+            }
+        }
     }
     #[test]
     fn launch_files_need_an_approved_pair_without_a_duration_and_explicit_consent() {

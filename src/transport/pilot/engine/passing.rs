@@ -219,6 +219,11 @@ impl Session<'_> {
         let source = channels.iter().position(|c| c.device == offer.source);
         source.is_some_and(|from| from != at && channels[from].ready())
     }
+    /// Whether this device has no clipboard, and has this text to pass it on. It needs it for nothing else.
+    pub(super) fn passes_on_only(&self, hash: &[u8; 32]) -> bool {
+        let slot = self.slot.as_ref();
+        self.o.no_clipboard && slot.is_some_and(|slot| slot.offer.hash == *hash)
+    }
     pub(super) fn need(&self, offer: &Offer) -> Need {
         if self.protocol.is_own(offer.source) {
             return Need::No;
@@ -241,7 +246,9 @@ impl Session<'_> {
         let newer = |held: &Held| held.event.context().lamport >= offer.lamport;
         // Its source has made another copy after it, which is here or was offered by the source itself.
         let replaced = offer.lamport < source.copied;
-        if replaced || source.held.as_ref().is_some_and(newer) || !self.protocol.needs(offer) {
+        let here = self.passes_on_only(&offer.hash);
+        let held = source.held.as_ref().is_some_and(newer);
+        if replaced || held || here || !self.protocol.needs(offer) {
             return Need::No;
         }
         match self.protocol.freshness_of(offer, estimate) {
