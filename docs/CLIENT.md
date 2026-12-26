@@ -376,7 +376,8 @@ A device does only so much for the copies of one member, whatever that member se
 | of more than 1,000,000 bytes which go to the clipboard, in addition (groups only) | 2 | 1 every 15 seconds, or every half of this device's TTL if that is shorter. 1 every 5 seconds if the member has an [older version](#versions-in-a-group) |
 
 The second limit does not hold for what a member in Idle keeps for later. But that one, and a member
-[without a clipboard](#a-member-without-a-clipboard), passes on to others only as many of these as the table says, counted apart; one which has to wait is offered to them when its turn comes.
+[without a clipboard](#a-member-without-a-clipboard), passes on to others only as many of these as the table
+says, counted apart; one which has to wait is offered to them when its turn comes.
 
 What is beyond that is not refused. The newest copy of the member waits, at most one, and is
 judged when the limit allows it: its age, its place in the order and the membership are checked
