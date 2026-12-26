@@ -336,13 +336,24 @@ fn branch_limits_and_the_chain_limit_are_enforced() {
     assert_eq!(store.append(&many), Err(E::Full));
 }
 
+/// Stands in for a full history; building a real one is the chain's test, and slow. The real history stays
+/// as it is, with every parent of what is offered next. Only copies of its first revision follow. So nothing
+/// is missing, and the number alone is the reason to refuse. Returns the real history.
+fn fill(store: &mut MembershipStore) -> Vec<Revision> {
+    let real = store.revisions.clone();
+    let copies = std::iter::repeat_n(real[0].clone(), MAX_REVISIONS - real.len());
+    store.revisions.extend(copies);
+    assert!(store.revisions.starts_with(&real) && store.revisions.len() == MAX_REVISIONS);
+    assert!(store.chain().unwrap().missing().is_empty());
+    real
+}
+
 #[test]
 fn a_full_history_takes_nothing_more() {
     let _serial = serial();
     let (directory, history) = populated();
     let mut store = open(directory.path()).unwrap();
-    // Stand in for a full history; building a real one is the chain's test, and slow.
-    store.revisions.resize(MAX_REVISIONS, history[0].clone());
+    fill(&mut store);
     assert_eq!(store.append(&[remove(&history[2], OWNER, 3)]), Err(E::Full));
     drop(store);
     assert_eq!(

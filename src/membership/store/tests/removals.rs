@@ -523,9 +523,8 @@ fn a_removal_without_room_stops_pairing_only_until_the_list_agrees() {
     let directory = profile();
     let mut store = create(directory.path(), &fork.history).unwrap();
     let offer = |store: &_| JoinOffer::new(store, key(OWNER), NO_RIGHTS).map(|_| ());
-    // The history stands in for one which leaves no room for the branch. That one is not kept.
-    let real = store.revisions.clone();
-    store.revisions.resize(MAX_REVISIONS, real[0].clone());
+    // There is no room for the branch, so that one is not kept.
+    let real = fill(&mut store);
     let removal = std::slice::from_ref(&fork.removal);
     assert_eq!(store.append(removal), Err(E::Full));
     store.revisions = real;

@@ -145,6 +145,45 @@ fn a_device_where_the_history_splits_keeps_its_peer_there() {
     assert!(!a.trusts(LOST) && !b.trusts(LOST));
 }
 
+/// Below the split there is another one, and only one of the two devices knows both. The other one has a
+/// removal which leaves a single way on from the first split. Both then have to stop at the second one,
+/// whichever of them speaks first.
+#[test]
+fn a_device_before_two_splits_tells_of_both() {
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let elsewhere = remove(history.last().unwrap(), FRIEND, LOST);
+    let history = with(history, |head| join(head, OWNER, 5, true));
+    let base = history.last().unwrap();
+    let by_lost = join(base, LOST, 6, false);
+    let way_on = join(base, 5, 7, false);
+    let further = join(&way_on, 5, 8, false);
+    // A removal is told in any case, its sibling only as a way on.
+    let below = [
+        remove(&further, FRIEND, 7),
+        join(&further, 5, 9, false),
+        join(&further, FRIEND, 10, false),
+    ];
+    for split in [&below[..], &below[..2], &[]] {
+        for knows_more in [0, 1] {
+            let mut devices = [OWNER, PEER].map(|seed| Device::new(seed, &history));
+            let ways = [&[by_lost.clone(), way_on.clone(), further.clone()], split].concat();
+            devices[knows_more].store().append(&ways).unwrap();
+            assert_eq!(devices[knows_more].stored_head(), id(base));
+            devices[1 - knows_more].learns(&[&elsewhere]);
+            let [a, b] = &mut devices;
+            for _ in 0..2 {
+                assert!(meet_all(a, b));
+                for device in [&mut *a, &mut *b] {
+                    assert_eq!(device.stored_head(), id(&further));
+                    assert!(!device.trusts(LOST) && device.trusts(FRIEND));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_full_store_takes_the_history_and_the_effect_of_the_removals() {
     let _serial = serial();
