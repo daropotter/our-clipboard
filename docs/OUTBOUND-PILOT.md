@@ -521,7 +521,9 @@ detect OS locking automatically. Its parent directory must
 already exist and stay accessible; use a private directory owned by your user and
 a different marker on each machine. The pilot checks existence without reading
 file contents. Any existing entry (including a dangling symlink) pauses; metadata
-errors or a missing parent stop the pilot before further clipboard work.
+errors or a missing parent stop the pilot before further clipboard work. Windows
+answers "access denied" for a file which is being deleted, so there that answer
+counts as an existing entry, for this marker and for the Pause marker.
 
 For example, create a private directory before launching:
 
