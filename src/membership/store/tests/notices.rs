@@ -112,6 +112,50 @@ fn an_old_notice_has_no_effect_once_the_device_has_joined_again() {
     assert!(!trusts(&open(directory.path()).unwrap(), LEAVER));
 }
 
+/// The removal of one device carries the notice of another one, which goes on to change the list. Those who
+/// were there and those who come later have to see the same.
+#[test]
+fn a_new_device_follows_the_same_changes_as_all_others() {
+    let _serial = serial();
+    let history = base();
+    let notice = leaves(MANAGER, &history[1], &history[2]);
+    let gone = remove_with(&history[2], OWNER, LEAVER, notice);
+    let added = join(&gone, MANAGER, 9, false);
+    let whole = [&history[..], &[gone, added.clone()]].concat();
+    let (old, new) = (profile(), profile());
+    let mut before = of(&old, &history);
+    before.append(&whole).unwrap();
+    let after = of(&new, &whole);
+    assert_eq!(before.head(), after.head());
+    assert_eq!(after.head(), Ok(id_of(&added)));
+    assert_eq!(before.trusted_members(), after.trusted_members());
+}
+
+/// The device has left once, was paired again, and removed after that. So its word is out of date.
+#[test]
+fn only_a_notice_about_the_last_membership_of_its_device_is_in_force() {
+    let _serial = serial();
+    let mut history = base();
+    let old = leaves(LEAVER, &history[2], &history[2]);
+    let directory = profile();
+    let mut store = of(&directory, &history);
+    store.depart(from_ref(&old)).unwrap();
+    assert_eq!(store.is_over(&old), Ok(true));
+    // Somebody else names the same membership.
+    let foreign = leaves(MANAGER, &history[2], &history[2]);
+    assert_eq!(store.is_over(&foreign), Ok(false));
+    history.push(remove(&history[2], OWNER, LEAVER));
+    store.append(&history).unwrap();
+    assert_eq!(store.is_over(&old), Ok(true));
+    history.push(join(&history[3], OWNER, LEAVER, false));
+    store.append(&history).unwrap();
+    assert_eq!(store.is_over(&old), Ok(false));
+    history.push(remove(&history[4], OWNER, LEAVER));
+    store.append(&history).unwrap();
+    assert!(!trusts(&store, LEAVER));
+    assert_eq!(store.is_over(&old), Ok(false));
+}
+
 /// Whoever makes a revision can put anything into it. A notice counts by its own signature, and its
 /// revision by the rules for it.
 #[test]
@@ -122,21 +166,28 @@ fn a_notice_inside_a_revision_counts_only_if_it_is_good_and_never_spoils_it() {
     let good = leaves(MANAGER, &history[1], base);
     let mut forged = good.clone();
     forged.signature[0] ^= 1;
-    // On another branch, so that only the notice says anything about device 2.
+    // On another branch, so that device 2 is still listed.
     let ours = join(base, OWNER, 5, false);
-    for (notice, left) in [(good, true), (forged, false)] {
+    for (gone, notice, left) in [
+        (MANAGER, good.clone(), true),
+        (MANAGER, forged, false),
+        // It is good, but has no place there.
+        (LEAVER, good, false),
+    ] {
         let directory = profile();
         let mut store = of(&directory, &history);
         store.append(std::slice::from_ref(&ours)).unwrap();
-        let revision = remove_with(base, OWNER, LEAVER, notice);
+        let revision = remove_with(base, OWNER, gone, notice);
         store.append(std::slice::from_ref(&revision)).unwrap();
         assert!(store.revisions().unwrap().contains(&revision));
-        assert!(!trusts(&store, LEAVER));
-        assert_eq!(trusts(&store, MANAGER), !left);
-        assert_eq!(departed(&store).len(), usize::from(left));
-        drop(store);
-        let store = open(directory.path()).unwrap();
-        assert_eq!(trusts(&store, MANAGER), !left);
+        for _ in 0..2 {
+            for seed in [MANAGER, LEAVER] {
+                assert_eq!(trusts(&store, seed), seed != gone);
+            }
+            assert_eq!(departed(&store).len(), usize::from(left));
+            drop(store);
+            store = open(directory.path()).unwrap();
+        }
     }
 }
 
@@ -153,9 +204,9 @@ fn a_notice_counts_although_there_is_no_room_for_its_revision() {
         .collect();
     store.append(&others).unwrap();
     let notice = leaves(MANAGER, &history[1], base);
-    let revision = remove_with(base, OWNER, LEAVER, notice.clone());
+    let revision = remove_with(base, OWNER, MANAGER, notice.clone());
     assert_eq!(store.append(&[revision]), Err(E::TooManyBranches));
-    assert!(!trusts(&store, LEAVER) && !trusts(&store, MANAGER));
+    assert!(!trusts(&store, MANAGER));
     assert_eq!(departed(&store), [notice]);
     drop(store);
     assert!(!trusts(&open(directory.path()).unwrap(), MANAGER));
@@ -192,7 +243,7 @@ fn a_store_of_the_second_version_takes_over_the_notices_which_it_has() {
     let history = base();
     let base = &history[2];
     let notice = leaves(MANAGER, &history[1], base);
-    let carried = remove_with(base, OWNER, LEAVER, notice.clone());
+    let carried = remove_with(base, OWNER, MANAGER, notice.clone());
     let ours = join(base, OWNER, 5, false);
     let downgrade = |directory: &Path, revoked: &Revoked| {
         let connection = Connection::open(database(directory)).unwrap();
@@ -221,7 +272,7 @@ fn a_store_of_the_second_version_takes_over_the_notices_which_it_has() {
     // Once to convert it, and once more.
     for _ in 0..2 {
         let store = open(directory.path()).unwrap();
-        assert!(!trusts(&store, MANAGER) && !trusts(&store, LEAVER));
+        assert!(!trusts(&store, MANAGER));
         assert_eq!(departed(&store), std::slice::from_ref(&notice));
     }
     // A wrong digest is not carried over.

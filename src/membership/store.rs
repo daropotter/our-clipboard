@@ -1013,12 +1013,7 @@ impl MembershipStore {
         let good = notices.iter();
         let good = good.filter(|notice| chain.admits(notice.admitted_at, &notice.device));
         // Whoever repeats an old one changes nothing, not even what is stored.
-        let good = good.filter(|notice| {
-            let now = chain.admission(self.head, &notice.device);
-            now.is_none_or(|now| {
-                now == notice.admitted_at || !chain.is_ancestor(notice.admitted_at, now)
-            })
-        });
+        let good = good.filter(|notice| chain.is_about_the_last(self.head, notice));
         let left = first_notices(good.chain(embedded), &self.notices);
         let left_of = |kept: usize| -> Notices {
             let known = |id: &RevisionId| all[..kept].iter().any(|known| id_of(known) == *id);
@@ -1056,8 +1051,10 @@ impl MembershipStore {
     /// Whether this notice, or another one for the same membership, has ended the last membership of its
     /// device.
     pub fn is_over(&self, notice: &LeaveNotice) -> Result<bool, StoreError> {
-        let trusted = self.trusted_members()?.contains(&notice.device);
-        Ok(!trusted && self.notices.contains_key(&notice.admitted_at))
+        let stored = self.notices.get(&notice.admitted_at);
+        Ok(stored.is_some_and(|stored| stored.device == notice.device)
+            && !self.trusted_members()?.contains(&notice.device)
+            && self.chain()?.is_about_the_last(self.head, notice))
     }
 
     /// The members of the list which have left, each with its own word for it.

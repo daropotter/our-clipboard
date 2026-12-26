@@ -837,6 +837,7 @@ fn a_removal_on_another_branch_stops_text_at_once_and_renews_the_other_links() {
         unreachable!()
     };
     let removal = members::remove(history.last().unwrap(), 2, 3);
+    let beside = members::join(history.last().unwrap(), 1, 5, false);
     Steps::run_in(ours, Version::Second, |steps, c| {
         steps.local_copy("to members");
         steps.pass_text();
@@ -864,8 +865,10 @@ fn a_removal_on_another_branch_stops_text_at_once_and_renews_the_other_links() {
         let away = steps.at(4);
         let next = steps.session.peers.channels[away].next_attempt;
         assert!(next < now + 200_000);
-        // Only once for each change.
+        // Only once for each change, and not for a branch which changes nothing here.
         steps.session.peers.channels[away].next_attempt = now + 300_000;
+        steps.session.follow(wire::now().unwrap()).unwrap();
+        append(&steps.member, std::slice::from_ref(&beside));
         steps.session.follow(wire::now().unwrap()).unwrap();
         let next = steps.session.peers.channels[away].next_attempt;
         assert_eq!(next, now + 300_000);

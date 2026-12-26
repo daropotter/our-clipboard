@@ -453,8 +453,8 @@ fn a_device_leaves_only_after_it_was_told_what_that_means() {
         // Only a member which knows it is a reason to forget that it has to be told.
         let notice = &goodbye.notice;
         let waits = || {
-            let farewell = Farewell::load(path, own).unwrap();
-            farewell.map_or(vec![], |farewell| farewell.goodbye.unwrap().peers)
+            let goodbye = still_to_tell(path, own).unwrap();
+            goodbye.map_or(vec![], |goodbye| goodbye.peers)
         };
         let fingerprint = |key: &[u8; 32]| DeviceId::from_public_key(key).fingerprint();
         let nobody = Met::default();
@@ -491,7 +491,8 @@ fn a_device_leaves_only_after_it_was_told_what_that_means() {
                 assert_eq!(named, rest.contains(other));
             }
         }
-        assert!(Farewell::load(path, own).unwrap().is_none());
+        // So the next `notify` has nothing to do and does not fail.
+        assert!(still_to_tell(path, own).unwrap().is_none());
     }
 }
 
