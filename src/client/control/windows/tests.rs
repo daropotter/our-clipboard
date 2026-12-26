@@ -198,6 +198,40 @@ fn slow_callers_are_cut_off() {
     drop(trickling);
     status(directory.path());
 }
+#[test]
+fn a_caller_waits_for_a_busy_pipe_and_is_then_served() {
+    let directory = profile();
+    let _endpoint = open(directory.path()).unwrap();
+    let busy = Raw::open(directory.path());
+    let path = directory.path().to_path_buf();
+    let started = Instant::now();
+    let asking = thread::spawn(move || call(&path, Request::Status));
+    thread::sleep(Duration::from_millis(100));
+    drop(busy);
+    let answer = asking.join().unwrap().unwrap();
+    assert!(matches!(answer, Answer::Ok { .. }));
+    assert!(
+        started.elapsed() >= Duration::from_millis(50),
+        "the busy pipe was not waited for"
+    );
+    assert!(started.elapsed() < CALL);
+    status(directory.path());
+}
+#[test]
+fn a_caller_gives_up_on_a_busy_pipe_within_its_deadline() {
+    let directory = profile();
+    let name = pipe_name(directory.path()).unwrap();
+    let _held = create_pipe(&name).unwrap();
+    let _client = Raw::open(directory.path());
+    let started = Instant::now();
+    assert_eq!(
+        call(directory.path(), Request::Status),
+        Err(CallError::Failed(NO_ANSWER))
+    );
+    let waited = started.elapsed();
+    assert!(waited >= CALL, "{waited:?}");
+    assert!(waited < CALL + Duration::from_secs(2), "{waited:?}");
+}
 /// A client whose pipe cannot be reached still runs, and must not be reported as absent.
 #[test]
 fn a_client_which_cannot_be_reached_is_not_reported_as_absent() {
