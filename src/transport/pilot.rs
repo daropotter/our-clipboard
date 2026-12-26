@@ -18,6 +18,7 @@ mod source;
 mod status;
 mod transfer;
 mod turns;
+pub(crate) mod unattended;
 mod writer;
 use super::outbound::{
     self, AccessToken, ApprovedPair, PublicOffer, RelayIdentity, Room, Side, SignedRelayOffer,

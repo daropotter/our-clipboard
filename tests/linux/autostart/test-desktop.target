@@ -1,0 +1,5 @@
+# What GNOME and KDE Plasma do in their own targets: be a graphical session while this one is.
+[Unit]
+Description=Test desktop
+BindsTo=graphical-session.target
+Before=graphical-session.target

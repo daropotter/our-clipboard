@@ -25,6 +25,8 @@ Commands:
               Saved relay address; token in the system credential store
   client consent grant|show|revoke
               Remembered clipboard consent for `client run`
+  client autostart enable|status|disable
+              Start `client run` at login of this user
   pilot --replace-clipboard --ssh <user@host> --remote-program <absolute-path>
               Optional SSH pilot; requires explicit clock bounds (see README)
   state-probe      Check temporary durable counters across restart
