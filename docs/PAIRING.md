@@ -126,12 +126,13 @@ So it also works for a computer which is lost or switched off.
   links to it at once, also while a long text is on its way.
 - **What was sent before cannot be recalled.** That includes a text which was already handed to a connection, and
   everything the device has stored: its key, the member list and its history.
-- **A removed device which was away learns it when it comes back**, from any running member. Its client then says
+- **A removed device which was away learns it when it comes back**, from any running member, within a minute or
+  two. If several were removed, the members look for one after another, which takes longer. Its client then says
   `membership_refused` and why. The member shows it only the change which removes it, with the list of
   that moment, and nothing about later changes or the session. If the device had missed other changes before
   that one, it cannot check the way there; it then says so at each start, and its own list stays as it is.
   A group of which only one device is left has no client which could tell it.
-- The device returns only by a new pairing.
+- The device returns only by a new pairing. As long as the history of a group is split, nobody can be added to it.
 - If two members change the list without knowing of each other's change, the group splits, as when two members
   [add devices](#what-joining-means). A removal still counts on both sides.
 - No device can remove itself: it [leaves](#leaving-a-group). One which may not manage members can remove nobody.

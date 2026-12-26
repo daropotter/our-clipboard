@@ -525,8 +525,7 @@ def group_scenario(env):
         return agreed
 
     step("group-needs-a-second-member")
-    for side in "abcdef":
-        cli("identity", "init", "--profile", "group-" + side)
+    fingerprints = {side: initialize("group-" + side, env) for side in "abcdef"}
     assert "no group" in refused("b-no-group", "b").lower()
     cli("group", "create", "--name", "Home", "--label", "desk", "--profile", "group-a")
     assert "no other device yet" in refused("a-alone", "a")
@@ -699,9 +698,130 @@ def group_scenario(env):
     assert head("a") == head("b") == head("c") == agreed and head("d") == split, "unexpected membership"
     if WAYLAND:
         assert "X11-unix" not in a.trace.read_text(), "the Wayland member connected to X11"
+        print("Group scenario passed between Sway and X11, without the removals.")
+        return
+
+    def show(side):
+        return cli("group", "show", "--profile", "group-" + side)
+
+    def confirmed(name, *args):
+        """A command which asks once, with no client running and no relay needed."""
+        command = Terminal(name, ["group", *args], env)
+        command.answer("yes or no", "yes")
+        command.finish()
+
+    def remove(member, device):
+        confirmed("remove-" + device, "remove", fingerprints[device], "--profile", "group-" + member)
+
+    step("group-removal-on-another-branch")
+    # d takes out c on its side of the split, while everybody is away. a and b learn it from d.
+    remove("d", "c")
+    a = Client("group-a-after", "a", env, group="group")
+    b = Client("group-b-after", "b", env, group="group")
+    d = Client("group-d-after", "d", env, group="group")
+    for client in (a, b):
+        client.wait_links(ready=1, membership_conflict=1)
+    for client in (a, b, d):
+        client.pause()
+    assert head("a") == head("b") == agreed, "a removal elsewhere changed the list"
+    for side in "ab":
+        assert "REMOVED in another version" in show(side), f"{current_step}: {side} did not take the removal"
+
+    step("group-removal-outlasts-its-signer")
+    # Then a takes out d, which has signed that removal. c stays out.
+    remove("a", "d")
+    a = Client("group-a-without-d", "a", env, group="group")
+    b = Client("group-b-without-d", "b", env, group="group")
+    for client in (a, b):
+        client.wait_links(ready=1)
+    # Both come back. They learn why nobody meets them. The members look for one at a time, for a minute each.
+    gone = [Client(f"group-{side}-back", side, env, group="group") for side in "cd"]
+    for client in gone:
+        client.wait_state("membership_refused", 240)
+    reaches(a, (b,), "request")
+    reaches(b, (a,), "response")
+    for client in gone:
+        assert client.log("Applied") == client.log("Peer event") == 0, f"{current_step}: text at a removed device"
+        assert not {"synchronizing", "ready"} & set(client.states()), f"{current_step}: a removed device got a session"
+    for client in (a, b, *gone):
+        client.pause()
+    assert head("a") == head("b") != agreed, "members disagree after a removal"
+    for side in "ab":
+        assert "REMOVED in another version" in show(side), f"{current_step}: {side} forgot the removal"
+    assert "NOT A MEMBER" in show("d"), f"{current_step}: d did not store its removal"
+    remove("a", "c")
+    assert "REMOVED" not in show("a"), f"{current_step}: c is still listed"
+
+    step("group-another-one")
+    # Nobody can be added to a group with a split. Its devices leave it, also c, which was removed.
+    for side in "abc":
+        confirmed("leave-first-" + side, "leave", "--profile", "group-" + side)
+        assert "no group" in show(side).lower(), f"{current_step}: {side} still has a group"
+    cli("group", "create", "--name", "Home again", "--label", "desk", "--profile", "group-a")
+    pair("a", "b", "laptop")
+
+    step("group-leave-offline")
+    a = Client("group-a-stays", "a", env, group="group")
+    farewell = config / "group-b" / "membership" / "farewell"
+    confirmed("leave-b", "leave", "--profile", "group-b")
+    assert "no group" in refused("b-has-left", "b").lower()
+    old_notice = farewell.read_bytes()
+    at_relay = ["--relay", relay_url(), "--relay-ca", str(root / "relay.pem"), "--profile", "group-b"]
+
+    def notify():
+        result = subprocess.run([binary, "group", "notify", *at_relay], env=env, capture_output=True, text=True,
+                                timeout=180)
+        assert result.returncode == 0, f"{current_step}: notify exit {result.returncode}: {result.stderr}"
+        return result.stdout
+
+    assert "A member was told" in notify(), f"{current_step}: nobody was told"
+    assert not farewell.exists(), "a delivered notice was kept"
+    a.wait_log("The other device has left the group.")
+    a.wait_state("membership_refused")
+    a.pause()
+    assert "LEFT the group" in show("a"), f"{current_step}: a does not know it"
+
+    step("group-join-again")
+    # The pairing takes b out with its notice, and adds it. The same identity, a new membership.
+    pair("a", "b", "laptop again")
+    assert "LEFT the group" not in show("a"), f"{current_step}: b still counts as gone"
+    a = Client("group-a-again", "a", env, group="group")
+    # The old notice comes once more, from a profile without the new membership.
+    present = config / "group-b.present"
+    shutil.copytree(config / "group-b", present, copy_function=shutil.copy2)
+    confirmed("leave-b-again", "leave", "--profile", "group-b")
+    farewell.write_bytes(old_notice)
+    notify()
+    shutil.rmtree(config / "group-b")
+    present.rename(config / "group-b")
+    b = Client("group-b-again", "b", env, group="group")
+    for client in (a, b):
+        client.wait_links(60, ready=1)
+    copies_both_ways(a, b)
+    a.pause()
+    b.pause()
+    assert head("a") == head("b") and "LEFT the group" not in show("a"), "an old notice had an effect"
+
+    step("group-removed-device-returns")
+    # Its only way back is a new pairing, after it has given up the old list.
+    pair("a", "c", "tablet")
+    remove("a", "c")
+    confirmed("leave-c", "leave", "--profile", "group-c")
+    pair("a", "c", "tablet again")
+    a = Client("group-a-with-c", "a", env, group="group")
+    c = Client("group-c-with-a", "c", env, group="group")
+    b = Client("group-b-with-c", "b", env, group="group")
+    for client in (a, b, c):
+        client.wait_links(60, ready=2)
+    reaches(a, (b, c), "request")
+    reaches(c, (a, b), "response")
+    for client in (a, b, c):
+        client.pause()
+    for side in "abc":
+        assert "REMOVED" not in show(side), f"{current_step}: {side} still counts c as removed"
     print("Group scenario passed: pairing, copies both ways, Idle, relay restart, member restart, Pause, "
-          "a third and a fourth member without a question to the running ones, receipts of each and a refused link"
-          + (" between Sway and X11." if WAYLAND else "."))
+          "a third and a fourth member without a question to the running ones, receipts of each, a refused link, "
+          "removals on two branches, leaving and joining again.")
 
 
 def upgrade_scenario(env):
