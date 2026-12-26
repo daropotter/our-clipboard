@@ -229,11 +229,11 @@ pub(super) fn idle_requested(path: Option<&str>) -> Result<bool> {
             match std::fs::symlink_metadata(path) {
                 Ok(_) => Ok(true),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => {
-                    // TEMPORARY: which code does Windows give for a file being deleted?
-                    eprintln!("DIAG marker {:?} {:?}", e.raw_os_error(), e.kind());
-                    Err(Error::Worker)
-                }
+                // Windows refuses to open a file which is being deleted, and std's second look,
+                // by name, then finds nothing: ERROR_ACCESS_DENIED. The entry was there.
+                #[cfg(windows)]
+                Err(e) if e.raw_os_error() == Some(5) => Ok(true),
+                Err(_) => Err(Error::Worker),
             }
         }
     }
