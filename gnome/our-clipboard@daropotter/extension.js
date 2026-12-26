@@ -10,7 +10,7 @@ const INTERFACE = `<node><interface name="org.gnome.Shell.Extensions.OurClipboar
   <method name="GetState"><arg type="t" direction="out"/><arg type="s" direction="out"/><arg type="s" direction="out"/></method>
   <method name="GetText"><arg type="s" direction="out"/><arg type="t" direction="out"/><arg type="s" direction="out"/><arg type="s" direction="out"/></method>
   <method name="SetText"><arg type="s" direction="in"/></method>
-  <method name="ApplyText"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
+  <method name="ApplyText"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="t" direction="in"/><arg type="t" direction="out"/></method>
 </interface></node>`;
 
 const ERRORS = 'org.gnome.Shell.Extensions.OurClipboard1';
@@ -25,18 +25,37 @@ export default class OurClipboardAdapter extends Extension {
     enable() {
         this._clipboard = St.Clipboard.get_default();
         this._selection = global.display.get_selection();
+        // Counts copies, and _owners every change of the native owner.
         this._revision = 0;
+        this._owners = 0;
         this._generation = GLib.uuid_string_random();
         this._marker = '';
         this._ownSource = null;
+        this._abandoned = null;
         this._reads = new Set();
-        this._enabled = true;
         this._changed = this._selection.connect('owner-changed', (_selection, kind, owner) => {
             if (kind !== CLIPBOARD)
                 return;
+            this._owners++;
+            if (!owner) {
+                // The program which copied has ended. Mutter then puts the same text back
+                // as an owner of its own, before anything else can run. That is no new copy:
+                // nobody made one, and its age must not start again.
+                const abandoned = {};
+                this._abandoned = abandoned;
+                Promise.resolve().then(() => {
+                    if (this._abandoned === abandoned)
+                        this._abandoned = null;
+                });
+                return;
+            }
+            if (this._abandoned) {
+                this._abandoned = null;
+                return;
+            }
             this._revision++;
             if (this._applying)
-                this._appliedSource = owner;
+                this._ownSource = owner;
             if (owner !== this._ownSource)
                 this._marker = '';
         });
@@ -44,7 +63,7 @@ export default class OurClipboardAdapter extends Extension {
         this._export.export(Gio.DBus.session, '/org/gnome/Shell/Extensions/OurClipboard');
     }
 
-    Version() { return 1; }
+    Version() { return 2; }
     Socket() {
         const display = GLib.getenv('WAYLAND_DISPLAY');
         if (!display)
@@ -56,6 +75,7 @@ export default class OurClipboardAdapter extends Extension {
 
     GetTextAsync(_parameters, invocation) {
         const revision = this._revision;
+        const owners = this._owners;
         const generation = this._generation;
         const reply = value => invocation.return_value(GLib.Variant.new_tuple([
             value,
@@ -106,7 +126,7 @@ export default class OurClipboardAdapter extends Extension {
             }
             if (!this._reads.has(abort))
                 return;
-            if (revision !== this._revision) {
+            if (owners !== this._owners) {
                 fail('Changed', 'Clipboard changed during read.');
                 return;
             }
@@ -145,26 +165,36 @@ export default class OurClipboardAdapter extends Extension {
         this._ownSource = null;
     }
 
-    ApplyText(text, marker) {
-        if (!text || text.includes('\0') || new TextEncoder().encode(text).length > MAX_TEXT_BYTES)
-            throw new Error('Invalid clipboard text (contents omitted).');
-        if (!/^[0-9a-f]{64}$/.test(marker))
-            throw new Error('Invalid clipboard origin marker.');
-        this._appliedSource = null;
+    // Replaces only the copy which the caller has seen, and returns the revision of the new one.
+    ApplyTextAsync([text, marker, revision], invocation) {
+        const fail = (name, message) => invocation.return_dbus_error(`${ERRORS}.${name}`, message);
+        if (!text || text.includes('\0') || new TextEncoder().encode(text).length > MAX_TEXT_BYTES) {
+            fail('Invalid', 'Invalid clipboard text (contents omitted).');
+            return;
+        }
+        if (!/^[0-9a-f]{64}$/.test(marker)) {
+            fail('Invalid', 'Invalid clipboard origin marker.');
+            return;
+        }
+        if (revision !== this._revision) {
+            fail('Changed', 'A newer copy has not been read yet.');
+            return;
+        }
         this._applying = true;
         try {
             this._clipboard.set_text(St.ClipboardType.CLIPBOARD, text);
         } finally {
             this._applying = false;
         }
-        if (!this._appliedSource)
-            throw new Error('Clipboard write did not confirm a new owner.');
-        this._ownSource = this._appliedSource;
+        if (this._revision === revision) {
+            fail('Failed', 'Clipboard write did not confirm a new owner.');
+            return;
+        }
         this._marker = marker;
+        invocation.return_value(GLib.Variant.new('(t)', [this._revision]));
     }
 
     disable() {
-        this._enabled = false;
         for (const abort of [...this._reads])
             abort('Changed', 'Clipboard adapter was disabled.');
         this._export?.unexport();
@@ -174,6 +204,7 @@ export default class OurClipboardAdapter extends Extension {
         this._changed = 0;
         this._marker = '';
         this._ownSource = null;
+        this._abandoned = null;
         this._selection = null;
         this._clipboard = null;
     }
