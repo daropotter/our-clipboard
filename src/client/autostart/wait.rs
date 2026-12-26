@@ -42,14 +42,13 @@ fn until_usable(
     let (mut steady, mut told, mut waited) = (0, false, Duration::ZERO);
     loop {
         let began = now();
-        let counts;
-        match usable() {
+        let counts = match usable() {
             Ok(gnome) => {
                 steady += 1;
                 if !gnome || steady == STEADY {
                     return;
                 }
-                counts = true;
+                true
             }
             Err(reason) => {
                 steady = 0;
@@ -57,9 +56,9 @@ fn until_usable(
                     eprintln!("WAITING for the clipboard of this desktop. {reason}");
                     told = true;
                 }
-                counts = !locked();
+                !locked()
             }
-        }
+        };
         sleep(PAUSE);
         if counts {
             waited += now().saturating_sub(began);

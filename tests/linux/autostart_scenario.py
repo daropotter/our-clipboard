@@ -246,7 +246,6 @@ def refusals():
         assert nothing_written(), f"{current_step}: something was written"
     refused("client consent grant")
     confirm(["client", "consent", "grant", "--profile", "pilot-a"])
-    refused("X server", env={"DISPLAY": ":93"})
     refused("logind_idle", logind_idle=None)
     refused("temporary directory", path=Path("/tmp/client.json"))
     Path("/tmp/client.json").unlink()
@@ -256,6 +255,7 @@ def refusals():
     refused("OUR_CLIPBOARD_CONFIG_DIR", env={"OUR_CLIPBOARD_CONFIG_DIR": str(CONFIG)})
     refused("graphical-session.target")
     login()
+    refused("X server", env={"DISPLAY": ":93"})
     refused("Peer trust is missing", peer_name="nobody")
     # A manager which looks for units elsewhere does not start them.
     launch(LAUNCH, "a")
