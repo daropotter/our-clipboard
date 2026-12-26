@@ -61,7 +61,9 @@ pub(crate) mod tests;
 pub(crate) const POLICY: ChainPolicy = ChainPolicy {
     join_grants: JoinGrants::HeldByApprover,
 };
-/// Most competing heads kept.
+/// Most competing heads kept. One of them is the place of this device, also while that is not a head,
+/// because something follows it which this device does not follow. Otherwise its own next change would find
+/// no room.
 pub const MAX_STORED_HEADS: usize = 8;
 /// Most revisions kept outside the history of this device's head.
 pub const MAX_BRANCH_REVISIONS: usize = 64;
@@ -387,20 +389,32 @@ pub(super) fn check_join(body: &RevisionBody, parent: &RevisionBody) -> Result<(
     super::chain::judge(body, parent, POLICY).map(|_| ())
 }
 
-/// Why these cannot all be kept by a device at `head`, if they are too many.
-fn no_room(chain: &Chain<'_>, kept: &[Revision], head: RevisionId) -> Option<StoreError> {
+/// How many other versions end in `kept`, for a device at `head`.
+fn other_heads(kept: &[Revision], head: RevisionId) -> usize {
+    let followed = successors(kept);
+    let ids = kept.iter().map(id_of);
+    ids.filter(|id| *id != head && !followed.contains_key(id))
+        .count()
+}
+
+/// Why these cannot all be kept by a device at `head`, if they are too many. `most_others` is for
+/// [`other_heads`].
+fn no_room(
+    chain: &Chain<'_>,
+    kept: &[Revision],
+    head: RevisionId,
+    most_others: usize,
+) -> Option<StoreError> {
     let size: usize = kept.iter().map(|revision| revision.to_wire().len()).sum();
     if kept.len() > MAX_REVISIONS || size > MAX_CHAIN_BYTES {
         return Some(StoreError::Full);
     }
-    let followed = successors(kept);
-    let heads = (kept.iter()).filter(|revision| !followed.contains_key(&id_of(revision)));
     let own = chain
         .revision(head)
         .and_then(|body| usize::try_from(body.height).ok())
         .map_or(0, |height| height + 1);
-    let fits =
-        heads.count() <= MAX_STORED_HEADS && kept.len().saturating_sub(own) <= MAX_BRANCH_REVISIONS;
+    let fits = other_heads(kept, head) <= most_others
+        && kept.len().saturating_sub(own) <= MAX_BRANCH_REVISIONS;
     (!fits).then_some(StoreError::TooManyBranches)
 }
 
@@ -522,7 +536,8 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
     let chain = judge(group, &revisions).map_err(|_| StoreError::InvalidState)?;
     if ids.iter().any(|id| chain.revision(*id).is_none())
         || !ids.contains(&head)
-        || no_room(&chain, &revisions, head).is_some()
+        // An earlier version has kept no place for the own next change.
+        || no_room(&chain, &revisions, head, MAX_STORED_HEADS).is_some()
     {
         return Err(StoreError::InvalidState);
     }
@@ -798,7 +813,9 @@ impl MembershipStore {
             Chain::evaluate_histories(2, self.group, &all, POLICY).map_err(|_| StoreError::Full)?;
         require_accepted(&chain, new.keys())?;
         let (head, revoked) = settle(&chain, &all, self.head, &self.revoked);
-        if let Some(error) = no_room(&chain, &all, head) {
+        // So a store which already has one too many goes on as long as they do not become more.
+        let most_others = other_heads(&self.revisions, self.head).max(MAX_STORED_HEADS - 1);
+        if let Some(error) = no_room(&chain, &all, head, most_others) {
             // Whom the removals among them take out is written down nevertheless.
             let (head, revoked) = settle(&chain, &all[..stored], self.head, &self.revoked);
             drop(chain);
