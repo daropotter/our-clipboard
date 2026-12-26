@@ -142,7 +142,7 @@ impl ExchangeError {
             }
             Self::NotAMember => "This device is not a member of the group.",
             Self::Removed => {
-                "This device was removed from the group. It can return only by a new pairing."
+                "A member which may remove devices says that this one was removed from the group. This device lacks earlier changes and cannot check that. If it is so, it can return only by a new pairing."
             }
             Self::NothingNew => {
                 "The peer counts this device or itself as removed, which was settled here already."
@@ -614,6 +614,10 @@ fn answer(
 /// that one revision, as [`dismiss`] shows it. Its signature counts if the signer may remove members
 /// here, as for every other removal. It has to be later than the present memberships of both, or it means
 /// an earlier one.
+///
+/// If the history has split, it can still be about another membership: only the changes before it would show
+/// that, and nobody shows those to a device which is out. So this is only a better reason than an
+/// invalid history for one connection which ends in any case. Nothing is stored, and no other one is affected.
 fn puts_out(
     store: &MembershipStore,
     own: &[u8; 32],
