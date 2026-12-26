@@ -161,7 +161,7 @@ fn a_notice_counts_although_there_is_no_room_for_its_revision() {
     assert!(!trusts(&open(directory.path()).unwrap(), MANAGER));
 }
 
-/// What a device has signed before it left still counts, if both are heard of together.
+/// What it signs up to the head which its notice names still counts: see below.
 #[test]
 fn what_a_device_signs_after_it_has_left_has_no_effect() {
     let _serial = serial();
@@ -172,10 +172,17 @@ fn what_a_device_signs_after_it_has_left_has_no_effect() {
     let notice = leaves(MANAGER, &history[1], base);
     let directory = profile();
     let mut store = of(&directory, &history);
-    store.append(&[ours]).unwrap();
-    store.depart(&[notice]).unwrap();
-    store.append(&[revenge]).unwrap();
+    store.append(from_ref(&ours)).unwrap();
+    store.depart(from_ref(&notice)).unwrap();
+    store.append(from_ref(&revenge)).unwrap();
     assert!(trusts(&store, LEAVER));
+    // A removal which was applied before stays in force, as after a removal of its signer.
+    let directory = profile();
+    let mut store = of(&directory, &history);
+    store.append(&[ours]).unwrap();
+    store.append(&[revenge]).unwrap();
+    store.depart(&[notice]).unwrap();
+    assert!(!trusts(&store, LEAVER));
 }
 
 /// The second version has kept such a revision, and not looked at the notice in it.
