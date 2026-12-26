@@ -1,11 +1,13 @@
-//! `group create`, `show`, `remove` and `cancel-join`: the group of one identity profile.
+//! `group create`, `show`, `remove`, `leave`, `notify` and `cancel-join`: the group of one identity profile.
 //!
-//! No network, clipboard or peer approval is involved, and no private key is shown. Names and
+//! No clipboard or peer approval is involved, and no private key is shown. Only telling the others that this
+//! device has left uses the network. Names and
 //! labels come from other devices, so they are always printed quoted and with invisible or
 //! direction-changing characters escaped.
 use super::{
     chain::Status,
     change,
+    farewell::{self, Farewell, Goodbye, Relay, Told},
     pending::{LocalGroup, PendingJoin},
     store::{MembershipStore, StoreError},
     *,
@@ -16,6 +18,7 @@ use crate::{
         cli::own_terminal,
         limits::{Limiter, Policy, SystemClock},
     },
+    transport::outbound::{self, AccessToken},
 };
 use std::{
     collections::{BTreeSet, HashSet},
@@ -31,26 +34,34 @@ const HELP: &str = "EXPERIMENTAL: the group of trusted devices which this profil
 Usage: our-clipboard group create --name NAME [--label LABEL] [--profile PROFILE]
        our-clipboard group show [--profile PROFILE]
        our-clipboard group remove DEVICE [--profile PROFILE]
+       our-clipboard group leave [--relay URL [--relay-ca FILE]] [--profile PROFILE]
+       our-clipboard group notify --relay URL [--relay-ca FILE] [--profile PROFILE]
        our-clipboard group cancel-join [--profile PROFILE]
 
 create       Found a group with this device as its only member. One group per profile.
 show         Print the group, its members and any conflict or pending join. Changes no membership.
 remove       Take a device out of the member list, which needs the right to manage members. Works
              offline. Shows the exact resulting list and asks before anything changes.
+leave        Take this device out of its group, also offline, after a question. With --relay, tell
+             the other members, which takes until the client of one of them is met.
+notify       Tell them later that this device has left. Only for the last group which it left.
 cancel-join  Forget a join which was approved here but never completed.
 
 NAME is the group's name and LABEL this device's name in the member list. Other members see
-both. DEVICE is a fingerprint or a label, as 'group show' prints it. Add devices with
+both. --relay needs OUR_CLIPBOARD_RELAY_TOKEN. DEVICE is a fingerprint or a label, as 'group show' prints it. Add devices with
 'our-clipboard pair --help'. Requires an existing system-store identity.
 The experimental 'our-clipboard client run --group' synchronizes the clipboards of a group; approved
 peers keep working without one. While it runs, these commands find the membership in use:
 stop it first with 'our-clipboard client stop'.";
-const USAGE: &str = "Use group create, show, remove or cancel-join; see group --help.";
+const USAGE: &str =
+    "Use group create, show, remove, leave, notify or cancel-join; see group --help.";
 const IN_USE: &str = "Another process uses this group: a client, 'pair' or 'peer upgrade'. End it and try again; 'our-clipboard client stop' ends the client.";
 
 struct Options {
     name: Option<String>,
     label: Option<String>,
+    relay: Option<String>,
+    relay_ca: Option<String>,
     profile: String,
 }
 /// Opens the group for a command which a running client would keep waiting.
@@ -64,6 +75,8 @@ fn options(args: &[String]) -> Result<Options, &'static str> {
     let mut options = Options {
         name: None,
         label: None,
+        relay: None,
+        relay_ca: None,
         profile: "default".into(),
     };
     let mut seen = HashSet::new();
@@ -77,6 +90,8 @@ fn options(args: &[String]) -> Result<Options, &'static str> {
         match name.as_str() {
             "--name" => options.name = Some(value.clone()),
             "--label" => options.label = Some(value.clone()),
+            "--relay" => options.relay = Some(value.clone()),
+            "--relay-ca" => options.relay_ca = Some(value.clone()),
             "--profile" => options.profile = value.clone(),
             _ => return Err("Unknown group option."),
         }
@@ -140,7 +155,9 @@ pub(crate) fn describe(local: &LocalGroup, own: &[u8; 32]) -> Result<String, Sto
     let state = if trusted.contains(own) {
         state
     } else {
-        format!("NOT A MEMBER any more: this device was removed. {state}")
+        format!(
+            "NOT A MEMBER any more: this device was removed. 'group leave' deletes this list, and then it can be paired again. {state}"
+        )
     };
     let mut text = format!(
         "Group: {:?}\nGroup fingerprint: {}\nHead: {} (change {})\nState: {state}\n{}",
@@ -284,6 +301,71 @@ fn remove(
     ))
 }
 
+/// What leaving means, after who stays.
+const LEAVING: &str = "This device stops sharing with them at once, and can return only by a new pairing. If it has changed the member list and met nobody since, that change is lost.";
+
+fn leave(
+    profile: &Path,
+    identity: &DeviceIdentity,
+    confirm: impl FnOnce(&str, &str) -> bool,
+) -> Result<Option<Goodbye>, &'static str> {
+    let own = identity.public_key();
+    let store = match open_group(profile, own)? {
+        LocalGroup::Member(store) => store,
+        LocalGroup::None => return Err("This profile has no group."),
+        LocalGroup::Pending(_) => {
+            return Err("This device is not a member yet; use 'group cancel-join'.");
+        }
+    };
+    let shown = {
+        let head = store.head().map_err(|e| e.message())?;
+        let chain = store.chain().map_err(|e| e.message())?;
+        let body = chain.revision(head);
+        let body = body.ok_or(StoreError::InvalidState.message())?;
+        let trusted = store.trusted_members().map_err(|e| e.message())?;
+        let stay: Vec<Member> = (body.members.iter())
+            .filter(|member| member.key != own && trusted.contains(&member.key))
+            .cloned()
+            .collect();
+        let mut shown = format!(
+            "Leave group {:?}\n{}\n\nWithout this device:\n{}\n{LEAVING}",
+            body.name,
+            store.group().fingerprint(),
+            member_lines(&stay, &own, None),
+        );
+        let manages = |member: &Member| member.rights.may_add && member.rights.may_remove;
+        if !trusted.contains(&own) {
+            shown.push_str("\nThis device was removed already. This only deletes its member list.");
+        } else if !stay.is_empty() && !stay.iter().any(manages) {
+            shown.push_str(
+                "\nWARNING: this is the last device which manages members. Nobody can add or remove a device afterwards.",
+            );
+        }
+        shown
+    };
+    if !confirm(&shown, "Leave this group?") {
+        return Err("Nothing was changed.");
+    }
+    let farewell = farewell::leave(profile, store, identity).map_err(|e| e.message())?;
+    Ok(farewell.goodbye)
+}
+
+const NOTIFY_LATER: &str = "The other members do not know it yet: they still list this device and look for it. Tell them with 'our-clipboard group notify --relay URL' while the client of one of them is running, or let one which manages members use 'group remove'.";
+
+/// Whether the others know now, in words. If a member was told, nothing is left to do.
+fn told(profile: &Path, told: Told) -> Result<&'static str, &'static str> {
+    Ok(match told {
+        Told::Yes => {
+            Farewell::discard(profile).map_err(|e| e.message())?;
+            "A member was told, and passes it on to the others. The next change of the member list takes this device out."
+        }
+        Told::OnlyOlder => {
+            "Only members with an earlier version were met, which cannot be told. One which manages members can take this device out with 'group remove'."
+        }
+        Told::Nobody | Told::Cancelled => NOTIFY_LATER,
+    })
+}
+
 const STILL_LISTED: &str = "If the other device had already stored the join, its member list still names this device, and joining that group again is refused until a member removes it with 'group remove'.";
 
 fn cancel_join(profile: &Path, own: [u8; 32]) -> Result<String, &'static str> {
@@ -332,15 +414,32 @@ fn run_in(args: &[String], terminal: bool) -> Result<String, &'static str> {
     if action != "create" && (options.name.is_some() || options.label.is_some()) {
         return Err("Only group create takes --name and --label.");
     }
-    if !["create", "show", "remove", "cancel-join"].contains(&action) {
+    if !["create", "show", "remove", "leave", "notify", "cancel-join"].contains(&action) {
         return Err(USAGE);
+    }
+    let tells = ["leave", "notify"].contains(&action);
+    if (options.relay.is_some() || options.relay_ca.is_some()) && !tells {
+        return Err("Only group leave and notify take --relay and --relay-ca.");
+    }
+    if options.relay.is_none() && (action == "notify" || options.relay_ca.is_some()) {
+        return Err("This command requires --relay.");
     }
     if action == "create" && options.name.is_none() {
         return Err("group create requires --name.");
     }
-    if action == "remove" && !terminal {
-        return Err("Removing a device asks for confirmation, which requires a terminal.");
+    if ["remove", "leave"].contains(&action) && !terminal {
+        return Err("This asks for confirmation, which requires a terminal.");
     }
+    // Before anything changes, so that a wrong setting does not show only afterwards.
+    let relay = match &options.relay {
+        Some(url) => Some(Relay {
+            url,
+            token: AccessToken::from_env().map_err(|e| e.message())?,
+            outer: outbound::relay_roots(options.relay_ca.as_deref().map(Path::new))
+                .map_err(|e| e.message())?,
+        }),
+        None => None,
+    };
     let identity = identity::open_existing(&options.profile).map_err(|e| e.message())?;
     let profile = identity::profile_directory(&options.profile).map_err(|e| e.message())?;
     let own = identity.public_key();
@@ -356,6 +455,44 @@ fn run_in(args: &[String], terminal: bool) -> Result<String, &'static str> {
         return remove(&profile, &identity, device, |shown, question| {
             terminal.confirm(shown, question)
         });
+    }
+    if tells {
+        let mut asked = terminal.then(own_terminal);
+        let (goodbye, before) = if action == "leave" {
+            let asked = asked.as_mut().ok_or(USAGE)?;
+            let confirm = |shown: &str, question: &str| asked.confirm(shown, question);
+            (
+                leave(&profile, &identity, confirm)?,
+                "This device has left the group.",
+            )
+        } else {
+            // It may have joined that group again, or have been interrupted while it was leaving.
+            let opened = LocalGroup::open(&profile, own).map(|_| ());
+            opened.or_else(|error| match error {
+                StoreError::Busy => Ok(()),
+                error => Err(error.message()),
+            })?;
+            let farewell = Farewell::load(&profile, own).map_err(|e| e.message())?;
+            let goodbye = farewell.and_then(|farewell| farewell.goodbye);
+            (
+                Some(goodbye.ok_or("Nobody is waiting to hear that this device has left.")?),
+                "This device has left that group before.",
+            )
+        };
+        let after = match (goodbye, relay) {
+            (None, _) => "",
+            (Some(_), None) => NOTIFY_LATER,
+            (Some(goodbye), Some(relay)) => {
+                if let Some(terminal) = &mut asked {
+                    terminal
+                        .note("Looking for a member, for up to two minutes. Type cancel to stop.");
+                }
+                let cancelled = || asked.as_mut().is_some_and(|terminal| terminal.cancelled());
+                let met = goodbye.tell(&std::sync::Arc::new(identity), &relay, cancelled);
+                told(&profile, met)?
+            }
+        };
+        return Ok(format!("{before}\n{after}").trim_end().to_owned());
     }
     if action == "create" {
         let label = options.label.unwrap_or_default();

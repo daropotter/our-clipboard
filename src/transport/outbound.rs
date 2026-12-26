@@ -3,11 +3,9 @@ use super::*;
 pub mod enroll;
 mod pair;
 mod signed_offer;
-#[cfg(feature = "clipboard")]
-pub(crate) use pair::connect_pair_controlled;
-#[cfg(feature = "clipboard")]
-pub(crate) use pair::group_version;
 pub use pair::{ApprovedPair, connect_pair};
+#[cfg(any(feature = "clipboard", feature = "os-keyring"))]
+pub(crate) use pair::{connect_pair_controlled, group_version};
 use rustls::pki_types::pem::PemObject;
 pub use signed_offer::SignedRelayOffer;
 use std::{

@@ -176,7 +176,7 @@ impl Failure {
             Self::Stopped(Stop::Unavailable) => "The other device cannot pair now; try later.",
             Self::Stopped(Stop::InvalidData) => "The other device rejected the pairing data.",
             Self::AlreadyMember | Self::Stopped(Stop::AlreadyMember) => {
-                "The two devices are in the same group already, or its member list still names the device which wants to join."
+                "The two devices are in the same group already, or its member list still names the device which wants to join. Then a member has to take it out with 'group remove' first."
             }
             Self::NoGroup => "Neither device has a group. Run 'group create' on one of them first.",
             Self::TwoGroups => "Both devices have a group. Groups cannot be merged yet.",

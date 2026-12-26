@@ -34,7 +34,8 @@
 //!
 //! **Not protected:** replacing the profile's membership files with an older, complete copy is not
 //! detected. The device trusts that older state until a peer shows it newer revisions. Deleting
-//! both the record and the database looks like a profile which never had a group.
+//! both the record and the database looks like a profile which never had a group. That is what leaving
+//! the group does.
 //!
 //! One group per profile. Pairing limits have their own database
 //! beside this one ([`crate::pairing::limits`]), and a pending join its own file
@@ -260,6 +261,23 @@ fn write_record(paths: &Paths, owner: &[u8; 32], group: GroupId) -> Result<(), S
         .map_err(|_| StoreError::Storage)?;
     file.persist_noclobber(&paths.record)
         .map_err(|_| StoreError::Storage)?;
+    Ok(freshness::sync(&paths.profile)?)
+}
+
+/// The record goes last, since the group could be opened again as long as the database is there.
+#[cfg(feature = "os-keyring")]
+fn erase_files(paths: &Paths) -> Result<(), StoreError> {
+    let journal = paths.directory.join(format!("{DATABASE}-journal"));
+    for path in [&journal, &paths.database] {
+        if private_journal(path)? {
+            fs::remove_file(path).map_err(|_| StoreError::Storage)?;
+        }
+    }
+    freshness::sync(&paths.directory)?;
+    crash_point();
+    if private_file(&paths.record)? {
+        fs::remove_file(&paths.record).map_err(|_| StoreError::Storage)?;
+    }
     Ok(freshness::sync(&paths.profile)?)
 }
 
@@ -812,6 +830,33 @@ impl MembershipStore {
             notices: saved.notices,
             poisoned: false,
         })
+    }
+
+    /// Deletes the group of this profile, so that it can have another one. The clock state of the group and
+    /// everything of other groups or approved pairs stays. Only for [`super::farewell`], which finishes this
+    /// after an interruption: the record alone would say that the database was lost.
+    #[cfg(feature = "os-keyring")]
+    pub(super) fn erase(self, profile: &Path) -> Result<(), StoreError> {
+        let Self {
+            connection, _lock, ..
+        } = self;
+        // An open file cannot be deleted on Windows.
+        connection.close().map_err(|_| StoreError::Storage)?;
+        erase_files(&Paths::new(profile))
+    }
+    /// The same if the database is gone already.
+    #[cfg(feature = "os-keyring")]
+    pub(super) fn erase_rest(
+        profile: &Path,
+        owner: [u8; 32],
+        group: GroupId,
+    ) -> Result<(), StoreError> {
+        let paths = Paths::new(profile);
+        let _lock = freshness::lock_file(&paths.directory, LOCK)?;
+        if read_record(&paths, &owner)? != Some(group) {
+            return Err(StoreError::Missing);
+        }
+        erase_files(&paths)
     }
 
     /// Stores revisions, in any order, if every one is accepted together with those already

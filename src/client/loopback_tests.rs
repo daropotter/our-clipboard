@@ -63,6 +63,14 @@ impl Relay {
     fn path(&self, name: &str) -> PathBuf {
         self.directory.path().join(name)
     }
+    #[cfg(feature = "os-keyring")]
+    fn ends(&self) -> crate::membership::farewell::Relay<'_> {
+        crate::membership::farewell::Relay {
+            url: &self.url,
+            token: AccessToken::from_bytes_for_test(self.token.as_bytes()),
+            outer: outbound::relay_roots(Some(&self.path("relay.pem"))).unwrap(),
+        }
+    }
 }
 
 /// One `client run` on its own thread.
@@ -528,6 +536,98 @@ fn a_removed_device_which_comes_back_is_refused_and_learns_it() {
         // Nothing of this is a link of the session.
         assert_eq!(client.count("link_state", "ready"), 1);
         client.pause(name);
+    }
+}
+
+/// Device 3 leaves while its own client is stopped. Whichever member it meets first tells the other one, and
+/// both end their links to it. The list stays, since nobody has changed it.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn a_device_which_has_left_tells_one_running_member_and_all_know_it() {
+    use crate::{
+        identity::DeviceIdentity,
+        membership::farewell::{self, Told},
+    };
+    use std::sync::Arc;
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let known = history(&[&|head| members::join(head, 1, 3, false)]);
+    let profiles = [1, 2, 3].map(|seed| Profile::new(seed, &known));
+    let [a, b, c] = [(1, "a"), (2, "b"), (3, "c")]
+        .map(|(seed, name)| Client::member(&relay, name, seed, &profiles[usize::from(seed) - 1]));
+    for client in [&a, &b, &c] {
+        client.wait("both links", "link_state", "ready", 2);
+    }
+    c.pause("stop c");
+    let identity = Arc::new(DeviceIdentity::from_test_seed(3));
+    let leaver = &profiles[2];
+    let left = farewell::leave(leaver.1.path(), leaver.open(), &identity).unwrap();
+    let ends = relay.ends();
+    assert_eq!(
+        left.goodbye.unwrap().tell(&identity, &ends, || false),
+        Told::Yes
+    );
+    for client in [&a, &b] {
+        client.wait("the link to c", "link_state", "ended", 1);
+        assert_eq!(client.count("event", "membership_updated"), 0);
+    }
+    a.pause("stop a");
+    b.pause("stop b");
+    for profile in &profiles[..2] {
+        let store = profile.open();
+        assert_eq!(store.departed().unwrap().len(), 1);
+        assert_eq!(store.revisions().unwrap().len(), known.len());
+        let trusted = store.trusted_members().unwrap();
+        assert!(!trusted.contains(&members::key(3)) && trusted.len() == 2);
+    }
+}
+/// A member with the second version of the group protocol has no way to hear it. One which hangs up instead
+/// of answering may not have stored it, so it is asked again.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn only_a_member_which_says_so_has_been_told_that_a_device_has_left() {
+    use crate::{
+        identity::DeviceIdentity,
+        membership::farewell::{self, Told},
+        transport::outbound::{ApprovedPair, connect_pair},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let first = members::genesis();
+    let known = [first.clone(), members::join(&first, 1, 3, false)];
+    let profile = Profile::new(3, &known);
+    let identity = Arc::new(DeviceIdentity::from_test_seed(3));
+    let left = farewell::leave(profile.1.path(), profile.open(), &identity).unwrap();
+    let goodbye = left.goodbye.unwrap();
+    let ends = relay.ends();
+    for version in [2, 3] {
+        let member = Arc::new(DeviceIdentity::from_test_seed(1));
+        let (group, peer) = (members::group(), members::key(3));
+        let member = ApprovedPair::in_group_up_to(version, member, group, peer).unwrap();
+        let met = AtomicU32::new(0);
+        // It hangs up each time, for so long that a second attempt can follow.
+        let cancelled = || met.load(Ordering::Relaxed) == 2;
+        let told = thread::scope(|scope| {
+            scope.spawn(|| {
+                let until = Instant::now() + WAIT;
+                while !cancelled() && Instant::now() < until {
+                    let ends = relay.ends();
+                    if connect_pair(&member, ends.url, &ends.token, ends.outer).is_ok() {
+                        met.fetch_add(1, Ordering::Relaxed);
+                        if version == 2 {
+                            return;
+                        }
+                    }
+                }
+            });
+            goodbye.tell(&identity, &ends, cancelled)
+        });
+        let expected = [Told::OnlyOlder, Told::Cancelled][version as usize - 2];
+        assert_eq!(told, expected);
     }
 }
 

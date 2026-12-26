@@ -339,7 +339,7 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
 /// Run by the crash helper: appends the removal, or only opens the store, and dies after so many
 /// crash points.
 pub(super) fn die_in_a_change(directory: &Path, after: u32) {
-    CRASH_AFTER.set(Some(after));
+    crash_after(after);
     let mut store = open(directory).unwrap();
     let _ = store.append(&[fork().removal]);
     panic!("no crash");
