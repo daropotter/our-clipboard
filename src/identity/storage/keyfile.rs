@@ -457,7 +457,6 @@ mod tests {
     #[test]
     fn a_corrupt_or_unsafe_marker_is_refused() {
         let (root, directory) = profile_root();
-        let marker = directory.join(MARKER);
         write_private_marker(&directory, &format!("{MARKER_HEADER}\nrelative/key"));
         assert_eq!(
             read_marker(root.path(), "server").unwrap_err(),
@@ -490,6 +489,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let marker = directory.join(MARKER);
             write_private_marker(&directory, &format!("{MARKER_HEADER}\n/absolute/key"));
             fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
             assert_eq!(
