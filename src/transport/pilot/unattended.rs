@@ -1,6 +1,7 @@
 //! Whether a client could start with its settings while nobody is there to type or to confirm
 //! anything. Nothing is started, connected or written, and the clipboard is not opened.
 use super::*;
+use crate::freshness::{PeerStateStatus, StateError};
 
 const NEEDS_GATE: &str = if cfg!(target_os = "macos") {
     "A client which starts by itself has to stay Idle while the screen is locked; add \"macos_session_idle\": true to the launch file."
@@ -41,7 +42,7 @@ pub(crate) fn credentials(args: &[String]) -> std::result::Result<(), &'static s
             let peer =
                 crate::identity::load_peer(profile, name, &owner).map_err(|e| e.message())?;
             ApprovedPair::new(owner.clone(), peer).map_err(|_| NOT_ANOTHER_DEVICE)?;
-            usable_state(&directory, owner.public_key(), peer)?;
+            usable_state(PeerState::inspect(&directory, owner.public_key(), peer))?;
         } else {
             in_a_group(&directory, owner.clone())?;
         }
@@ -60,23 +61,23 @@ pub(crate) fn credentials(args: &[String]) -> std::result::Result<(), &'static s
     #[cfg(not(feature = "os-keyring"))]
     Err("Starting at login needs a stored relay token, and this build has no os-keyring feature.")
 }
-/// Whether a client could use the admission state of an approved pair. One which already does has
-/// checked it.
+/// Whether a client could use this admission state. One which already does has checked it.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 fn usable_state(
-    directory: &Path,
-    owner: [u8; 32],
-    peer: [u8; 32],
+    inspected: std::result::Result<PeerStateStatus, StateError>,
 ) -> std::result::Result<(), &'static str> {
-    match PeerState::inspect(directory, owner, peer) {
-        Ok(_) | Err(crate::freshness::StateError::Busy) => Ok(()),
+    match inspected {
+        Ok(_) | Err(StateError::Busy) => Ok(()),
         Err(error) => Err(wire::state_message(error)),
     }
 }
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+const UNREADABLE: &str = "The group membership could not be read.";
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 const GROUP_IN_USE: &str = "The group of this profile is in use, so it could not be checked. End the client or the pairing which uses it, and run this again.";
 /// Whether the profile is a member of a group with another device. A pairing which was approved here
-/// but never completed is no membership.
+/// but never completed is no membership. The client also reads the states of the pairs with its
+/// members.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 fn in_a_group(
     directory: &Path,
@@ -84,7 +85,15 @@ fn in_a_group(
 ) -> std::result::Result<(), &'static str> {
     use crate::membership::store::{MembershipStore, StoreError};
     match MembershipStore::open(directory, owner.public_key()) {
-        Ok(store) => group::Member::new(owner, store).map(drop),
+        Ok(store) => {
+            let own = owner.public_key();
+            let member = group::Member::new(owner, store)?;
+            let peers = member.standing().map_err(|_| UNREADABLE)?.peers;
+            for peer in peers {
+                usable_state(PeerState::inspect(directory, own, peer))?;
+            }
+            usable_state(PeerState::inspect_group(directory, own, member.group().0))
+        }
         // By a client, or by a pairing which can still be cancelled.
         Err(StoreError::Busy) => Err(GROUP_IN_USE),
         Err(error) => Err(error.message()),
@@ -94,6 +103,7 @@ fn in_a_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::freshness::pair_group;
     use crate::membership::{pending::PendingJoin, store::tests as members};
     const GATE: &str = if cfg!(target_os = "macos") {
         "--macos-session-idle"
@@ -140,18 +150,24 @@ mod tests {
         assert_eq!(paused(), Ok(true));
         assert!(settings(&args(&["--no-clipboard", "--relay-ca", file])).is_err());
     }
+    /// Leaves an empty record of the state of this pair or group.
+    fn damage(profile: &Path, group: [u8; 32]) {
+        let id: String = group.iter().map(|b| format!("{b:02x}")).collect();
+        crate::freshness::create_private(&profile.join("peers")).unwrap();
+        crate::private::create_new(&profile.join(format!("peers/{id}.state"))).unwrap();
+    }
     #[test]
     fn the_state_of_a_pair_may_be_missing_or_in_use_but_not_damaged() {
         let _serial = members::serial();
         let (owner, peer) = (members::key(members::OWNER), members::key(2));
         let profile = members::profile();
-        assert_eq!(usable_state(profile.path(), owner, peer), Ok(()));
+        let state = || usable_state(PeerState::inspect(profile.path(), owner, peer));
+        assert_eq!(state(), Ok(()));
         let running = PeerState::acquire(profile.path(), owner, peer).unwrap();
-        assert_eq!(usable_state(profile.path(), owner, peer), Ok(()));
+        assert_eq!(state(), Ok(()));
         drop(running);
-        let record = format!("peers/{}.state", PeerState::identifier(owner, peer));
-        crate::private::create_new(&profile.path().join(record)).unwrap();
-        assert!(usable_state(profile.path(), owner, peer).is_err());
+        damage(profile.path(), pair_group(owner, peer));
+        assert!(state().is_err());
     }
     #[test]
     fn only_a_member_with_another_device_is_in_a_group() {
@@ -183,6 +199,21 @@ mod tests {
             drop(store);
             let alone = in_a_group(profile.path(), owner());
             assert_eq!(alone.is_ok(), member, "{alone:?}");
+        }
+        // What the client reads besides: the state of the group, and of the pairs with its members.
+        let own = members::key(members::OWNER);
+        let history = [
+            members::genesis(),
+            members::join(&members::genesis(), members::OWNER, 2, false),
+        ];
+        for pair in [false, true] {
+            let profile = members::profile();
+            let store = members::create(profile.path(), &history).unwrap();
+            let group = store.group().0;
+            drop(store);
+            let pair = pair.then(|| pair_group(own, members::key(2)));
+            damage(profile.path(), pair.unwrap_or(group));
+            assert!(in_a_group(profile.path(), owner()).is_err());
         }
     }
 }
