@@ -403,9 +403,9 @@ pub(super) fn write_marker(
     match file.persist_noclobber(&path) {
         Ok(_) => {
             #[cfg(unix)]
-            if let Ok(directory_file) = File::open(&directory) {
-                let _ = directory_file.sync_all();
-            }
+            File::open(&directory)
+                .and_then(|directory_file| directory_file.sync_all())
+                .map_err(|_| IdentityError::Configuration)?;
             Ok(())
         }
         Err(_) => match read_marker(root, profile)? {
