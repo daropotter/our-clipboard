@@ -74,12 +74,51 @@ fn help() -> String {
         text.push_str("\n  pilot --config FILE --replace-clipboard  Run trusted launch settings\n  pilot config-check --file FILE           Validate settings without starting a pilot\n  pilot preflight --file FILE              Check local credentials/trust without transport or clipboard");
     }
     if cfg!(feature = "os-keyring") {
-        text.push_str("\n\nIdentity (system credential store):\n  identity init [--profile name]\n  identity show [--profile name]\n  peer --help    Explicit local peer trust/show commands; EXPERIMENTAL upgrade to a group");
+        text.push_str("\n\nIdentity (system credential store, or an explicit owner-only key file):\n  identity init [--profile name] [--key-file FILE]\n  identity show [--profile name]\n  peer --help    Explicit local peer trust/show commands; EXPERIMENTAL upgrade to a group");
         text.push_str(
             "\n  group --help   EXPERIMENTAL group of devices: create, show\n  pair --help    EXPERIMENTAL adding of a device to a group with a six-digit code",
         );
     }
     text
+}
+
+#[cfg(feature = "os-keyring")]
+fn identity_command(args: &[&str]) -> Result<String, &'static str> {
+    const USAGE: &str = "Usage: our-clipboard identity init [--profile name] [--key-file FILE] | identity show [--profile name]";
+    let mut action = None;
+    let mut profile = None;
+    let mut key_file = None;
+    let mut rest = args;
+    while let Some((&argument, tail)) = rest.split_first() {
+        rest = tail;
+        match argument {
+            "--help" | "-h" if args.len() == 1 => return Ok(USAGE.into()),
+            "init" | "show" if action.is_none() => action = Some(argument),
+            "--profile" if profile.is_none() => {
+                let Some((&value, tail)) = rest.split_first() else {
+                    return Err(USAGE);
+                };
+                profile = Some(value);
+                rest = tail;
+            }
+            "--key-file" if key_file.is_none() => {
+                let Some((&value, tail)) = rest.split_first() else {
+                    return Err(USAGE);
+                };
+                key_file = Some(std::path::PathBuf::from(value));
+                rest = tail;
+            }
+            _ => return Err(USAGE),
+        }
+    }
+    let action = action.ok_or(USAGE)?;
+    if action == "show" && key_file.is_some() {
+        return Err(
+            "identity show reads the key file binding from the profile; --key-file is only for init.",
+        );
+    }
+    our_clipboard::identity::manage(action, profile.unwrap_or("default"), key_file.as_deref())
+        .map_err(|error| error.message())
 }
 
 fn relay_check(url: &str, ca: Option<&str>) -> Result<String, &'static str> {
@@ -123,13 +162,7 @@ fn run(args: &[String]) -> Result<String, &'static str> {
         #[cfg(feature = "os-keyring")]
         ["pair", rest @ ..] => our_clipboard::pairing::cli::run(&rest.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
         #[cfg(feature = "os-keyring")]
-        ["identity", action @ ("init" | "show")] => {
-            our_clipboard::identity::manage(action, "default").map_err(|error| error.message())
-        }
-        #[cfg(feature = "os-keyring")]
-        ["identity", action @ ("init" | "show"), "--profile", profile] => {
-            our_clipboard::identity::manage(action, profile).map_err(|error| error.message())
-        }
+        ["identity", rest @ ..] => identity_command(rest),
         #[cfg(all(feature = "clipboard", target_os = "macos"))]
         ["doctor", "--session"] => our_clipboard::transport::macos_session_probe(),
         #[cfg(all(feature = "clipboard", target_os = "linux"))]

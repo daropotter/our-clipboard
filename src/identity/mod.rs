@@ -32,6 +32,8 @@ pub enum IdentityError {
     PinMismatch,
     Busy,
     Configuration,
+    /// An explicit key file is not a private file owned by this user.
+    UnsafeKeyFile,
     InvalidProfile,
     InvalidSignature,
 }
@@ -54,6 +56,9 @@ impl IdentityError {
                 "Another process is managing this identity profile. Retry after it finishes."
             }
             Self::Configuration => "Identity configuration could not be accessed safely.",
+            Self::UnsafeKeyFile => {
+                "The identity key file must be a regular file owned by you and closed to other users."
+            }
             Self::InvalidProfile => {
                 "Identity profile must contain 1-64 ASCII letters, digits, hyphens or underscores."
             }
