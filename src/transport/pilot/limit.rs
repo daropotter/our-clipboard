@@ -73,6 +73,8 @@ impl Allowance {
 pub(super) struct Limits {
     events: Allowance,
     large: Allowance,
+    /// The same for those which this device passes on without having been held up by `large`.
+    passed: Allowance,
     /// Since when it is over the limit without a pause, and when it was the last time.
     over: Option<(u64, u64)>,
     reported: bool,
@@ -103,6 +105,19 @@ impl Limits {
     pub fn next_for(&self, text_bytes: usize, ttl: u32, large: Option<u64>) -> u64 {
         let large = Self::large(text_bytes, ttl, large).map_or(0, |rate| self.large.next(rate));
         self.events.next(Self::events(ttl)).max(large)
+    }
+    /// Whether a text of this length which was judged while Idle may be passed on now. An Idle device takes
+    /// large ones as fast as all others, since nobody waits for its clipboard. Without this, a member could
+    /// make it send far more than one which is in use.
+    pub fn may_pass_on(&self, text_bytes: usize, ttl: u32, now: u64) -> bool {
+        let rate = Self::large(text_bytes, ttl, Some(LARGE_EVERY_MS));
+        rate.is_none_or(|rate| self.passed.has(rate, now))
+    }
+    /// It was.
+    pub fn passed_on(&mut self, text_bytes: usize, ttl: u32, now: u64) {
+        if let Some(rate) = Self::large(text_bytes, ttl, Some(LARGE_EVERY_MS)) {
+            self.passed.take(rate, now);
+        }
     }
     /// It was judged.
     pub fn take(&mut self, event: &SignedTextEvent, ttl: u32, large: Option<u64>, now: u64) {

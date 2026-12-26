@@ -4,12 +4,12 @@ use super::several::*;
 use super::*;
 
 /// The bounds of a retained clock sample are more than four seconds apart.
-const LASTING: How = How {
+pub(super) const LASTING: How = How {
     ttl: Some(10_000),
     ..PATIENT
 };
 /// The two devices have these numbers.
-fn separate(a: (&Device, u8), b: (&Device, u8), cut: bool) {
+pub(super) fn separate(a: (&Device, u8), b: (&Device, u8), cut: bool) {
     for ((device, _), (_, other)) in [(a, b), (b, a)] {
         let mut cuts = device.cuts.lock().unwrap();
         match cut {
@@ -18,11 +18,11 @@ fn separate(a: (&Device, u8), b: (&Device, u8), cut: bool) {
         };
     }
 }
-fn cut(a: (&Device, u8), b: (&Device, u8)) {
+pub(super) fn cut(a: (&Device, u8), b: (&Device, u8)) {
     separate(a, b, true);
 }
 /// By a retained clock sample a text made right after the quiet period could be from before it.
-fn pass_first_moments() {
+pub(super) fn pass_first_moments() {
     pass(3_000);
 }
 fn start_lasting(count: u8, relay: &Harness) -> Vec<Device> {

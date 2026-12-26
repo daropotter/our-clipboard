@@ -13,12 +13,12 @@ const APPLIED: DeliveryOutcome = DeliveryOutcome::Applied;
 const BUFFERED: DeliveryOutcome = DeliveryOutcome::Buffered;
 const OLDER: DeliveryOutcome = DeliveryOutcome::Skipped(SkipReason::Older);
 
-fn passed(frames: Vec<Frame>) -> Vec<Vec<u8>> {
+pub(super) fn passed(frames: Vec<Frame>) -> Vec<Vec<u8>> {
     let frames = frames.into_iter();
     let passed = frames.filter(|(kind, _)| *kind == Kind::PassedReceipt);
     passed.map(|(_, bytes)| bytes).collect()
 }
-fn pass_receipt(receipt: &[u8]) -> Frame {
+pub(super) fn pass_receipt(receipt: &[u8]) -> Frame {
     (Kind::PassedReceipt, receipt.to_vec())
 }
 /// Of device `seed` in this session for this event.
@@ -33,7 +33,7 @@ fn receipt_by(peer: PublicPeer, seed: u8, event: &SignedTextEvent, answer: Answe
     let receipt = SignedReceipt::sign(context, answer, &process(seed).identity);
     receipt.unwrap().to_wire()
 }
-fn applied_by(peer: PublicPeer, seed: u8, event: &SignedTextEvent) -> Vec<u8> {
+pub(super) fn applied_by(peer: PublicPeer, seed: u8, event: &SignedTextEvent) -> Vec<u8> {
     receipt_by(peer, seed, event, Answer::first(APPLIED))
 }
 impl Steps<'_, '_> {
@@ -174,11 +174,10 @@ fn a_receipt_goes_unchanged_to_its_source_and_only_there_while_that_is_linked() 
         steps.gives(3, pass_receipt(&first)).unwrap();
         assert_eq!(passed(steps.says(2, b)), [first]);
         steps.gives(3, pass_receipt(&second)).unwrap();
-        // Not while Idle, like everything else of others.
+        // Also while Idle, like everything else of others.
         steps.session.set_idle(true).unwrap();
-        assert_eq!(passed(steps.says(2, b)), [] as [Vec<u8>; 0]);
-        steps.session.set_idle(false).unwrap();
         assert_eq!(passed(steps.says(2, b)), [second]);
+        steps.session.set_idle(false).unwrap();
         assert_eq!(passed(steps.says(3, c)), [] as [Vec<u8>; 0]);
         // Whoever has brought it: the source is linked, so nobody else needs it.
         let event = made(b, 5, "text");

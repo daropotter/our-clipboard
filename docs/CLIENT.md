@@ -215,13 +215,20 @@ which the source itself has given to the receiver. So a copy comes this way only
   nothing passes this way. The same holds for what was copied in the first three seconds
   after the quiet period of the receiver;
 - if it has more than 65,314 bytes: the members on the way know [pieces](#long-copies), and there is enough
-  time, since each of them has to have all of it before it passes on any of it;
-- the member in between is not Idle. A member which is Idle itself still receives copies this way.
+  time, since each of them has to have all of it before it passes on any of it.
 
 While the source is connected as well, it has a second to send the copy itself before somebody else is
 asked. A member which was asked and does not send the text within three seconds is not waited for
 any longer if another one offers it. Of copies above 4096 bytes which fit in one message, one is passed on over a connection and the next one
 only after a clock reply, five seconds later at most, so that they never cost the connection.
+
+**A member in between can be Idle**, for example because its screen is locked, also since its client was
+started. It neither opens nor reads nor writes its clipboard for that, and starts no copy of its own. It
+checks a copy, keeps it in memory for its own clipboard as before, and passes it on until its TTL ends, with the
+answers of others. The source is told `buffered` by that member, and `applied` by whoever has applied
+the copy. Pause, the end of the client and a computer which sleeps stop that. If you copy something on such a
+member and lock it within 0.3 seconds, your copy never leaves, and that member does not pass on the one before it
+any more. Builds from before this rule stop passing on copies while they are Idle.
 
 The answers of the receiver come back in the same way: to the source itself if it is connected, and
 otherwise to every connected member, each of which passes them on. They are signed by the receiver, so
@@ -280,9 +287,9 @@ still gets each copy of the source in one message, and nothing long through othe
   is there of a text which is not needed any more is overwritten in memory.
 - **You can lock the screen after copying.** Once a long copy has been offered to somebody, which is about 0.3
   seconds after it was made, it still reaches the other members until its TTL ends, like a short one which was
-  sent before. Nothing newer leaves the device while it is Idle. [Pause](#status-and-control) and the end of the client stop everything
-  at once. A member in between which becomes Idle stops passing on what others have copied; a receiver in Idle
-  goes on and keeps the text for later.
+  sent before. Nothing newer which is copied there leaves the device while it is Idle.
+  [Pause](#status-and-control) and the end of the client stop everything at once. A receiver which becomes Idle
+  goes on and keeps the text for later, and one in between goes on passing it on.
 - **It has to come within the TTL**, which starts when the text is copied. With 30 seconds, 10 MB need about
   3 Mbit/s for each receiver, and twice as much if they go through another member. A source sends to all
   members at once, so its upload is divided among them. A copy which cannot come in time any more is not
@@ -330,6 +337,9 @@ A device does only so much for the copies of one member, whatever that member se
 | --- | --- | --- |
 | all | 5 | 2 each second, or 4 in each TTL of this device if that is shorter than 2 seconds |
 | of more than 1,000,000 bytes which go to the clipboard, in addition (groups only) | 2 | 1 every 15 seconds, or every half of this device's TTL if that is shorter. 1 every 5 seconds if the member has an [older version](#versions-in-a-group) |
+
+The second limit does not hold for what a member in Idle keeps for later. But it passes on to others only as
+many of these as the table says, counted apart; one which has to wait is offered to them when its turn comes.
 
 What is beyond that is not refused. The newest copy of the member waits, at most one, and is
 judged when the limit allows it: its age, its place in the order and the membership are checked
@@ -459,8 +469,8 @@ dropped. The client keeps running without a session: it neither connects nor tou
 clipboard. `resume` starts a new session, as a restart would, with a new quiet period. Nothing
 which was copied before or during the pause, here or elsewhere, is sent or applied later.
 
-- **Pause is not Idle.** Idle keeps the session and applies the newest text which is still
-  valid afterwards.
+- **Pause is not Idle.** Idle keeps the session, applies the newest text which is still
+  valid afterwards and, in a group, goes on [passing on](#copies-through-another-member) what others copy.
 - **The Pause marker is unchanged:** it ends the client itself, also a paused one. `client pause`
   neither creates nor removes a marker, and `resume` does not start a session while one exists.
 - A pause is not remembered. A client which is started again is not paused.

@@ -15,13 +15,11 @@ pub(super) enum Need {
     Unknown,
 }
 impl Session<'_> {
-    /// Whether this device passes on what others have made. The only place which decides that: a
-    /// device in Idle keeps the event, but does not pass it on yet. It is still a receiver.
-    fn passes_on(&self) -> bool {
-        self.peers.roster.is_some() && !self.idle
-    }
     /// The event has just been admitted or found to be here already, and it wins. Whoever has brought it
     /// is its source or has offered it, like others which have it as well.
+    ///
+    /// A device in Idle does all of this too. Idle is about the native clipboard, which nothing here
+    /// touches, and about new copies of this device.
     pub(super) fn keep_for_others(&mut self, from: usize, event: &SignedTextEvent) {
         if self.peers.roster.is_none() || self.peers.channels[from].version != Version::Second {
             self.slot = None;
@@ -29,7 +27,9 @@ impl Session<'_> {
         }
         let offer = Offer::of(event);
         if (self.slot.as_ref()).is_none_or(|slot| slot.offer != offer) {
-            self.slot = Some(Slot::of(event));
+            let mut slot = Slot::of(event);
+            slot.uncounted = self.idle;
+            self.slot = Some(slot);
         }
         for channel in &mut self.peers.channels {
             if channel.exchange.offers(&offer) {
@@ -57,6 +57,30 @@ impl Session<'_> {
         };
         if self.slot.as_ref().and_then(current).is_none() {
             self.slot = None;
+        }
+    }
+    /// Whether the source is over the limit for large texts, for one which was judged while Idle. Every other
+    /// text passes at once.
+    fn is_held_up(&self, slot: &Slot, now: u64) -> bool {
+        let from = self
+            .peers
+            .source(slot.offer.source)
+            .filter(|_| slot.uncounted);
+        from.is_some_and(|from| {
+            let limits = &self.peers.channels[from].source.limits;
+            !limits.may_pass_on(slot.offer.text_bytes(), self.o.ttl, now)
+        })
+    }
+    /// Somebody was offered what is in the slot, or sent a part of it. Before that it does not count: maybe
+    /// nobody is there who needs it.
+    fn count_passed(&mut self, now: u64) {
+        let Some(slot) = self.slot.as_mut().filter(|slot| slot.uncounted) else {
+            return;
+        };
+        slot.uncounted = false;
+        if let Some(from) = self.peers.source(slot.offer.source) {
+            let limits = &mut self.peers.channels[from].source.limits;
+            limits.passed_on(slot.offer.text_bytes(), self.o.ttl, now);
         }
     }
     /// Ask for what is needed here, and offer or send what others may need.
@@ -95,7 +119,7 @@ impl Session<'_> {
             return false;
         };
         if !self.protocol.is_own(slot.offer.source) {
-            return self.passes_on() && slot.offer.source != channel.device;
+            return slot.offer.source != channel.device && !self.is_held_up(slot, now);
         }
         self.outgoing.as_ref().is_some_and(|out| {
             let outcome = out.tracker.outcome(channel.device);
@@ -132,8 +156,11 @@ impl Session<'_> {
                 let Some((piece, end)) = channel.exchange.piece(slot) else {
                     return Ok(());
                 };
-                if channel.queue(Kind::Chunk, piece)? && channel.exchange.sent_piece(slot, end) {
-                    channel.tell(slot.offer.lamport);
+                if channel.queue(Kind::Chunk, piece)? {
+                    if channel.exchange.sent_piece(slot, end) {
+                        channel.tell(slot.offer.lamport);
+                    }
+                    self.count_passed(now);
                 }
                 return Ok(());
             }
@@ -149,6 +176,7 @@ impl Session<'_> {
                 out.published = true;
                 expect(&mut out.tracker, channel)?;
             }
+            self.count_passed(now);
         }
         Ok(())
     }
@@ -411,7 +439,6 @@ impl Session<'_> {
     }
     /// One receipt about the events of each source. False if there is nothing more, or no room.
     fn pass_receipts_to(&mut self, to: usize) -> Result<bool> {
-        let passes_on = self.passes_on();
         let channels = &mut self.peers.channels;
         let count = channels.len();
         let last = channels[to].exchange.receipts_of;
@@ -430,7 +457,7 @@ impl Session<'_> {
                 true => Ok(None),
                 false => source.reports.pass(link, send),
             };
-            if sent == Ok(None) && passes_on {
+            if sent == Ok(None) {
                 sent = source.passed.pass(link, reader, send);
             }
             channels[from].source = source;

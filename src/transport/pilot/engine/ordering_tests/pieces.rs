@@ -65,11 +65,11 @@ pub(super) fn end(number: u32) -> Frame {
     piece(number, 0, &[])
 }
 /// The frame which carries this part of the event.
-fn part(number: u32, event: &SignedTextEvent, from: usize, to: usize) -> Frame {
+pub(super) fn part(number: u32, event: &SignedTextEvent, from: usize, to: usize) -> Frame {
     piece(number, from, &event.to_wire()[from..to])
 }
 /// Failing with a megabyte of text in the message helps nobody.
-fn same(said: &[Frame], expected: &[Frame], what: &str) {
+pub(super) fn same(said: &[Frame], expected: &[Frame], what: &str) {
     let short = |frames: &[Frame]| {
         let head =
             |(kind, bytes): &Frame| (*kind, bytes.len(), bytes[..bytes.len().min(8)].to_vec());
@@ -85,7 +85,7 @@ impl Steps<'_, '_> {
     }
 }
 /// Device 2 has made an event of this size, and device 3 is told of it in the way which it understands.
-fn holds_long(steps: &mut Steps, b: &Peer, wire: usize) -> Event {
+pub(super) fn holds_long(steps: &mut Steps, b: &Peer, wire: usize) -> Event {
     steps.gives(3, able()).unwrap();
     let event = long(b, 1, wire);
     steps.gives(2, (Kind::Event, event.to_wire())).unwrap();
@@ -269,7 +269,7 @@ fn whatever_ends_a_text_stops_it_before_the_next_piece() {
         unreachable!()
     };
     type End<'a> = &'a dyn Fn(&mut Steps, &Peer);
-    let ends: [(&str, End, bool); 9] = [
+    let ends: [(&str, End, bool); 8] = [
         ("its TTL has passed", &|_, _| pass(7_000), true),
         ("a local copy", &|steps, _| steps.local_copy("newer"), true),
         (
@@ -278,11 +278,6 @@ fn whatever_ends_a_text_stops_it_before_the_next_piece() {
                 let newer = made(b, 2, "newer");
                 steps.gives(2, (Kind::Event, newer.to_wire())).unwrap();
             },
-            true,
-        ),
-        (
-            "Idle",
-            &|steps, _| steps.session.set_idle(true).unwrap(),
             true,
         ),
         (
@@ -337,28 +332,6 @@ fn whatever_ends_a_text_stops_it_before_the_next_piece() {
             assert!(!told || said.first() == Some(&end(1)), "{what}");
         });
     }
-}
-#[test]
-fn a_text_which_idle_has_stopped_is_offered_again_after_it() {
-    let _alone = alone();
-    Steps::pass_on(|steps, b, c| {
-        let event = holds_long(steps, b, 1_000_000);
-        steps.says(3, c);
-        steps.gives(3, fetch(1, &event, 0, 100)).unwrap();
-        steps.says(3, c);
-        steps.session.set_idle(true).unwrap();
-        same(&passing(steps.says(3, c)), &[end(1)], "Idle");
-        steps.gives(3, fetch(2, &event, 100, 100)).unwrap();
-        same(&passing(steps.says(3, c)), &[end(2)], "asked while Idle");
-        steps.session.set_idle(false).unwrap();
-        same(&passing(steps.says(3, c)), &[offer(&event)], "after Idle");
-        steps.gives(3, fetch(3, &event, 100, 100)).unwrap();
-        same(
-            &passing(steps.says(3, c)),
-            &[part(3, &event, 100, 200)],
-            "goes on",
-        );
-    });
 }
 /// The next one would come after the rest of the text again.
 #[test]
