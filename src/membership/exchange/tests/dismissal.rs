@@ -236,17 +236,23 @@ fn a_device_which_was_paired_again_corrects_whoever_counts_it_as_removed() {
     }
 
     // It can be that the owner cannot follow. Then the device is still not told anything false.
-    let mut owner = Device::new(OWNER, &gone);
-    owner
-        .store()
-        .append(&[join(removal, OWNER, 9, false)])
-        .unwrap();
-    let mut back = Device::new(LOST, &again);
-    let (said, met) = told(&owner, &back, removal, Contents::WithRemovals);
-    assert_eq!(said, Ok(Answer::Nothing));
-    assert_eq!(met.unwrap_err(), ExchangeError::NothingNew);
-    assert!(back.trusts(LOST) && !owner.trusts(LOST));
-    assert_eq!(owner.store().revisions().unwrap().len(), gone.len() + 1);
+    for contents in [Contents::History, Contents::WithRemovals] {
+        let mut owner = Device::new(OWNER, &gone);
+        owner
+            .store()
+            .append(&[join(removal, OWNER, 9, false)])
+            .unwrap();
+        let mut back = Device::new(LOST, &again);
+        let (said, met) = told(&owner, &back, removal, contents);
+        assert_eq!(said, Ok(Answer::Nothing));
+        let error = met.unwrap_err();
+        assert_eq!(
+            error == ExchangeError::NothingNew,
+            contents == Contents::WithRemovals
+        );
+        assert!(back.trusts(LOST) && !owner.trusts(LOST));
+        assert_eq!(owner.store().revisions().unwrap().len(), gone.len() + 1);
+    }
 }
 
 /// Whatever the removed device says of itself, a member which tells it so keeps nothing of it.
@@ -286,6 +292,15 @@ fn two_devices_which_both_only_tell_do_not_count_as_told() {
     assert_eq!(answers, [Answer::Nothing; 2]);
     // The owner has learned that a member which it trusts has removed it.
     assert!(!owner.trusts(OWNER));
+    // Or neither can judge what the other one says.
+    let far = |seed| with(base.clone(), |head| join(head, OWNER, seed, false));
+    let ours = with(far(5), |head| remove(head, OWNER, PEER));
+    let theirs = with(far(6), |head| remove(head, 4, OWNER));
+    let owner_too = Device::new(OWNER, &ours);
+    let peer_too = Device::new(PEER, &theirs);
+    let (ours, theirs) = (ours.last().unwrap(), theirs.last().unwrap());
+    let answers = both_tell((&owner_too, ours), (&peer_too, theirs));
+    assert_eq!(answers, [Answer::Nothing; 2]);
     // That was signed by the owner before, so the peer learns the same if it was not gone already.
     let all = Contents::WithRemovals;
     peer.store().append(from_ref(&without_peer)).unwrap();
@@ -354,8 +369,51 @@ fn an_old_removal_does_not_say_that_this_device_was_removed() {
         let error = shown(&[old.clone(), junk.clone()], old);
         assert_eq!(error, ExchangeError::InvalidHistory);
     }
-    assert_eq!(
-        shown(from_ref(&elsewhere), &elsewhere),
-        ExchangeError::InvalidHistory
-    );
+    let refused = ExchangeError::InvalidHistory;
+    assert_eq!(shown(from_ref(&elsewhere), &elsewhere), refused);
+    // A real one, but not as a device shows it which has only that to tell.
+    let missed = join(base.last().unwrap(), OWNER, 7, false);
+    let real = remove(&missed, OWNER, LOST);
+    assert_eq!(shown(&[real.clone(), junk.clone()], &real), refused);
+    assert_eq!(shown(from_ref(&real), &junk), refused);
+    assert_eq!(shown(from_ref(&real), &real), ExchangeError::Removed);
+}
+
+/// The signer of these is a member and may remove others, but it signed them in an earlier membership.
+#[test]
+fn a_removal_of_an_earlier_membership_of_its_signer_does_not_say_that_either() {
+    let _serial = serial();
+    let base = with(pair(), |head| join(head, OWNER, 4, true));
+    let base = with(base, |head| join(head, OWNER, LOST, false));
+    let mut elsewhere = vec![join(base.last().unwrap(), OWNER, 5, false)];
+    elsewhere = with(elsewhere, |head| join(head, OWNER, 6, false));
+    let lower = remove(&elsewhere[0], 4, LOST);
+    elsewhere = with(elsewhere, |head| remove(head, OWNER, 6));
+    elsewhere = with(elsewhere, |head| remove(head, 4, LOST));
+    let higher = elsewhere.last().unwrap().clone();
+    let mut again = with(base.clone(), |head| join(head, OWNER, 7, false));
+    again = with(again, |head| remove(head, OWNER, 4));
+    again = with(again, |head| join(head, OWNER, 4, true));
+    let junk = join(&higher, 5, 9, false);
+    let mut member = Device::new(LOST, &again);
+    let shown = |member: &mut Device, old: &Revision, beside: &[Revision]| {
+        let script = [hello(4, old).to_wire(), batch(from_ref(old)), batch(beside)].concat();
+        let (from, all) = (introduction(LOST), Contents::WithRemovals);
+        let met = meet_with(
+            member.shared(),
+            &key(4),
+            from,
+            all,
+            &mut &script[..],
+            &mut vec![],
+        );
+        assert!(member.trusts(LOST) && member.trusts(4));
+        met.unwrap_err()
+    };
+    // Older than the present membership of the signer.
+    let refused = ExchangeError::InvalidHistory;
+    assert_eq!(shown(&mut member, &lower, &[]), refused);
+    // Known already, and without effect.
+    member.store().append(&elsewhere).unwrap();
+    assert_eq!(shown(&mut member, &higher, &[junk]), refused);
 }
