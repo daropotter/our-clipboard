@@ -274,8 +274,9 @@ its whole life:
 - **It never opens the clipboard**, not even to look for changes, and it never sends anything which is copied
   there. It needs no display and no desktop session. So `--replace-clipboard` is not needed, and refused.
 - It is a full member all the same: pair it like every other one. It **can read each text which it passes on**, and
-  holds the latest one in memory until its TTL ends. The device key is in the system credential store, which has to
-  be there and unlocked, on Linux a Secret Service. Without a desktop you have to provide that.
+  holds the latest one in memory until its TTL ends. The device key is in the system credential store (which has to
+  be there and unlocked, on Linux a Secret Service), or in the explicit key file of a profile bound with
+  `identity init --key-file`. Without a desktop you have to provide one of those.
 - It tells each source `skipped`, because there is no clipboard. That is final: the source does not send the text
   to it again, and does not wait for it either. It never counts as `applied`. An
   [older version](#versions-in-a-group) of a source hears nothing, and sends the text every half second until its
@@ -647,6 +648,9 @@ consent record, but does not open the credential store.
 `disable` removes what `enable` has written, and leaves a running client alone; `client stop` ends that. Neither
 replaces or removes a file which this program did not write, or which was changed since: they name it and fail.
 
+The client reads the relay token from the system credential store, also when the identity is in a
+[key file](PEER-TRUST.md). So a computer without such a store cannot use the start at login.
+
 ### Linux
 
 `enable` writes the unit `our-clipboard-client-PROFILE.service` for the systemd user manager, mode 0600, under
@@ -662,11 +666,17 @@ create. The unit holds two paths and no secret.
 | Logout | The client ends with the desktop session. |
 | `client stop`, a Pause marker | It ends with exit code 0 and stays off until the next login, or `systemctl --user start UNIT`. |
 | An error, like a wrong launch file or a locked credential store | It ends with exit code 2 and stays off likewise. |
-| A crash (signal or panic) | It is started again after a minute, at most three times in ten minutes. |
+| A crash (signal or panic) | It is started again after a minute, at most three times in ten minutes. That is a new client, so a `client pause` has ended; the Pause marker file and `client stop` last. |
 
 What the client writes goes to the journal, which limits its own size: `journalctl --user -u UNIT`. It holds no clipboard
 text and no token. `client status` asks a running client.
 
+- In the minute after a crash `client stop` finds no client and does not prevent the start; `systemctl --user stop UNIT` and
+  `client autostart disable` do.
+- systemd counts every start, not only those after a crash: the fifth within ten minutes is refused, also at a login. The
+  count normally ends with your last logout.
+- While a client runs, `disable` leaves the unit file there without its link, because systemd needs it to end the client
+  with the session. The file starts nothing at login. `disable` says so; run it again later to remove the file.
 - The desktop has to use `graphical-session.target`, as GNOME and KDE Plasma do. Others, for example Xfce or a
   plain Sway, may not. There `enable` refuses, and so it does outside a desktop session.
 - On GNOME `enable` needs the [Shell extension](WAYLAND-PILOT.md#gnome), and so does each start.

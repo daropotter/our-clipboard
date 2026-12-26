@@ -270,13 +270,35 @@ def refusals():
     address = saved.read_bytes()
     cli("client", "relay", "forget", "--profile", "pilot-a")
     here = {"OUR_CLIPBOARD_RELAY_TOKEN": token}
-    refused("client relay set", relay=URL, relay_ca="../relay.pem", env=here)
+    # A path in a launch file starts from the directory of that file.
+    authority = os.path.relpath(HOME / "relay.pem", LAUNCH.parent)
+    refused("client relay set", relay=URL, relay_ca=authority, env=here)
     saved.write_bytes(address)
     saved.chmod(0o600)
     shutil.chown(saved, USER, USER)
     refused("client relay set", env=here)
     cli("client", "relay", "set", "--profile", "pilot-a", "--relay", URL, "--relay-ca", str(HOME / "relay.pem"),
         data=token.encode())
+
+
+def disable_while_it_runs():
+    """The client of this session ends with it, and none starts in the next one."""
+    process = unit()["MainPID"]
+    said = cli("client", "autostart", "disable", "--profile", "pilot-a")
+    assert "Starts at login: no" in cli("client", "autostart", "status", "--profile", "pilot-a")
+    time.sleep(1)
+    assert unit()["MainPID"] == process and Path("/proc", process).exists(), unit()
+    logout()
+    login()
+    time.sleep(3)
+    assert not Path("/proc", process).exists(), f"{current_step}: the client outlived its session"
+    ended = unit()
+    assert (ended["SubState"], ended["MainPID"]) == ("dead", "0") and status()["running"] is False, ended
+    # What systemd needed for that is still there, and goes now.
+    assert "One runs now" in said and (UNITS / UNIT).exists(), said
+    assert "One runs now" not in cli("client", "autostart", "disable", "--profile", "pilot-a")
+    assert nothing_written(), f"{current_step}: something was left"
+    cli("client", "autostart", "enable", "--config", str(LAUNCH), **DESKTOP)
 
 
 def scenario():
@@ -294,6 +316,13 @@ def scenario():
     for line in ("Starts at login: yes", f"Program: {PROGRAM}\n", f"Launch file: {LAUNCH}\n"):
         assert line in shown, shown
     assert "could not start" not in shown, shown
+    logout()
+
+    # Without a peer, a client does not notice by itself that its display is gone.
+    step("disabled-while-waiting-for-the-peer")
+    login()
+    wait_state("waiting_for_peer")
+    disable_while_it_runs()
     logout()
 
     step("login-starts-the-client")
@@ -401,6 +430,12 @@ def scenario():
     wait_for(lambda: journal().count("has to stay Idle while the screen is locked") == 1, "the lost gate")
     launch(LAUNCH, "a")
     logout()
+    systemctl("set-environment", "WAYLAND_DISPLAY=wayland-late")
+    login()
+    wait_for(lambda: journal().count("WAITING for the clipboard") == 4, "the reason of the wait")
+    systemctl("unset-environment", "WAYLAND_DISPLAY")
+    disable_while_it_runs()
+    logout()
     login()
     wait_state("ready")
 
@@ -487,6 +522,7 @@ def without_a_desktop(peer):
     wait_for(lambda: status(profile).get("state") == "waiting_for_peer", "client without a desktop")
     assert systemctl("is-active", "graphical-session.target").returncode != 0
     cli("client", "stop", "--profile", profile)
+    wait_for(lambda: unit()["ActiveState"] != "active", "end of the unit")
     cli("client", "autostart", "disable", "--profile", profile)
     assert nothing_written()
 

@@ -133,7 +133,9 @@ our-clipboard identity show --profile workstation
 
 Add `--identity-profile workstation` to both relay pilot commands above. Profile
 names are local and can differ between machines. This requires the default
-`os-keyring` feature and an available/unlocked platform credential service. The
+`os-keyring` feature; the identity is in the platform credential service (which
+must be available/unlocked), or in the explicit owner-only key file of a profile
+bound with `identity init --key-file` (see [peer trust](PEER-TRUST.md)). The
 pilot only opens an existing identity: it never creates a replacement key, repairs
 a missing public pin, exports private keys or falls back to an ephemeral identity.
 Use `identity init` explicitly for initial creation/recovery under the existing
@@ -167,10 +169,14 @@ With `--peer-name`, sequence, Lamport clock and replay watermarks
 [persist across restarts](PEER-TRUST.md#admission-state-of-a-named-peer); buffered
 text never does.
 
-Only the OS credential service stores the private device key. TLS private keys
-remain in memory. The relay still sees opaque inner TLS; no signer key is sent to
-it. On Linux the pilot may use local Secret Service Unix IPC before confirmation;
-it does not open TCP/WSS to the relay before confirmation, nor start a listener.
+Only the OS credential service stores the private device key, unless the profile
+is explicitly bound to an owner-only key file with `identity init --key-file`
+(see [peer trust](PEER-TRUST.md)); a bound profile never falls back to the
+credential service for its identity. TLS private keys remain in memory. The relay
+still sees opaque inner TLS; no signer key is sent to it. On Linux the pilot may
+use local Secret Service Unix IPC before confirmation for credentials kept in the
+credential service; it does not open TCP/WSS to the relay before confirmation,
+nor start a listener.
 
 CI uses a private Secret Service bus/collection inside a network-isolated
 container, fresh Xvfb clipboards and a private WSS relay. Two successive process
