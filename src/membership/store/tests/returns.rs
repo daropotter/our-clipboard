@@ -331,6 +331,35 @@ fn a_change_on_which_a_removal_without_room_builds_is_no_reason_either() {
     }
 }
 
+/// It was paired again elsewhere and removed once more. All which is kept of that is its first removal.
+#[test]
+fn a_second_removal_without_room_leaves_a_store_which_opens_again() {
+    let _serial = serial();
+    let Fork {
+        directory,
+        mut store,
+        ours,
+        removal,
+    } = fork();
+    store.append(std::slice::from_ref(&removal)).unwrap();
+    let others: Vec<_> = (10..16)
+        .map(|new| join(&genesis(), OWNER, new, false))
+        .collect();
+    store.append(&others).unwrap();
+    let back = join(&removal, OTHER, THIEF, true);
+    let again = remove(&back, OTHER, THIEF);
+    let beside = join(&removal, OTHER, NEW, false);
+    assert_eq!(
+        store.append(&[back, again, beside]),
+        Err(E::TooManyBranches)
+    );
+    assert_eq!(store.revoked().unwrap().unkept.len(), 1);
+    drop(store);
+    let store = open(directory.path()).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&ours)));
+    assert!(!trusts(&store, THIEF));
+}
+
 /// Two ways on are known, and then one of them turns out to be by a removed device.
 #[test]
 fn a_removal_can_leave_only_one_way_on() {
@@ -547,6 +576,44 @@ fn whatever_a_removed_device_signs_it_stays_out_until_an_independent_member_adds
     );
 }
 /// Adds or removes `target` after `parent`, if `by` may do that there.
+/// The store has no room, or for one branch only, and gets whatever anybody could sign. Each commit is read
+/// again as at a start: see [`MembershipStore::assert_it_opens_again`].
+#[test]
+fn a_store_without_room_opens_again_whatever_it_was_offered() {
+    let _serial = serial();
+    let (mut refused, mut unkept) = (0, 0);
+    for case in 1..=12u64 {
+        let mut random = Random::new(1000 + case);
+        let mut all = start();
+        let directory = profile();
+        let mut store = create(directory.path(), &all).unwrap();
+        let others: Vec<_> = (10..16)
+            .map(|new| join(&genesis(), OWNER, new, false))
+            .collect();
+        store.append(&others).unwrap();
+        for _ in 0..40 {
+            let parent = &all[all.len() - 1 - random.below(all.len().min(8))];
+            let by = [THIEF, OWNER, OTHER, FRIEND][random.below(4)];
+            let target = [THIEF, THIEF, SPARE, OTHER, FRIEND][random.below(5)];
+            let signed = sign_as(parent, by, target);
+            all.extend(signed.filter(|new| !all.contains(new)));
+            if random.below(3) > 0 {
+                continue;
+            }
+            // Something with all that lies before it.
+            let mut portion = vec![all[random.below(all.len())].clone()];
+            while let Some(parent) = portion[0].body().parents.first().copied() {
+                let before = all.iter().find(|known| id_of(known) == parent);
+                portion.insert(0, before.unwrap().clone());
+            }
+            refused += usize::from(store.append(&portion) == Err(E::TooManyBranches));
+        }
+        unkept += store.revoked().unwrap().unkept.len();
+        drop(store);
+        open(directory.path()).unwrap();
+    }
+    assert!(refused > 20 && unkept > 5, "{refused} {unkept}");
+}
 fn sign_as(parent: &Revision, by: u8, target: u8) -> Option<Revision> {
     let members = &parent.body().members;
     let listed = |seed| members.iter().any(|member| member.key == key(seed));
