@@ -505,6 +505,35 @@ fn a_head_moved_by_another_connection_ends_the_exchange_without_a_refusal() {
     }
 }
 
+/// Such as the branch of a third device, which cannot agree with this one.
+#[test]
+fn a_branch_stored_by_another_connection_does_not_disturb_the_exchange() {
+    let _serial = serial();
+    let known = with(pair(), |head| join(head, OWNER, 3, false));
+    let base = known.last().unwrap();
+    let ours = with(known.clone(), |head| join(head, OWNER, 4, false));
+    let beside = join(base, OWNER, 5, false);
+    let last = ours.last().unwrap();
+    let equal = [hello(PEER, last).to_wire(), at(id(last))].concat();
+    for after in [0, HELLO_BYTES] {
+        let a = Device::new(OWNER, &ours);
+        let store_it = || {
+            let mut store = a.shared().lock().unwrap();
+            store.append(std::slice::from_ref(&beside)).unwrap();
+        };
+        let mut input = Interrupted {
+            script: &equal,
+            after,
+            read: 0,
+            during: store_it,
+        };
+        let from = introduction(OWNER);
+        let met = meet(a.shared(), &key(PEER), from, &mut input, &mut Vec::new());
+        assert_eq!(met.unwrap().1, id(last));
+        assert_eq!(a.shared().lock().unwrap().revisions().unwrap().len(), 5);
+    }
+}
+
 /// One peer says nothing after its hello; another one is met meanwhile.
 #[test]
 fn a_silent_peer_does_not_keep_the_store_from_other_connections() {
