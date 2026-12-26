@@ -245,7 +245,9 @@ mod tests {
             assert_eq!(key.state("work"), Ok(State::On(started)));
         }
         assert_eq!(key.state("other"), Ok(State::Absent));
-        key.disable("work").unwrap();
+        // Windows finds the value and the profile by this name too.
+        assert!(matches!(key.state("WORK"), Ok(State::On(_))));
+        key.disable("WORK").unwrap();
         assert_eq!(key.state("work"), Ok(State::Absent));
 
         let ours = command_line(&entry(r"C:\one.json")).unwrap();

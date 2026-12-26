@@ -39,12 +39,17 @@ fn command_line(entry: &Entry) -> Result<String, &'static str> {
     Ok(line)
 }
 /// The two paths in a command line of ours for this profile. Anything which is not exactly what
-/// [`command_line`] makes belongs to somebody else.
+/// [`command_line`] makes belongs to somebody else. Windows finds the value and the directory of a
+/// profile also by a name with other capitals, so that is the same profile.
 fn started(line: &str, profile: &str) -> Option<Started> {
     let (program, rest) = line.strip_prefix('"')?.split_once('"')?;
     let (_, launch) = rest.split_once('"')?;
+    let written = rest.split_once("--profile ")?.1.split(' ').next()?;
+    if !written.eq_ignore_ascii_case(profile) {
+        return None;
+    }
     let entry = Entry {
-        profile: profile.into(),
+        profile: written.into(),
         without_clipboard: false,
         program: program.into(),
         launch: launch.strip_suffix('"')?.into(),
@@ -78,6 +83,7 @@ mod tests {
             Some((program.into(), launch.into()))
         );
         assert_eq!(started(&line, "other"), None);
+        assert!(started(&line, "Work").is_some());
         for other in [
             "",
             "\"",
