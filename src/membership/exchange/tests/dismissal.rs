@@ -429,6 +429,10 @@ fn an_old_removal_does_not_say_that_this_device_was_removed() {
     let elsewhere = with(pair(), |head| join(head, OWNER, 7, false));
     let elsewhere = with(elsewhere, |head| join(head, OWNER, 6, false));
     let elsewhere = with(elsewhere, |head| remove(head, OWNER, 6));
+    // This one is of the device itself, on another way, and older than its membership.
+    let earlier = with(pair(), |head| join(head, OWNER, 7, false));
+    let earlier = with(earlier, |head| join(head, OWNER, LOST, false));
+    let earlier = with(earlier, |head| remove(head, OWNER, LOST));
     let mut member = Device::new(LOST, &base);
     let mut refuses = |history: &[Revision], claimed: Option<&Revision>| {
         let error = shown(&member, 4, (history, &[]), claimed);
@@ -441,6 +445,7 @@ fn an_old_removal_does_not_say_that_this_device_was_removed() {
         refuses(&with_junk, old.last());
     }
     refuses(&elsewhere[3..], None);
+    refuses(&earlier[3..], None);
     // A real one, but not as a device shows it which has only that to tell.
     let missed = join(base.last().unwrap(), OWNER, 7, false);
     let missed = join(&missed, OWNER, 8, false);
