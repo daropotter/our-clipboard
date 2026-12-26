@@ -727,6 +727,7 @@ run`, which stays beside `client run` and does both:
 - After `client stop`, a Pause marker or an error the client stays off until the next login. After a crash it is started
   again after a minute, at most three times in ten minutes, and not at all once `disable` has removed the agent.
   In that minute `client stop` finds no client and does not prevent the start; `disable` does.
+- The client after a crash is a new one, so a `client pause` has ended. The Pause marker file and `client stop` last.
 
 Lock and suspend are as on [Linux](#linux), with the [gate of macOS](OUTBOUND-PILOT.md#optional-macos-callerconsole-observation).
 At logout launchd ends both processes, by its documentation. macOS can tell you about the new login item, and lets you
