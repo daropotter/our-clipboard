@@ -59,6 +59,9 @@ const USAGE: &str =
     "Use group create, show, remove, leave, notify or cancel-join; see group --help.";
 const IN_USE: &str = "Another process uses this group: a client, 'pair' or 'peer upgrade'. End it and try again; 'our-clipboard client stop' ends the client.";
 
+const WRONG_RELAY: &str =
+    "The relay must be wss://HOST/our-clipboard/v1 without user credentials, query or fragment.";
+
 struct Options {
     name: Option<String>,
     label: Option<String>,
@@ -455,6 +458,9 @@ fn run_in(args: &[String], terminal: bool) -> Result<String, &'static str> {
         return Err("This asks for confirmation, which requires a terminal.");
     }
     // Before anything changes, so that a wrong setting does not show only afterwards.
+    if let Some(url) = &options.relay {
+        outbound::validate_relay_address(url).map_err(|_| WRONG_RELAY)?;
+    }
     let relay = match &options.relay {
         Some(url) => Some(Relay {
             url,

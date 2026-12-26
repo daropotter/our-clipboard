@@ -67,6 +67,10 @@ fn options_and_actions_are_strict_and_fail_before_the_identity_is_opened() {
         assert!(run_in(&args(asks), false).unwrap_err().contains("terminal"));
         assert!(!run_in(&args(asks), true).unwrap_err().contains("terminal"));
     }
+    for tells in ["leave", "notify"] {
+        let command = format!("{tells} --relay wss://localhost --profile ../none");
+        assert_eq!(run_in(&args(&command), true), Err(WRONG_RELAY));
+    }
 }
 #[test]
 fn a_profile_gets_one_group_and_shows_it() {
