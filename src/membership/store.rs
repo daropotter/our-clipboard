@@ -459,8 +459,13 @@ fn is_consistent(chain: &Chain<'_>, head: RevisionId, revoked: &Revoked) -> bool
             .revision(id)
             .is_some_and(|body| body.kind == RevisionKind::Remove)
     };
+    // Not always at that revision itself: that can be an earlier removal of the same device.
+    let was_member = |id, key: &[u8; 32]| {
+        (chain.revision(id)).is_some_and(|body| body.members.iter().any(|m| m.key == *key))
+    };
     revoked.removals.iter().all(|id| is_removal(*id))
-        && (revoked.unkept.iter()).all(|(gone, known)| chain.admission(*known, gone).is_some())
+        && (revoked.unkept.iter())
+            .all(|(gone, known)| chain.lineage(*known).any(|id| was_member(id, gone)))
         && chain.revoke(head, head, revoked) == *revoked
 }
 
@@ -861,7 +866,19 @@ impl MembershipStore {
         self.ids = ids;
         self.head = head;
         self.revoked = revoked;
+        #[cfg(test)]
+        self.assert_it_opens_again();
         Ok(())
+    }
+
+    /// Nothing may be written which the next start would refuse.
+    #[cfg(test)]
+    fn assert_it_opens_again(&self) {
+        let owner = (self.connection)
+            .query_row("SELECT owner FROM local", [], |row| row.get(0))
+            .expect("an owner");
+        let saved = load(&self.connection, &owner).expect("what was written is accepted");
+        assert!(saved.head == self.head && saved.revoked == self.revoked);
     }
 
     #[cfg(test)]
