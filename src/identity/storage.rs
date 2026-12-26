@@ -236,11 +236,13 @@ fn manage_at<S: SecretStore>(
             Some(path) => {
                 let absolute = keyfile::key_path(path)?;
                 let text = absolute.to_str().ok_or(IdentityError::Configuration)?;
-                if text.is_empty() || text.contains(['\n', '\r', '\0']) {
-                    return Err(IdentityError::Configuration);
-                }
+                keyfile::check_key_text(text)?;
                 let profile_directory = keyfile::normalized(&root.join(profile))?;
-                if absolute.starts_with(&profile_directory) {
+                let resolved_profile = keyfile::resolved(&profile_directory)?;
+                let resolved_key = keyfile::resolved(&absolute)?;
+                if keyfile::starts_with(&profile_directory, &absolute)
+                    || keyfile::starts_with(&resolved_profile, &resolved_key)
+                {
                     return Err(IdentityError::Configuration);
                 }
                 if marked
@@ -249,7 +251,7 @@ fn manage_at<S: SecretStore>(
                 {
                     return Err(IdentityError::Configuration);
                 }
-                let store = keyfile::FileStore::new(absolute.clone());
+                let store = keyfile::FileStore::bound(absolute.clone(), profile_directory);
                 let identity = load(&store, root, profile, true)?;
                 keyfile::write_marker(root, profile, &absolute)?;
                 let storage = format!("owner-only key file {}", absolute.display());
@@ -267,7 +269,8 @@ fn manage_at<S: SecretStore>(
     } else {
         match marked {
             Some(path) => {
-                let store = keyfile::FileStore::new(path.clone());
+                let profile_directory = keyfile::normalized(&root.join(profile))?;
+                let store = keyfile::FileStore::bound(path.clone(), profile_directory);
                 let identity = load(&store, root, profile, false)?;
                 (identity, format!("owner-only key file {}", path.display()))
             }
@@ -308,7 +311,15 @@ fn open_existing_at<S: SecretStore>(
 ) -> Result<DeviceIdentity, IdentityError> {
     validate_profile(profile)?;
     match keyfile::read_marker(root, profile)? {
-        Some(path) => load(&keyfile::FileStore::new(path), root, profile, false),
+        Some(path) => {
+            let profile_directory = keyfile::normalized(&root.join(profile))?;
+            load(
+                &keyfile::FileStore::bound(path, profile_directory),
+                root,
+                profile,
+                false,
+            )
+        }
         None => {
             let store = platform()?;
             load(&store, root, profile, false)
@@ -742,6 +753,46 @@ mod tests {
             Err(IdentityError::Configuration)
         ));
         assert!(!root.path().join("server").exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_inside_the_metadata_directory_through_a_symlink_is_refused() {
+        use std::os::unix::fs::symlink;
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("config");
+        std::fs::create_dir(&root).unwrap();
+        let alias = outer.path().join("alias");
+        symlink(&root, &alias).unwrap();
+        let key = alias.join("server").join("device.pub");
+        assert!(matches!(
+            manage_at(
+                "init",
+                "server",
+                &root,
+                Some(&key),
+                || -> Result<Memory, IdentityError> { panic!("credential store consulted") },
+            ),
+            Err(IdentityError::Configuration)
+        ));
+        assert!(!root.join("server").exists());
+        assert!(!key.exists());
+    }
+    #[test]
+    fn an_overlong_key_path_is_refused_before_creating_profile_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let key = root.path().join("a".repeat(4090));
+        assert!(matches!(
+            manage_at(
+                "init",
+                "server",
+                root.path(),
+                Some(&key),
+                || -> Result<Memory, IdentityError> { panic!("credential store consulted") },
+            ),
+            Err(IdentityError::Configuration)
+        ));
+        assert!(!root.path().join("server").exists());
+        assert!(!key.exists());
     }
     #[test]
     fn a_relative_dot_dot_key_path_is_bound_to_its_normalized_path() {

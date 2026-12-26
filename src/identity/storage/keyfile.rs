@@ -47,19 +47,117 @@ pub(super) fn key_path(path: &Path) -> Result<PathBuf, IdentityError> {
     Ok(normalized)
 }
 
+/// Resolve the existing part of a path (including symlinked ancestors and
+/// Windows casing) and append the missing trailing components lexically.
+pub(super) fn resolved(path: &Path) -> Result<PathBuf, IdentityError> {
+    let mut tail = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        match fs::canonicalize(&current) {
+            Ok(mut target) => {
+                for part in tail.iter().rev() {
+                    target.push(part);
+                }
+                return Ok(target);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = current.file_name() else {
+                    return Err(IdentityError::Configuration);
+                };
+                tail.push(name.to_os_string());
+                if !current.pop() {
+                    return Err(IdentityError::Configuration);
+                }
+            }
+            Err(_) => return Err(IdentityError::Configuration),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn starts_with(base: &Path, path: &Path) -> bool {
+    path.starts_with(base)
+}
+#[cfg(windows)]
+pub(super) fn starts_with(base: &Path, path: &Path) -> bool {
+    use std::path::Component;
+    fn same(left: Component<'_>, right: Component<'_>) -> bool {
+        match (left, right) {
+            (Component::Prefix(left), Component::Prefix(right)) => left
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy()),
+            (Component::Normal(left), Component::Normal(right)) => {
+                left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+            }
+            (left, right) => left == right,
+        }
+    }
+    let mut path = path.components();
+    for part in base.components() {
+        let Some(candidate) = path.next() else {
+            return false;
+        };
+        if !same(part, candidate) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a marker value fits the header and the marker read bound.
+pub(super) fn check_key_text(text: &str) -> Result<(), IdentityError> {
+    if text.is_empty()
+        || text.contains(['\n', '\r', '\0'])
+        || MARKER_HEADER.len() + 1 + text.len() > MAX_MARKER as usize
+    {
+        Err(IdentityError::Configuration)
+    } else {
+        Ok(())
+    }
+}
+
 /// A key file the user chose explicitly for this profile. Its path is stored
 /// in the private profile directory, never in the OS credential store.
 pub(super) struct FileStore {
     path: PathBuf,
+    metadata_directory: Option<PathBuf>,
 }
 impl FileStore {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            metadata_directory: None,
+        }
+    }
+    pub fn bound(path: PathBuf, metadata_directory: PathBuf) -> Self {
+        Self {
+            path,
+            metadata_directory: Some(metadata_directory),
+        }
+    }
+    fn refuse_metadata_directory(&self) -> Result<(), IdentityError> {
+        let Some(directory) = &self.metadata_directory else {
+            return Ok(());
+        };
+        let directory = fs::canonicalize(directory).map_err(|_| IdentityError::Configuration)?;
+        let parent = self.path.parent().ok_or(IdentityError::Configuration)?;
+        let parent = match fs::canonicalize(parent) {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(IdentityError::Configuration),
+        };
+        if starts_with(&directory, &parent) {
+            return Err(IdentityError::Configuration);
+        }
+        Ok(())
     }
 }
 const SECRET_LEN: usize = 37;
 impl SecretStore for FileStore {
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, IdentityError> {
+        self.refuse_metadata_directory()?;
         match read_key(&self.path)? {
             Some(secret) if secret.len() == SECRET_LEN => Ok(Some(Zeroizing::new(secret))),
             Some(_) => Err(IdentityError::CorruptSecret),
@@ -70,6 +168,7 @@ impl SecretStore for FileStore {
         if secret.len() != SECRET_LEN {
             return Err(IdentityError::CorruptSecret);
         }
+        self.refuse_metadata_directory()?;
         create_key(&self.path, secret)
     }
     fn delete(&self) -> Result<(), IdentityError> {
@@ -278,9 +377,7 @@ pub(super) fn write_marker(
     key_file: &Path,
 ) -> Result<(), IdentityError> {
     let value = key_file.to_str().ok_or(IdentityError::Configuration)?;
-    if value.is_empty() || value.contains(['\n', '\r', '\0']) {
-        return Err(IdentityError::Configuration);
-    }
+    check_key_text(value)?;
     match read_marker(root, profile)? {
         Some(existing) if existing == key_file => return Ok(()),
         Some(_) => return Err(IdentityError::Configuration),
@@ -318,6 +415,16 @@ mod tests {
         crate::private::create_directory(&directory).unwrap();
         (root, directory)
     }
+    fn write_private_marker(directory: &Path, content: &str) {
+        let path = directory.join(MARKER);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("{error}"),
+        }
+        let mut file = crate::private::create_new(&path).unwrap();
+        std::io::Write::write_all(&mut file, content.as_bytes()).unwrap();
+    }
     #[test]
     fn the_marker_round_trips_and_refuses_another_key_file() {
         let (root, directory) = profile_root();
@@ -341,31 +448,39 @@ mod tests {
     fn a_corrupt_or_unsafe_marker_is_refused() {
         let (root, directory) = profile_root();
         let marker = directory.join(MARKER);
-        std::fs::write(&marker, format!("{MARKER_HEADER}\nrelative/key")).unwrap();
+        write_private_marker(&directory, &format!("{MARKER_HEADER}\nrelative/key"));
         assert_eq!(
             read_marker(root.path(), "server").unwrap_err(),
             IdentityError::Configuration
         );
-        std::fs::write(&marker, "wrong header\n/absolute/key").unwrap();
+        write_private_marker(&directory, "wrong header\n/absolute/key");
         assert_eq!(
             read_marker(root.path(), "server").unwrap_err(),
             IdentityError::Configuration
         );
-        std::fs::write(&marker, format!("{MARKER_HEADER}\n/absolute/key\nextra")).unwrap();
+        write_private_marker(
+            &directory,
+            &format!("{MARKER_HEADER}\n/absolute/key\nextra"),
+        );
         assert_eq!(
             read_marker(root.path(), "server").unwrap_err(),
             IdentityError::Configuration
         );
         let too_long = format!("{MARKER_HEADER}\n/{}", "a".repeat(MAX_MARKER as usize));
-        std::fs::write(&marker, too_long).unwrap();
+        write_private_marker(&directory, &too_long);
         assert_eq!(
             read_marker(root.path(), "server").unwrap_err(),
+            IdentityError::Configuration
+        );
+        let overlong_key = directory.join("a".repeat(MAX_MARKER as usize));
+        assert_eq!(
+            write_marker(root.path(), "server", &overlong_key).unwrap_err(),
             IdentityError::Configuration
         );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&marker, format!("{MARKER_HEADER}\n/absolute/key")).unwrap();
+            write_private_marker(&directory, &format!("{MARKER_HEADER}\n/absolute/key"));
             fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
             assert_eq!(
                 read_marker(root.path(), "server").unwrap_err(),
@@ -435,6 +550,25 @@ mod tests {
         assert!(matches!(linked.load(), Err(IdentityError::UnsafeKeyFile)));
         fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
         assert!(matches!(store.load(), Err(IdentityError::UnsafeKeyFile)));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_bound_store_refuses_a_symlinked_parent_inside_the_metadata_directory() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let profile = config.join("server");
+        crate::private::create_directory_all(&profile).unwrap();
+        let alias = root.path().join("alias");
+        symlink(&config, &alias).unwrap();
+        let store = FileStore::bound(alias.join("server").join("device.pub"), profile.clone());
+        assert!(matches!(store.load(), Err(IdentityError::Configuration)));
+        let secret: &[u8; 37] = b"OCSK\x010123456789abcdef0123456789abcdef";
+        assert!(matches!(
+            store.save(secret),
+            Err(IdentityError::Configuration)
+        ));
+        assert!(!profile.join("device.pub").exists());
     }
     fn tempdir_private() -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
