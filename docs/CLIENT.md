@@ -690,7 +690,8 @@ one line with the reason to the journal. Meanwhile `client status` finds no clie
   comes after the X server.
 - `systemctl --user stop UNIT` and the logout end the wait.
 - If the screen is locked in the moment between the wait and the start, the client is still refused, and stays off until
-  the next login or `systemctl --user start UNIT`. So it does after `client resume` on a locked screen.
+  the next login or `systemctl --user start UNIT`. The same happens after
+  `client resume` on a locked screen.
 
 CI runs `tests/linux/run-autostart.sh`: real systemd, logind, user manager and Secret Service in a container, with
 an X server in a real login session as the desktop. It checks the refusals, a start by login alone, copies both
