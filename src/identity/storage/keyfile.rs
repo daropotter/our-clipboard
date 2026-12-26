@@ -249,28 +249,6 @@ fn read_key(path: &Path) -> Result<Option<Vec<u8>>, IdentityError> {
     verify_unix(&file)?;
     read_bounded(file, SECRET_LEN as u64, IdentityError::CorruptSecret).map(Some)
 }
-#[cfg(unix)]
-fn create_key(path: &Path, secret: &[u8]) -> Result<(), IdentityError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|_| IdentityError::StorageFailed)?;
-    let result = (|| {
-        verify_unix(&file)?;
-        file.write_all(secret)
-            .and_then(|()| file.sync_all())
-            .map_err(|_| IdentityError::StorageFailed)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    result
-}
-
 #[cfg(windows)]
 fn read_key(path: &Path) -> Result<Option<Vec<u8>>, IdentityError> {
     let file = match crate::private::open(path) {
@@ -287,17 +265,20 @@ fn read_key(path: &Path) -> Result<Option<Vec<u8>>, IdentityError> {
     }
     read_bounded(file, SECRET_LEN as u64, IdentityError::CorruptSecret).map(Some)
 }
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 fn create_key(path: &Path, secret: &[u8]) -> Result<(), IdentityError> {
-    let mut file = crate::private::create_new(path).map_err(|_| IdentityError::StorageFailed)?;
-    let result = file
-        .write_all(secret)
-        .and_then(|()| file.sync_all())
-        .map_err(|_| IdentityError::StorageFailed);
-    if result.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    result
+    let directory = path.parent().ok_or(IdentityError::StorageFailed)?;
+    let mut file = crate::private::temp_in(directory).map_err(|_| IdentityError::StorageFailed)?;
+    file.write_all(secret)
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(|_| IdentityError::StorageFailed)?;
+    file.persist_noclobber(path)
+        .map_err(|_| IdentityError::StorageFailed)?;
+    #[cfg(unix)]
+    File::open(directory)
+        .and_then(|directory_file| directory_file.sync_all())
+        .map_err(|_| IdentityError::StorageFailed)?;
+    Ok(())
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -551,6 +532,7 @@ mod tests {
             Err(IdentityError::StorageFailed)
         ));
         assert_eq!(store.load().unwrap().unwrap().as_slice(), first);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
     #[test]
     fn corrupt_or_oversized_key_files_are_refused() {
