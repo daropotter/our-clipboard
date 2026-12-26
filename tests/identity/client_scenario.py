@@ -169,7 +169,7 @@ class Client:
 
     def links(self):
         """The last state of each link to another member of the group."""
-        return {r["link"]: r["link_state"] for r in self.records() if "link" in r}
+        return {r["link"]: r["link_state"] for r in self.records() if "link_state" in r}
 
     def wait_links(self, seconds=60, **expected):
         """Exactly so many links are in these states; an ended one never counts."""
@@ -202,6 +202,9 @@ class Client:
         assert len(listening) == len(bound) == 1, f"{current_step}: {self.name} tried to listen"
         for record in self.records():
             assert record["version"] == 1, f"{current_step}: unexpected version"
+            # A group says of which link that is. It can happen on a busy computer, see docs/PILOT-STATUS.md.
+            if record.get("event") == "clock_round_trip_too_long" and set(record) == {"version", "link", "event"}:
+                continue
             assert set(record) in ({"version", "state"}, {"version", "state", "retry_in_ms"},
                                    {"version", "event"}, {"version", "link", "link_state"},
                                    {"version", "link", "link_state", "retry_in_ms"},
