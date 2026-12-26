@@ -145,7 +145,7 @@ impl Key {
             return Err(UNAVAILABLE);
         }
         Ok(format!(
-            "The client of profile {profile} starts at the next login; nothing was started now.\nKey: HKEY_CURRENT_USER\\{}\nValue: {}\nCommand: {line}\n{}\nEnd a client which runs with its Pause marker.\nRemove the value with: our-clipboard client autostart disable --profile {profile}",
+            "The client of profile {profile} starts at the next login; nothing was started now.\nKey: HKEY_CURRENT_USER\\{}\nValue: {}\nCommand: {line}\n{}\nEnd a client which runs with: our-clipboard client stop --profile {profile}\nRemove the value with: our-clipboard client autostart disable --profile {profile}",
             self.path,
             name(profile),
             place(profile)
@@ -161,7 +161,7 @@ impl Key {
             return Err(UNAVAILABLE);
         }
         Ok(format!(
-            "The client of profile {profile} does not start at login any more. One which runs goes on until its Pause marker exists or you log out."
+            "The client of profile {profile} does not start at login any more. One which runs goes on until `our-clipboard client stop --profile {profile}` or the end of the session."
         ))
     }
 }

@@ -627,8 +627,6 @@ refuses with the reason before it writes anything:
 - the launch file has the session gate of the system, `"logind_idle": true` on Linux and
   `"macos_session_idle": true` on macOS, so that the client is Idle while the screen is locked. `client run` itself does
   not ask for that there. On Windows it is `"windows_session_idle": true`, as always;
-- on Windows the launch file has a `"pause_file"`. A client without a window and without `client stop` could not be ended
-  otherwise;
 - the peer is approved, or the profile is in a group with another device. A client or a pairing which uses the group
   has to end first;
 - the clipboard of this session can be used;
@@ -718,8 +716,9 @@ As on [macOS](#macos) it starts `client autostart run`, with the same log in the
 the same rules for another start. An exception of Windows counts as a crash; the end by the Task Manager does not.
 
 - **A console window can show for a moment** at login. The program closes it at once, and `client run` gets none.
-- To end the client, create its Pause marker, for example with `our-clipboard pilot pause --file client.json`, and remove
-  that before the next login. `status` reminds you of it.
+- The client has no window, so `client status`, `pause`, `resume` and `stop` are the way to reach it. After `client stop`
+  it stays off until the next login. If you end only `client autostart run` in the Task Manager, `client run` may go on,
+  and `client stop` ends that too.
 - Windows allows 260 characters for the whole command. Longer ones are refused, and so are paths with `%` and paths which
   are not on a drive of this computer.
 - Windows can start it a while after the login, and lets you turn it off in the Task Manager; `status` does not see that.

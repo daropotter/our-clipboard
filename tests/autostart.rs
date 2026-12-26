@@ -26,7 +26,7 @@ impl Home {
     fn launch(&self, extra: &str) -> String {
         let path = self.path().join("client.json");
         let settings = format!(
-            r#"{{"version":1,"relay":"wss://relay.invalid/our-clipboard/v1","group":true,"identity_profile":"work","max_drift_ppm":1000,"clock_granularity_ms":1,"pause_file":"pause"{extra}}}"#
+            r#"{{"version":1,"relay":"wss://relay.invalid/our-clipboard/v1","group":true,"identity_profile":"work","max_drift_ppm":1000,"clock_granularity_ms":1{extra}}}"#
         );
         fs::write(&path, settings).unwrap();
         private::protect(&path);
