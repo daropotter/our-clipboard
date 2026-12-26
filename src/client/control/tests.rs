@@ -187,13 +187,15 @@ fn a_reason_stays_until_its_condition_ends() {
         "peer_clock_beyond_date",
         "own_clock_far_ahead",
         "own_clock_lowered",
+        "clipboard_unavailable",
     ];
+    let ready = ["ttl_too_short_for_link", "clipboard_unavailable"];
 
     // A link of a group. A reason can come before the link is listed.
     all(Some(1));
     all(Some(1));
     control.publish_link(1, State::Synchronizing, None);
-    assert_eq!(link().len(), 5, "each is kept once");
+    assert_eq!(link().len(), 6, "each is kept once");
     control.publish_link(1, State::Backoff, Some(250));
     assert_eq!(
         link(),
@@ -204,12 +206,12 @@ fn a_reason_stays_until_its_condition_ends() {
     all(Some(1));
     all(None);
     control.publish_link(1, State::Ready, None);
-    assert_eq!(link(), ["ttl_too_short_for_link"]);
-    assert_eq!(device(), ["ttl_too_short_for_link"]);
+    assert_eq!(link(), ready);
+    assert_eq!(device(), ready);
     // Said by a link which is already ready, for example about one event.
     control.notice(Some(1), PeerClockBeyondDate);
     control.publish_link(1, State::Ready, None);
-    assert_eq!(link().len(), 2);
+    assert_eq!(link().len(), 3);
     control.publish_link(1, State::Ended, None);
     control.publish_link(1, State::Connecting, None);
     assert!(
@@ -221,8 +223,10 @@ fn a_reason_stays_until_its_condition_ends() {
     control.publish(State::Idle, None);
     all(None);
     control.pair_ready(false);
-    assert_eq!(device().len(), 5);
+    assert_eq!(device().len(), 6);
     control.pair_ready(true);
+    assert_eq!(device(), ready);
+    control.settled(ClipboardUnavailable);
     assert_eq!(device(), ["ttl_too_short_for_link"]);
     control.notice(None, PeerClockBeyondDate);
     control.pair_ready(true);

@@ -7,7 +7,7 @@ pilot, with [approved-pair](OUTBOUND-PILOT.md#approved-pair-sessions-without-off
 authentication: no offers, room, side or duration. It only connects out and
 never listens on the network; on Linux and macOS it has a [local control
 socket](#status-and-control) for its own user. It is experimental and runs on Linux (X11, or [Wayland](WAYLAND-PILOT.md)
-with data-control), macOS and, with the limits of [Windows](#windows), Windows.
+with data-control or on GNOME with this project's Shell extension), macOS and, with the limits of [Windows](#windows), Windows.
 
 ## Prepare
 
@@ -546,6 +546,7 @@ what to do.
 | `ttl_too_short_for_link` | the connection is lost, also if it has become faster meanwhile |
 | `peer_clock_beyond_date`, `own_clock_far_ahead` | a connection becomes ready |
 | `own_clock_lowered` | a connection becomes ready |
+| `clipboard_unavailable` ([GNOME](WAYLAND-PILOT.md#gnome) only) | the Shell extension answers again |
 
 `pause` and `resume` clear all of them. Without a reason the field is left out.
 

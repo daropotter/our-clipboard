@@ -9,8 +9,8 @@ This is a supervised two-computer pilot. A separate reachable relay is required;
 this repository does not provision hosting or silently choose a public provider.
 
 A Linux endpoint can also run in a [Wayland session](WAYLAND-PILOT.md) whose
-compositor offers data-control. Its tested scope is narrower than general compositor
-support.
+compositor offers data-control, or on GNOME through this project's Shell extension. Its
+tested scope is narrower than general compositor support.
 
 ## Relay operator
 

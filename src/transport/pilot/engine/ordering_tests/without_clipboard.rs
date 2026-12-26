@@ -136,6 +136,7 @@ fn a_session_without_a_clipboard_cannot_open_one() {
         applied: channel().0,
         content: Default::default(),
         unreported: false,
+        follows_baseline: false,
         opened: opened.clone(),
     }));
     assert_eq!(open_clipboard(&without).err(), Some(Error::Setup));
