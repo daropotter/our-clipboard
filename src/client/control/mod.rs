@@ -7,11 +7,12 @@
 //! before. A client is never paused at its start. Commands are only noted here; the session asks
 //! for them at each turn of its loop, where it also looks for the marker.
 //!
-//! **Endpoint.** `client run` owns one Unix domain socket, `control.sock` in the directory of its
-//! identity profile. It is never TCP, never an abstract name and never outside that directory.
-//! `control.lock` beside it is held for the whole run, so a profile has one client at a time and
-//! a socket found while holding the lock is left over from a dead one. A command line, a later
-//! GUI and a later login service are all just callers of this socket.
+//! **Endpoint.** On Linux and macOS `client run` owns one Unix domain socket, `control.sock` in
+//! the directory of its identity profile. It is never TCP, never an abstract name and never
+//! outside that directory. On Windows it owns one named pipe in the local pipe namespace, derived
+//! from that directory, with an owner-only descriptor and remote clients rejected. `control.lock`
+//! in the profile directory is held for the whole run, so a profile has one client at a time.
+//! A command line, a later GUI and a later login service are all just callers of this endpoint.
 //!
 //! **Protocol.** One request and one answer per connection, each a single JSON line of bounded
 //! size ([`wire`]). Neither carries clipboard text, keys, names, addresses or credentials; the
@@ -22,23 +23,31 @@
 //! during input or output, so no caller can make the session wait.
 //!
 //! **Threat model.**
-//! - Other local users are kept out twice: directory 0700 and socket 0600, both owned by this
-//!   user, and the kernel's record of who connected. Callers check the owner of the other end too.
+//! - Other local users are kept out twice: directory 0700 and socket 0600 on Unix, or an
+//!   owner-only descriptor and process-token checks on a Windows named pipe, and the kernel's
+//!   record of who connected. Callers check the owner of the other end too.
 //! - Programs of the same user are out of scope. They could already read the clipboard; here they
 //!   learn the status and can pause or stop the client.
-//! - A stale socket is removed only under the lock, if it is ours and refuses connections.
-//! - Links are not followed: a symlink, or anything else which is not our socket, at the path is
-//!   refused and left alone. Only this user can change entries of the checked directory, and it
-//!   is checked again after binding in case one of its parents was exchanged.
-//! - The superuser is not kept out by the file system, but is refused like any other user.
+//! - A stale Unix socket is removed only under the lock, if it is ours and refuses connections.
+//!   A Windows named pipe disappears with the process; one created by somebody else stops the
+//!   start and is never taken over.
+//! - On Unix links are not followed: a symlink, or anything else which is not our socket, at the
+//!   path is refused and left alone. Only this user can change entries of the checked directory,
+//!   and it is checked again after binding in case one of its parents was exchanged. On Windows
+//!   the profile directory must be a real private directory of this user, not a reparse point.
+//! - The superuser is not kept out by the file system, but is refused like any other user on
+//!   Unix; on Windows another user is refused by the pipe descriptor and its process token.
 //!
-//! Windows has no endpoint yet; it would be a named pipe with the same protocol.
 mod command;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 // Without a credential store there is no profile to run, and so no endpoint outside the tests.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 pub(super) mod endpoint;
 mod notice;
+#[cfg(windows)]
+// Without a credential store there is no profile to run, and so no endpoint outside the tests.
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+pub(super) mod windows;
 mod wire;
 
 pub use command::run as command;
