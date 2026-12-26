@@ -32,15 +32,40 @@ A signed file alone is not authorization, liveness or proof of current reachabil
 An older signed offer can identify the stable key for this offline command;
 it cannot be used to restore its old application or TLS session.
 
-The selected profile must already exist in the OS credential store. Missing,
-locked or corrupt identity storage fails without creating a replacement key or
-recovering public metadata. Profile names and peer names use 1–64 ASCII letters,
-digits, hyphens or underscores. Names are exact local labels, not remote claims.
+The selected profile must already exist in the OS credential store or be bound
+explicitly to an owner-only key file (below). Missing, locked or corrupt identity
+storage fails without creating a replacement key or recovering public metadata.
+Profile names and peer names use 1–64 ASCII letters, digits, hyphens or
+underscores. Names are exact local labels, not remote claims.
+
+On a server without a usable OS credential service, an identity profile can be
+bound explicitly to one owner-only key file:
+
+```sh
+our-clipboard identity init --profile server --key-file /path/to/server.key
+our-clipboard identity show --profile server
+```
+
+The key file must be a regular file of this user, closed to group and others
+(mode 0600 created on Unix; an owner-only access list on Windows) and not a
+symlink or other reparse point. A valid existing file is used without
+overwriting it; a missing file is created atomically and exclusively, and a
+corrupt or unsafe file is refused. The key file stays outside the profile's
+metadata directory; the profile stores its bound path in
+`PROFILE/identity.key-file`. Later commands using that profile read only that
+file and never fall back to the OS credential store, and `identity init` without
+`--key-file` refuses a profile bound to a key file. The file holds the device
+secret, so protect it and any backup as you would a private key; only the
+fingerprint is ever printed. The relay token and remembered consent are separate
+and still use the OS credential store; a headless member passes the relay token
+in `OUR_CLIPBOARD_RELAY_TOKEN` and does not need clipboard consent with
+`client run --no-clipboard`.
 
 For a launch file, `pilot preflight --file FILE` can check the existing local
 identity and selected approval without publishing offers, contacting a relay or
-accessing the clipboard. It may access/unlock the OS credential service; it does
-not create missing metadata or certify current peer reachability/delivery.
+accessing the clipboard. For a credential-store profile it may access/unlock the
+OS credential service; it does not create missing metadata or certify current
+peer reachability/delivery.
 
 ## Storage and failure behavior
 
@@ -48,8 +73,9 @@ The same configuration root as `identity init/show` is used, including an explic
 `OUR_CLIPBOARD_CONFIG_DIR` override. Each approval is public metadata at
 `PROFILE/peers/NAME.pin`: a versioned canonical owner key, peer key and exact name,
 signed by the local device identity under a separate domain. Private keys stay
-in the OS credential service. Peer relationships remain local metadata; the
-command never sends them to a relay or another device.
+in the OS credential service, or in the explicit key file of a bound profile.
+Peer relationships remain local metadata; the command never sends them to a
+relay or another device.
 
 The existing per-profile lock serializes identity and peer metadata operations.
 The current local public identity pin must match the loaded owner key. Reads are
