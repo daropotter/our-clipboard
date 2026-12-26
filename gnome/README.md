@@ -60,6 +60,7 @@ production release.
 
 CI runs the actual extension in headless GNOME Shell 46 and 50, with a virtual monitor,
 software rendering, no XWayland, private buses and no host clipboard/network access. The
-private "system" bus is a test stand-in. This is not a full login session and does not verify
-lock/unlock, suspend, desktop integration, other extensions or Zorin OS.
+private "system" bus is a test stand-in. The relay fixtures also use GNOME's own lock screen,
+but login1 and GDM are synthetic and it is unlocked without a password. This is not a full
+login session and does not verify suspend, desktop integration, other extensions or Zorin OS.
 Those require additional environments before release.
