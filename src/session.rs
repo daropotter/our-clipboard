@@ -20,6 +20,10 @@ pub(crate) trait NativeSession {
     fn rebaseline_observer(&mut self) -> Result<(), &'static str>;
     fn apply_received_text(&mut self, text: &str) -> Result<(), &'static str>;
     fn next_local_text(&mut self, timeout: Duration) -> Result<Option<String>, &'static str>;
+    /// Whether the latest local copy was above the text limit and was not sent.
+    fn take_too_large(&mut self) -> bool {
+        false
+    }
 }
 /// What GNOME's extension looks like from outside: `gnome::Follower`, or a test.
 pub(crate) trait Presence {
@@ -37,6 +41,9 @@ impl NativeSession for ClipboardSession {
     }
     fn next_local_text(&mut self, timeout: Duration) -> Result<Option<String>, &'static str> {
         ClipboardSession::next_local_text(self, timeout)
+    }
+    fn take_too_large(&mut self) -> bool {
+        ClipboardSession::take_too_large(self)
     }
 }
 
@@ -90,6 +97,8 @@ struct Retry {
     /// First and latest busy write of one contention.
     write_busy: Option<(Instant, Instant)>,
     failed: Option<&'static str>,
+    /// A local copy was above the text limit. For the next caller to take.
+    too_large: bool,
 }
 
 impl Retry {
@@ -99,6 +108,9 @@ impl Retry {
             failed: self.failed,
             ..Self::default()
         };
+    }
+    fn take_too_large(&mut self) -> bool {
+        std::mem::take(&mut self.too_large)
     }
 }
 
@@ -176,7 +188,7 @@ impl Native for Adapters {
 }
 
 /// The current selection, if it is new local text. `BUSY` asks to be called again.
-fn current(native: &mut impl Native) -> Result<Option<String>, &'static str> {
+fn current(native: &mut impl Native, retry: &mut Retry) -> Result<Option<String>, &'static str> {
     // A stalled owner makes this one selection unusable, not the session.
     // Never emit text whose origin could not be checked.
     match native.is_own() {
@@ -198,6 +210,9 @@ fn current(native: &mut impl Native) -> Result<Option<String>, &'static str> {
             .iter()
             .any(|error| error.message() == message) =>
         {
+            if message == crate::text::TextError::TooLarge.message() {
+                retry.too_large = true;
+            }
             return Ok(None);
         }
         Err(message) => return Err(message),
@@ -236,7 +251,7 @@ fn observe(
         } else {
             break;
         }
-        match current(native) {
+        match current(native, retry) {
             Err(BUSY) => {
                 let now = native.now();
                 if now - *retry.read_busy_since.get_or_insert(now) >= BUSY_LIMIT {
@@ -391,6 +406,11 @@ impl ClipboardSession {
     /// `Ok(None)` and a later call reads it; after five seconds it fails.
     pub fn next_local_text(&mut self, timeout: Duration) -> Result<Option<String>, &'static str> {
         observe(&mut self.native, &mut self.retry, timeout)
+    }
+
+    /// Whether the latest local copy was above the text limit and was not sent. Taken once.
+    pub(crate) fn take_too_large(&mut self) -> bool {
+        self.retry.take_too_large()
     }
 }
 
