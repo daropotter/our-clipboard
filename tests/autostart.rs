@@ -6,6 +6,11 @@ use std::{fs, path::Path, process::Command};
 #[path = "support/private.rs"]
 mod private;
 
+#[cfg(target_os = "macos")]
+const GATE: &str = r#","macos_session_idle":true"#;
+#[cfg(windows)]
+const GATE: &str = r#","windows_session_idle":true"#;
+
 struct Home(tempfile::TempDir);
 impl Home {
     fn new() -> Self {
@@ -80,22 +85,36 @@ fn nothing_is_written_for_a_client_which_could_not_run_alone() {
 #[cfg(any(target_os = "macos", windows))]
 fn a_start_which_fails_leaves_its_reason_in_the_log() {
     let home = Home::new();
-    let launch = home.launch("");
-    // Windows gets the whole command as one text, as it is under the Run key.
-    #[cfg(windows)]
-    let (code, text) = {
-        use std::os::windows::process::CommandExt;
-        let odd = home.path().join("a & b ^ 'c' $x (1) żółć");
-        fs::create_dir(&odd).unwrap();
-        let program = odd.join("our-clipboard.exe");
-        fs::copy(env!("CARGO_BIN_EXE_our-clipboard"), &program).unwrap();
-        let rest = format!("client autostart run --profile work --config \"{launch}\"");
-        home.output(Command::new(program).raw_arg(rest))
-    };
-    #[cfg(not(windows))]
-    let (code, text) = home.autostart(&["run", "--profile", "work", "--config", &launch]);
-    assert_eq!(code, Some(2), "{text}");
     let log = home.path().join("config/work/autostart.log");
+    // The gate can be gone since `enable`, and `client run` itself does not ask for it on macOS.
+    let launch = home.launch("");
+    let run = || {
+        // Windows gets the whole command as one text, as it is under the Run key.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let odd = home.path().join("a & b ^ 'c' $x (1) żółć");
+            fs::create_dir_all(&odd).unwrap();
+            let program = odd.join("our-clipboard.exe");
+            fs::copy(env!("CARGO_BIN_EXE_our-clipboard"), &program).unwrap();
+            let rest = format!("client autostart run --profile work --config \"{launch}\"");
+            home.output(Command::new(program).raw_arg(rest))
+        }
+        #[cfg(not(windows))]
+        home.autostart(&["run", "--profile", "work", "--config", &launch])
+    };
+    assert_eq!(run().0, Some(2));
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(
+        text.contains("has to stay Idle while the screen is locked"),
+        "{text}"
+    );
+    assert!(!text.contains("--- client ended"), "{text}");
+    fs::remove_file(&log).unwrap();
+
+    home.launch(GATE);
+    let (code, text) = run();
+    assert_eq!(code, Some(2), "{text}");
     let text = fs::read_to_string(&log).unwrap();
     assert_eq!(text.lines().count(), 3, "{text}");
     assert!(text.contains("may be left out only after `client consent grant`"));

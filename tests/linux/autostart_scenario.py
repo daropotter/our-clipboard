@@ -400,6 +400,14 @@ def scenario():
     assert "could not start: Launch file unavailable." in cli("client", "autostart", "status", "--profile", "pilot-a")
     moved.rename(LAUNCH)
     logout()
+    # `client run` itself does not ask for the gate here.
+    launch(LAUNCH, "a", logind_idle=None)
+    login()
+    wait_for(lambda: unit()["SubState"] == "failed", "a start without the gate")
+    assert (unit()["ExecMainStatus"], unit()["NRestarts"]) == ("2", "0"), unit()
+    wait_for(lambda: "has to stay Idle while the screen is locked" in journal(), "the reason in the journal")
+    launch(LAUNCH, "a")
+    logout()
 
     step("moved-program-is-not-restarted")
     away = PROGRAM.with_name("away")

@@ -18,17 +18,22 @@ const NO_TOKEN: &str = "No relay token is stored for this profile, and at login 
 pub(crate) fn settings(args: &[String]) -> std::result::Result<bool, &'static str> {
     let o = options(args)?;
     platform_options(&o)?;
+    gated(&o)?;
+    outbound::relay_roots(o.relay_ca.as_deref().map(Path::new)).map_err(|e| e.message())?;
+    host::pause_marker(o.pause_file.as_deref())
+}
+fn gated(o: &Options) -> std::result::Result<(), &'static str> {
     // `platform_options` has refused the gates of the other systems.
     let gate = o.logind_idle || o.macos_session_idle || o.windows_session_idle;
     if !o.no_clipboard && !gate {
         return Err(NEEDS_GATE);
     }
-    outbound::relay_roots(o.relay_ca.as_deref().map(Path::new)).map_err(|e| e.message())?;
-    host::pause_marker(o.pause_file.as_deref())
+    Ok(())
 }
-/// Asks whether the clipboard of this desktop can be used now; true if it is that of GNOME. Fails for
-/// options which waiting does not change. The consent is left to the client, because this reads nothing.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// To be called at each start, because the launch file can have changed since [`settings`]. The result
+/// asks whether the clipboard of this desktop can be used now; true if it is that of GNOME. Fails for
+/// options which waiting does not change, and without the gate, which `client run` alone does not ask
+/// for everywhere. The consent is left to the client, because this reads nothing.
 pub(crate) fn clipboard(
     launch: &[String],
 ) -> std::result::Result<impl Fn() -> std::result::Result<bool, &'static str> + use<>, &'static str>
@@ -39,6 +44,7 @@ pub(crate) fn clipboard(
     }
     let o = options(&args)?;
     platform_options(&o)?;
+    gated(&o)?;
     Ok(move || {
         if o.no_clipboard {
             Ok(false)
@@ -165,6 +171,7 @@ mod tests {
         assert!(clipboard(&args(&[GATE])).is_ok());
         assert_eq!(clipboard(&args(&["--no-clipboard"])).unwrap()(), Ok(false));
         assert!(clipboard(&args(&["--unknown"])).is_err());
+        assert_eq!(clipboard(&args(&[])).err(), Some(NEEDS_GATE));
         let other = if cfg!(windows) {
             "--logind-idle"
         } else {
