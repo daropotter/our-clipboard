@@ -360,6 +360,18 @@ const NOTIFY_LATER: &str = "The other members do not know it yet: they still lis
 
 const NOTIFY_REST: &str = "Not every member has said that it knows. Those which were told pass it on when they meet the others. 'our-clipboard group notify --relay URL' tells the rest while their clients are running, and is needed only if they do not meet.";
 
+/// What `notify` has to do. None once every member has said that it knows, which is what whoever repeats the
+/// command waits for.
+fn still_to_tell(profile: &Path, own: [u8; 32]) -> Result<Option<Goodbye>, &'static str> {
+    // It may have joined that group again, or have been interrupted while it was leaving.
+    match LocalGroup::open(profile, own) {
+        Ok(_) | Err(StoreError::Busy) => (),
+        Err(error) => return Err(error.message()),
+    }
+    let farewell = Farewell::load(profile, own).map_err(|e| e.message())?;
+    Ok(farewell.and_then(|farewell| farewell.goodbye))
+}
+
 /// Who knows now, in words, and what is left to do, if anything.
 fn told(
     profile: &Path,
@@ -496,18 +508,10 @@ fn run_in(args: &[String], terminal: bool) -> Result<String, &'static str> {
                 "This device has left the group.",
             )
         } else {
-            // It may have joined that group again, or have been interrupted while it was leaving.
-            let opened = LocalGroup::open(&profile, own).map(|_| ());
-            opened.or_else(|error| match error {
-                StoreError::Busy => Ok(()),
-                error => Err(error.message()),
-            })?;
-            let farewell = Farewell::load(&profile, own).map_err(|e| e.message())?;
-            let goodbye = farewell.and_then(|farewell| farewell.goodbye);
-            (
-                Some(goodbye.ok_or("Nobody is waiting to hear that this device has left.")?),
-                "This device has left that group before.",
-            )
+            let Some(goodbye) = still_to_tell(&profile, own)? else {
+                return Ok("No member is waiting to hear that this device has left.".to_owned());
+            };
+            (Some(goodbye), "This device has left that group before.")
         };
         let (after, left) = match (goodbye, relay) {
             (None, _) => (String::new(), None),

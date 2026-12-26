@@ -159,8 +159,8 @@ the same identity. It can also come back to this one, by a new pairing.
   two minutes. The command then names who was told and who was not. A member which knows ends its
   links to this device, and tells the others when it is connected to them.
 - `group notify` looks for those which are left. It ends with an error (exit code 2) until the last one has said
-  that it knows. A member which has heard it from another one says so as well, when it next looks for this device. If
-  the members meet each other, nothing depends on this command.
+  that it knows, and with success from then on. A member which has heard it from another one says so as
+  well, when it next looks for this device. If the members meet each other, nothing depends on this command.
 - Two devices which leave at the same time cannot tell each other anything, and neither counts as told. The same
   holds for a member which has removed this device without knowing that it has left: that one is not
   told, but does not trust this device either.
