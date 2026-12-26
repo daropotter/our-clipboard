@@ -342,8 +342,8 @@ fn judge(group: GroupId, revisions: &[Revision]) -> Result<Chain<'_>, StoreError
     })
 }
 
-/// Judges an unsigned join as the store will judge it once it is signed.
-pub(super) fn check_join(body: &RevisionBody, parent: &RevisionBody) -> Result<(), Rejection> {
+/// Judges an unsigned change as the store will judge it once it is signed.
+pub(super) fn check_change(body: &RevisionBody, parent: &RevisionBody) -> Result<(), Rejection> {
     super::chain::judge(body, parent, POLICY).map(|_| ())
 }
 

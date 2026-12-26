@@ -66,6 +66,8 @@ Requires a terminal, an existing system-store identity and OUR_CLIPBOARD_RELAY_T
 Type 'cancel' to stop. Afterwards the experimental 'our-clipboard client run --group' synchronizes
 the clipboards of the group.";
 const POLL: Duration = Duration::from_millis(50);
+/// How long [`Terminal::confirm`] waits.
+const CONFIRM_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// Before a question, input has to pause this long, so that a line which was typed before it is not
 /// still on its way from the terminal.
 const QUIET: Duration = Duration::from_millis(50);
@@ -301,6 +303,22 @@ impl<S: Write, N: Write> Terminal<S, N> {
             }
         }
         None
+    }
+    /// Asks about a change which only this device makes. Everything but a `yes` in time is a no.
+    pub(crate) fn confirm(&mut self, shown: &str, question: &str) -> bool {
+        self.note(shown);
+        self.ask(
+            Question::Approval,
+            &format!("{question} Type yes or no (5 minutes):"),
+        );
+        let until = Instant::now() + CONFIRM_LIMIT;
+        loop {
+            match self.event() {
+                Some(event) => return matches!(event, Event::Approve),
+                None if Instant::now() >= until => return false,
+                None => thread::sleep(POLL),
+            }
+        }
     }
     fn cancelled(&mut self) -> bool {
         matches!(self.event(), Some(Event::Cancel))

@@ -1,4 +1,4 @@
-//! `group create`, `group show` and `group cancel-join`: the group of one identity profile.
+//! `group create`, `show`, `remove` and `cancel-join`: the group of one identity profile.
 //!
 //! No network, clipboard or peer approval is involved, and no private key is shown. Names and
 //! labels come from other devices, so they are always printed quoted and with invisible or
@@ -12,9 +12,17 @@ use super::{
 };
 use crate::{
     identity,
-    pairing::limits::{Limiter, Policy, SystemClock},
+    pairing::{
+        cli::own_terminal,
+        limits::{Limiter, Policy, SystemClock},
+    },
 };
-use std::{collections::HashSet, fmt::Write, path::Path};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fmt::Write,
+    io::{self, IsTerminal},
+    path::Path,
+};
 #[cfg(test)]
 mod tests;
 
@@ -22,22 +30,35 @@ const HELP: &str = "EXPERIMENTAL: the group of trusted devices which this profil
 
 Usage: our-clipboard group create --name NAME [--label LABEL] [--profile PROFILE]
        our-clipboard group show [--profile PROFILE]
+       our-clipboard group remove DEVICE [--profile PROFILE]
        our-clipboard group cancel-join [--profile PROFILE]
 
 create       Found a group with this device as its only member. One group per profile.
 show         Print the group, its members and any conflict or pending join. Changes no membership.
+remove       Take a device out of the member list, which needs the right to manage members. Works
+             offline. Shows the exact resulting list and asks before anything changes.
 cancel-join  Forget a join which was approved here but never completed.
 
 NAME is the group's name and LABEL this device's name in the member list. Other members see
-both. Add devices with 'our-clipboard pair --help'. Requires an existing system-store identity.
+both. DEVICE is a fingerprint or a label, as 'group show' prints it. Add devices with
+'our-clipboard pair --help'. Requires an existing system-store identity.
 The experimental 'our-clipboard client run --group' synchronizes the clipboards of a group; approved
-peers keep working without one. While it runs, these commands find the
-membership in use.";
+peers keep working without one. While it runs, these commands find the membership in use:
+stop it first with 'our-clipboard client stop'.";
+const USAGE: &str = "Use group create, show, remove or cancel-join; see group --help.";
+const IN_USE: &str = "Another process uses this group: a client, 'pair' or 'peer upgrade'. End it and try again; 'our-clipboard client stop' ends the client.";
 
 struct Options {
     name: Option<String>,
     label: Option<String>,
     profile: String,
+}
+/// Opens the group for a command which a running client would keep waiting.
+fn open_group(profile: &Path, own: [u8; 32]) -> Result<LocalGroup, &'static str> {
+    LocalGroup::open(profile, own).map_err(|error| match error {
+        StoreError::Busy => IN_USE,
+        error => error.message(),
+    })
 }
 fn options(args: &[String]) -> Result<Options, &'static str> {
     let mut options = Options {
@@ -116,6 +137,11 @@ pub(crate) fn describe(local: &LocalGroup, own: &[u8; 32]) -> Result<String, Sto
         _ => "no conflict, no pending join".into(),
     };
     let trusted = store.trusted_members()?;
+    let state = if trusted.contains(own) {
+        state
+    } else {
+        format!("NOT A MEMBER any more: this device was removed. {state}")
+    };
     let mut text = format!(
         "Group: {:?}\nGroup fingerprint: {}\nHead: {} (change {})\nState: {state}\n{}",
         body.name,
@@ -124,7 +150,13 @@ pub(crate) fn describe(local: &LocalGroup, own: &[u8; 32]) -> Result<String, Sto
         body.height,
         member_lines(&body.members, own, None),
     );
-    let out = body.members.iter().filter(|m| !trusted.contains(&m.key));
+    text.push_str(&removed_elsewhere(&body.members, &trusted));
+    Ok(text)
+}
+/// Who is out although this list names it.
+fn removed_elsewhere(members: &[Member], trusted: &BTreeSet<[u8; 32]>) -> String {
+    let mut text = String::new();
+    let out = members.iter().filter(|m| !trusted.contains(&m.key));
     for (index, member) in out.enumerate() {
         if index == 0 {
             text.push_str(
@@ -134,7 +166,7 @@ pub(crate) fn describe(local: &LocalGroup, own: &[u8; 32]) -> Result<String, Sto
         let fingerprint = DeviceId::from_public_key(&member.key).fingerprint();
         write!(text, "\n  {fingerprint}").expect("String write cannot fail");
     }
-    Ok(text)
+    text
 }
 
 fn create(
@@ -159,7 +191,74 @@ fn create(
     Ok(format!("Group created.\n{text}"))
 }
 
-const STILL_LISTED: &str = "If the other device had already stored the join, its member list still names this device, and joining that group again is refused until a member removes it. Removing members is not available yet.";
+/// The member which the user means. A label counts only if one member has it, since each device chooses its
+/// own; it never hides the device whose fingerprint it repeats.
+fn find_member(members: &[Member], device: &str) -> Result<[u8; 32], &'static str> {
+    let named = |member: &&Member| DeviceId::from_public_key(&member.key).fingerprint() == device;
+    if let Some(member) = members.iter().find(named) {
+        return Ok(member.key);
+    }
+    let mut labelled = members.iter().filter(|member| member.label == device);
+    match (labelled.next(), labelled.next()) {
+        (Some(member), None) => Ok(member.key),
+        (None, _) => Err("No member has this fingerprint or label; see 'group show'."),
+        _ => Err("Several members have this label; use the fingerprint which 'group show' prints."),
+    }
+}
+
+/// What a removal does, after its exact result.
+const REMOVAL: &str = "The removed device gets no more text from this device, and from every other member as soon as that one has heard of the change. What it has received already stays there. It can return only by a new pairing.";
+
+fn remove(
+    profile: &Path,
+    identity: &DeviceIdentity,
+    device: &str,
+    confirm: impl FnOnce(&str, &str) -> bool,
+) -> Result<String, &'static str> {
+    let own = identity.public_key();
+    let mut store = match open_group(profile, own)? {
+        LocalGroup::Member(store) => store,
+        LocalGroup::None => return Err("This profile has no group."),
+        LocalGroup::Pending(_) => {
+            return Err("A join is pending in this profile; see 'group show'.");
+        }
+    };
+    let (body, shown) = {
+        let head = store.head().map_err(|e| e.message())?;
+        let chain = store.chain().map_err(|e| e.message())?;
+        let parent = chain.revision(head);
+        let parent = parent.ok_or(StoreError::InvalidState.message())?;
+        let target = find_member(&parent.members, device)?;
+        let body = change::removal(&store, own, target).map_err(|e| e.message())?;
+        let gone: Vec<Member> = (parent.members.iter())
+            .filter(|member| member.key == target)
+            .cloned()
+            .collect();
+        let fingerprint = DeviceId::from_public_key(&target).fingerprint();
+        let trusted = store.trusted_members().map_err(|e| e.message())?;
+        let shown = format!(
+            "Remove {fingerprint} {:?}\n\nGroup {:?} after this change (it had {} members before):\n{}\n{}{}\n{REMOVAL}",
+            gone[0].label,
+            body.name,
+            parent.members.len(),
+            store.group().fingerprint(),
+            member_lines(&body.members, &own, None),
+            removed_elsewhere(&body.members, &trusted),
+        );
+        (body, shown)
+    };
+    if !confirm(&shown, "Remove the device, with EXACTLY this result?") {
+        return Err("Nothing was changed.");
+    }
+    let revision = change::sign_alone(body, identity).map_err(|e| e.message())?;
+    store.append(&[revision]).map_err(|e| e.message())?;
+    let text = describe(&LocalGroup::Member(store), &own).map_err(|e| e.message())?;
+    Ok(format!(
+        "Device removed.\n{text}\nThe other members learn of it when this device next runs 'our-clipboard client run --group' together with them. Until then they still trust the removed device."
+    ))
+}
+
+const STILL_LISTED: &str = "If the other device had already stored the join, its member list still names this device, and joining that group again is refused until a member removes it with 'group remove'.";
 
 fn cancel_join(profile: &Path, own: [u8; 32]) -> Result<String, &'static str> {
     let damaged = match LocalGroup::open(profile, own) {
@@ -185,31 +284,53 @@ fn cancel_join(profile: &Path, own: [u8; 32]) -> Result<String, &'static str> {
 }
 
 pub fn run(args: &[String]) -> Result<String, &'static str> {
-    let (action, rest) = match args {
+    run_in(
+        args,
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+    )
+}
+/// `terminal` tells whether somebody can be asked.
+fn run_in(args: &[String], terminal: bool) -> Result<String, &'static str> {
+    let (action, device, rest) = match args {
         [arg] if arg == "--help" || arg == "-h" => return Ok(HELP.into()),
-        [action, rest @ ..] => (action.as_str(), rest),
-        [] => return Err("Use group create, show or cancel-join; see group --help."),
+        [action, device, rest @ ..] if action == "remove" && !device.starts_with("--") => {
+            ("remove", device.as_str(), rest)
+        }
+        [action, ..] if action == "remove" => {
+            return Err("Use group remove DEVICE; see group --help.");
+        }
+        [action, rest @ ..] => (action.as_str(), "", rest),
+        [] => return Err(USAGE),
     };
     let options = options(rest)?;
     if action != "create" && (options.name.is_some() || options.label.is_some()) {
         return Err("Only group create takes --name and --label.");
     }
-    if !["create", "show", "cancel-join"].contains(&action) {
-        return Err("Use group create, show or cancel-join; see group --help.");
+    if !["create", "show", "remove", "cancel-join"].contains(&action) {
+        return Err(USAGE);
     }
     if action == "create" && options.name.is_none() {
         return Err("group create requires --name.");
+    }
+    if action == "remove" && !terminal {
+        return Err("Removing a device asks for confirmation, which requires a terminal.");
     }
     let identity = identity::open_existing(&options.profile).map_err(|e| e.message())?;
     let profile = identity::profile_directory(&options.profile).map_err(|e| e.message())?;
     let own = identity.public_key();
     if action == "show" {
-        let local = LocalGroup::open(&profile, own).map_err(|e| e.message())?;
+        let local = open_group(&profile, own)?;
         return describe(&local, &own).map_err(|e| e.message());
     }
     // Held by a running `pair`, which could otherwise be in the middle of a join.
     let _pairing =
         Limiter::open(&profile, Policy::DEFAULT, SystemClock).map_err(|e| e.message())?;
+    if action == "remove" {
+        let mut terminal = own_terminal();
+        return remove(&profile, &identity, device, |shown, question| {
+            terminal.confirm(shown, question)
+        });
+    }
     if action == "create" {
         let label = options.label.unwrap_or_default();
         create(

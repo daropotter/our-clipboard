@@ -1,8 +1,12 @@
 use super::*;
 use crate::{
     freshness::STATE_TEST_LOCK,
-    membership::change::{NO_RIGHTS, join_body},
+    membership::{
+        change::{NO_RIGHTS, join_body},
+        store::tests as members,
+    },
 };
+use std::slice::from_ref;
 
 fn args(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_owned).collect()
@@ -45,10 +49,18 @@ fn options_and_actions_are_strict_and_fail_before_the_identity_is_opened() {
         "cancel-join --label a",
         "delete",
         "show --verbose yes",
+        "remove",
+        "remove --profile default",
+        "remove laptop --name a",
+        "remove laptop desk",
     ] {
         assert!(run(&args(wrong)).is_err(), "{wrong}");
     }
     assert!(run(&args("--help")).unwrap().contains("EXPERIMENTAL"));
+    // The name of the profile is not valid either, so that no real one could be opened.
+    let removal = args("remove laptop --profile ../none");
+    assert!(run_in(&removal, false).unwrap_err().contains("terminal"));
+    assert!(!run_in(&removal, true).unwrap_err().contains("terminal"));
 }
 #[test]
 fn a_profile_gets_one_group_and_shows_it() {
@@ -85,7 +97,6 @@ fn a_profile_gets_one_group_and_shows_it() {
 }
 #[test]
 fn a_member_which_another_version_removes_is_shown_as_not_trusted() {
-    use crate::membership::store::tests as members;
     let _serial = members::serial();
     let directory = members::profile();
     let first = members::genesis();
@@ -134,4 +145,200 @@ fn a_pending_join_is_never_shown_as_membership_and_can_be_discarded() {
     );
     assert!(matches!(LocalGroup::open(path, own), Ok(LocalGroup::None)));
     create(path, &identity, "Mine", "").unwrap();
+}
+
+/// A device of a group whose store the members' test helpers have made. Device 1 is this one.
+fn group_of(history: &[Revision]) -> tempfile::TempDir {
+    let directory = members::profile();
+    drop(members::create(directory.path(), history).unwrap());
+    directory
+}
+
+#[test]
+fn a_device_is_removed_only_after_its_exact_result_was_confirmed() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let third = members::join(&second, 1, 3, false);
+    let directory = group_of(&[first, second, third.clone()]);
+    let (path, own) = (directory.path(), members::key(1));
+    let identity = device(1);
+    let fingerprint = DeviceId::from_public_key(&members::key(3)).fingerprint();
+    let head = || MembershipStore::open(path, own).unwrap().head().unwrap();
+    let before = head();
+
+    let mut shown = String::new();
+    let refused = remove(path, &identity, &fingerprint, |text, _| {
+        // Nobody can change the list between the question and the answer.
+        assert!(matches!(LocalGroup::open(path, own), Err(StoreError::Busy)));
+        shown = text.to_owned();
+        false
+    });
+    assert_eq!(refused, Err("Nothing was changed."));
+    assert_eq!(head(), before);
+
+    let done = remove(path, &identity, &fingerprint, |text, _| {
+        assert_eq!(text, shown);
+        true
+    })
+    .unwrap();
+    let store = MembershipStore::open(path, own).unwrap();
+    let chain = store.chain().unwrap();
+    let body = chain.revision(store.head().unwrap()).unwrap();
+    assert_eq!(body.kind, RevisionKind::Remove);
+    assert_eq!(body.parents, [third.body().id().unwrap()]);
+    let list = member_lines(&body.members, &own, None);
+    assert!(!list.contains(&fingerprint) && body.members.len() == 2);
+    assert!(shown.starts_with(&format!("Remove {fingerprint}")));
+    assert!(shown.contains(&list) && done.contains(&list), "{shown}");
+    assert!(!store.trusted_members().unwrap().contains(&members::key(3)));
+}
+
+#[test]
+fn a_removal_which_is_not_allowed_or_not_clear_is_refused_without_a_question() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let base = members::join(&second, 1, 3, false);
+    let history = [first, second, base.clone()];
+    let fingerprint = |seed| DeviceId::from_public_key(&members::key(seed)).fingerprint();
+    let refused = |history: &[&[Revision]], seed: u8, target: &str, why: &str| {
+        let directory = members::profile();
+        let own = members::key(seed);
+        let (group, first) = (members::group(), history[0]);
+        let mut store = MembershipStore::initialize(directory.path(), own, group, first).unwrap();
+        for more in &history[1..] {
+            store.append(more).unwrap();
+        }
+        let head = store.head();
+        let ask = |_: &str, _: &str| panic!("asked");
+        let busy = remove(directory.path(), &device(seed), target, ask);
+        assert_eq!(busy, Err(IN_USE));
+        drop(store);
+        let error = remove(directory.path(), &device(seed), target, ask).unwrap_err();
+        assert!(error.contains(why), "{error}");
+        let store = MembershipStore::open(directory.path(), own).unwrap();
+        assert_eq!(store.head(), head);
+    };
+    refused(&[&history], 1, &fingerprint(1), "itself");
+    refused(&[&history], 1, &fingerprint(9), "No member");
+    refused(&[&history], 3, &fingerprint(2), "may not manage");
+    let gone = members::remove(&base, 1, 2);
+    refused(&[&history, &[gone]], 2, &fingerprint(3), "not a member");
+    // It is out by another version of the list.
+    let ours = members::join(&base, 1, 4, false);
+    let theirs = members::remove(&base, 1, 2);
+    refused(
+        &[&history, from_ref(&ours), from_ref(&theirs)],
+        2,
+        &fingerprint(3),
+        "not a member",
+    );
+    // It stands before both versions.
+    refused(
+        &[&history, &[ours, theirs]],
+        1,
+        &fingerprint(3),
+        "stands before",
+    );
+
+    let empty = members::profile();
+    let none = remove(empty.path(), &device(1), "x", |_, _| true);
+    assert!(none.unwrap_err().contains("no group"));
+}
+
+/// This is how two devices which trust different members agree again.
+#[test]
+fn a_device_which_is_out_on_another_branch_can_be_removed_here() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let base = members::join(&second, 1, 3, false);
+    let directory = group_of(&[first, second, base.clone()]);
+    let path = directory.path();
+    let mut store = MembershipStore::open(path, members::key(1)).unwrap();
+    store.append(&[members::join(&base, 1, 4, false)]).unwrap();
+    store.append(&[members::remove(&base, 2, 3)]).unwrap();
+    drop(store);
+    let [second, third] = [2, 3].map(|s| DeviceId::from_public_key(&members::key(s)).fingerprint());
+    // Whoever removes another device sees that this one is out as well, although it stays listed.
+    let refused = remove(path, &device(1), &second, |text, _| {
+        let (_, listed) = text.split_once("\nREMOVED in another version").unwrap();
+        assert!(listed.contains(&third));
+        false
+    });
+    assert!(refused.is_err());
+    let done = remove(path, &device(1), &third, |text, _| {
+        assert!(!text.contains("REMOVED"));
+        true
+    })
+    .unwrap();
+    assert!(!done.contains(&third), "{done}");
+}
+
+#[test]
+fn a_label_names_a_device_only_if_it_is_the_only_one() {
+    let member = |seed, label: &str| Member {
+        key: members::key(seed),
+        rights: change::NO_RIGHTS,
+        label: label.into(),
+    };
+    let fingerprint = DeviceId::from_public_key(&members::key(1)).fingerprint();
+    // The label is longer than a real one may be.
+    let list = [
+        member(1, "desk"),
+        member(2, "laptop"),
+        member(3, "laptop"),
+        member(4, &fingerprint),
+    ];
+    assert_eq!(find_member(&list, "desk"), Ok(members::key(1)));
+    assert_eq!(find_member(&list, &fingerprint), Ok(members::key(1)));
+    for unclear in ["laptop", "Desk", "des", ""] {
+        assert!(find_member(&list, unclear).is_err(), "{unclear}");
+    }
+}
+#[test]
+fn a_removed_device_is_told_that_it_is_no_member() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let gone = members::remove(&second, 2, 1);
+    let directory = group_of(&[first, second]);
+    let own = members::key(1);
+    let mut store = MembershipStore::open(directory.path(), own).unwrap();
+    let show = |store| describe(&LocalGroup::Member(store), &own).unwrap();
+    store.append(&[gone]).unwrap();
+    assert!(show(store).contains("State: NOT A MEMBER any more"));
+}
+
+/// A history which takes no further device still has room to remove each one.
+#[test]
+fn the_last_changes_of_a_history_are_kept_for_removals() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let mut history = vec![members::join(&first, 1, 2, true)];
+    history.insert(0, first);
+    let next = |history: &[Revision]| {
+        let tip = history.last().unwrap();
+        match history.len() % 2 {
+            0 => members::join(tip, 1, 3, false),
+            _ => members::remove(tip, 1, 3),
+        }
+    };
+    while history.len() < chain::MAX_CHAIN_REVISIONS - MAX_MEMBERS - 1 {
+        history.push(next(&history));
+    }
+    let directory = group_of(&history);
+    let own = members::key(1);
+    let mut store = MembershipStore::open(directory.path(), own).unwrap();
+    let full = |store: &_| {
+        let offer = change::JoinOffer::new(store, own, NO_RIGHTS);
+        offer.unwrap().is_full()
+    };
+    assert!(!full(&store));
+    store.append(&[next(&history)]).unwrap();
+    assert!(full(&store));
+    drop(store);
+    let fingerprint = DeviceId::from_public_key(&members::key(2)).fingerprint();
+    remove(directory.path(), &device(1), &fingerprint, |_, _| true).unwrap();
 }
