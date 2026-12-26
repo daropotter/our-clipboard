@@ -298,6 +298,39 @@ fn a_change_on_which_the_removal_builds_is_no_reason_to_stay_behind() {
     assert!(!trusts(&store, THIEF));
 }
 
+/// The same if there is no room for the removal. It is not known any more then, but on what it was built is.
+#[test]
+fn a_change_on_which_a_removal_without_room_builds_is_no_reason_either() {
+    let _serial = serial();
+    let Fork {
+        directory,
+        mut store,
+        ours,
+        ..
+    } = fork();
+    let theirs = join(&ours, THIEF, NEW, false);
+    let beside = join(&ours, OTHER, SPARE, false);
+    store.append(&[theirs.clone(), beside]).unwrap();
+    let others: Vec<_> = (10..16)
+        .map(|new| join(&genesis(), OWNER, new, false))
+        .collect();
+    store.append(&others).unwrap();
+    // It follows a head, so there is room for one more, but not for two.
+    let known = join(&theirs, OTHER, 20, false);
+    let removal = remove(&known, OTHER, THIEF);
+    let sibling = join(&theirs, OTHER, 21, false);
+    assert_eq!(
+        store.append(&[known, removal, sibling]),
+        Err(E::TooManyBranches)
+    );
+    for _ in 0..2 {
+        assert_eq!(store.head(), Ok(id_of(&ours)));
+        assert!(!trusts(&store, THIEF));
+        drop(store);
+        store = open(directory.path()).unwrap();
+    }
+}
+
 /// Two ways on are known, and then one of them turns out to be by a removed device.
 #[test]
 fn a_removal_can_leave_only_one_way_on() {

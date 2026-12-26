@@ -355,6 +355,7 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
         (unkept(9, last), false),
         (unkept(LOST, &fork.history[1]), false),
         (unkept(LOST, &fork.removal), false),
+        // Not among the revisions.
         (unkept(LOST, &beside), false),
         (unkept(LOST, last), true),
     ] {
@@ -362,7 +363,6 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
         let mut store = create(directory.path(), &fork.history).unwrap();
         store.append(std::slice::from_ref(&fork.ours)).unwrap();
         store.append(std::slice::from_ref(&fork.removal)).unwrap();
-        store.append(std::slice::from_ref(&beside)).unwrap();
         drop(store);
         let connection = Connection::open(database(directory.path())).unwrap();
         for id in &revoked.removals {
