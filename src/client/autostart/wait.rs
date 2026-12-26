@@ -17,7 +17,13 @@ const STEADY: u32 = 3;
 #[cfg(target_os = "linux")]
 pub(super) fn run(file: &str) -> Result<String, &'static str> {
     use crate::logind::{State, probe};
-    let usable = super::unattended::clipboard(&super::launch_options(file.as_ref())?)?;
+    // All that `client run` refuses at once, and the gate.
+    let checked = || {
+        let options = super::run_options(file.as_ref())?;
+        super::unattended::settings(&options)?;
+        super::unattended::clipboard(&options)
+    };
+    let usable = checked()?;
     let began = std::time::Instant::now();
     until_usable(
         usable,
@@ -25,6 +31,8 @@ pub(super) fn run(file: &str) -> Result<String, &'static str> {
         || began.elapsed(),
         std::thread::sleep,
     );
+    // The launch file can have changed meanwhile.
+    checked().map(drop)?;
     // By its path, because the program may have been replaced by a new version meanwhile.
     let program = std::env::args_os().next().unwrap_or_default();
     let mut client = std::process::Command::new(program);
