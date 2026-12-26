@@ -146,6 +146,10 @@ impl Control {
             None => shared.notices.insert(notice),
         };
     }
+    /// The condition of this reason, which is about the client as a whole, has ended.
+    pub fn settled(&self, notice: Notice) {
+        self.shared().notices.remove(&notice);
+    }
     /// The answer to `status`, as a caller gets it.
     #[cfg(test)]
     pub fn answer(&self) -> serde_json::Value {

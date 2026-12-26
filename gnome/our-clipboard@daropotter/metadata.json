@@ -2,7 +2,7 @@
   "uuid": "our-clipboard@daropotter",
   "name": "Our Clipboard Adapter",
   "description": "Local plain-text clipboard access for Our Clipboard on GNOME Wayland.",
-  "shell-version": ["46"],
-  "version": 1,
+  "shell-version": ["46", "50"],
+  "version": 2,
   "url": "https://github.com/daropotter/our-clipboard"
 }

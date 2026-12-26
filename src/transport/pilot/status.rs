@@ -78,6 +78,9 @@ pub(super) enum Event {
     OwnClockLowered,
     /// Copies of a member have arrived for a while faster than they are taken. Not which member.
     IncomingCopiesLimited,
+    /// GNOME only: the extension of this project went away, so the client is Idle.
+    ClipboardUnavailable,
+    ClipboardAvailable,
 }
 impl Event {
     /// What `client status` keeps of the events which say why something does not work.
@@ -88,6 +91,7 @@ impl Event {
             Self::PeerClockBeyondDate => Some(Notice::PeerClockBeyondDate),
             Self::OwnClockFarAhead => Some(Notice::OwnClockFarAhead),
             Self::OwnClockLowered => Some(Notice::OwnClockLowered),
+            Self::ClipboardUnavailable => Some(Notice::ClipboardUnavailable),
             _ => None,
         }
     }
@@ -221,6 +225,9 @@ impl<W: Write> Reporter<W> {
     fn keep(&self, link: Option<usize>, event: Event) {
         if let (Some(control), Some(notice)) = (&self.control, event.notice()) {
             control.notice(link, notice);
+        }
+        if let (Some(control), Event::ClipboardAvailable) = (&self.control, event) {
+            control.settled(Notice::ClipboardUnavailable);
         }
     }
     pub(super) fn event(&mut self, event: Event) -> Result<()> {
