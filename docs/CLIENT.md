@@ -654,6 +654,7 @@ create. The unit holds two paths and no secret.
 | Event | What happens |
 | --- | --- |
 | Login to the desktop | The client starts once the desktop has set up its session, so with its display. |
+| The clipboard is not there yet | The start [waits](#waiting-for-the-desktop) for it. |
 | Lock | The client becomes Idle and goes on, as with every [session gate](OUTBOUND-PILOT.md#optional-linuxx11-session-observation). |
 | Suspend | It goes on afterwards, as described [above](#while-it-runs). |
 | Logout | The client ends with the desktop session. |
@@ -666,9 +667,7 @@ text and no token. `client status` asks a running client.
 
 - The desktop has to use `graphical-session.target`, as GNOME and KDE Plasma do. Others, for example Xfce or a
   plain Sway, may not. There `enable` refuses, and so it does outside a desktop session.
-- On GNOME `enable` needs the [Shell extension](WAYLAND-PILOT.md#gnome), and so does each start. If the extension does
-  not answer yet when the client starts, the client ends with an error and stays off. Whether that happens at a real
-  login was not tried.
+- On GNOME `enable` needs the [Shell extension](WAYLAND-PILOT.md#gnome), and so does each start.
 - A unit does not belong to a login session itself, so the gate takes the session of the display server. If the X server
   runs outside the login session, as some display managers start it, the client stays Idle. `client status` then shows
   `idle` although the screen is not locked.
@@ -677,9 +676,27 @@ text and no token. `client status` asks a running client.
   `loginctl enable-linger USER`. The Secret Service has to be there and unlocked by then; otherwise the client
   ends with an error, and stays off. This program does not provide that.
 
+#### Waiting for the desktop
+
+`client run` refuses to start without a usable clipboard. On GNOME that is also so before the Shell has turned on its
+extensions, and while the screen is locked. At login nobody tries again, so the unit runs `client autostart start`, which
+waits and then becomes `client run`. It asks every two seconds whether a clipboard can be used, reads none, and writes
+one line with the reason to the journal. Meanwhile `client status` finds no client.
+
+- After two minutes the client starts anyway and says what is wrong. That is then an error, as above.
+- **Time with a locked screen does not count.** So a client which crashes in the evening is back after the unlock.
+- GNOME has to answer three times in a row, as a precaution: the Shell can be busy early in its start. That takes four
+  seconds.
+- With data-control (Sway, KDE Plasma) it goes on as soon as the compositor answers. On X11 it does not wait: `graphical-session.target`
+  comes after the X server.
+- `systemctl --user stop UNIT` and the logout end the wait.
+- If the screen is locked in the moment between the wait and the start, the client is still refused, and stays off until
+  the next login or `systemctl --user start UNIT`. So it does after `client resume` on a locked screen.
+
 CI runs `tests/linux/run-autostart.sh`: real systemd, logind, user manager and Secret Service in a container, with
 an X server in a real login session as the desktop. It checks the refusals, a start by login alone, copies both
-ways over a real relay process, Idle by the lock hint, and each row of the table except suspend. **It was not
+ways over a real relay process, Idle by the lock hint, and each row of the table except suspend. It also runs with
+real headless GNOME Shells 46 and 50, started before the Shell and behind its lock screen, but without systemd. **It was not
 tried on a real desktop**: neither GNOME nor Plasma, no real lock screen, no suspend, and no
 Secret Service which is unlocked by the login.
 

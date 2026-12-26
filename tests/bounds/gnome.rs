@@ -47,6 +47,7 @@ pub fn serve(mode: Mode, bytes: usize) {
     session
         .call::<_, _, ()>("EnableClipboard", &(options,))
         .unwrap();
+    // Mutter asks for each text itself, as soon as it has an owner, and before anybody reads it.
     if mode != Mode::Once {
         super::ready();
     }

@@ -26,6 +26,27 @@ pub(crate) fn settings(args: &[String]) -> std::result::Result<bool, &'static st
     outbound::relay_roots(o.relay_ca.as_deref().map(Path::new)).map_err(|e| e.message())?;
     host::pause_marker(o.pause_file.as_deref())
 }
+/// Asks whether the clipboard of this desktop can be used now; true if it is that of GNOME. Fails for
+/// options which waiting does not change. The consent is left to the client, because this reads nothing.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn clipboard(
+    launch: &[String],
+) -> std::result::Result<impl Fn() -> std::result::Result<bool, &'static str> + use<>, &'static str>
+{
+    let mut args = launch.to_vec();
+    if !args.iter().any(|a| a == "--no-clipboard") {
+        args.push("--replace-clipboard".into());
+    }
+    let o = options(&args)?;
+    platform_options(&o)?;
+    Ok(move || {
+        if o.no_clipboard {
+            Ok(false)
+        } else {
+            backend_options(&o)
+        }
+    })
+}
 /// The rest of what a start needs: a usable clipboard, the identity, whom to connect to, the
 /// remembered consent and the stored token. The system may ask to unlock its credential store.
 pub(crate) fn credentials(args: &[String]) -> std::result::Result<(), &'static str> {
@@ -138,6 +159,18 @@ mod tests {
         };
         assert!(settings(&args(&[consent, other])).is_err());
         assert!(settings(&args(&[GATE])).is_err(), "no consent");
+    }
+    #[test]
+    fn asking_for_the_clipboard_needs_no_consent_but_right_options() {
+        assert!(clipboard(&args(&[GATE])).is_ok());
+        assert_eq!(clipboard(&args(&["--no-clipboard"])).unwrap()(), Ok(false));
+        assert!(clipboard(&args(&["--unknown"])).is_err());
+        let other = if cfg!(windows) {
+            "--logind-idle"
+        } else {
+            "--windows-session-idle"
+        };
+        assert!(clipboard(&args(&[other])).is_err());
     }
     #[test]
     fn a_pause_marker_is_told_and_an_unusable_ca_refused() {

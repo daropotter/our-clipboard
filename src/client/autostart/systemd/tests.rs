@@ -26,7 +26,7 @@ StartLimitBurst=4
 
 [Service]
 Type=exec
-ExecStart=:\"/opt/our-clipboard\" client run --config \"/home/u/client.json\"
+ExecStart=:\"/opt/our-clipboard\" client autostart start --config \"/home/u/client.json\"
 Restart=on-abnormal
 RestartForceExitStatus=101
 RestartSec=60
@@ -45,6 +45,12 @@ fn a_member_without_a_clipboard_does_not_wait_for_a_desktop() {
     let text = content(&entry).unwrap();
     assert!(text.ends_with("[Install]\nWantedBy=default.target\n"));
     assert!(!text.contains("graphical-session"));
+    assert!(
+        text.contains("our-clipboard\" client run --config"),
+        "{text}"
+    );
+    let paths = (entry.program, entry.launch);
+    assert_eq!(started(&text), Some(paths));
 }
 #[test]
 fn hostile_paths_stay_one_word_or_are_refused() {
@@ -54,7 +60,7 @@ fn hostile_paths_stay_one_word_or_are_refused() {
     let line = text.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
     assert_eq!(
         line,
-        r#"ExecStart=:"/home/u/a b $HOME 100%% %%h & <x> ;#/our-clipboard" client run --config "/home/u/a \"b\" 'c' $HOME ${HOME} 100%% %%h \\n \\\" & <x> ;#/żółć.json""#
+        r#"ExecStart=:"/home/u/a b $HOME 100%% %%h & <x> ;#/our-clipboard" client autostart start --config "/home/u/a \"b\" 'c' $HOME ${HOME} 100%% %%h \\n \\\" & <x> ;#/żółć.json""#
     );
     assert_eq!(started(&text), Some((program.into(), odd.into())));
     // Neither can a path end the seal or bring its own.
