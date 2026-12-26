@@ -1097,11 +1097,10 @@ fn pairing_refuses_a_captured_terminal_before_anything_else() {
 #[cfg(all(
     feature = "os-keyring",
     feature = "clipboard",
-    any(target_os = "linux", target_os = "macos")
+    any(target_os = "linux", target_os = "macos", windows)
 ))]
 #[test]
 fn a_client_which_does_not_run_has_its_own_exit_code() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let status = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_our-clipboard"))
@@ -1122,7 +1121,13 @@ fn a_client_which_does_not_run_has_its_own_exit_code() {
 
     let profile = root.path().join("work");
     std::fs::create_dir(&profile).unwrap();
-    std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    private::protect(&profile);
     let (code, out, err) = status(&["--profile", "work", "--json"]);
     assert_eq!((code, err.as_str()), (Some(3), ""));
     let out: serde_json::Value = serde_json::from_str(&out).unwrap();
