@@ -153,7 +153,15 @@ fn what_others_wrote_stays() {
             assert_eq!(refused, Err(sealed::FOREIGN));
             assert_eq!(fixture.files(), [FOR_DESKTOP]);
         }
-        units.disable("work").unwrap();
+        // The same beside a unit of ours, which systemd would start by that link.
+        for beside in [false, true] {
+            if beside {
+                fs::write(&file, content(&entry(false)).unwrap()).unwrap();
+            }
+            assert_eq!(units.state("work"), Ok(State::Foreign));
+            assert_eq!(units.disable("work"), Err(sealed::FOREIGN));
+            assert_eq!(file.exists(), beside);
+        }
         assert_eq!(fs::read_link(&link).unwrap(), Path::new("/elsewhere"));
     });
 }

@@ -51,6 +51,20 @@ impl Units<'_> {
         fs::read_link(link)
             .is_ok_and(|to| to == self.file(profile) || to == Path::new("..").join(unit(profile)))
     }
+    /// A link of this name which is not ours. systemd would start the unit by it all the same.
+    fn foreign_link(&self, profile: &str) -> Option<PathBuf> {
+        [DESKTOP, MANAGER]
+            .map(|target| self.link(target, profile))
+            .into_iter()
+            .find(|link| !self.linked(link, profile) && link.symlink_metadata().is_ok())
+    }
+    fn only_our_links(&self, profile: &str) -> Result<(), &'static str> {
+        let Some(link) = self.foreign_link(profile) else {
+            return Ok(());
+        };
+        eprintln!("{}", link.display());
+        Err(sealed::FOREIGN)
+    }
     fn unlink(&self, profile: &str) -> Result<bool, &'static str> {
         let mut found = false;
         for target in [DESKTOP, MANAGER] {
@@ -63,6 +77,9 @@ impl Units<'_> {
         Ok(found)
     }
     fn state(&self, profile: &str) -> Result<State, &'static str> {
+        if self.foreign_link(profile).is_some() {
+            return Ok(State::Foreign);
+        }
         let content = match sealed::find(&self.file(profile))? {
             sealed::Found::Nothing => return Ok(State::Absent),
             sealed::Found::Foreign => return Ok(State::Foreign),
@@ -83,12 +100,7 @@ impl Units<'_> {
         sealed::directory(&self.directory)?;
         sealed::directory(link.parent().unwrap_or(&self.directory))?;
         // One for the other target would start the unit as well.
-        for link in [DESKTOP, MANAGER].map(|target| self.link(target, profile)) {
-            if !self.linked(&link, profile) && link.symlink_metadata().is_ok() {
-                eprintln!("{}", link.display());
-                return Err(sealed::FOREIGN);
-            }
-        }
+        self.only_our_links(profile)?;
         sealed::write(&file, &content)?;
         // One which an earlier launch file needed, for the other target, goes away.
         self.unlink(profile)?;
@@ -115,6 +127,7 @@ impl Units<'_> {
         ))
     }
     fn disable(&self, profile: &str) -> Result<String, &'static str> {
+        self.only_our_links(profile)?;
         let file = self.file(profile);
         // Without its file systemd forgets that a running unit ends with the desktop session, and the
         // client would go on into the next one. Without the link nothing starts it again.
