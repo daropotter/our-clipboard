@@ -75,7 +75,7 @@ fingerprint and one device label.
 - `group show` prints what **this** computer has stored. It does not ask the other one.
 - Unless a device was added with `--manage-members no`, it will be able to add and remove members
   itself, and the others will accept that without being asked.
-- Rights cannot be changed, members cannot be removed, and a device cannot leave yet.
+- Rights cannot be changed, and a device cannot leave yet. A member can [remove it](#removing-a-device).
 - Two groups cannot be merged; a device in a group cannot join another one.
 
 ## From an approved pair to a group
@@ -106,6 +106,32 @@ Both show the exact member list, and both users approve it, as in step 3 above. 
 - The signed member list says that no code was involved. Whoever joins this way is as trustworthy as
   the fingerprint comparison was when the pair was approved.
 
+## Removing a device
+
+```sh
+# On a member which may manage members, with its client stopped
+our-clipboard client stop
+our-clipboard group remove DEVICE
+our-clipboard client run --group ...
+```
+
+`DEVICE` is the full fingerprint from `group show`, or a label if only one member has it. The command
+shows the exact member list which results, and asks. It needs no connection and nobody else's approval.
+So it also works for a computer which is lost or switched off.
+
+- **From this moment this computer has no connection to the removed device.** It sends it no text, applies
+  none from it, and passes on neither its texts nor its receipts.
+- **The other members do the same as soon as they have heard of it**, which happens when they next connect to
+  a member which knows it. Until then they trust the removed device. A running client ends its
+  links to it at once, also while a long text is on its way.
+- **What was sent before cannot be recalled.** That includes a text which was already handed to a connection, and
+  everything the device has stored: its key, the member list and its history.
+- The device returns only by a new pairing.
+- If two members change the list without knowing of each other's change, the group splits, as when two members
+  [add devices](#what-joining-means). A removal still counts on both sides.
+- No device can remove itself, and one which may not manage members can remove nobody.
+- The last 32 of the 1,024 changes which a group can have are kept for removals.
+
 ## If a join is interrupted
 
 The computer with the group decides: the new device is a member from the moment that computer
@@ -126,8 +152,8 @@ two says that it did **not** see a confirmation, look at `group show` on the oth
 
 `group cancel-join` forgets a pending join. Prefer pairing the two again: if the other computer had
 stored the join, its list keeps naming this device. It
-does not take this one again, and the place in the group stays occupied, until members can be
-removed.
+does not take this one again, and the place in the group stays occupied, until a member
+[removes it](#removing-a-device).
 
 ## Who trusts whom after a split
 
