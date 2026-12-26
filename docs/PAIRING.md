@@ -67,6 +67,11 @@ fingerprint and one device label.
   client together with the others first. If two members add devices without knowing of each other's
   change, the group splits. Members on different sides then share no text
   (`membership_conflict`), and there is no command to repair that yet.
+- **A removal counts on the other side of such a split as well**, if the device which has signed it is
+  trusted there when the removal arrives. It then stays in force, also when that device is removed
+  later: whoever was removed comes back only by a new pairing. What a device signs after it was
+  removed has no effect where that is known. `group show` names the members which are out for this
+  reason. See [who trusts whom after a split](#who-trusts-whom-after-a-split).
 - `group show` prints what **this** computer has stored. It does not ask the other one.
 - Unless a device was added with `--manage-members no`, it will be able to add and remove members
   itself, and the others will accept that without being asked.
@@ -123,6 +128,28 @@ two says that it did **not** see a confirmation, look at `group show` on the oth
 stored the join, its list keeps naming this device. It
 does not take this one again, and the place in the group stays occupied, until members can be
 removed.
+
+## Who trusts whom after a split
+
+A device keeps to its own side of a split, but a removal on the other side can still take away its trust.
+It stores each removal together with whether it has applied it, because the order cannot be told later:
+
+| This device learns | The removed device |
+| --- | --- |
+| of the removal, and later that the one who signed it was removed | stays out |
+| of both in one step | is out |
+| of the removal after it knew that the one who signed it was removed | stays a member here |
+| of the removal after the removed device was removed here as well and paired again | stays a member; the removal meant its earlier membership |
+
+- A removal which finds no room, because there are too many versions of the list already, is not
+  kept, but still applied. The connection is refused as before.
+- **Two devices with the same member list can therefore trust different devices**, if one had heard of a
+  removal in time and the other one had not. Nobody can tell afterwards which of the two is right. Text
+  passes only between two devices which trust each other, so the member in question gets it from the
+  second one only.
+- A member list which was stored by an earlier version of this application is converted when it is first
+  opened. The removals which are in force at that moment stay so. The earlier version then
+  refuses to open it.
 
 ## Limits
 

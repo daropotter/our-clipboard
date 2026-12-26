@@ -1,0 +1,612 @@
+//! Removals on other branches: which ones take effect, and that they stay in effect.
+use super::*;
+
+/// The members of [`start`], and one which joins later. `LOST` is the one to be removed.
+const OTHER: u8 = 2;
+const LOST: u8 = 3;
+const FRIEND: u8 = 4;
+const NEW: u8 = 5;
+
+/// Four devices; all but the lost one manage members.
+fn start() -> Vec<Revision> {
+    let mut history = vec![genesis()];
+    for (new, manages) in [(OTHER, true), (LOST, false), (FRIEND, true)] {
+        history.push(join(history.last().unwrap(), OWNER, new, manages));
+    }
+    history
+}
+/// The own branch, and what may arrive there.
+struct Fork {
+    history: Vec<Revision>,
+    /// The own next change, so that everything else is on another branch.
+    ours: Revision,
+    /// It is followed by the removal of the other device, by the owner.
+    without_other: Revision,
+    /// The other device removes the lost one, without knowing of any of this.
+    removal: Revision,
+}
+fn fork() -> Fork {
+    let history = start();
+    let base = history.last().unwrap();
+    let ours = join(base, OWNER, NEW, false);
+    Fork {
+        without_other: remove(&ours, OWNER, OTHER),
+        removal: remove(base, OTHER, LOST),
+        ours,
+        history,
+    }
+}
+fn trusts(store: &MembershipStore, seed: u8) -> bool {
+    store.trusted_members().unwrap().contains(&key(seed))
+}
+fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    if items.is_empty() {
+        return vec![vec![]];
+    }
+    let mut all = Vec::new();
+    for first in 0..items.len() {
+        let mut rest = items.to_vec();
+        let item = rest.remove(first);
+        for mut order in permutations(&rest) {
+            order.insert(0, item.clone());
+            all.push(order);
+        }
+    }
+    all
+}
+
+#[test]
+fn an_accepted_removal_outlasts_its_signer() {
+    let _serial = serial();
+    let fork = fork();
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    store.append(std::slice::from_ref(&fork.ours)).unwrap();
+    assert!(trusts(&store, LOST));
+    store.append(std::slice::from_ref(&fork.removal)).unwrap();
+    assert!(!trusts(&store, LOST));
+    store
+        .append(std::slice::from_ref(&fork.without_other))
+        .unwrap();
+    assert_eq!(store.head(), Ok(id_of(&fork.without_other)));
+    assert!(!trusts(&store, LOST) && !trusts(&store, OTHER));
+    // Neither a restart nor the same revisions once more nor later changes bring it back.
+    drop(store);
+    let mut store = open(directory.path()).unwrap();
+    assert!(!trusts(&store, LOST));
+    store.append(&fork.history).unwrap();
+    store
+        .append(&[remove(&fork.without_other, OWNER, NEW)])
+        .unwrap();
+    assert!(!trusts(&store, LOST) && trusts(&store, FRIEND));
+}
+
+#[test]
+fn the_revenge_of_a_removed_device_has_no_effect() {
+    let _serial = serial();
+    let fork = fork();
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    store
+        .append(&[fork.ours.clone(), fork.without_other.clone()])
+        .unwrap();
+    store.append(std::slice::from_ref(&fork.removal)).unwrap();
+    assert!(trusts(&store, LOST));
+    assert!(store.revoked().unwrap().is_empty());
+    drop(store);
+    assert!(trusts(&open(directory.path()).unwrap(), LOST));
+
+    // The same for a device which was put out by a removal on another branch.
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    let base = fork.history.last().unwrap();
+    store.append(std::slice::from_ref(&fork.ours)).unwrap();
+    store.append(&[remove(base, FRIEND, OTHER)]).unwrap();
+    store.append(std::slice::from_ref(&fork.removal)).unwrap();
+    assert!(!trusts(&store, OTHER) && trusts(&store, LOST));
+}
+
+/// A device can learn of a removal and of the one of its signer in one step. Then it counts, in
+/// whatever order the two are given.
+#[test]
+fn a_removal_which_arrives_with_that_of_its_signer_counts_in_every_order() {
+    let _serial = serial();
+    let fork = fork();
+    let together = [
+        fork.ours.clone(),
+        fork.without_other.clone(),
+        fork.removal.clone(),
+    ];
+    let mut seen = 0;
+    for order in permutations(&together) {
+        // With all three the device has no own branch yet, so it stays where it is.
+        for ours_is_known in [true, false] {
+            let directory = profile();
+            let mut store = create(directory.path(), &fork.history).unwrap();
+            if ours_is_known {
+                store.append(std::slice::from_ref(&fork.ours)).unwrap();
+            }
+            store.append(&order).unwrap();
+            assert!(!trusts(&store, LOST), "{ours_is_known}");
+            assert!(!trusts(&store, OTHER), "{ours_is_known}");
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 12);
+}
+
+#[test]
+fn a_new_pairing_is_not_undone_by_an_earlier_removal() {
+    let _serial = serial();
+    let fork = fork();
+    let without = remove(&fork.ours, OWNER, LOST);
+    let again = join(&without, OWNER, LOST, false);
+    let own = [fork.ours.clone(), without.clone(), again.clone()];
+    // The removal arrives before the device was removed here as well, before it came back, or after.
+    for before in 1..=own.len() {
+        let directory = profile();
+        let mut store = create(directory.path(), &fork.history).unwrap();
+        for (number, next) in own.iter().enumerate() {
+            store.append(std::slice::from_ref(next)).unwrap();
+            if number + 1 == before {
+                store.append(std::slice::from_ref(&fork.removal)).unwrap();
+                assert_eq!(trusts(&store, LOST), before == 3);
+            }
+        }
+        assert!(trusts(&store, LOST), "{before}");
+        assert_eq!(store.revoked().unwrap().removals.len(), 1);
+        drop(store);
+        assert!(trusts(&open(directory.path()).unwrap(), LOST), "{before}");
+    }
+    // One made after that ends the new membership too.
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    store.append(&own).unwrap();
+    let ahead = join(&again, OWNER, 6, false);
+    store.append(std::slice::from_ref(&ahead)).unwrap();
+    store.append(&[remove(&again, OTHER, LOST)]).unwrap();
+    assert!(!trusts(&store, LOST));
+}
+
+/// Two branches have added the same device, each with a pairing of its own.
+#[test]
+fn a_removal_ends_only_the_membership_which_its_signer_knew() {
+    let _serial = serial();
+    let history = start();
+    let base = history.last().unwrap();
+    let theirs = join(base, OTHER, NEW, false);
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    store.append(&[join(base, OWNER, NEW, true)]).unwrap();
+    store
+        .append(&[theirs.clone(), remove(&theirs, OTHER, NEW)])
+        .unwrap();
+    assert!(trusts(&store, NEW));
+
+    // Removed there, added again and removed again: it is out here in any case.
+    let gone = remove(base, OTHER, LOST);
+    let back = join(&gone, OTHER, LOST, false);
+    store
+        .append(&[gone, back.clone(), remove(&back, OTHER, LOST)])
+        .unwrap();
+    assert!(!trusts(&store, LOST));
+}
+
+/// Turns the store into one of the first version, whose application kept only the revisions.
+fn first_version(directory: &Path) {
+    let connection = Connection::open(database(directory)).unwrap();
+    let head: [u8; 32] = connection
+        .query_row("SELECT head FROM local", [], |row| row.get(0))
+        .unwrap();
+    let ids = read_ids(&connection, "SELECT id FROM revisions").unwrap();
+    connection
+        .execute(
+            "UPDATE local SET digest=?1",
+            params![first_digest_of(RevisionId(head), &ids)],
+        )
+        .unwrap();
+    connection
+        .execute_batch("DROP TABLE removals; DROP TABLE ended; PRAGMA user_version=1;")
+        .unwrap();
+}
+fn version(directory: &Path) -> i64 {
+    number(
+        &Connection::open(database(directory)).unwrap(),
+        "PRAGMA user_version",
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_store_of_the_first_version_keeps_the_removals_in_force() {
+    let _serial = serial();
+    let fork = fork();
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    store
+        .append(&[fork.ours.clone(), fork.removal.clone()])
+        .unwrap();
+    // Without a head of its own the device is at the fork. Give it one, as before.
+    drop(store);
+    std::fs::remove_dir_all(directory.path()).unwrap();
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    store.append(std::slice::from_ref(&fork.ours)).unwrap();
+    store.append(std::slice::from_ref(&fork.removal)).unwrap();
+    let saved = state(&store);
+    drop(store);
+    first_version(directory.path());
+    assert_eq!(version(directory.path()), 1);
+
+    // A crash before the new version is committed leaves the old one, which can still be opened.
+    helper(directory.path(), "change 0", false);
+    let mut store = open(directory.path()).unwrap();
+    assert_eq!(state(&store), saved);
+    assert_eq!(
+        store.revoked().unwrap().removals,
+        [id_of(&fork.removal)].into()
+    );
+    store
+        .append(std::slice::from_ref(&fork.without_other))
+        .unwrap();
+    assert!(!trusts(&store, LOST));
+    drop(store);
+    assert_eq!(version(directory.path()), 2);
+    assert!(!trusts(&open(directory.path()).unwrap(), LOST));
+
+    // One which had no effect in the first version gets none now.
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    store
+        .append(&[fork.ours.clone(), fork.without_other.clone()])
+        .unwrap();
+    store.append(&[fork.removal]).unwrap();
+    drop(store);
+    first_version(directory.path());
+    assert!(trusts(&open(directory.path()).unwrap(), LOST));
+}
+
+#[test]
+fn a_damaged_store_of_the_first_version_is_not_migrated() {
+    let _serial = serial();
+    let (directory, _) = populated();
+    first_version(directory.path());
+    sql(directory.path(), "UPDATE local SET digest=zeroblob(32)");
+    assert_eq!(open_error(directory.path()), E::InvalidState);
+    assert_eq!(version(directory.path()), 1);
+    // Nor is the present version taken for the first one.
+    let (directory, _) = populated();
+    sql(directory.path(), "PRAGMA user_version=1");
+    assert_eq!(open_error(directory.path()), E::InvalidState);
+}
+
+#[test]
+fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
+    let _serial = serial();
+    let fork = fork();
+    let redone = |directory: &Path, revoked: &Revoked| {
+        let connection = Connection::open(database(directory)).unwrap();
+        let ids = read_ids(&connection, "SELECT id FROM revisions").unwrap();
+        let digest = digest_of(id_of(&fork.ours), &ids, revoked);
+        connection
+            .execute("UPDATE local SET digest=?1", params![digest])
+            .unwrap();
+    };
+    for statement in [
+        "DELETE FROM removals",
+        "DROP TABLE removals",
+        "DROP TABLE ended",
+        "INSERT INTO ended VALUES (zeroblob(32))",
+        "UPDATE removals SET id=x'00'",
+    ] {
+        let directory = profile();
+        let mut store = create(directory.path(), &fork.history).unwrap();
+        store.append(std::slice::from_ref(&fork.ours)).unwrap();
+        store.append(std::slice::from_ref(&fork.removal)).unwrap();
+        drop(store);
+        sql(directory.path(), statement);
+        assert_eq!(open_error(directory.path()), E::InvalidState, "{statement}");
+        // Also with a digest which fits: its signer may remove here, so it has to be in force.
+        if statement == "DELETE FROM removals" {
+            redone(directory.path(), &Revoked::default());
+            assert_eq!(open_error(directory.path()), E::InvalidState);
+        }
+    }
+}
+
+/// Run by the crash helper: appends the removal, or only opens the store, and dies after so many
+/// crash points.
+pub(super) fn die_in_a_change(directory: &Path, after: u32) {
+    CRASH_AFTER.set(Some(after));
+    let mut store = open(directory).unwrap();
+    let _ = store.append(&[fork().removal]);
+    panic!("no crash");
+}
+
+/// The revision and its effect are stored together: a crash leaves both or neither.
+#[test]
+fn a_crash_leaves_a_removal_with_its_effect_or_not_at_all() {
+    let _serial = serial();
+    let fork = fork();
+    for (after, stored) in [(0, false), (1, true)] {
+        let directory = profile();
+        let mut store = create(directory.path(), &fork.history).unwrap();
+        store.append(std::slice::from_ref(&fork.ours)).unwrap();
+        drop(store);
+        helper(directory.path(), &format!("change {after}"), false);
+        let mut store = open(directory.path()).unwrap();
+        assert_eq!(store.ids.contains(&id_of(&fork.removal)), stored);
+        assert_eq!(trusts(&store, LOST), !stored);
+        store
+            .append(std::slice::from_ref(&fork.without_other))
+            .unwrap();
+        assert_eq!(trusts(&store, LOST), !stored);
+    }
+}
+
+/// No room for a branch is no reason to go on trusting whom it removes.
+#[test]
+fn a_removal_takes_effect_although_there_is_no_room_for_it() {
+    let _serial = serial();
+    let fork = fork();
+    // Seven branches beside the own one, or one with as many revisions as may be kept.
+    let short: Vec<_> = (10..17)
+        .map(|new| join(&fork.history[0], OWNER, new, false))
+        .collect();
+    let mut long = vec![join(&fork.history[0], OWNER, 10, false)];
+    while long.len() < MAX_BRANCH_REVISIONS {
+        let tip = long.last().unwrap();
+        long.push(match long.len() % 2 {
+            1 => join(tip, OWNER, 11, false),
+            _ => remove(tip, OWNER, 11),
+        });
+    }
+    for others in [short, long] {
+        let directory = profile();
+        let mut store = create(directory.path(), &fork.history).unwrap();
+        store.append(std::slice::from_ref(&fork.ours)).unwrap();
+        store.append(&others).unwrap();
+        let saved = state(&store);
+        let entries = store.entries().unwrap();
+        // Neither a join nor the removal by somebody without the right changes anything.
+        let base = fork.history.last().unwrap();
+        for refused in [join(base, OWNER, 30, false), join(base, OTHER, 30, false)] {
+            assert_eq!(store.append(&[refused]), Err(E::TooManyBranches));
+            assert_eq!(store.entries(), Ok(entries));
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                store.append(std::slice::from_ref(&fork.removal)),
+                Err(E::TooManyBranches)
+            );
+            assert_eq!(state(&store), saved);
+            assert!(!trusts(&store, LOST));
+            // The session notices it once.
+            assert_eq!(store.entries(), Ok(entries + 1));
+        }
+        store
+            .append(std::slice::from_ref(&fork.without_other))
+            .unwrap();
+        drop(store);
+        let mut store = open(directory.path()).unwrap();
+        assert!(!trusts(&store, LOST) && trusts(&store, FRIEND));
+        // It ends this membership and no later one.
+        let without = remove(&fork.without_other, OWNER, LOST);
+        store
+            .append(&[without.clone(), join(&without, OWNER, LOST, false)])
+            .unwrap();
+        assert!(trusts(&store, LOST));
+    }
+}
+
+/// A full history does not take the removal either, whichever branch it is on.
+#[test]
+fn a_removal_takes_effect_although_the_history_is_full() {
+    let _serial = serial();
+    let fork = fork();
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    // Stand in for a full history, as in `a_full_history_takes_nothing_more`.
+    let real = store.revisions.clone();
+    store.revisions.resize(MAX_REVISIONS, real[0].clone());
+    assert_eq!(
+        store.append(std::slice::from_ref(&fork.removal)),
+        Err(E::Full)
+    );
+    store.revisions = real;
+    assert!(!trusts(&store, LOST));
+    drop(store);
+    assert!(!trusts(&open(directory.path()).unwrap(), LOST));
+}
+
+/// What a device knows, without a disk.
+struct InMemory {
+    revisions: Vec<Revision>,
+    head: RevisionId,
+    revoked: Revoked,
+    trusted: BTreeSet<[u8; 32]>,
+    /// The memberships at its head, by their admissions, with whether they are trusted.
+    memberships: Vec<(RevisionId, bool)>,
+}
+impl InMemory {
+    fn new(history: &[Revision]) -> Self {
+        let mut device = Self {
+            head: id_of(&history[0]),
+            revisions: Vec::new(),
+            revoked: Revoked::default(),
+            trusted: BTreeSet::new(),
+            memberships: Vec::new(),
+        };
+        device.take(history);
+        device
+    }
+    fn take(&mut self, new: &[Revision]) {
+        self.revisions.extend_from_slice(new);
+        let chain = judge(group(), &self.revisions).unwrap();
+        (self.head, self.revoked) = settle(&chain, &self.revisions, self.head, &self.revoked);
+        assert!(is_consistent(&chain, self.head, &self.revoked));
+        self.trusted = chain.trusted_members(self.head, &self.revoked);
+        let members = &chain.revision(self.head).unwrap().members;
+        self.memberships = (members.iter())
+            .map(|member| {
+                let admission = chain.admission(self.head, &member.key).unwrap();
+                (admission, self.trusted.contains(&member.key))
+            })
+            .collect();
+    }
+}
+
+/// Devices which have seen the same revisions, whatever the order: how those differ which stand at the
+/// same head. Says how many pairs did.
+fn differences(devices: &[InMemory]) -> usize {
+    let mut found = 0;
+    let chain = judge(group(), &devices[0].revisions).unwrap();
+    for (number, one) in devices.iter().enumerate() {
+        for other in &devices[..number] {
+            if one.head != other.head || one.revoked == other.revoked {
+                continue;
+            }
+            for (has, lacks) in [(one, other), (other, one)] {
+                for removal in has.revoked.removals.difference(&lacks.revoked.removals) {
+                    // Who lacks it does not trust its signer with that any more. It learned so before
+                    // it had the removal, and the other device after it.
+                    let signer = chain.revision(*removal).unwrap().signers[0];
+                    let mut members = chain.revision(lacks.head).unwrap().members.iter();
+                    let manages = members.any(|m| m.key == signer && m.rights.may_remove);
+                    assert!(!manages || !lacks.trusted.contains(&signer));
+                }
+            }
+            found += 1;
+        }
+    }
+    found
+}
+
+/// Every order in which the parts of a fork can arrive, one by one.
+#[test]
+fn devices_differ_only_about_the_removals_of_a_removed_device() {
+    let fork = fork();
+    let base = fork.history.last().unwrap();
+    let parts = |removal: &Revision| {
+        [
+            fork.ours.clone(),
+            fork.without_other.clone(),
+            removal.clone(),
+        ]
+    };
+    let arrive = |parts: &[Revision]| -> Vec<InMemory> {
+        let in_order = |order: &Vec<Revision>| {
+            let at = |wanted: &Revision| order.iter().position(|known| known == wanted);
+            at(&fork.ours) < at(&fork.without_other) && at(&fork.ours) == Some(0)
+        };
+        let orders = permutations(parts);
+        (orders.iter().filter(|order| in_order(order)))
+            .map(|order| {
+                let mut device = InMemory::new(&fork.history);
+                for next in order {
+                    device.take(std::slice::from_ref(next));
+                }
+                device
+            })
+            .collect()
+    };
+    // The other device is removed here, so what it has removed depends on the order.
+    let devices = arrive(&parts(&fork.removal));
+    assert_eq!(devices.len(), 2);
+    assert_eq!(differences(&devices), 1);
+    // The friend stays, so that all agree about what it has removed.
+    let devices = arrive(&parts(&remove(base, FRIEND, LOST)));
+    assert_eq!(differences(&devices), 0);
+    assert!(devices.iter().all(|d| !d.trusted.contains(&key(LOST))));
+    // Here the friend removes the owner as well, on a branch of its own.
+    let mut more = parts(&fork.removal).to_vec();
+    more.push(remove(base, FRIEND, OWNER));
+    let devices = arrive(&more);
+    assert_eq!(devices.len(), 6);
+    assert!(devices.iter().all(|d| !d.trusted.contains(&key(OWNER))));
+    differences(&devices);
+}
+
+/// Deterministic test randomness (xorshift).
+struct Random(u64);
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+}
+/// Random histories, which several devices get in random orders and portions.
+#[test]
+fn random_orders_of_arrival_differ_only_in_that_way() {
+    let mut found = [0; 2];
+    for case in 1..=16u64 {
+        let mut random = Random(case.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut history = start();
+        while history.len() < 13 {
+            let parent = &history[history.len() - 1 - random.below(4)];
+            let members = &parent.body().members;
+            let seeds: Vec<u8> = (1..=6)
+                .filter(|s| members.iter().any(|m| m.key == key(*s)))
+                .collect();
+            let managers = members.iter().filter(|m| m.rights.may_remove);
+            let managers: Vec<u8> = managers
+                .filter_map(|m| (1..=6).find(|seed| key(*seed) == m.key))
+                .collect();
+            if managers.is_empty() {
+                continue;
+            }
+            let by = managers[random.below(managers.len())];
+            let target = 1 + random.below(6) as u8;
+            if target == by {
+                continue;
+            }
+            let next = match seeds.contains(&target) {
+                true => remove(parent, by, target),
+                false => join(parent, by, target, random.below(3) > 0),
+            };
+            if !history.contains(&next) {
+                history.push(next);
+            }
+        }
+        let devices: Vec<InMemory> = (0..4)
+            .map(|_| {
+                let mut device = InMemory::new(&history[..1]);
+                let mut left = history[1..].to_vec();
+                let mut ended: BTreeSet<RevisionId> = BTreeSet::new();
+                while !left.is_empty() {
+                    // Some of those whose parents are there, together.
+                    let mut portion: Vec<Revision> = Vec::new();
+                    for _ in 0..=random.below(3) {
+                        let known = |id: &RevisionId| {
+                            (device.revisions.iter().chain(&portion))
+                                .any(|known| id_of(known) == *id)
+                        };
+                        let possible: Vec<usize> = (0..left.len())
+                            .filter(|i| left[*i].body().parents.iter().all(known))
+                            .collect();
+                        if possible.is_empty() {
+                            break;
+                        }
+                        portion.push(left.remove(possible[random.below(possible.len())]));
+                    }
+                    device.take(&portion);
+                    // Who is out stays out, unless there is a new pairing.
+                    for (admission, trusted) in &device.memberships {
+                        if !trusted {
+                            ended.insert(*admission);
+                        }
+                        assert_eq!(*trusted, !ended.contains(admission));
+                    }
+                }
+                device
+            })
+            .collect();
+        let differ = differences(&devices);
+        found[0] += differ;
+        found[1] += usize::from(devices.iter().any(|d| !d.revoked.is_empty()));
+    }
+    // Both have to happen for this to say anything.
+    assert!(found[0] > 0 && found[1] > 10, "{found:?}");
+}

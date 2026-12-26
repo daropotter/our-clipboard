@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! <profile>/membership.state                  creation record: owner key and group ID
-//! <profile>/membership/membership.sqlite3     revisions and this device's head
+//! <profile>/membership/membership.sqlite3     revisions, this device's head, applied removals
 //! <profile>/membership/membership.lock        held by the one open store
 //! ```
 //!
@@ -13,8 +13,20 @@
 //!
 //! **The head is this device's own choice and only moves forward.** It follows a revision while
 //! that revision has exactly one successor. Where two successors are known it stays, and it never
-//! crosses to another branch. A fork is read from [`MembershipStore::chain`]; removals on other
-//! branches are applied by [`Chain::trusted_members`].
+//! crosses to another branch. A fork is read from [`MembershipStore::chain`].
+//!
+//! **A removal on another branch is applied once and stays applied**, also when the device which has
+//! signed it is removed later. [`Chain::revoke`] says which ones are applied. They are written in the
+//! transaction which stores their revisions, since the revisions alone would not tell it any more.
+//! If a removal cannot be kept because there are too many branches or revisions already, the
+//! change is refused like any other, but the membership which it ends is still written down. This
+//! only takes trust away, so it needs no evidence later.
+//!
+//! **Not converging:** two devices at the same head can differ in whom they trust, if one of them had
+//! a removal before that of its signer, and the other one after it. The second one cannot tell it
+//! from the revenge of a removed device. No text passes between a device and one which it does not
+//! trust, so such a member gets text only from those who had not heard of its removal in time. An
+//! ordinary removal by any member with the right puts it out everywhere.
 //!
 //! **Not protected:** replacing the profile's membership files with an older, complete copy is not
 //! detected. The device trusts that older state until a peer shows it newer revisions. Deleting
@@ -25,7 +37,9 @@
 //! ([`super::pending`]): a device which is only asking to join has no group, and so no database of
 //! this store.
 use super::{
-    chain::{Chain, ChainError, ChainPolicy, JoinGrants, MAX_CHAIN_BYTES, Rejection, Status},
+    chain::{
+        Chain, ChainError, ChainPolicy, JoinGrants, MAX_CHAIN_BYTES, Rejection, Revoked, Status,
+    },
     *,
 };
 use crate::freshness::{self, StateError};
@@ -52,7 +66,13 @@ pub const MAX_BRANCH_REVISIONS: usize = 64;
 const MAX_REVISIONS: usize = super::chain::MAX_CHAIN_REVISIONS;
 /// Far above what a full chain needs; a larger file is not read.
 const MAX_DATABASE_BYTES: u64 = 16 * 1024 * 1024;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+/// Without the applied removals. Such a store is brought to the present version when it is opened.
+const FIRST_SCHEMA_VERSION: i64 = 1;
+/// Those of version 2.
+const REVOKED_TABLES: &str = "CREATE TABLE removals (id BLOB PRIMARY KEY NOT NULL);
+    CREATE TABLE ended (admission BLOB PRIMARY KEY NOT NULL);
+    PRAGMA user_version=2;";
 pub(crate) const DIRECTORY: &str = "membership";
 const DATABASE: &str = "membership.sqlite3";
 const LOCK: &str = "membership.lock";
@@ -60,7 +80,8 @@ const RECORD: &str = "membership.state";
 const RECORD_MAGIC: &[u8; 4] = b"OCMS";
 const RECORD_VERSION: u8 = 1;
 const RECORD_BYTES: usize = 4 + 1 + 32 + 32;
-const DIGEST_DOMAIN: &[u8] = b"our-clipboard/membership-store/v1\0";
+const FIRST_DIGEST_DOMAIN: &[u8] = b"our-clipboard/membership-store/v1\0";
+const DIGEST_DOMAIN: &[u8] = b"our-clipboard/membership-store/v2\0";
 
 /// Carries no name, key, identifier or path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,9 +107,10 @@ pub enum StoreError {
     Rejected(Rejection),
     /// A revision follows one which is neither stored nor offered; nothing was stored.
     MissingParents,
-    /// The revision or size limit of one group is reached; nothing was stored.
+    /// The revision or size limit of one group is reached. No revision was stored, but whom a
+    /// removal among them takes out is not trusted any more.
     Full,
-    /// The limit on competing branches is reached; nothing was stored.
+    /// The same for the limit on competing branches.
     TooManyBranches,
     Storage,
     /// An earlier commit failed, so what is on disk is unknown until the store is reopened.
@@ -142,6 +164,7 @@ pub struct MembershipStore {
     revisions: Vec<Revision>,
     ids: BTreeSet<RevisionId>,
     head: RevisionId,
+    revoked: Revoked,
     poisoned: bool,
 }
 
@@ -250,10 +273,26 @@ pub(crate) fn never_created(connection: &Connection) -> Result<bool, StoreError>
         && number(connection, "SELECT count(*) FROM sqlite_schema")? == 0)
 }
 
-fn digest_of(head: RevisionId, ids: &BTreeSet<RevisionId>) -> [u8; 32] {
+/// Lets tests end the process between two effects.
+fn crash_point() {
+    #[cfg(test)]
+    tests::crash_point();
+}
+
+fn first_digest_of(head: RevisionId, ids: &BTreeSet<RevisionId>) -> [u8; 32] {
     let mut content = head.0.to_vec();
     for id in ids {
         content.extend(id.0);
+    }
+    hash(FIRST_DIGEST_DOMAIN, &content)
+}
+fn digest_of(head: RevisionId, ids: &BTreeSet<RevisionId>, revoked: &Revoked) -> [u8; 32] {
+    let mut content = head.0.to_vec();
+    for set in [ids, &revoked.removals, &revoked.admissions] {
+        content.extend((set.len() as u64).to_be_bytes());
+        for id in set {
+            content.extend(id.0);
+        }
     }
     hash(DIGEST_DOMAIN, &content)
 }
@@ -285,6 +324,18 @@ fn advance(revisions: &[Revision], mut head: RevisionId) -> RevisionId {
     head
 }
 
+/// Where a device at `head` stands once it has all of `revisions`, which `chain` has judged, and what is
+/// revoked then.
+fn settle(
+    chain: &Chain<'_>,
+    revisions: &[Revision],
+    head: RevisionId,
+    revoked: &Revoked,
+) -> (RevisionId, Revoked) {
+    let next = advance(revisions, head);
+    (next, chain.revoke(head, next, revoked))
+}
+
 fn judge(group: GroupId, revisions: &[Revision]) -> Result<Chain<'_>, StoreError> {
     Chain::evaluate(group, revisions, POLICY).map_err(|error| match error {
         ChainError::TooManyRevisions | ChainError::TooLarge => StoreError::Full,
@@ -314,6 +365,39 @@ struct Saved {
     revisions: Vec<Revision>,
     ids: BTreeSet<RevisionId>,
     head: RevisionId,
+    revoked: Revoked,
+    version: i64,
+}
+
+fn read_ids(connection: &Connection, sql: &str) -> Result<BTreeSet<RevisionId>, StoreError> {
+    let corrupt = |_| StoreError::InvalidState;
+    let mut statement = connection.prepare(sql).map_err(corrupt)?;
+    let rows = statement
+        .query_map([], |row| row.get(0).map(RevisionId))
+        .map_err(corrupt)?;
+    let mut ids = BTreeSet::new();
+    for id in rows {
+        if ids.len() == MAX_REVISIONS || !ids.insert(id.map_err(corrupt)?) {
+            return Err(StoreError::InvalidState);
+        }
+    }
+    Ok(ids)
+}
+
+/// Whether these can be the applied removals of a device at `head`: each one is a removal on another
+/// branch, and none which has to be applied there is missing.
+fn is_consistent(chain: &Chain<'_>, head: RevisionId, revoked: &Revoked) -> bool {
+    let history: BTreeSet<RevisionId> = chain.lineage(head).collect();
+    let is_removal = |id| {
+        chain
+            .revision(id)
+            .is_some_and(|body| body.kind == RevisionKind::Remove)
+    };
+    revoked
+        .removals
+        .iter()
+        .all(|id| !history.contains(id) && is_removal(*id))
+        && chain.revoke(head, head, revoked) == *revoked
 }
 
 /// Reads and judges everything again; writes nothing.
@@ -325,7 +409,8 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
     if integrity != "ok" {
         return Err(StoreError::InvalidState);
     }
-    if number(connection, "PRAGMA user_version")? != SCHEMA_VERSION {
+    let version = number(connection, "PRAGMA user_version")?;
+    if ![FIRST_SCHEMA_VERSION, SCHEMA_VERSION].contains(&version) {
         return Err(StoreError::UnsupportedVersion);
     }
     let (saved_owner, group, head, digest): ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) = connection
@@ -375,16 +460,33 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
         || !ids.contains(&head)
         || advance(&revisions, head) != head
         || !within_branch_limits(&chain, ids.len(), head)
-        || digest != digest_of(head, &ids)
     {
         return Err(StoreError::InvalidState);
     }
+    let revoked = if version == FIRST_SCHEMA_VERSION {
+        if digest != first_digest_of(head, &ids) {
+            return Err(StoreError::InvalidState);
+        }
+        // What that version applied, except that a removal does not end a later membership.
+        chain.revoke(head, head, &Revoked::default())
+    } else {
+        let revoked = Revoked {
+            removals: read_ids(connection, "SELECT id FROM removals")?,
+            admissions: read_ids(connection, "SELECT admission FROM ended")?,
+        };
+        if digest != digest_of(head, &ids, &revoked) || !is_consistent(&chain, head, &revoked) {
+            return Err(StoreError::InvalidState);
+        }
+        revoked
+    };
     drop(chain);
     Ok(Saved {
         group,
         revisions,
         ids,
         head,
+        revoked,
+        version,
     })
 }
 
@@ -438,23 +540,48 @@ fn require_accepted<'a>(
     }
 }
 
+/// `added` are the new ones among `ids`. What is revoked already is left as it is.
 fn insert(
     connection: &Connection,
-    revisions: &[Revision],
+    added: &[Revision],
     head: RevisionId,
     ids: &BTreeSet<RevisionId>,
+    revoked: &Revoked,
 ) -> rusqlite::Result<()> {
-    for revision in revisions {
+    for revision in added {
         connection.execute(
             "INSERT INTO revisions VALUES (?1,?2)",
             params![id_of(revision).0, revision.to_wire()],
         )?;
     }
+    for (sql, set) in [
+        (
+            "INSERT OR IGNORE INTO removals VALUES (?1)",
+            &revoked.removals,
+        ),
+        (
+            "INSERT OR IGNORE INTO ended VALUES (?1)",
+            &revoked.admissions,
+        ),
+    ] {
+        for id in set {
+            connection.execute(sql, params![id.0])?;
+        }
+    }
     connection.execute(
         "UPDATE local SET head=?1,digest=?2 WHERE id=1",
-        params![head.0, digest_of(head, ids)],
+        params![head.0, digest_of(head, ids, revoked)],
     )?;
     Ok(())
+}
+
+/// Brings a store of the first version to the present one, in one transaction.
+fn migrate(connection: &mut Connection, saved: &Saved) -> rusqlite::Result<()> {
+    let transaction = connection.transaction()?;
+    transaction.execute_batch(REVOKED_TABLES)?;
+    insert(&transaction, &[], saved.head, &saved.ids, &saved.revoked)?;
+    crash_point();
+    transaction.commit()
 }
 
 impl MembershipStore {
@@ -513,14 +640,14 @@ impl MembershipStore {
                     id INTEGER PRIMARY KEY CHECK(id=1), owner BLOB NOT NULL,
                     group_id BLOB NOT NULL, head BLOB NOT NULL, digest BLOB NOT NULL
                 );
-                CREATE TABLE revisions (id BLOB PRIMARY KEY NOT NULL, wire BLOB NOT NULL);
-                PRAGMA user_version=1;",
+                CREATE TABLE revisions (id BLOB PRIMARY KEY NOT NULL, wire BLOB NOT NULL);",
             )?;
+            transaction.execute_batch(REVOKED_TABLES)?;
             transaction.execute(
                 "INSERT INTO local VALUES (1,?1,?2,?3,?3)",
                 params![owner, group.0, head.0],
             )?;
-            insert(&transaction, &revisions, head, &ids)?;
+            insert(&transaction, &revisions, head, &ids, &Revoked::default())?;
             transaction.commit()
         })();
         created.map_err(|_| StoreError::Storage)?;
@@ -534,12 +661,14 @@ impl MembershipStore {
             revisions,
             ids,
             head,
+            revoked: Revoked::default(),
             poisoned: false,
         })
     }
 
     /// Opens an existing store and judges its content again. Nothing is created or reset, except
-    /// that a creation record lost to a crash right after the database commit is written.
+    /// that a creation record lost to a crash right after the database commit is written, and that
+    /// a store of an earlier version is brought to the present one.
     pub fn open(profile: &Path, owner: [u8; 32]) -> Result<Self, StoreError> {
         let paths = Paths::new(profile);
         freshness::private_directory(&paths.profile)?;
@@ -559,7 +688,7 @@ impl MembershipStore {
         if !private_file(&paths.database)? {
             return Err(absent);
         }
-        let connection = connect(&paths)?;
+        let mut connection = connect(&paths)?;
         if never_created(&connection)? {
             return Err(if recorded.is_some() {
                 StoreError::InvalidState
@@ -573,6 +702,9 @@ impl MembershipStore {
             Some(_) => {}
             None => write_record(&paths, &owner, saved.group)?,
         }
+        if saved.version != SCHEMA_VERSION {
+            migrate(&mut connection, &saved).map_err(|_| StoreError::Storage)?;
+        }
         Ok(Self {
             connection,
             _lock: lock,
@@ -580,13 +712,15 @@ impl MembershipStore {
             revisions: saved.revisions,
             ids: saved.ids,
             head: saved.head,
+            revoked: saved.revoked,
             poisoned: false,
         })
     }
 
     /// Stores revisions, in any order, if every one is accepted together with those already
-    /// stored; otherwise nothing changes. Revisions already stored are ignored. The head moves as
-    /// far as the history allows without choosing between branches.
+    /// stored; otherwise nothing changes, except as [`StoreError::Full`] says. Revisions already
+    /// stored are ignored. The head moves as far as the history allows without choosing between
+    /// branches.
     pub fn append(&mut self, offered: &[Revision]) -> Result<(), StoreError> {
         self.healthy()?;
         let new = unknown(offered, &self.ids)?;
@@ -594,34 +728,97 @@ impl MembershipStore {
             return Ok(());
         }
         if self.revisions.len() + new.len() > MAX_REVISIONS {
+            self.revoke_only(&new)?;
             return Err(StoreError::Full);
         }
         let mut ids = self.ids.clone();
         ids.extend(new.keys());
         let mut revisions = self.revisions.clone();
         revisions.extend(new.values().map(|revision| (*revision).clone()));
-        let chain = judge(self.group, &revisions)?;
+        let chain = match judge(self.group, &revisions) {
+            Err(StoreError::Full) => {
+                self.revoke_only(&new)?;
+                return Err(StoreError::Full);
+            }
+            chain => chain?,
+        };
         require_accepted(&chain, new.keys())?;
-        let head = advance(&revisions, self.head);
+        let (head, revoked) = settle(&chain, &revisions, self.head, &self.revoked);
         if !within_branch_limits(&chain, ids.len(), head) {
+            self.revoke_only(&new)?;
             return Err(StoreError::TooManyBranches);
         }
         drop(chain);
 
         let added = &revisions[self.revisions.len()..];
-        let committed = (|| {
-            let transaction = self.connection.transaction()?;
-            insert(&transaction, added, head, &ids)?;
-            transaction.commit()
-        })();
-        if committed.is_err() {
-            self.poisoned = true;
-            return Err(StoreError::Storage);
-        }
+        self.commit(added, head, &ids, &revoked)?;
         self.revisions = revisions;
         self.ids = ids;
         self.head = head;
+        self.revoked = revoked;
         Ok(())
+    }
+
+    /// There is no room for these revisions. Writes down whom the removals among them take out,
+    /// after judging them beside the history of this device alone. If not even these two fit
+    /// together, nothing is known about them.
+    fn revoke_only(&mut self, new: &BTreeMap<RevisionId, &Revision>) -> Result<(), StoreError> {
+        let mut wanted: BTreeMap<RevisionId, &Revision> = new.clone();
+        wanted.extend(
+            self.history()?
+                .into_iter()
+                .map(|known| (id_of(known), known)),
+        );
+        // The offered revisions can follow one which is stored on another branch.
+        let mut parents: Vec<RevisionId> = (new.values())
+            .flat_map(|revision| revision.body().parents.clone())
+            .collect();
+        while let Some(parent) = parents.pop() {
+            let known = self.revisions.iter().find(|known| id_of(known) == parent);
+            if let Some(known) = known
+                && wanted.insert(parent, known).is_none()
+            {
+                parents.extend(&known.body().parents);
+            }
+        }
+        let revisions: Vec<Revision> = wanted.into_values().cloned().collect();
+        let Ok(chain) = judge(self.group, &revisions) else {
+            return Ok(());
+        };
+        let applied = chain.revoke(self.head, self.head, &self.revoked);
+        let ended = chain.ended(self.head, &applied);
+        // Those which are ended by a removal that is kept need nothing else.
+        let known = self.chain()?.ended(self.head, &self.revoked);
+        let mut revoked = self.revoked.clone();
+        revoked.admissions.extend(ended.difference(&known));
+        drop(chain);
+        if revoked == self.revoked {
+            return Ok(());
+        }
+        let ids = self.ids.clone();
+        self.commit(&[], self.head, &ids, &revoked)?;
+        self.revoked = revoked;
+        Ok(())
+    }
+
+    fn commit(
+        &mut self,
+        added: &[Revision],
+        head: RevisionId,
+        ids: &BTreeSet<RevisionId>,
+        revoked: &Revoked,
+    ) -> Result<(), StoreError> {
+        let committed = (|| {
+            let transaction = self.connection.transaction()?;
+            insert(&transaction, added, head, ids, revoked)?;
+            crash_point();
+            transaction.commit()
+        })();
+        crash_point();
+        committed.map_err(|_: rusqlite::Error| {
+            self.poisoned = true;
+            StoreError::Storage
+        })
     }
 
     #[cfg(test)]
@@ -653,6 +850,23 @@ impl MembershipStore {
     pub fn revisions(&self) -> Result<&[Revision], StoreError> {
         self.healthy()?;
         Ok(&self.revisions)
+    }
+
+    /// Grows with everything that is stored, so it tells whether there is something new.
+    pub fn entries(&self) -> Result<usize, StoreError> {
+        self.healthy()?;
+        Ok(self.revisions.len() + self.revoked.len())
+    }
+
+    /// The removals on other branches which have taken effect here.
+    pub fn revoked(&self) -> Result<&Revoked, StoreError> {
+        self.healthy()?;
+        Ok(&self.revoked)
+    }
+
+    /// The devices which this one trusts at its head: [`Chain::trusted_members`].
+    pub fn trusted_members(&self) -> Result<BTreeSet<[u8; 32]>, StoreError> {
+        Ok(self.chain()?.trusted_members(self.head, &self.revoked))
     }
 
     /// The history of this device's head, oldest first. Other branches are left out.

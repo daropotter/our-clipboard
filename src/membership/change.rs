@@ -113,7 +113,9 @@ impl JoinOffer {
     ) -> Result<Self, ChangeError> {
         let head = store.head()?;
         let chain = store.chain()?;
-        if chain.status() != Status::Head(head) {
+        // A removal on another branch would be unknown to the new device, which could then not be told
+        // that the one it takes out is not trusted here.
+        if chain.status() != Status::Head(head) || !store.revoked()?.is_empty() {
             return Err(ChangeError::Conflict);
         }
         let body = chain.revision(head).ok_or(StoreError::InvalidState)?;

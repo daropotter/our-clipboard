@@ -110,6 +110,20 @@ fn remove(parent: &Revision, by: u8, gone: u8) -> Revision {
 fn evaluate(revisions: &[Revision]) -> Chain<'_> {
     Chain::evaluate(group(), revisions, ANY).unwrap()
 }
+/// What a device standing at `head` trusts if everything arrives there at once.
+fn trusted(chain: &Chain<'_>, head: RevisionId) -> BTreeSet<[u8; 32]> {
+    chain.trusted_members(head, &chain.revoke(head, head, &Revoked::default()))
+}
+fn may_exchange(
+    chain: &Chain<'_>,
+    own_head: RevisionId,
+    own: &[u8; 32],
+    peer_head: RevisionId,
+    peer: &[u8; 32],
+) -> bool {
+    let revoked = chain.revoke(own_head, own_head, &Revoked::default());
+    chain.may_exchange((own_head, own), (peer_head, peer), &revoked)
+}
 fn conflict<'a>(chain: &'a Chain<'_>) -> (&'a [RevisionId], RevisionId) {
     match chain.status() {
         Status::Conflict {
@@ -440,9 +454,9 @@ fn two_children_are_a_conflict_whatever_their_length() {
         (&ascending(&[&left, &longer, &third])[..], id(head))
     );
     // Nothing is unioned: each head keeps exactly its own list.
-    assert_eq!(chain.trusted_members(id(&left)).len(), 4); // 4 is removed by `third`
-    assert!(!chain.trusted_members(id(&left)).contains(&key(6)));
-    assert!(!chain.trusted_members(id(&longer)).contains(&key(5)));
+    assert_eq!(trusted(&chain, id(&left)).len(), 4); // 4 is removed by `third`
+    assert!(!trusted(&chain, id(&left)).contains(&key(6)));
+    assert!(!trusted(&chain, id(&longer)).contains(&key(5)));
 }
 
 #[test]
@@ -464,16 +478,16 @@ fn heads_relate_and_text_crosses_only_between_equal_heads() {
     ] {
         assert_eq!(chain.relation(own, peer), relation);
         assert_eq!(
-            chain.may_exchange(own, &key(1), peer, &key(2)),
+            may_exchange(&chain, own, &key(1), peer, &key(2)),
             relation == HeadRelation::Same
         );
     }
     assert_eq!(chain.relation(id(older), own), HeadRelation::PeerAhead);
     assert_eq!(chain.relation(unknown, own), HeadRelation::Unknown);
     // Both devices have to be members at that head.
-    assert!(!chain.may_exchange(own, &key(1), own, &key(6)));
-    assert!(!chain.may_exchange(own, &key(6), own, &key(1)));
-    assert!(chain.trusted_members(unknown).is_empty());
+    assert!(!may_exchange(&chain, own, &key(1), own, &key(6)));
+    assert!(!may_exchange(&chain, own, &key(6), own, &key(1)));
+    assert!(trusted(&chain, unknown).is_empty());
 }
 
 #[test]
@@ -488,14 +502,32 @@ fn a_removed_member_adding_concurrently_does_not_return() {
     let chain = evaluate(&set);
     conflict(&chain);
     // Where the removal is known, the other branch changes nothing.
-    assert_eq!(chain.trusted_members(id(&removal)), keys(&[1, 3, 4]));
+    assert_eq!(trusted(&chain, id(&removal)), keys(&[1, 3, 4]));
     // On the other branch the removal applies at once, because 1 may still remove there.
-    assert_eq!(chain.trusted_members(id(&addition)), keys(&[1, 3, 4, 5]));
-    assert!(!chain.may_exchange(id(&addition), &key(1), id(&addition), &key(2)));
-    assert!(!chain.may_exchange(id(&addition), &key(2), id(&addition), &key(1)));
-    assert!(chain.may_exchange(id(&addition), &key(1), id(&addition), &key(5)));
+    assert_eq!(trusted(&chain, id(&addition)), keys(&[1, 3, 4, 5]));
+    assert!(!may_exchange(
+        &chain,
+        id(&addition),
+        &key(1),
+        id(&addition),
+        &key(2)
+    ));
+    assert!(!may_exchange(
+        &chain,
+        id(&addition),
+        &key(2),
+        id(&addition),
+        &key(1)
+    ));
+    assert!(may_exchange(
+        &chain,
+        id(&addition),
+        &key(1),
+        id(&addition),
+        &key(5)
+    ));
     // A member which has not moved yet drops the removed device too.
-    assert_eq!(chain.trusted_members(id(head)), keys(&[1, 3, 4]));
+    assert_eq!(trusted(&chain, id(head)), keys(&[1, 3, 4]));
 }
 
 #[test]
@@ -508,19 +540,16 @@ fn a_removal_counts_only_if_its_signer_may_remove_here() {
     let mut set = history.clone();
     set.extend([no_3.clone(), no_1.clone()]);
     let chain = evaluate(&set);
-    assert_eq!(chain.trusted_members(id(&no_3)), keys(&[1, 2, 4]));
-    assert_eq!(chain.trusted_members(id(&no_1)), keys(&[2, 3, 4]));
-    assert_eq!(chain.trusted_members(id(head)), keys(&[2, 4]));
+    assert_eq!(trusted(&chain, id(&no_3)), keys(&[1, 2, 4]));
+    assert_eq!(trusted(&chain, id(&no_1)), keys(&[2, 3, 4]));
+    assert_eq!(trusted(&chain, id(head)), keys(&[2, 4]));
 
     // A device already removed cannot remove anyone here with a branch from the old state.
     let without_3 = remove(head, 1, 3);
     let revenge = remove(head, 3, 2);
     let mut set = history.clone();
     set.extend([without_3.clone(), revenge]);
-    assert_eq!(
-        evaluate(&set).trusted_members(id(&without_3)),
-        keys(&[1, 2, 4])
-    );
+    assert_eq!(trusted(&evaluate(&set), id(&without_3)), keys(&[1, 2, 4]));
 }
 
 #[test]
@@ -533,14 +562,14 @@ fn replaying_old_revisions_does_not_undo_a_removal() {
     set.extend(history.clone()); // every old revision again, including the one admitting 2
     let chain = evaluate(&set);
     assert_eq!(chain.status(), Status::Head(id(&removal)));
-    assert_eq!(chain.trusted_members(id(&removal)), keys(&[1, 3, 4]));
+    assert_eq!(trusted(&chain, id(&removal)), keys(&[1, 3, 4]));
 
     // A later, properly signed join brings the device back.
     let again = join(&removal, 1, 2, ADD);
     set.push(again.clone());
     let chain = evaluate(&set);
     assert_eq!(chain.status(), Status::Head(id(&again)));
-    assert_eq!(chain.trusted_members(id(&again)), keys(&[1, 2, 3, 4]));
+    assert_eq!(trusted(&chain, id(&again)), keys(&[1, 2, 3, 4]));
 }
 
 fn permute<T: Clone>(items: &mut [T], from: usize, visit: &mut dyn FnMut(&[T])) {
@@ -565,7 +594,7 @@ fn snapshot(chain: &Chain<'_>, set: &[Revision]) -> String {
                 (
                     chain.revision(id).is_some(),
                     chain.rejection(id),
-                    chain.trusted_members(id),
+                    trusted(chain, id),
                 ),
             )
         })
@@ -695,17 +724,29 @@ fn random_histories_match_a_reference_model() {
                     .find(|(known, ..)| id(known) == parent)
                     .and_then(|(known, ..)| known.body().parents.first().copied());
             }
-            let mut trusted: BTreeSet<u8> = members.keys().copied().collect();
+            let mut trusted_seeds: BTreeSet<u8> = members.keys().copied().collect();
             for (other, _, removed) in &accepted {
+                // The history is newest first, so this is where the present membership began.
+                let ends_here = |gone: &u8| {
+                    let began = history.iter().take_while(|at| {
+                        let mut known = accepted.iter();
+                        let known = known.find(|(known, ..)| id(known) == **at).unwrap();
+                        known.1.contains_key(gone)
+                    });
+                    began
+                        .last()
+                        .is_some_and(|began| chain.is_ancestor(*began, id(other)))
+                };
                 if let Some((by, gone)) = removed
                     && !history.contains(&id(other))
+                    && ends_here(gone)
                     && members.get(by).is_some_and(|held| held & REMOVE != 0)
                 {
-                    trusted.remove(gone);
+                    trusted_seeds.remove(gone);
                 }
             }
-            let trusted: BTreeSet<_> = trusted.into_iter().map(key).collect();
-            assert_eq!(chain.trusted_members(id(own)), trusted, "case {case}");
+            let expected: BTreeSet<_> = trusted_seeds.into_iter().map(key).collect();
+            assert_eq!(trusted(&chain, id(own)), expected, "case {case}");
         }
     }
     assert!(outcomes.iter().all(|count| *count > 50), "{outcomes:?}");

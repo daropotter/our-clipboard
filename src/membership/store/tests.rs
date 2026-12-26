@@ -1,7 +1,9 @@
 use super::*;
 use crate::freshness::STATE_TEST_LOCK;
 use StoreError as E;
-use std::sync::MutexGuard;
+use std::{cell::Cell, sync::MutexGuard};
+
+mod removals;
 
 const HELPER_PROFILE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_PROFILE";
 const HELPER_MODE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_MODE";
@@ -171,7 +173,7 @@ fn history_and_head_survive_reopen() {
     let chain = store.chain().unwrap();
     assert_eq!(chain.status(), Status::Head(saved.0));
     assert_eq!(
-        chain.trusted_members(saved.0),
+        store.trusted_members().unwrap(),
         [key(1), key(2), key(3)].into_iter().collect()
     );
     drop(chain);
@@ -270,7 +272,7 @@ fn a_fork_is_kept_and_reported_after_reopen() {
         }
     );
     // The removal on the other branch is applied all the same.
-    assert!(!chain.trusted_members(id_of(&ours)).contains(&key(2)));
+    assert!(!store.trusted_members().unwrap().contains(&key(2)));
 }
 
 #[test]
@@ -391,6 +393,18 @@ fn helper(directory: &Path, mode: &str, succeeds: bool) {
     assert_eq!(output.status.success(), succeeds, "helper: {mode}");
 }
 
+thread_local! {
+    /// How many crash points this thread still passes. None in all tests but the helper.
+    static CRASH_AFTER: Cell<Option<u32>> = const { Cell::new(None) };
+}
+pub(super) fn crash_point() {
+    if let Some(left) = CRASH_AFTER.get() {
+        CRASH_AFTER.set(Some(
+            left.checked_sub(1).unwrap_or_else(|| std::process::abort()),
+        ));
+    }
+}
+
 /// Does nothing unless started by [`helper`].
 #[test]
 fn crash_helper() {
@@ -403,6 +417,9 @@ fn crash_helper() {
     if mode == "busy" {
         assert_eq!(open_error(&directory), E::Busy);
         return;
+    }
+    if let Some(at) = mode.strip_prefix("change ") {
+        removals::die_in_a_change(&directory, at.parse().unwrap());
     }
     let store = open(&directory).unwrap();
     // Die inside a transaction which already rewrote pages of the database file.
@@ -523,7 +540,7 @@ fn a_damaged_record_is_refused() {
 fn damaged_rows_and_unknown_versions_are_refused() {
     let _serial = serial();
     for (statement, error) in [
-        ("PRAGMA user_version=2", E::UnsupportedVersion),
+        ("PRAGMA user_version=3", E::UnsupportedVersion),
         ("PRAGMA user_version=0", E::UnsupportedVersion),
         ("DROP TABLE local", E::InvalidState),
         ("DROP TABLE revisions", E::InvalidState),
@@ -595,7 +612,7 @@ fn a_head_moved_back_on_disk_is_refused() {
         .unwrap()
         .execute(
             "UPDATE local SET head=?1,digest=?2",
-            params![older.0, digest_of(older, &ids)],
+            params![older.0, digest_of(older, &ids, &Revoked::default())],
         )
         .unwrap();
     assert_eq!(open_error(directory.path()), E::InvalidState);
