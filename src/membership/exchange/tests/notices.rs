@@ -240,3 +240,34 @@ fn a_member_which_knows_already_says_so() {
         let _ = member.stored_head();
     }
 }
+
+/// The member does not trust the device any more, but this notice is about no membership, so it is not kept.
+#[test]
+fn a_notice_without_effect_is_not_reported_as_known() {
+    let _serial = serial();
+    let history = history();
+    let gone = with(history.clone(), |head| remove(head, OWNER, LEAVER));
+    let mut member = Device::new(PEER, &gone);
+    let wrong = leaves(LEAVER, &history[1], &history[2]);
+    let (from_member, peer) = (hello(LEAVER, &history[1]), key(LEAVER));
+    let script = [
+        from_member.to_wire(),
+        batch(&[]),
+        batch(&[]),
+        notices_message(&[&wrong]),
+        message(TOLD),
+    ]
+    .concat();
+    let (from, all, mut sent) = (introduction(PEER), Contents::WithRemovals, Vec::new());
+    let met = meet_with(
+        member.shared(),
+        &peer,
+        from,
+        all,
+        &mut &script[..],
+        &mut sent,
+    );
+    assert_eq!(met.unwrap_err(), ExchangeError::NothingNew);
+    assert!(sent.ends_with(&[&message(ANSWER)[..], &[0]].concat()));
+    assert!(!member.trusts(LEAVER));
+}
