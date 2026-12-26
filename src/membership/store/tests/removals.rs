@@ -1,5 +1,6 @@
 //! Removals on other branches: which ones take effect, and that they stay in effect.
 use super::*;
+use crate::membership::change::{ChangeError, JoinOffer, NO_RIGHTS};
 
 /// The members of [`start`], and one which joins later. `LOST` is the one to be removed.
 const OTHER: u8 = 2;
@@ -467,6 +468,29 @@ fn the_revenge_of_a_removed_device_has_no_effect_without_room_either() {
     );
     assert!(trusts(&store, LOST));
     assert_eq!(store.entries(), entries);
+}
+
+/// The new device would trust whom this one does not. Once the list says it as well, nothing is left of it.
+#[test]
+fn a_removal_without_room_stops_pairing_only_until_the_list_agrees() {
+    let _serial = serial();
+    let fork = fork();
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    let offer = |store: &_| JoinOffer::new(store, key(OWNER), NO_RIGHTS).map(|_| ());
+    // The history stands in for one which leaves no room for the branch. That one is not kept.
+    let real = store.revisions.clone();
+    store.revisions.resize(MAX_REVISIONS, real[0].clone());
+    let removal = std::slice::from_ref(&fork.removal);
+    assert_eq!(store.append(removal), Err(E::Full));
+    store.revisions = real;
+    assert!(!trusts(&store, LOST));
+    assert_eq!(offer(&store), Err(ChangeError::Conflict));
+    store
+        .append(&[remove(fork.history.last().unwrap(), OWNER, LOST)])
+        .unwrap();
+    assert!(!store.revoked().unwrap().is_empty());
+    assert_eq!(offer(&store), Ok(()));
 }
 
 /// What a device knows, without a disk.
