@@ -374,18 +374,19 @@ fn lock(store: &Mutex<MembershipStore>) -> Result<MutexGuard<'_, MembershipStore
         .lock()
         .map_err(|_| ExchangeError::Store(StoreError::Poisoned))
 }
-/// Where this device stands as far as the peer knows.
+/// Where this device stands as far as the peer knows. Another connection may well store a branch meanwhile
+/// which changes neither of the two: that is no reason to begin again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Place {
     head: RevisionId,
-    /// See [`MembershipStore::entries`].
-    entries: usize,
+    /// How many removals from other branches are in force. They only ever become more.
+    revoked: usize,
 }
 impl Place {
     fn of(store: &MembershipStore) -> Result<Self> {
         Ok(Self {
             head: store.head()?,
-            entries: store.entries()?,
+            revoked: store.revoked()?.len(),
         })
     }
 }
@@ -649,7 +650,7 @@ fn puts_out(
         && (before.body().members.iter()).any(|member| member.key == *own)
         && body.members.iter().all(|member| member.key != *own)
         && is_later(own)
-        && (body.signers.iter()).all(|signer| may_remove(signer) && is_later(signer))
+        && matches!(&body.signers[..], [signer] if may_remove(signer) && is_later(signer))
         && removal.verify_signatures().is_ok())
 }
 

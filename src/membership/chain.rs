@@ -566,7 +566,8 @@ impl<'a> Chain<'a> {
     /// arrives **together** with the removal of its signer counts, as if it had come first: it only
     /// narrows access, and whoever delivers the two could have delivered them one after the other. A
     /// removal by a device which was out before it arrived has no effect, and gets none by a later
-    /// pairing of that device. Except if that one has left itself, and says that it knew the removal. Nor has one which ends no membership at `to`: see [`Self::puts_out`].
+    /// pairing of that device. Except if that one has left itself, and says that it knew the removal. Nor
+    /// has one which ends no membership at `to`: see [`Self::puts_out`].
     ///
     /// Removals which were known but had no effect are judged again each time, because their signer
     /// may have become a member here meanwhile. This makes the result the same as if they came now.
@@ -652,15 +653,27 @@ impl<'a> Chain<'a> {
         })
     }
 
-    /// The notices inside these accepted revisions which end a membership.
+    /// Whether the membership which this notice ends is the last one of its device as far as `at` tells.
+    pub(super) fn is_about_the_last(&self, at: RevisionId, notice: &LeaveNotice) -> bool {
+        (self.lineage(at).find(|id| self.admits(*id, &notice.device))).is_none_or(|last| {
+            last == notice.admitted_at || !self.is_ancestor(notice.admitted_at, last)
+        })
+    }
+
+    /// The notices inside these accepted revisions which end a membership. Only a removal of the device itself
+    /// can carry one. If any other could, a device would still be in the list after it, and could go on to
+    /// change that list for those who come later, while all others count it as gone.
     pub(super) fn embedded_notices(
         &self,
         group: GroupId,
         within: impl Iterator<Item = RevisionId>,
     ) -> Vec<&'a LeaveNotice> {
         within
-            .filter_map(|id| self.revision(id))
-            .flat_map(|body| &body.leave_notices)
+            .filter_map(|id| self.accepted.get(&id))
+            .flat_map(|Node { body, removed }| {
+                let own = move |notice: &&LeaveNotice| *removed == Some(notice.device);
+                body.leave_notices.iter().filter(own)
+            })
             .filter(|notice| self.admits(notice.admitted_at, &notice.device))
             .filter(|notice| notice.verify(group).is_ok())
             .collect()

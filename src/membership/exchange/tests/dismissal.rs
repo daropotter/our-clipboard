@@ -115,6 +115,22 @@ fn a_removed_device_stores_its_removal_and_nothing_else() {
     }
 }
 
+/// It has missed only the change which it is shown as well.
+#[test]
+fn a_removed_device_which_has_missed_one_change_can_still_check_its_removal() {
+    let _serial = serial();
+    for contents in [Contents::History, Contents::WithRemovals] {
+        let story = story(1);
+        assert_eq!(story.missed.len(), 1);
+        let mut lost = Device::new(LOST, &story.known);
+        let (said, met) = told(&story.owner(), &lost, &story.removal, contents);
+        assert_eq!(said, Ok(Answer::Stored));
+        assert_eq!(met.unwrap_err(), ExchangeError::NotAMember);
+        assert_eq!(lost.stored_head(), id(&story.removal));
+        assert!(!lost.trusts(LOST));
+    }
+}
+
 /// It cannot check the way to its removal, which it is not told. But the signature is by a member which
 /// may remove it here.
 #[test]
@@ -164,6 +180,10 @@ fn only_a_removal_by_who_may_do_that_is_believed() {
     let unknown = join(&missed, PEER, 8, false);
     let mut forged = remove(&unknown, PEER, LOST).to_wire();
     *forged.last_mut().unwrap() ^= 1;
+    // Nobody takes that for a removal, although both may remove devices.
+    let mut by_two = remove(&unknown, PEER, LOST).body().clone();
+    by_two.signers = vec![key(OWNER), key(PEER)];
+    by_two.signers.sort();
     // Device 5 has never been on this way.
     let elsewhere = with(pair(), |head| join(head, OWNER, 5, false));
     let elsewhere = with(elsewhere, |head| join(head, OWNER, 6, false));
@@ -177,6 +197,7 @@ fn only_a_removal_by_who_may_do_that_is_believed() {
             remove(&unknown, 4, LOST),
             false,
         ),
+        ("by two managers", &unknown, sign(by_two), false),
         ("by nobody here", &unknown, remove(&unknown, 5, LOST), false),
         (
             "of another device",

@@ -456,7 +456,7 @@ impl Peers {
     }
     /// Follow the membership store, which connections change from their own threads. The channels
     /// of devices which are no longer trusted are closed and returned, new members get one. None if
-    /// nothing was stored. Whether the head has moved is for the session to compare.
+    /// nothing was stored which changes whom this device follows or trusts. Whether the head has moved is for the session to compare.
     fn follow(&mut self, now: u64, status: &mut Reporter) -> Result<Option<Vec<Channel>>> {
         let Some(roster) = &mut self.roster else {
             return Ok(None);
@@ -464,7 +464,12 @@ impl Peers {
         let Some(standing) = roster.member.moved(&roster.standing)? else {
             return Ok(None);
         };
+        let known = &roster.standing;
+        let same = (standing.head, standing.revoked) == (known.head, known.revoked);
         roster.follow(standing)?;
+        if same {
+            return Ok(None);
+        }
         let outdated = roster.outdated(&self.channels);
         let nobody = roster.standing.peers.is_empty();
         let mut closed = Vec::new();
