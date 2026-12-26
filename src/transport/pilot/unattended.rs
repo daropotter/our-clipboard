@@ -41,8 +41,7 @@ pub(crate) fn credentials(args: &[String]) -> std::result::Result<(), &'static s
             let peer =
                 crate::identity::load_peer(profile, name, &owner).map_err(|e| e.message())?;
             ApprovedPair::new(owner.clone(), peer).map_err(|_| NOT_ANOTHER_DEVICE)?;
-            PeerState::inspect(&directory, owner.public_key(), peer)
-                .map_err(wire::state_message)?;
+            usable_state(&directory, owner.public_key(), peer)?;
         } else {
             in_a_group(&directory, owner.clone())?;
         }
@@ -60,6 +59,19 @@ pub(crate) fn credentials(args: &[String]) -> std::result::Result<(), &'static s
     }
     #[cfg(not(feature = "os-keyring"))]
     Err("Starting at login needs a stored relay token, and this build has no os-keyring feature.")
+}
+/// Whether a client could use the admission state of an approved pair. One which already does has
+/// checked it.
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+fn usable_state(
+    directory: &Path,
+    owner: [u8; 32],
+    peer: [u8; 32],
+) -> std::result::Result<(), &'static str> {
+    match PeerState::inspect(directory, owner, peer) {
+        Ok(_) | Err(crate::freshness::StateError::Busy) => Ok(()),
+        Err(error) => Err(wire::state_message(error)),
+    }
 }
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 const GROUP_IN_USE: &str = "The group of this profile is in use, so it could not be checked. End the client or the pairing which uses it, and run this again.";
@@ -127,6 +139,19 @@ mod tests {
         std::fs::write(&marker, b"").unwrap();
         assert_eq!(paused(), Ok(true));
         assert!(settings(&args(&["--no-clipboard", "--relay-ca", file])).is_err());
+    }
+    #[test]
+    fn the_state_of_a_pair_may_be_missing_or_in_use_but_not_damaged() {
+        let _serial = members::serial();
+        let (owner, peer) = (members::key(members::OWNER), members::key(2));
+        let profile = members::profile();
+        assert_eq!(usable_state(profile.path(), owner, peer), Ok(()));
+        let running = PeerState::acquire(profile.path(), owner, peer).unwrap();
+        assert_eq!(usable_state(profile.path(), owner, peer), Ok(()));
+        drop(running);
+        let record = format!("peers/{}.state", PeerState::identifier(owner, peer));
+        crate::private::create_new(&profile.path().join(record)).unwrap();
+        assert!(usable_state(profile.path(), owner, peer).is_err());
     }
     #[test]
     fn only_a_member_with_another_device_is_in_a_group() {
