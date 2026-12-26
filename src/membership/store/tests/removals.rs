@@ -538,6 +538,62 @@ fn a_removal_without_room_stops_pairing_only_until_the_list_agrees() {
     assert_eq!(offer(&store), Ok(()));
 }
 
+/// Whom the members look for, and what they show it.
+#[test]
+fn the_latest_removal_of_each_device_which_is_out_can_be_shown_to_it() {
+    let _serial = serial();
+    let fork = fork();
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    let mut add = |revision: &Revision| {
+        store.append(std::slice::from_ref(revision)).unwrap();
+        let dismissed = store.dismissed().unwrap();
+        let seed = |wanted: [u8; 32]| (1..40).find(|seed| key(*seed) == wanted).unwrap();
+        let of = |(key, by): &([u8; 32], Revision)| (seed(*key), id_of(by));
+        dismissed.iter().map(of).collect::<Vec<_>>()
+    };
+    assert_eq!(add(&fork.ours), []);
+    // On another branch, of a device which is still listed here.
+    let elsewhere = (LOST, id_of(&fork.removal));
+    assert_eq!(add(&fork.removal), [elsewhere]);
+    let gone = (OTHER, id_of(&fork.without_other));
+    assert_eq!(add(&fork.without_other), [gone, elsewhere]);
+    // The own history says it as well. The device may know that branch or this one.
+    let without = remove(&fork.without_other, OWNER, LOST);
+    assert_eq!(add(&without), [(LOST, id_of(&without)), gone]);
+    // It is a member again, and then out again.
+    let back = join(&without, OWNER, LOST, false);
+    assert_eq!(add(&back), [gone]);
+    let again = remove(&back, OWNER, LOST);
+    assert_eq!(add(&again), [(LOST, id_of(&again)), gone]);
+    let mut tip = again;
+    // Several branches put out the same device, which is still listed. The one which is furthest on counts,
+    // whatever its ID is.
+    for new in [40, 41, 42] {
+        let directory = profile();
+        let mut store = create(directory.path(), &fork.history).unwrap();
+        let base = fork.history.last().unwrap();
+        let further = join(base, OTHER, new, false);
+        let removals = [remove(base, OTHER, LOST), remove(&further, OTHER, LOST)];
+        store.append(std::slice::from_ref(&fork.ours)).unwrap();
+        store
+            .append(&[further, removals[0].clone(), removals[1].clone()])
+            .unwrap();
+        assert_eq!(
+            store.dismissed(),
+            Ok(vec![(key(LOST), removals[1].clone())])
+        );
+    }
+    for seed in 20..30 {
+        let joined = join(&tip, OWNER, seed, false);
+        add(&joined);
+        tip = remove(&joined, OWNER, seed);
+        add(&tip);
+    }
+    let left: Vec<u8> = add(&tip).into_iter().map(|(seed, _)| seed).collect();
+    assert_eq!(left, [29, 28, 27, 26, 25, 24, 23, 22]);
+}
+
 /// What a device knows, without a disk.
 pub(super) struct InMemory {
     pub revisions: Vec<Revision>,

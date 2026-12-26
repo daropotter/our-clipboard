@@ -65,6 +65,8 @@ pub(crate) const POLICY: ChainPolicy = ChainPolicy {
 pub const MAX_STORED_HEADS: usize = 8;
 /// Most revisions kept outside the history of this device's head.
 pub const MAX_BRANCH_REVISIONS: usize = 64;
+/// How many removed devices are still told that they are.
+const MAX_DISMISSED: usize = 8;
 const MAX_REVISIONS: usize = super::chain::MAX_CHAIN_REVISIONS;
 /// Far above what a full chain needs; a larger file is not read.
 const MAX_DATABASE_BYTES: u64 = 16 * 1024 * 1024;
@@ -804,12 +806,23 @@ impl MembershipStore {
         history: &[Revision],
         beside: &[Revision],
     ) -> Result<(), StoreError> {
+        self.append_if(history, beside, |_| true).map(|_| ())
+    }
+
+    /// The same, but only if `accept` agrees with whom this device would trust then. Otherwise nothing is
+    /// stored, and this is false.
+    pub fn append_if(
+        &mut self,
+        history: &[Revision],
+        beside: &[Revision],
+        accept: impl FnOnce(&BTreeSet<[u8; 32]>) -> bool,
+    ) -> Result<bool, StoreError> {
         self.healthy()?;
         let new = unknown(history, &self.ids)?;
         let known = self.ids.iter().chain(new.keys()).copied().collect();
         let others = unknown(beside, &known)?;
         if new.is_empty() && others.is_empty() {
-            return Ok(());
+            return Ok(accept(&self.trusted_members()?));
         }
         let stored = self.revisions.len();
         let mut all = self.revisions.clone();
@@ -835,11 +848,14 @@ impl MembershipStore {
             }
         };
         let (head, revoked) = settled(kept);
+        if !accept(&chain.trusted_members(head, &revoked)) {
+            return Ok(false);
+        }
         drop(chain);
         if kept > stored || revoked != self.revoked {
             self.commit(&all[stored..kept], head, revoked)?;
         }
-        refused.map_or(Ok(()), Err)
+        refused.map_or(Ok(true), Err)
     }
 
     /// Stores `added`, which have been judged, with where they lead.
@@ -927,6 +943,16 @@ impl MembershipStore {
     /// The devices which this one trusts at its head: [`Chain::trusted_members`].
     pub fn trusted_members(&self) -> Result<BTreeSet<[u8; 32]>, StoreError> {
         Ok(self.chain()?.trusted_members(self.head, &self.revoked))
+    }
+
+    /// The devices which were removed last and are not trusted here, each with the revision which has
+    /// removed it. That one may be shown to the device; see [`super::exchange::dismiss`].
+    pub fn dismissed(&self) -> Result<Vec<([u8; 32], Revision)>, StoreError> {
+        let removals = self.chain()?.dismissed(self.head, &self.revoked);
+        let revision = |id| self.revisions.iter().find(|known| id_of(known) == id);
+        Ok((removals.into_iter().take(MAX_DISMISSED))
+            .filter_map(|(key, id)| Some((key, revision(id)?.clone())))
+            .collect())
     }
 
     /// The revisions which follow the own head directly. Not what a device has signed which is out here: that

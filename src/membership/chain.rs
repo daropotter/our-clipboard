@@ -590,6 +590,40 @@ impl<'a> Chain<'a> {
         revoked
     }
 
+    /// The devices which were removed and are not trusted at `at`, the latest first, each with the
+    /// removal which has ended its last membership. One whose removal could not be kept is left out.
+    pub(super) fn dismissed(
+        &self,
+        at: RevisionId,
+        revoked: &Revoked,
+    ) -> Vec<([u8; 32], RevisionId)> {
+        let trusted = self.trusted_members(at, revoked);
+        let elsewhere = revoked.removals.iter().copied();
+        let elsewhere = elsewhere.filter(|removal| self.ends_at(at, *removal));
+        // After a removal in its own history, a device which is listed has come back.
+        let listed = |key: &[u8; 32]| {
+            let own = self.revision(at);
+            own.is_some_and(|own| find(own, key).is_some())
+        };
+        let own = (self.lineage(at)).filter(|removal| {
+            let removed = self.accepted[removal].removed;
+            removed.is_some_and(|key| !listed(&key))
+        });
+        let height = |removal: &RevisionId| self.accepted[removal].body.height;
+        let mut removals: Vec<RevisionId> = elsewhere.chain(own).collect();
+        removals.sort_by_key(|removal| std::cmp::Reverse(height(removal)));
+        let mut out: Vec<([u8; 32], RevisionId)> = Vec::new();
+        for removal in removals {
+            if let Some(key) = self.accepted[&removal].removed
+                && !trusted.contains(&key)
+                && out.iter().all(|(known, _)| *known != key)
+            {
+                out.push((key, removal));
+            }
+        }
+        out
+    }
+
     /// These removals in the form for [`Revoked::unkept`], for a device which keeps only `kept`.
     pub(super) fn unkept<'b>(
         &self,

@@ -27,6 +27,13 @@ pub(super) struct Context {
     /// See [`crate::membership::exchange::Agreement`].
     pub revoked: usize,
 }
+/// What the membership exchange has in this version of the group protocol.
+pub(super) fn contents_of(version: u8) -> Contents {
+    match version {
+        0..=2 => Contents::History,
+        _ => Contents::WithRemovals,
+    }
+}
 /// Bounds the membership exchange, which can carry a whole history.
 const MEET_LIMIT: Duration = Duration::from_secs(60);
 /// How long a connected peer may take for its hello. In a test it may first have to wait for the
@@ -509,11 +516,7 @@ impl Reconnector {
                             0 | 1 => Version::First,
                             _ => Version::Second,
                         };
-                        let contents = match agreed {
-                            0..=2 => Contents::History,
-                            _ => Contents::WithRemovals,
-                        };
-                        let end = (member.0, member.1, contents);
+                        let end = (member.0, member.1, contents_of(agreed));
                         Link::open_member(input, output, own, end, version, guard, setup)?
                     }
                     None => Link::open(input, output, own, Some(expected), guard, setup)

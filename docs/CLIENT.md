@@ -181,7 +181,8 @@ our-clipboard client run --group --replace-clipboard \
 - A group has no TTL of its own. The limit is 30 seconds, and `--ttl-ms` makes it
   shorter on this device.
 - Five devices use 20 relay connections in 10 rooms; a [relay](RELAY-HOSTING.md) has 32
-  connections. `pilot` and `pilot preflight` do not support groups.
+  connections. Each running member uses one more, about two thirds of the time, while it looks for a
+  [removed device](PAIRING.md#removing-a-device) which was not told yet: the last eight, in turn. `pilot` and `pilot preflight` do not support groups.
 
 ### Versions in a group
 

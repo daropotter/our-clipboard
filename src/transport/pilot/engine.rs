@@ -405,6 +405,7 @@ impl Peers {
                 own.watermark.store(durable.watermark(), Ordering::Relaxed);
             }
             self.follow(now, status)?;
+            self.dismiss(now);
             for at in 0..self.channels.len() {
                 let link = match self.channels[at].dial(own, now, supervision)? {
                     Outcome::Met(link) => link,
@@ -465,7 +466,7 @@ impl Peers {
         };
         let known = &roster.standing;
         let same = (standing.head, standing.revoked) == (known.head, known.revoked);
-        roster.standing = standing;
+        roster.follow(standing)?;
         if same {
             return Ok(None);
         }
@@ -496,6 +497,11 @@ impl Peers {
         }
         roster.fill(&mut self.channels, now);
         Ok(Some(closed))
+    }
+    fn dismiss(&mut self, now: u64) {
+        if let Some(roster) = &mut self.roster {
+            roster.dismiss(now);
+        }
     }
     /// Say once per connection, or once for all refused ones in a row, why nothing passes.
     fn beyond_date(&mut self, at: usize, status: &mut Reporter) -> Result<()> {
@@ -768,6 +774,7 @@ impl<'a> Session<'a> {
     /// can ever be met again.
     fn connections(&mut self, now: u64) -> Result<bool> {
         self.follow(now)?;
+        self.peers.dismiss(now);
         #[cfg(test)]
         ordering_tests::cut_links(&mut self.peers.channels, now);
         for at in 0..self.peers.channels.len() {

@@ -331,6 +331,42 @@ fn a_change_on_which_a_removal_without_room_builds_is_no_reason_either() {
     }
 }
 
+/// It was removed, paired again, and removed once more. If only that last removal is not kept, there is
+/// nothing which could be shown to the device: the first one is about its earlier membership.
+#[test]
+fn a_removal_which_was_not_kept_is_not_replaced_by_an_earlier_one() {
+    let _serial = serial();
+    let Fork {
+        directory: _directory,
+        mut store,
+        ours,
+        ..
+    } = fork();
+    let back = line(
+        &ours,
+        &[&|tip| remove(tip, OWNER, THIEF), &|tip| {
+            join(tip, OWNER, THIEF, true)
+        }],
+    );
+    let shown = |store: &MembershipStore| {
+        let mut dismissed = store.dismissed().unwrap().into_iter();
+        dismissed.find_map(|(gone, removal)| (gone == key(THIEF)).then_some(removal))
+    };
+    store.append(&back[..1]).unwrap();
+    assert_eq!(shown(&store).as_ref(), Some(&back[0]));
+    store.append(&back[1..]).unwrap();
+    assert_eq!(shown(&store), None);
+    store.append(&[join(&back[1], OWNER, NEW, false)]).unwrap();
+    let others: Vec<_> = (10..17)
+        .map(|new| join(&genesis(), OWNER, new, false))
+        .collect();
+    store.append(&others).unwrap();
+    let last = remove(&back[1], OTHER, THIEF);
+    assert_eq!(store.append(&[last]), Err(E::TooManyBranches));
+    assert!(!trusts(&store, THIEF));
+    assert_eq!(shown(&store), None);
+}
+
 /// It was paired again elsewhere and removed once more. All which is kept of that is its first removal.
 #[test]
 fn a_second_removal_without_room_leaves_a_store_which_opens_again() {

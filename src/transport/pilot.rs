@@ -2,6 +2,7 @@
 mod channel;
 mod config;
 mod controls;
+mod dismissal;
 mod download;
 mod engine;
 mod flow;

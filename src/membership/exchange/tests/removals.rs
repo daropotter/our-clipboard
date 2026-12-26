@@ -34,9 +34,6 @@ impl Device {
                 .unwrap();
         }
     }
-    fn trusts(&mut self, seed: u8) -> bool {
-        self.store().trusted_members().unwrap().contains(&key(seed))
-    }
 }
 /// Whether both agree. They do not if they trust different devices in the end.
 fn meet_all(a: &mut Device, b: &mut Device) -> bool {
