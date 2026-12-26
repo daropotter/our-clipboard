@@ -54,7 +54,7 @@ read credentials or publish an offer. They stop if
 - the compositor cannot be reached or offers neither protocol, except on GNOME with the running
   extension of this release;
 - there are several seats: each has a clipboard of its own. A second seat which
-  appears later ends the session;
+  appears later ends the session. GNOME has only one seat, so this is not checked there;
 - `WAYLAND_SOCKET` is set: it passes a single connection, and each read needs one.
 
 XWayland never replaces the missing access, even if `DISPLAY` names a reachable X11
