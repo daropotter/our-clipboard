@@ -526,7 +526,8 @@ fn a_removed_device_which_comes_back_is_refused_and_learns_it() {
     drop(store);
     // It hears it again each time, although the members go on running.
     let behind = Profile::new(3, &known);
-    for name in ["c", "c once more"] {
+    // Each of the two could have told it once.
+    for name in ["c", "c again", "c once more"] {
         let c = Client::member(&relay, name, 3, &behind);
         c.wait("the reason", "state", "membership_refused", 1);
         c.pause("stop c");
@@ -540,14 +541,12 @@ fn a_removed_device_which_comes_back_is_refused_and_learns_it() {
 }
 
 /// Device 3 leaves while its own client is stopped. Whichever member it meets first tells the other one, and
-/// both end their links to it. The list stays, since nobody has changed it.
+/// both end their links to it. Both say so to the device, no matter from whom they have heard it first.
+/// The list stays, since nobody has changed it.
 #[cfg(feature = "os-keyring")]
 #[test]
-fn a_device_which_has_left_tells_one_running_member_and_all_know_it() {
-    use crate::{
-        identity::DeviceIdentity,
-        membership::farewell::{self, Told},
-    };
+fn a_device_which_has_left_hears_from_each_running_member_that_it_knows() {
+    use crate::{identity::DeviceIdentity, membership::farewell};
     use std::sync::Arc;
     let _serial = members::serial();
     let relay = Relay::start();
@@ -563,10 +562,15 @@ fn a_device_which_has_left_tells_one_running_member_and_all_know_it() {
     let leaver = &profiles[2];
     let left = farewell::leave(leaver.1.path(), leaver.open(), &identity).unwrap();
     let ends = relay.ends();
-    assert_eq!(
-        left.goodbye.unwrap().tell(&identity, &ends, || false),
-        Told::Yes
-    );
+    let goodbye = left.goodbye.unwrap();
+    // The second time it is no news to anybody.
+    for _ in 0..2 {
+        let mut met = goodbye.tell(&identity, &ends, || false);
+        met.told.sort();
+        let mut both = vec![members::key(1), members::key(2)];
+        both.sort();
+        assert_eq!((met.told, met.older), (both, vec![]));
+    }
     for client in [&a, &b] {
         client.wait("the link to c", "link_state", "ended", 1);
         assert_eq!(client.count("event", "membership_updated"), 0);
@@ -588,7 +592,7 @@ fn a_device_which_has_left_tells_one_running_member_and_all_know_it() {
 fn only_a_member_which_says_so_has_been_told_that_a_device_has_left() {
     use crate::{
         identity::DeviceIdentity,
-        membership::farewell::{self, Told},
+        membership::farewell::{self, Met},
         transport::outbound::{ApprovedPair, connect_pair},
     };
     use std::sync::{
@@ -626,9 +630,39 @@ fn only_a_member_which_says_so_has_been_told_that_a_device_has_left() {
             });
             goodbye.tell(&identity, &ends, cancelled)
         });
-        let expected = [Told::OnlyOlder, Told::Cancelled][version as usize - 2];
+        let older = [vec![members::key(1)], vec![]][version as usize - 2].clone();
+        let expected = Met {
+            older,
+            ..Met::default()
+        };
         assert_eq!(told, expected);
     }
+}
+
+/// Neither keeps the word of the other one, so both have to go on looking for a member.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn two_devices_which_leave_at_the_same_time_have_told_nobody() {
+    use crate::{identity::DeviceIdentity, membership::farewell};
+    use std::sync::Arc;
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let first = members::genesis();
+    let known = [first.clone(), members::join(&first, 1, 3, false)];
+    let until = Instant::now() + Duration::from_secs(6);
+    thread::scope(|scope| {
+        for seed in [1, 3] {
+            let (relay, known) = (&relay, &known);
+            scope.spawn(move || {
+                let profile = Profile::new(seed, known);
+                let identity = Arc::new(DeviceIdentity::from_test_seed(seed));
+                let left = farewell::leave(profile.1.path(), profile.open(), &identity).unwrap();
+                let goodbye = left.goodbye.unwrap();
+                let met = goodbye.tell(&identity, &relay.ends(), || Instant::now() > until);
+                assert_eq!(met, farewell::Met::default());
+            });
+        }
+    });
 }
 
 /// The answers follow the session of a pair, and callers which break the rules change nothing.

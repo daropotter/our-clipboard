@@ -3,7 +3,7 @@
 //! ```text
 //! 1  <profile>/membership/farewell   written: the head it leaves at, its notice, whom to tell
 //! 2  the membership database and its creation record are deleted
-//! 3  a member was told               the file is deleted
+//! 3  a member says that it knows     the file names one less, and is deleted after the last one
 //! ```
 //!
 //! **The file decides.** From step 1 on, this device is no member any more: [`super::pending::LocalGroup::open`] finishes step 2
@@ -11,10 +11,11 @@
 //! a new pairing, and is not touched.
 //!
 //! Nothing here needs a connection, and leaving does not wait for one. The notice is signed at step 1,
-//! because the device which has left keeps nothing else of the group. One member which has stored it is
-//! enough: that one passes it on, see [`super::exchange`].
+//! because the device which has left keeps nothing else of the group. A member which has stored it passes it
+//! on, see [`super::exchange`]. But it may be the one which meets nobody any more, so this device goes on
+//! until each of them has said that it knows.
 use super::{
-    exchange,
+    exchange::{self, Answer},
     store::{self, MembershipStore, StoreError},
     *,
 };
@@ -52,7 +53,7 @@ pub struct Goodbye {
     pub(crate) notice: LeaveNotice,
     /// Of the revision which had added this device.
     height: u64,
-    /// The members which it trusted.
+    /// The members which it trusted and which have not said yet that they know.
     pub(crate) peers: Vec<[u8; 32]>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +163,31 @@ impl Farewell {
         }))
     }
 
+    /// These members know it now. Returns the others. If the file is about something else meanwhile, or
+    /// is not there any more, there are none.
+    pub fn heard(
+        profile: &Path,
+        owner: [u8; 32],
+        notice: &LeaveNotice,
+        told: &[[u8; 32]],
+    ) -> Result<Vec<[u8; 32]>, StoreError> {
+        let Some(mut farewell) = Self::load(profile, owner)? else {
+            return Ok(Vec::new());
+        };
+        let goodbye = farewell.goodbye.as_mut();
+        let Some(goodbye) = goodbye.filter(|goodbye| goodbye.notice == *notice) else {
+            return Ok(Vec::new());
+        };
+        goodbye.peers.retain(|peer| !told.contains(peer));
+        let left = goodbye.peers.clone();
+        if left.is_empty() {
+            Self::discard(profile)?;
+        } else if !told.is_empty() {
+            farewell.save(profile)?;
+        }
+        Ok(left)
+    }
+
     pub fn discard(profile: &Path) -> Result<(), StoreError> {
         let directory = profile.join(store::DIRECTORY);
         if store::private_file(&directory.join(FILE))? {
@@ -237,71 +263,63 @@ pub(super) fn settle(
 }
 
 /// What came of telling the others.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Told {
-    /// A member has stored it.
-    Yes,
-    /// Somebody was met, but only with an earlier version, which cannot be told.
-    OnlyOlder,
-    Nobody,
-    Cancelled,
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Met {
+    /// They have said that they know.
+    pub told: Vec<[u8; 32]>,
+    /// They were met, but with an earlier version, which cannot be told.
+    pub older: Vec<[u8; 32]>,
 }
 pub(crate) struct Relay<'a> {
     pub url: &'a str,
     pub token: Arc<AccessToken>,
     pub outer: Arc<rustls::ClientConfig>,
 }
-enum Met {
-    Told,
-    Older,
+enum Heard {
+    Yes,
+    TooOld,
 }
 impl Goodbye {
-    /// Looks for all members at once, until one of them has stored the notice.
+    /// Looks for all members at once, until each of them has said that it knows, the time is over, or
+    /// the user has cancelled it.
     pub fn tell(
         &self,
         identity: &Arc<DeviceIdentity>,
         relay: &Relay<'_>,
         mut cancelled: impl FnMut() -> bool,
-    ) -> Told {
+    ) -> Met {
         let stop = Arc::new(AtomicBool::new(false));
         let until = Instant::now() + TELL_FOR;
-        let mut older = false;
+        let mut all = Met::default();
         thread::scope(|scope| {
             let (sender, met) = mpsc::channel();
             for peer in &self.peers {
                 let (sender, stop) = (sender.clone(), stop.clone());
                 scope.spawn(move || {
                     while !stop.load(Ordering::Relaxed) && Instant::now() < until {
-                        match self.meet(identity, relay, *peer, &stop, until) {
-                            Some(Met::Older) => {
-                                let _ = sender.send(Met::Older);
-                                return;
-                            }
-                            Some(Met::Told) => {
-                                let _ = sender.send(Met::Told);
-                                return;
-                            }
-                            None => thread::sleep(RETRY_DELAY),
+                        if let Some(heard) = self.meet(identity, relay, *peer, &stop, until) {
+                            let _ = sender.send((*peer, heard));
+                            return;
                         }
+                        thread::sleep(RETRY_DELAY);
                     }
                 });
             }
             drop(sender);
-            let told = loop {
+            // Until all of them have ended. What was said while this was being cancelled still counts.
+            loop {
                 if cancelled() {
-                    break Told::Cancelled;
+                    stop.store(true, Ordering::Relaxed);
                 }
                 match met.recv_timeout(Duration::from_millis(50)) {
-                    Ok(Met::Told) => break Told::Yes,
-                    Ok(Met::Older) => older = true,
+                    Ok((peer, Heard::Yes)) => all.told.push(peer),
+                    Ok((peer, Heard::TooOld)) => all.older.push(peer),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) if older => break Told::OnlyOlder,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break Told::Nobody,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-            };
-            stop.store(true, Ordering::Relaxed);
-            told
-        })
+            }
+        });
+        all
     }
 
     fn meet(
@@ -311,7 +329,7 @@ impl Goodbye {
         peer: [u8; 32],
         stop: &Arc<AtomicBool>,
         until: Instant,
-    ) -> Option<Met> {
+    ) -> Option<Heard> {
         let control = outbound::SetupControl {
             until,
             cancel: stop.clone(),
@@ -332,18 +350,18 @@ impl Goodbye {
         )
         .ok()?;
         if outbound::group_version(&input).ok()? < 3 {
-            return Some(Met::Older);
+            return Some(Heard::TooOld);
         }
         let (goodbye, (sender, told)) = (self.clone(), mpsc::sync_channel(1));
         // Dropping the guard ends the transport, and with it this thread.
         thread::spawn(move || {
             let Goodbye { notice, height, .. } = goodbye;
             let said = exchange::say_goodbye(&notice, height, &peer, &mut input, &mut output);
-            let _ = sender.send(said == Ok(true));
+            let _ = sender.send(said == Ok(Answer::Stored));
         });
         while !stop.load(Ordering::Relaxed) && Instant::now() < until {
             match told.recv_timeout(Duration::from_millis(25)) {
-                Ok(told) => return told.then_some(Met::Told),
+                Ok(told) => return told.then_some(Heard::Yes),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             }

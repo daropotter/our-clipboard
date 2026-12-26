@@ -3,14 +3,17 @@
 //! A removed device which was away goes on waiting for the members which it knows. None of them connects to
 //! it, so it could not even learn the reason. Each running member therefore looks for the devices which were
 //! removed last, for one at a time, and gives whoever it finds the revision which removes it:
-//! see [`exchange::dismiss`]. That is a connection of its own. It never becomes a [`super::link::Link`],
+//! see [`crate::membership::exchange::dismiss`]. That is a connection of its own. It never becomes a [`super::link::Link`],
 //! no text can pass on it, and the session is not told of it.
+//!
+//! In the same way it looks for a device which has left by itself. That one may have told another member, and
+//! goes on looking for this one until it hears that it knows.
 use super::group::Member;
 use super::link::{Relay, contents_of};
 use super::*;
 use crate::{
     identity::DeviceId,
-    membership::{Revision, RevisionId, exchange},
+    membership::{LeaveNotice, Revision, RevisionId, exchange::Answer},
 };
 use std::{
     collections::BTreeSet,
@@ -28,14 +31,29 @@ const PAUSE_MS: u64 = if cfg!(test) { 100 } else { 30_000 };
 /// A device which was found answers at once, or not at all.
 const TELL_LIMIT: Duration = Duration::from_secs(30);
 
-/// A removed device and the revision which has removed it.
-pub(super) type Dismissed = ([u8; 32], Revision);
+/// Why a device is no member any more.
+#[derive(Clone)]
+pub(super) enum End {
+    Removed(Revision),
+    Left(LeaveNotice),
+}
+impl End {
+    /// A removal and an admission are never the same revision.
+    fn id(&self) -> Option<RevisionId> {
+        match self {
+            Self::Removed(removal) => removal.body().id().ok(),
+            Self::Left(notice) => Some(notice.admitted_at),
+        }
+    }
+}
+/// Such a device, with its key.
+pub(super) type Dismissed = ([u8; 32], End);
 
 struct Search {
     key: [u8; 32],
-    removal: RevisionId,
-    /// What the device has answered, if it was found: whether it has stored the removal.
-    result: Receiver<Option<bool>>,
+    end: RevisionId,
+    /// What the device has answered, if it was found.
+    result: Receiver<Option<Answer>>,
     cancel: Arc<AtomicBool>,
 }
 impl Drop for Search {
@@ -47,7 +65,7 @@ impl Drop for Search {
 pub(super) struct Dismissal {
     /// Whom to look for, as the store said when it last changed.
     due: Vec<Dismissed>,
-    /// The removals which their devices have stored in this run. Once is enough.
+    /// The ends which their devices know, as they have said in this run. Once is enough.
     told: BTreeSet<RevisionId>,
     /// Those which a device could not store. It has to hear it again whenever it starts.
     refused: BTreeSet<RevisionId>,
@@ -66,17 +84,20 @@ impl Dismissal {
     }
     pub fn go_on(&mut self, member: &Arc<Member>, relay: &Relay, now: u64) {
         if let Some(search) = &self.search {
-            let stored = match search.result.try_recv() {
+            let answer = match search.result.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return,
-                Ok(stored) => stored,
+                Ok(answer) => answer,
                 Err(mpsc::TryRecvError::Disconnected) => None,
             };
-            let first = match stored {
-                Some(true) => self.told.insert(search.removal),
-                Some(false) => self.refused.insert(search.removal),
-                None => false,
+            let first = match answer {
+                Some(Answer::Stored) => self.told.insert(search.end),
+                Some(Answer::Refused) => self.refused.insert(search.end),
+                Some(Answer::Nothing) | None => false,
             };
-            if first {
+            if first
+                && (self.due.iter())
+                    .any(|(_, end)| matches!(end, End::Removed(_)) && end.id() == Some(search.end))
+            {
                 eprintln!(
                     "GROUP MEMBERSHIP: a removed device came back and was told so: {}",
                     DeviceId::from_public_key(&search.key).fingerprint()
@@ -88,33 +109,20 @@ impl Dismissal {
         if now < self.next {
             return;
         }
-        let id = |removal: &Revision| removal.body().id().ok();
         let waiting: Vec<_> = (self.due.iter())
-            .filter_map(|(key, removal)| Some((key, removal, id(removal)?)))
+            .filter_map(|(key, end)| Some((key, end, end.id()?)))
             .filter(|(_, _, id)| !self.told.contains(id))
             .collect();
         if waiting.is_empty() {
             self.next = now + PAUSE_MS;
             return;
         }
-        let (key, removal, id) = waiting[self.turns % waiting.len()];
+        let (key, end, id) = waiting[self.turns % waiting.len()];
         self.turns += 1;
-        self.search = Some(search(
-            member.clone(),
-            relay.clone(),
-            *key,
-            removal.clone(),
-            id,
-        ));
+        self.search = Some(search(member.clone(), relay.clone(), *key, end.clone(), id));
     }
 }
-fn search(
-    member: Arc<Member>,
-    relay: Relay,
-    key: [u8; 32],
-    removal: Revision,
-    id: RevisionId,
-) -> Search {
+fn search(member: Arc<Member>, relay: Relay, key: [u8; 32], end: End, id: RevisionId) -> Search {
     let (sender, result) = mpsc::sync_channel(1);
     let cancel = Arc::new(AtomicBool::new(false));
     let control = outbound::SetupControl {
@@ -123,23 +131,23 @@ fn search(
         finished: Arc::new(AtomicBool::new(false)),
     };
     thread::spawn(move || {
-        let told = find_and_tell(&member, &relay, key, removal, &control);
+        let told = find_and_tell(&member, &relay, key, end, &control);
         let _ = sender.send(told);
     });
     Search {
         key,
-        removal: id,
+        end: id,
         result,
         cancel,
     }
 }
 fn find_and_tell(
-    member: &Member,
+    member: &Arc<Member>,
     relay: &Relay,
     key: [u8; 32],
-    removal: Revision,
+    end: End,
     control: &outbound::SetupControl,
-) -> Option<bool> {
+) -> Option<Answer> {
     let pair = member.pair_with_removed(&key)?;
     let patience = outbound::Patience {
         tcp_wait: relay.tcp_wait,
@@ -157,12 +165,11 @@ fn find_and_tell(
     let contents = contents_of(outbound::group_version(&input).ok()?);
     // It may have been paired again while this waited.
     member.pair_with_removed(&key)?;
-    let (own, group) = (member.key(), member.group());
+    let teller = member.clone();
     let (sender, told) = mpsc::sync_channel(1);
     // Dropping the guard ends the transport, and with it this thread.
     thread::spawn(move || {
-        let ends = ((group, own), &key);
-        let result = exchange::dismiss(ends, &removal, contents, &mut input, &mut output);
+        let result = teller.dismiss(&key, &end, contents, &mut input, &mut output);
         let _ = sender.send(result.ok());
     });
     let until = Instant::now() + TELL_LIMIT;
@@ -190,7 +197,7 @@ mod tests {
         let mut dismissal = Dismissal {
             search: Some(Search {
                 key,
-                removal: RevisionId([1; 32]),
+                end: RevisionId([1; 32]),
                 result,
                 cancel: cancel.clone(),
             }),

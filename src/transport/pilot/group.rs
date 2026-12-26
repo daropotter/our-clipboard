@@ -2,7 +2,7 @@
 //! membership store again for every connection, and both ends agree on one membership head before
 //! the session engine sees the link.
 use super::channel::Channel;
-use super::dismissal::{Dismissal, Dismissed};
+use super::dismissal::{Dismissal, Dismissed, End};
 use super::link::{Context, Failure, Relay};
 use super::*;
 use crate::{
@@ -109,13 +109,41 @@ impl Member {
     pub fn key(&self) -> [u8; 32] {
         self.identity.public_key()
     }
-    /// See [`MembershipStore::dismissed`]. Nobody, if this device is out itself.
+    /// See [`MembershipStore::dismissed`] and [`MembershipStore::farewells`]. Nobody, if this device is out
+    /// itself.
     fn dismissed(&self) -> Result<Vec<Dismissed>> {
         let store = self.store.lock().map_err(|_| Error::Worker)?;
         if self.peers(&store).is_ok() {
-            return store.dismissed().map_err(|_| Error::Worker);
+            let removed = store.dismissed().map_err(|_| Error::Worker)?;
+            let removed = removed
+                .into_iter()
+                .map(|(key, removal)| (key, End::Removed(removal)));
+            let left = store.farewells().map_err(|_| Error::Worker)?;
+            let left = left
+                .into_iter()
+                .map(|notice| (notice.device, End::Left(notice.clone())));
+            return Ok(removed.chain(left).collect());
         }
         Ok(Vec::new())
+    }
+    /// See [`exchange::dismiss`] and [`exchange::acknowledge`].
+    pub fn dismiss(
+        &self,
+        peer: &[u8; 32],
+        end: &End,
+        contents: exchange::Contents,
+        input: &mut impl std::io::Read,
+        output: &mut impl std::io::Write,
+    ) -> std::result::Result<exchange::Answer, ExchangeError> {
+        let ends = (&self.key(), peer);
+        match end {
+            End::Removed(removal) => {
+                exchange::dismiss(&self.store, ends, removal, contents, input, output)
+            }
+            // An earlier version has never left like this, and cannot be told anything of the kind.
+            End::Left(_) if contents == Contents::History => Ok(exchange::Answer::Nothing),
+            End::Left(notice) => exchange::acknowledge(&self.store, ends, notice, input, output),
+        }
     }
     /// One end of a connection which only tells `key` that it was removed. None if it is trusted.
     pub fn pair_with_removed(&self, key: &[u8; 32]) -> Option<ApprovedPair> {
@@ -281,6 +309,8 @@ fn refused(error: ExchangeError) -> Failure {
     let failure = match error {
         // A device whose head has just moved connects again at once.
         ExchangeError::Transport | ExchangeError::Superseded => return Failure::Transport,
+        // Nothing is wrong with this device. The other one will find out, or go away.
+        ExchangeError::NothingNew => Failure::Transport,
         ExchangeError::InvalidMessage => Failure::Protocol,
         ExchangeError::OtherDevice => Failure::PeerRejected,
         ExchangeError::Conflict | ExchangeError::TrustDiffers => Failure::MembershipConflict,

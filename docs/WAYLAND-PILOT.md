@@ -1,9 +1,9 @@
 # Relay pilot in a Wayland session
 
 The relay pilot and `client run` work in a Linux Wayland session whose compositor lets
-a background client use the clipboard. No option is needed: the session selects its
-clipboard. This is still a supervised pilot, tested with headless compositors rather
-than real desktops.
+a background client use the clipboard. GNOME does so only through [an extension](#gnome)
+which you install. No option is needed: the session selects its clipboard. This is still a
+supervised pilot, tested with headless compositors rather than real desktops.
 
 | Compositor | Protocol | Status |
 | --- | --- | --- |
@@ -12,7 +12,8 @@ than real desktops.
 | KDE Plasma, KWin 6.6 | `ext-data-control-v1` | Tested in CI, KWin only |
 | KDE Plasma, KWin 6.3 | `wlr-data-control-unstable-v1` | Tested in CI, KWin only |
 | Others offering either protocol | `ext` preferred, else `wlr` | Should work, not tested |
-| GNOME | none | Refused |
+| GNOME Shell 46 and 50 | none; this project's Shell extension | Extension tested in CI, pilot not yet; needs [installation](#gnome) |
+| Other GNOME versions | none | The Shell does not load the extension, so refused |
 
 `our-clipboard watch-probe --observe-clipboard 1` prints the protocol in use.
 
@@ -23,19 +24,41 @@ run any supported system.
 Run it from the logged-in user's own environment, with its `XDG_RUNTIME_DIR` and
 `WAYLAND_DISPLAY`. Never point it at another user's runtime directory.
 
+## GNOME
+
+GNOME gives background programs no access to the clipboard. Install and enable the
+[Shell extension](../gnome/README.md) of this project by hand, once. That is the consent for
+GNOME, together with the usual `--replace-clipboard`, so there is no further option. No command
+of this program installs or enables the extension.
+
+- **While the screen is locked** GNOME turns extensions off. The client is then Idle, with or
+  without `--logind-idle`, cannot read or write the clipboard, and goes on by itself after the
+  unlock. Text which arrived meanwhile is applied if its TTL has not passed.
+- GNOME empties the clipboard when it locks the screen. What was there before is not restored.
+- **If you turn the extension off**, the client is Idle too until you turn it on again. `client status` and
+  the [status records](PILOT-STATUS.md#events) say `clipboard_unavailable`. The same happens for a
+  moment when you turn off another extension which was enabled before this one. A copy which you make
+  just then is not sent.
+- A client which starts, or gets `client resume`, while the screen is locked is refused.
+- When GNOME Shell itself ends, the client ends.
+- When a program which copied something ends, GNOME takes over its text. This is not sent as a new
+  copy.
+- Use the extension from the same release as the program. After an update copy it again, then log out
+  and back in. One with another version of the interface is refused.
+
 ## What is refused
 
 A pilot, a client and `pilot preflight` ask the compositor what it offers before they
 read credentials or publish an offer. They stop if
 
-- the compositor cannot be reached or offers neither protocol;
+- the compositor cannot be reached or offers neither protocol, except on GNOME with the running
+  extension of this release;
 - there are several seats: each has a clipboard of its own. A second seat which
   appears later ends the session;
 - `WAYLAND_SOCKET` is set: it passes a single connection, and each read needs one.
 
-Nothing replaces the missing access: neither XWayland, even if `DISPLAY` names a
-reachable X11 server, nor the [GNOME Shell adapter](../gnome/README.md), which is a
-separate prototype. The SSH pilot does not support Wayland. `pilot config-check` only
+XWayland never replaces the missing access, even if `DISPLAY` names a reachable X11
+server. The SSH pilot does not support Wayland. `pilot config-check` only
 checks the file, and a Pause marker is honoured before any of this.
 
 `--experimental-wayland` and `"experimental_wayland": true` were needed before. Linux
@@ -60,6 +83,7 @@ Check it with `our-clipboard doctor --session` before relying on it.
 The gate can only see a lock which the desktop reports to login1 (`LockedHint`):
 
 - **KDE Plasma:** its screen locker reports it.
+- **GNOME:** its lock screen reports it, a moment after it has turned the extension off.
 - **Sway:** `swaylock` does **not**, and neither does `swayidle`. The gate then stays
   Active behind the lock screen. Report it yourself around the locker, for example
   `busctl call org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.login1.Session SetLockedHint b true`
@@ -93,8 +117,9 @@ A reachable X11 server remains in the Wayland client's environment; syscall trac
 assert that client never connects to X11 or listens. Missing Wayland access is
 also checked with reachable X11 to prove there is no fallback.
 
-Native adapter tests on other compositors remain separate. GNOME pilot
-integration, physical Wayland↔macOS runs, system lock/suspend certification and
-background operation are not verified by this fixture. Other data-control
+The pilot on GNOME has no such fixture yet. Not verified either: a real login session of
+GNOME (with GDM, its password prompt, other extensions and real programs which copy), Zorin
+OS, suspend and resume on any desktop, physical Wayland↔macOS runs, system lock
+certification and background operation. Other data-control
 compositors may work but are not certified here. A compositor can deny or revoke
 access; do not treat a successful preflight as clipboard readiness.

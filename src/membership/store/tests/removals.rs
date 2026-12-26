@@ -37,10 +37,10 @@ fn fork() -> Fork {
         history,
     }
 }
-fn trusts(store: &MembershipStore, seed: u8) -> bool {
+pub(super) fn trusts(store: &MembershipStore, seed: u8) -> bool {
     store.trusted_members().unwrap().contains(&key(seed))
 }
-fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+pub(super) fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
     if items.is_empty() {
         return vec![vec![]];
     }
@@ -213,7 +213,7 @@ fn a_removal_of_somebody_else_is_kept_only_as_a_revision() {
 }
 
 /// Turns the store into one of the first version, whose application kept only the revisions.
-fn first_version(directory: &Path) {
+pub(super) fn first_version(directory: &Path) {
     let connection = Connection::open(database(directory)).unwrap();
     let head: [u8; 32] = connection
         .query_row("SELECT head FROM local", [], |row| row.get(0))
@@ -227,7 +227,7 @@ fn first_version(directory: &Path) {
         .unwrap();
     connection
         .execute_batch(
-            "DROP TABLE removals; DROP TABLE ended; DROP TABLE notices; PRAGMA user_version=1;",
+            "DROP TABLE removals; DROP TABLE unkept; DROP TABLE notices; PRAGMA user_version=1;",
         )
         .unwrap();
 }
@@ -309,7 +309,7 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
     let redone = |directory: &Path, revoked: &Revoked| {
         let connection = Connection::open(database(directory)).unwrap();
         let ids = read_ids(&connection, "SELECT id FROM revisions").unwrap();
-        let digest = digest_of(id_of(&fork.ours), &ids, revoked, &Notices::new());
+        let digest = digest_of(id_of(&fork.ours), &ids, revoked);
         connection
             .execute("UPDATE local SET digest=?1", params![digest])
             .unwrap();
@@ -317,8 +317,8 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
     for statement in [
         "DELETE FROM removals",
         "DROP TABLE removals",
-        "DROP TABLE ended",
-        "INSERT INTO ended VALUES (zeroblob(32))",
+        "DROP TABLE unkept",
+        "INSERT INTO unkept VALUES (zeroblob(32),zeroblob(32))",
         "UPDATE removals SET id=x'00'",
     ] {
         let directory = profile();
@@ -333,6 +333,52 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
             redone(directory.path(), &Revoked::default());
             assert_eq!(open_error(directory.path()), E::InvalidState);
         }
+    }
+    // Nor can there be one which is no removal on another branch, whatever the digest says.
+    let applied = id_of(&fork.removal);
+    let nobody = join(&fork.ours, OWNER, 9, false);
+    let more = |id: &Revision| Revoked {
+        removals: [applied, id_of(id)].into(),
+        ..Revoked::default()
+    };
+    let own_removal = remove(fork.history.last().unwrap(), OWNER, 9);
+    let unkept = |gone, known: &Revision| Revoked {
+        removals: [applied].into(),
+        unkept: [(key(gone), id_of(known))].into(),
+        ..Revoked::default()
+    };
+    let last = fork.history.last().unwrap();
+    let beside = join(last, OWNER, 8, false);
+    for (revoked, fits) in [
+        (more(last), false),
+        (more(&fork.history[0]), false),
+        (more(&fork.ours), false),
+        (more(&nobody), false),
+        (more(&own_removal), false),
+        (unkept(9, last), false),
+        (unkept(LOST, &fork.history[1]), false),
+        (unkept(LOST, &fork.removal), false),
+        (unkept(LOST, &beside), false),
+        (unkept(LOST, last), true),
+    ] {
+        let directory = profile();
+        let mut store = create(directory.path(), &fork.history).unwrap();
+        store.append(std::slice::from_ref(&fork.ours)).unwrap();
+        store.append(std::slice::from_ref(&fork.removal)).unwrap();
+        store.append(std::slice::from_ref(&beside)).unwrap();
+        drop(store);
+        let connection = Connection::open(database(directory.path())).unwrap();
+        for id in &revoked.removals {
+            let sql = "INSERT OR IGNORE INTO removals VALUES (?1)";
+            connection.execute(sql, params![id.0]).unwrap();
+        }
+        for (gone, known) in &revoked.unkept {
+            let sql = "INSERT INTO unkept VALUES (?1,?2)";
+            connection.execute(sql, params![gone, known.0]).unwrap();
+        }
+        drop(connection);
+        redone(directory.path(), &revoked);
+        assert_eq!(open(directory.path()).is_ok(), fits, "{revoked:?}");
     }
 }
 
@@ -552,16 +598,16 @@ fn the_latest_removal_of_each_device_which_is_out_can_be_shown_to_it() {
 }
 
 /// What a device knows, without a disk.
-struct InMemory {
-    revisions: Vec<Revision>,
-    head: RevisionId,
-    revoked: Revoked,
-    trusted: BTreeSet<[u8; 32]>,
+pub(super) struct InMemory {
+    pub revisions: Vec<Revision>,
+    pub head: RevisionId,
+    pub revoked: Revoked,
+    pub trusted: BTreeSet<[u8; 32]>,
     /// The memberships at its head, by their admissions, with whether they are trusted.
     memberships: Vec<(RevisionId, bool)>,
 }
 impl InMemory {
-    fn new(history: &[Revision]) -> Self {
+    pub fn new(history: &[Revision]) -> Self {
         let mut device = Self {
             head: id_of(&history[0]),
             revisions: Vec::new(),
@@ -572,7 +618,7 @@ impl InMemory {
         device.take(history);
         device
     }
-    fn take(&mut self, new: &[Revision]) {
+    pub fn take(&mut self, new: &[Revision]) {
         self.revisions.extend_from_slice(new);
         let chain = judge(group(), &self.revisions).unwrap();
         (self.head, self.revoked) = settle(
@@ -580,6 +626,7 @@ impl InMemory {
             (&self.revisions, self.revisions.len()),
             self.head,
             &self.revoked,
+            &Notices::new(),
         );
         assert!(is_consistent(&chain, self.head, &self.revoked));
         self.trusted = chain.trusted_members(self.head, &self.revoked);
@@ -605,15 +652,20 @@ fn differences(devices: &[InMemory]) -> usize {
             }
             for (has, lacks) in [(one, other), (other, one)] {
                 for removal in has.revoked.removals.difference(&lacks.revoked.removals) {
-                    // Who lacks it does not trust its signer with that any more. It learned so before
-                    // it had the removal, and the other device after it.
-                    let signer = chain.revision(*removal).unwrap().signers[0];
-                    let mut members = chain.revision(lacks.head).unwrap().members.iter();
-                    let manages = members.any(|m| m.key == signer && m.rights.may_remove);
-                    assert!(!manages || !lacks.trusted.contains(&signer));
+                    // It can have been overtaken by the common history.
+                    if !chain.ends_at(lacks.head, *removal) {
+                        continue;
+                    }
+                    // Who lacks it does not trust its signer any more, or only by a later pairing. It
+                    // learned so before it had the removal, and the other device after it.
+                    let body = chain.revision(*removal).unwrap();
+                    let signer = body.signers[0];
+                    let signed_as = chain.admission(body.parents[0], &signer);
+                    let same = chain.admission(lacks.head, &signer) == signed_as;
+                    assert!(!same || !lacks.trusted.contains(&signer));
                 }
             }
-            found += 1;
+            found += usize::from(one.trusted != other.trusted);
         }
     }
     found
@@ -665,9 +717,12 @@ fn devices_differ_only_about_the_removals_of_a_removed_device() {
 }
 
 /// Deterministic test randomness (xorshift).
-struct Random(u64);
+pub(super) struct Random(u64);
 impl Random {
-    fn below(&mut self, limit: usize) -> usize {
+    pub fn new(case: u64) -> Self {
+        Self(case.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }
+    pub fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -678,8 +733,8 @@ impl Random {
 #[test]
 fn random_orders_of_arrival_differ_only_in_that_way() {
     let mut found = [0; 2];
-    for case in 1..=16u64 {
-        let mut random = Random(case.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    for case in 1..=40u64 {
+        let mut random = Random::new(case);
         let mut history = start();
         while history.len() < 13 {
             let parent = &history[history.len() - 1 - random.below(4)];

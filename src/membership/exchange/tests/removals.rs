@@ -284,3 +284,80 @@ fn everybody_ends_at_the_same_place_once_all_have_met() {
         }
     }
 }
+
+/// Whatever the member which is behind still lacks, and whether it can keep the branch or not. Then the signer
+/// is out when the removal arrives, but not before.
+#[test]
+fn a_full_store_applies_a_removal_which_arrives_with_that_of_its_signer() {
+    let _serial = serial();
+    let fork = fork();
+    let base = fork.history.last().unwrap();
+    // The signer is removed on the common history, or on another branch as well.
+    let elsewhere = remove(base, OWNER, FRIEND);
+    for (end, beside) in [(&fork.without_friend, None), (&fork.ours, Some(&elsewhere))] {
+        for known in 2..=fork.history.len() {
+            for full in [false, true] {
+                for behind in [OWNER, PEER] {
+                    let mut a = Device::new(OWNER + PEER - behind, &fork.history);
+                    a.learns(&[&fork.ours, &fork.removal]);
+                    a.learns(&[beside.unwrap_or(end)]);
+                    let mut b = Device::new(behind, &fork.history[..known]);
+                    let branches = if full { 7 } else { 0 };
+                    let others: Vec<_> = (10..10 + branches)
+                        .map(|new| join(&fork.history[0], OWNER, new, false))
+                        .collect();
+                    b.store().append(&others).unwrap();
+                    assert!(meet_all(&mut a, &mut b), "{known} {full}");
+                    assert_eq!(b.stored_head(), id(end));
+                    assert!(!b.trusts(LOST) && !b.trusts(FRIEND), "{known} {full}");
+                    let kept = b.store().revisions().unwrap().len();
+                    let whole = a.store().revisions().unwrap().len();
+                    let aside = 1 + usize::from(beside.is_some());
+                    assert_eq!(
+                        kept,
+                        whole + usize::from(branches) - if full { aside } else { 0 }
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The lost device manages members, and signs changes on the common history after its removal elsewhere.
+#[test]
+fn what_a_removed_device_signs_moves_nobody_who_knows_of_the_removal() {
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let base = history.last().unwrap();
+    let ours = join(base, OWNER, 5, false);
+    let removal = remove(base, FRIEND, LOST);
+    let mut theirs = vec![remove(&ours, LOST, 5)];
+    theirs.push(join(&theirs[0], LOST, 9, true));
+    theirs.push(remove(&theirs[1], 9, LOST));
+    theirs.push(join(&theirs[2], 9, LOST, true));
+    theirs.push(remove(&theirs[3], LOST, 9));
+
+    // The peer has followed them, since it had not heard of the removal.
+    let [mut a, mut b] = [OWNER, PEER].map(|seed| Device::new(seed, &history));
+    a.learns(&[&ours, &removal]);
+    b.learns(&[&ours]);
+    b.store().append(&theirs).unwrap();
+    assert!(b.trusts(LOST));
+    let (at_a, at_b) = run_with(Contents::WithRemovals, &mut a, &mut b);
+    assert_eq!(at_a.err(), Some(ExchangeError::Conflict));
+    assert_eq!(at_b.err(), Some(ExchangeError::Conflict));
+    assert_eq!(a.stored_head(), id(&ours));
+    assert!(!a.trusts(LOST) && a.trusts(5));
+    // It learns whom not to trust, though not from which history.
+    assert_eq!(b.stored_head(), id(theirs.last().unwrap()));
+    assert!(!b.trusts(LOST));
+
+    // One which stands where the first one does is not led away by it, and hears of the removal.
+    let mut c = Device::new(PEER, &history);
+    c.learns(&[&ours]);
+    assert!(meet_all(&mut a, &mut c));
+    assert_eq!(c.stored_head(), id(&ours));
+    assert!(!c.trusts(LOST));
+    assert_eq!(c.store().revisions().unwrap().len(), history.len() + 2);
+}

@@ -5,6 +5,7 @@ use std::{cell::Cell, sync::MutexGuard};
 
 mod notices;
 mod removals;
+mod returns;
 
 const HELPER_PROFILE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_PROFILE";
 const HELPER_MODE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_MODE";
@@ -355,7 +356,7 @@ fn a_full_history_takes_nothing_more() {
     let (directory, history) = populated();
     let mut store = open(directory.path()).unwrap();
     // Stand in for a full history; building a real one is the chain's test, and slow.
-    store.revisions = vec![history[0].clone(); MAX_REVISIONS];
+    store.revisions.resize(MAX_REVISIONS, history[0].clone());
     assert_eq!(store.append(&[remove(&history[2], OWNER, 3)]), Err(E::Full));
     drop(store);
     assert_eq!(
@@ -634,10 +635,7 @@ fn a_head_moved_back_on_disk_is_refused() {
         .unwrap()
         .execute(
             "UPDATE local SET head=?1,digest=?2",
-            params![
-                older.0,
-                digest_of(older, &ids, &Revoked::default(), &Notices::new())
-            ],
+            params![older.0, digest_of(older, &ids, &Revoked::default())],
         )
         .unwrap();
     assert_eq!(open_error(directory.path()), E::InvalidState);

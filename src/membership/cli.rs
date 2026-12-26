@@ -7,7 +7,7 @@
 use super::{
     chain::Status,
     change,
-    farewell::{self, Farewell, Goodbye, Relay, Told},
+    farewell::{self, Farewell, Goodbye, Met, Relay},
     pending::{LocalGroup, PendingJoin},
     store::{MembershipStore, StoreError},
     *,
@@ -43,8 +43,9 @@ show         Print the group, its members and any conflict or pending join. Chan
 remove       Take a device out of the member list, which needs the right to manage members. Works
              offline. Shows the exact resulting list and asks before anything changes.
 leave        Take this device out of its group, also offline, after a question. With --relay, tell
-             the other members, which takes until the client of one of them is met.
-notify       Tell them later that this device has left. Only for the last group which it left.
+             the other members whose clients are running, for up to two minutes.
+notify       Tell those which have not said yet that they know. Fails as long as there are any. Only
+             for the last group which this device left.
 cancel-join  Forget a join which was approved here but never completed.
 
 NAME is the group's name and LABEL this device's name in the member list. Other members see
@@ -334,9 +335,10 @@ fn leave(
             member_lines(&stay, &own, None),
         );
         let manages = |member: &Member| member.rights.may_add && member.rights.may_remove;
+        let was_one = (body.members.iter()).any(|member| member.key == own && manages(member));
         if !trusted.contains(&own) {
             shown.push_str("\nThis device was removed already. This only deletes its member list.");
-        } else if !stay.is_empty() && !stay.iter().any(manages) {
+        } else if was_one && !stay.is_empty() && !stay.iter().any(manages) {
             shown.push_str(
                 "\nWARNING: this is the last device which manages members. Nobody can add or remove a device afterwards.",
             );
@@ -352,17 +354,37 @@ fn leave(
 
 const NOTIFY_LATER: &str = "The other members do not know it yet: they still list this device and look for it. Tell them with 'our-clipboard group notify --relay URL' while the client of one of them is running, or let one which manages members use 'group remove'.";
 
-/// Whether the others know now, in words. If a member was told, nothing is left to do.
-fn told(profile: &Path, told: Told) -> Result<&'static str, &'static str> {
-    Ok(match told {
-        Told::Yes => {
-            Farewell::discard(profile).map_err(|e| e.message())?;
-            "A member was told, and passes it on to the others. The next change of the member list takes this device out."
-        }
-        Told::OnlyOlder => {
-            "Only members with an earlier version were met, which cannot be told. One which manages members can take this device out with 'group remove'."
-        }
-        Told::Nobody | Told::Cancelled => NOTIFY_LATER,
+const NOTIFY_REST: &str = "Not every member has said that it knows. Those which were told pass it on when they meet the others. 'our-clipboard group notify --relay URL' tells the rest while their clients are running, and is needed only if they do not meet.";
+
+/// Who knows now, in words, and what is left to do, if anything.
+fn told(
+    profile: &Path,
+    own: [u8; 32],
+    notice: &LeaveNotice,
+    met: &Met,
+) -> Result<(String, Option<&'static str>), &'static str> {
+    let rest = Farewell::heard(profile, own, notice, &met.told).map_err(|e| e.message())?;
+    let line = |key: &[u8; 32]| {
+        let why = match met.older.contains(key) {
+            true => {
+                "  (has an earlier version, which cannot be told; use 'group remove' on a member)"
+            }
+            false => "",
+        };
+        format!("\n  {}{why}", DeviceId::from_public_key(key).fingerprint())
+    };
+    let list = |title: &str, keys: &[[u8; 32]]| match keys {
+        [] => String::new(),
+        keys => format!("{title}{}\n", keys.iter().map(line).collect::<String>()),
+    };
+    let shown = list("Told:", &met.told) + &list("Not told:", &rest);
+    Ok(match (&rest[..], &met.told[..]) {
+        ([], _) => (
+            format!("{shown}The next change of their member list takes this device out."),
+            None,
+        ),
+        (_, []) => (shown, Some(NOTIFY_LATER)),
+        _ => (shown, Some(NOTIFY_REST)),
     })
 }
 
@@ -479,20 +501,31 @@ fn run_in(args: &[String], terminal: bool) -> Result<String, &'static str> {
                 "This device has left that group before.",
             )
         };
-        let after = match (goodbye, relay) {
-            (None, _) => "",
-            (Some(_), None) => NOTIFY_LATER,
+        let (after, left) = match (goodbye, relay) {
+            (None, _) => (String::new(), None),
+            (Some(_), None) => (String::new(), Some(NOTIFY_LATER)),
             (Some(goodbye), Some(relay)) => {
                 if let Some(terminal) = &mut asked {
-                    terminal
-                        .note("Looking for a member, for up to two minutes. Type cancel to stop.");
+                    terminal.note(
+                        "Looking for the other members, for up to two minutes. Type cancel to stop.",
+                    );
                 }
                 let cancelled = || asked.as_mut().is_some_and(|terminal| terminal.cancelled());
                 let met = goodbye.tell(&std::sync::Arc::new(identity), &relay, cancelled);
-                told(&profile, met)?
+                told(&profile, own, &goodbye.notice, &met)?
             }
         };
-        return Ok(format!("{before}\n{after}").trim_end().to_owned());
+        let shown = format!("{before}\n{after}");
+        return match left {
+            // To leave has worked. To tell the others was all there was to do here.
+            Some(left) if action == "notify" => {
+                println!("{}", shown.trim_end());
+                Err(left)
+            }
+            left => Ok(format!("{shown}{}", left.unwrap_or_default())
+                .trim_end()
+                .to_owned()),
+        };
     }
     if action == "create" {
         let label = options.label.unwrap_or_default();

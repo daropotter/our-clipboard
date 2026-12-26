@@ -70,8 +70,8 @@ fingerprint and one device label.
 - **A removal counts on the other side of such a split as well**, if the device which has signed it is
   trusted there when the removal arrives. It then stays in force, also when that device is removed
   later: whoever was removed comes back only by a new pairing. What a device signs after it was
-  removed has no effect where that is known. `group show` names the members which are out for this
-  reason. See [who trusts whom after a split](#who-trusts-whom-after-a-split).
+  removed has no effect where that is known: nobody follows a change of the list which it has approved.
+  `group show` names the members which are out for this reason. See [who trusts whom after a split](#who-trusts-whom-after-a-split).
 - `group show` prints what **this** computer has stored. It does not ask the other one.
 - Unless a device was added with `--manage-members no`, it will be able to add and remove members
   itself, and the others will accept that without being asked.
@@ -132,6 +132,7 @@ So it also works for a computer which is lost or switched off.
   that moment, and nothing about later changes or the session. If the device had missed other changes before
   that one, it cannot check the way there; it then says so at each start, and its own list stays as it is.
   A group of which only one device is left has no client which could tell it.
+- If the device was paired again and the member had not heard of that, it is the member which learns it.
 - The device returns only by a new pairing. As long as the history of a group is split, nobody can be added to it.
 - If two members change the list without knowing of each other's change, the group splits, as when two members
   [add devices](#what-joining-means). A removal still counts on both sides.
@@ -144,7 +145,7 @@ So it also works for a computer which is lost or switched off.
 our-clipboard client stop
 # Without --relay it only leaves, also offline
 our-clipboard group leave --relay wss://HOST/our-clipboard/v1
-# Later, if no other member was met
+# Later, as long as a member has not said that it knows
 our-clipboard group notify --relay wss://HOST/our-clipboard/v1
 ```
 
@@ -155,14 +156,21 @@ the same identity. It can also come back to this one, by a new pairing.
 
 - **The others hear it from a notice**, which only the leaving device can sign. It is for this
   membership alone: if the device joins again, the old notice has no effect on that.
-- `--relay` looks for a member whose client is running, for up to two minutes. One is enough. It ends its
+- `--relay` looks for all other members whose clients are running, until each has said that it knows, for up to
+  two minutes. The command then names who was told and who was not. A member which knows ends its
   links to this device, and tells the others when it is connected to them.
+- `group notify` looks for those which are left. It ends with an error (exit code 2) until the last one has said
+  that it knows. A member which has heard it from another one says so as well, when it next looks for this device. If
+  the members meet each other, nothing depends on this command.
+- Two devices which leave at the same time cannot tell each other anything, and neither counts as told. The same
+  holds for a member which has removed this device without knowing that it has left: that one is not
+  told, but does not trust this device either.
 - **The member list stays as it is until somebody changes it.** The next `pair` or `group remove`
   takes the device out as well, with its notice. Until then `group show` names it as having left.
 - Until they are told, the others list this device and look for it. They can also use `group remove`. A
   device which nobody was told about can join the same group again only after that.
 - If the last member leaves which may manage members, nobody can add or remove devices any more. The
-  command warns of it.
+  last one is warned of it.
 - A member with an [older version](CLIENT.md#versions-in-a-group) cannot be told, and members which know it share
   nothing with that one until the device is taken out of the list. It accepts that change as any other.
 - A device which was removed uses `group leave` to delete its old member list, before it is paired again.
@@ -171,7 +179,7 @@ the same identity. It can also come back to this one, by a new pairing.
 | --- | --- |
 | Its identity, peer approvals and their counters | They do not belong to the group |
 | The directory of the group in `state/` | Counters without any text or name. A later copy in the same group must not count as an old one |
-| `membership/farewell` | The notice and the keys of the members, until one was told or the device leaves another group |
+| `membership/farewell` | The notice and the keys of the members which have not said that they know, until there are none or the device leaves another group |
 | `membership/membership.lock` and the pairing counts | As without a group |
 
 The member list and its history are deleted. Texts were never on disk.
@@ -210,9 +218,21 @@ It stores each removal together with whether it has applied it, because the orde
 | of both in one step | is out |
 | of the removal after it knew that the one who signed it was removed | stays a member here |
 | of the removal after the removed device was removed here as well and paired again | stays a member; the removal meant its earlier membership |
+| of the removal after the removed device has let itself in again, with another key of its own | is out |
+| of a removal which was signed by a device before that one was removed and paired again | stays a member here; the removal ended with the membership of its signer |
 
 - A removal which finds no room, because there are too many versions of the list already, is not
   kept, but still applied. What else the other device has to say counts as usual.
+- **A new pairing counts only if it is approved by somebody independent of the removed device**: a member which
+  the one who removed it knew as well, or one which such a member has added.
+- **A change by a removed device is not followed** where its removal is known. It is kept as another version
+  and reported as a conflict, because nobody can tell whether it was made before the removal. If another
+  way on is left, the device takes that one. An honest change which the removed device had made just
+  before stays behind in the same way, with everything that builds on it: whoever had followed it before
+  hearing of the removal is on the other side of a split then.
+- **A device which the removed one had added in time stays a member**, also if it is only another key of the
+  same owner. It cannot bring the removed device back. Look at the list after a removal, and remove
+  such a device as well.
 - **Two devices with the same member list can therefore trust different devices**, if one had heard of a
   removal in time and the other one had not. Nobody can tell afterwards which of the two is right. They
   then share nothing with each other (`membership_conflict`), because the one would pass on the text of the

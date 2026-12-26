@@ -446,13 +446,98 @@ fn a_device_leaves_only_after_it_was_told_what_that_means() {
         );
         create(path, &device(1), "Mine", "").unwrap();
 
-        // Only a member which has stored it is a reason to forget that somebody has to be told.
-        let waits = || Farewell::load(path, own).unwrap().is_some();
-        for nobody in [Told::Nobody, Told::OnlyOlder, Told::Cancelled] {
-            told(path, nobody).unwrap();
-            assert!(waits());
+        // Only a member which knows it is a reason to forget that it has to be told.
+        let notice = &goodbye.notice;
+        let waits = || {
+            let farewell = Farewell::load(path, own).unwrap();
+            farewell.map_or(vec![], |farewell| farewell.goodbye.unwrap().peers)
+        };
+        let fingerprint = |key: &[u8; 32]| DeviceId::from_public_key(key).fingerprint();
+        let nobody = Met::default();
+        let older = Met {
+            older: vec![members::key(2)],
+            ..Met::default()
+        };
+        for met in [nobody, older] {
+            let (shown, left) = told(path, own, notice, &met).unwrap();
+            assert_eq!(left, Some(NOTIFY_LATER));
+            assert_eq!(shown.contains("earlier version"), !met.older.is_empty());
+            assert!(shown.contains(&fingerprint(&members::key(2))));
+            assert_eq!(waits(), goodbye.peers);
         }
-        told(path, Told::Yes).unwrap();
-        assert!(!waits());
+        // Each of them has to say so, and the command names them.
+        for (count, peer) in goodbye.peers.iter().enumerate() {
+            let met = Met {
+                told: vec![*peer],
+                ..Met::default()
+            };
+            let (shown, left) = told(path, own, notice, &met).unwrap();
+            let rest = &goodbye.peers[count + 1..];
+            assert_eq!(waits(), rest);
+            assert_eq!(left.is_none(), rest.is_empty());
+            assert!(shown.starts_with(&format!("Told:\n  {}\n", fingerprint(peer))));
+            let (_, not_told) = shown.split_once("Not told:").unwrap_or_default();
+            for other in &goodbye.peers {
+                let named = not_told.contains(&fingerprint(other));
+                assert_eq!(named, rest.contains(other));
+            }
+        }
+        assert!(Farewell::load(path, own).unwrap().is_none());
     }
+}
+
+/// Another member managed the group before. That is no news which this device could tell.
+#[test]
+fn only_the_last_device_which_manages_members_is_warned_when_it_leaves() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, false);
+    let third = members::join(&second, 1, 3, false);
+    let history = [first.clone(), second, third.clone()];
+    let warned = |own: u8, gone: Option<LeaveNotice>| {
+        let directory = members::profile();
+        let (path, key, group) = (directory.path(), members::key(own), members::group());
+        let mut store = MembershipStore::initialize(path, key, group, &history).unwrap();
+        store.depart(gone.as_slice()).unwrap();
+        drop(store);
+        let mut shown = String::new();
+        let refused = leave(path, &device(own), |text, _| {
+            shown = text.to_owned();
+            false
+        });
+        assert!(refused.is_err());
+        shown.contains("WARNING")
+    };
+    assert!(warned(1, None));
+    assert!(!warned(2, None));
+    assert!(!warned(2, Some(members::leaves(1, &first, &third))));
+}
+
+/// The removed device has signed another change after its removal elsewhere. That is nothing to decide.
+#[test]
+fn a_change_by_a_removed_device_does_not_stop_its_removal() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let third = members::join(&second, 1, 3, true);
+    let ours = members::join(&third, 1, 4, false);
+    let directory = group_of(&[first, second, third.clone(), ours.clone()]);
+    let own = members::key(1);
+    let mut store = MembershipStore::open(directory.path(), own).unwrap();
+    let branches = [
+        members::remove(&third, 2, 3),
+        members::remove(&ours, 3, 2),
+        members::join(&ours, 3, 5, true),
+    ];
+    for branch in &branches {
+        store.append(from_ref(branch)).unwrap();
+    }
+    let shown = describe(&LocalGroup::Member(store), &own).unwrap();
+    assert!(shown.contains("CONFLICT between 3 versions"));
+    let lost = DeviceId::from_public_key(&members::key(3)).fingerprint();
+    remove(directory.path(), &device(1), &lost, |_, _| true).unwrap();
+    let store = MembershipStore::open(directory.path(), own).unwrap();
+    let left = [1, 2, 4].map(members::key);
+    assert_eq!(store.trusted_members().unwrap(), left.into());
+    assert_eq!(store.history().unwrap().len(), 5);
 }
