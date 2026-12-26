@@ -78,8 +78,11 @@ impl Dismissal {
     /// `trusted` are the devices which the session itself may meet, in the same rooms.
     pub fn follow(&mut self, due: Vec<Dismissed>, trusted: &BTreeSet<[u8; 32]>) {
         self.due = due;
-        if (self.search.as_ref()).is_some_and(|search| trusted.contains(&search.key)) {
-            self.search = None;
+        // It stays until its thread has ended, so that the next one keeps the pause and never overlaps it.
+        if let Some(search) = &self.search
+            && trusted.contains(&search.key)
+        {
+            search.cancel.store(true, Ordering::Relaxed);
         }
     }
     pub fn go_on(&mut self, member: &Arc<Member>, relay: &Relay, now: u64) {
@@ -206,7 +209,7 @@ mod tests {
     fn a_search_ends_when_its_device_is_a_member_again() {
         let key = members::key(3);
         let cancel = Arc::new(AtomicBool::new(false));
-        let (_sender, result) = mpsc::sync_channel(1);
+        let (sender, result) = mpsc::sync_channel(1);
         let mut dismissal = Dismissal {
             search: Some(Search {
                 key,
@@ -218,8 +221,30 @@ mod tests {
         };
         dismissal.follow(vec![], &BTreeSet::from([members::key(2)]));
         assert!(!cancel.load(Ordering::Relaxed));
-        dismissal.follow(vec![], &BTreeSet::from([members::key(2), key]));
-        assert!(dismissal.search.is_none() && cancel.load(Ordering::Relaxed));
+        let other = members::remove(&members::join(&members::genesis(), 1, 4, false), 1, 4);
+        let trusted = BTreeSet::from([members::key(2), key]);
+        dismissal.follow(vec![(members::key(4), End::Removed(other))], &trusted);
+        assert!(cancel.load(Ordering::Relaxed));
+        // The next one waits for its end, and for the pause.
+        let mut at = |now| {
+            let mut found = false;
+            dismissal.go_on_with(now, |key, _, end| {
+                found = true;
+                let (_, result) = mpsc::sync_channel(1);
+                Search {
+                    key,
+                    end,
+                    result,
+                    cancel: Arc::default(),
+                }
+            });
+            found
+        };
+        let now = 10 * PAUSE_MS;
+        assert!(!at(now));
+        drop(sender);
+        assert!(!at(now) && !at(now + PAUSE_MS - 1));
+        assert!(at(now + PAUSE_MS));
     }
 
     /// One at a time, in turn, with a pause, and until it has said that it has stored it.

@@ -539,12 +539,14 @@ fn agree(
     }
     send(output, &bytes)?;
     if contents == Contents::WithRemovals && expect_one_of(input, [HEAD, TOLD])? == TOLD {
-        let store = lock_at(store, place)?;
-        let (in_force, news) = match goodbye {
-            Some(notice) => (store.is_over(&notice)?, ExchangeError::PeerLeft),
-            None => {
-                let is_member = store.trusted_members()?.contains(&own.from.key);
-                (!is_member, ExchangeError::NotAMember)
+        let (in_force, news) = {
+            let store = lock_at(store, place)?;
+            match goodbye {
+                Some(notice) => (store.is_over(&notice)?, ExchangeError::PeerLeft),
+                None => {
+                    let is_member = store.trusted_members()?.contains(&own.from.key);
+                    (!is_member, ExchangeError::NotAMember)
+                }
             }
         };
         return Err(answer(in_force, news, output)?);
