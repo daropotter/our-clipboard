@@ -116,6 +116,7 @@ fn waits(session: &mut Session, at: usize, end: &mut Peer, back_after: Option<u6
         applied: applied_tx,
         content: Default::default(),
         unreported: false,
+        follows_baseline: false,
         opened: Default::default(),
     }));
     pass(APPLY_RETRY_INTERVAL_MS);

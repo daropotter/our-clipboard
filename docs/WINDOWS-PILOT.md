@@ -51,6 +51,9 @@ behaviour of desktop Windows are untested.
 
 [`client run`, `client relay` and `client consent`](CLIENT.md#windows) work too,
 `client run` only with the session gate, or [without a clipboard](CLIENT.md#a-member-without-a-clipboard).
+[`client status`, `pause`, `resume` and `stop`](CLIENT.md#status-and-control) reach the running
+client through its local named pipe; other users are refused by its access list and process-token
+checks.
 
 `our-clipboard pilot --replace-clipboard --relay ...` as in [the outbound
 pilot](OUTBOUND-PILOT.md): fresh unsigned or device-signed offers, saved peers,
@@ -177,7 +180,10 @@ with the gate and Idle markers, one of them with a saved relay and token, and
 checks the refusal without the gate; and it saves, shows and forgets a relay with
 a token file and with a pipe.
 The hosted runner is always unlocked, so **no lock or unlock has been observed**.
-`tests/cli.rs` checks the refusals and the session diagnostics.
+`tests/cli.rs` checks the refusals and the session diagnostics. The same job runs the named-pipe
+control endpoint tests in temporary private directories: status, commands, malformed and slow
+callers, a pipe created by somebody else, and a busy or missing client. Other-user refusal and a
+real desktop session are not tested by them.
 
 ### Two pilots with two clipboards
 

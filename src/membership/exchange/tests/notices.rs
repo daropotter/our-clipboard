@@ -17,7 +17,7 @@ fn told(at: &mut Device) -> bool {
     left == 1
 }
 /// The device which has left meets a member, which knows nothing of it.
-fn goodbye(member: &mut Device, notice: &LeaveNotice) -> (Result<bool>, Result<Agreement>) {
+fn goodbye(member: &mut Device, notice: &LeaveNotice) -> (Result<Answer>, Result<Agreement>) {
     let (mut from_member, mut to_leaver) = io::pipe().unwrap();
     let (mut from_leaver, mut to_member) = io::pipe().unwrap();
     let (peer, store) = (key(member.seed), member.shared());
@@ -48,7 +48,7 @@ fn a_device_which_has_left_tells_a_member_and_that_one_all_others() {
         let mut b = Device::new(PEER, &whole);
         let head = a.head();
         let (said, met) = goodbye(&mut a, &notice);
-        assert_eq!(said, Ok(true));
+        assert_eq!(said, Ok(Answer::Stored));
         assert_eq!(met.unwrap_err(), ExchangeError::PeerLeft);
         // It is on disk, and the list is as before.
         assert_eq!(a.stored_head(), head);
@@ -132,4 +132,56 @@ fn a_false_notice_ends_the_exchange_and_too_many_are_not_read() {
     // A good one from somebody else counts. Only then the two do not trust the same devices.
     let good = notices_message(&[&notice(&history)]);
     assert_eq!(against(good), (ExchangeError::TrustDiffers, false));
+}
+
+/// Two devices which leave at the same time, or one which leaves and one which wants to tell it of its
+/// removal. Neither keeps the notice, so nobody was told.
+#[test]
+fn a_device_which_only_tells_is_no_member_which_was_told() {
+    let _serial = serial();
+    let history = history();
+    let last = &history[2];
+    let gone = remove(last, OWNER, LEAVER);
+    let owner = Device::new(OWNER, &[&history[..], std::slice::from_ref(&gone)].concat());
+    let [ours, theirs] =
+        [(LEAVER, 2), (OWNER, 0)].map(|(seed, at)| leaves(seed, &history[at], last));
+    for owner_leaves in [true, false] {
+        let (mut from_owner, mut to_leaver) = io::pipe().unwrap();
+        let (mut from_leaver, mut to_owner) = io::pipe().unwrap();
+        let (ours, theirs, gone, store) = (&ours, &theirs, &gone, owner.shared());
+        let answers = thread::scope(|scope| {
+            let leaver = scope
+                .spawn(move || say_goodbye(ours, 2, &key(OWNER), &mut from_owner, &mut to_owner));
+            let (peer, input, output) = (key(LEAVER), &mut from_leaver, &mut to_leaver);
+            let answer = if owner_leaves {
+                say_goodbye(theirs, 0, &peer, input, output)
+            } else {
+                let (all, ends) = (Contents::WithRemovals, (&key(OWNER), &peer));
+                dismiss(store, ends, gone, all, input, output)
+            };
+            drop((from_leaver, to_leaver));
+            [leaver.join().unwrap(), answer]
+        });
+        assert_eq!(answers, [Ok(Answer::Nothing); 2]);
+    }
+}
+
+/// The member knows that the device was paired again, after it had left.
+#[test]
+fn an_old_goodbye_is_not_taken_for_a_new_one() {
+    let _serial = serial();
+    let history = history();
+    let notice = notice(&history);
+    let again = with(history.clone(), |head| remove(head, OWNER, LEAVER));
+    let again = with(again, |head| join(head, OWNER, LEAVER, false));
+    let mut member = Device::new(PEER, &again);
+    let (said, met) = goodbye(&mut member, &notice);
+    assert_eq!(said, Ok(Answer::Nothing));
+    assert_eq!(met.unwrap_err(), ExchangeError::NothingNew);
+    assert!(member.trusts(LEAVER));
+    // One which lacks the pairing cannot judge it.
+    let mut member = Device::new(PEER, &history[..2]);
+    let (said, met) = goodbye(&mut member, &notice);
+    assert_eq!(said, Ok(Answer::Refused));
+    assert_eq!(met.unwrap_err(), ExchangeError::UnknownHead);
 }

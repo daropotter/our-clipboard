@@ -112,6 +112,23 @@ pub(crate) fn create_new(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Attributes for an object which only the current user may use. Windows only.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+pub(crate) fn with_owner_only_security<T>(
+    directory: bool,
+    call: impl FnOnce(&windows_sys::Win32::Security::SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
+    windows::with_owner_only_security(directory, call)
+}
+
+/// Whether another process runs as this user, from its process token. Windows only.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+pub(crate) fn process_belongs_to_current_user(pid: u32) -> io::Result<bool> {
+    windows::process_belongs_to_current_user(pid)
+}
+
 /// A private temporary file, to be renamed into place.
 pub(crate) fn temp_in(directory: &Path) -> io::Result<NamedTempFile> {
     #[cfg(windows)]

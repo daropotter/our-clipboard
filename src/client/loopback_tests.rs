@@ -518,7 +518,8 @@ fn a_removed_device_which_comes_back_is_refused_and_learns_it() {
     drop(store);
     // It hears it again each time, although the members go on running.
     let behind = Profile::new(3, &known);
-    for name in ["c", "c once more"] {
+    // Each of the two could have told it once.
+    for name in ["c", "c again", "c once more"] {
         let c = Client::member(&relay, name, 3, &behind);
         c.wait("the reason", "state", "membership_refused", 1);
         c.pause("stop c");
