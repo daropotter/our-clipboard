@@ -157,7 +157,7 @@ pub(crate) fn describe(local: &LocalGroup, own: &[u8; 32]) -> Result<String, Sto
         .collect();
     text.push_str(&removed_elsewhere(&others, &trusted));
     if !left.is_empty() {
-        write!(text, "\n{}", departures(left)).expect("String write cannot fail");
+        write!(text, "\n{}\n{STILL_COUNTS}", departures(left)).expect("String write cannot fail");
     }
     text.push_str(&undecided(store, &body.members, own)?);
     Ok(text)
@@ -187,6 +187,8 @@ fn undecided(
     }
     Ok(text)
 }
+/// A device can name a last change which nobody here knows: see [`super::chain::Revoked::left`].
+const STILL_COUNTS: &str = "Until then a change of the list which its key signs can still count. If that computer was lost or given away, take it out now with 'group remove'.";
 /// Who has left, and that the next change says so in the list.
 pub(crate) fn departures<'a>(notices: impl IntoIterator<Item = &'a LeaveNotice>) -> String {
     let mut text = "LEFT the group; the next change takes it out of the list as well:".to_owned();

@@ -537,6 +537,7 @@ fn the_next_removal_also_takes_out_who_has_left() {
         let shown = describe(&LocalGroup::Member(store), &own).unwrap();
         let (_, left) = shown.split_once("\nLEFT the group").unwrap();
         assert!(left.contains(&fingerprint(3)) && !shown.contains("REMOVED"));
+        assert!(left.contains(STILL_COUNTS));
 
         let mut question = String::new();
         let refused = remove(
@@ -579,6 +580,41 @@ fn the_next_removal_also_takes_out_who_has_left() {
         let told: Vec<_> = store.dismissed().unwrap();
         assert!(told.iter().all(|(key, _)| *key != members::key(3)));
     }
+}
+
+/// Device 3 has left, and device 1 stands before two changes by device 5. The list there names device 3 for
+/// good, but the second removal follows the first one, which has taken it out.
+#[test]
+fn who_has_left_is_taken_out_only_once_where_the_history_splits() {
+    let _serial = members::serial();
+    let mut history = vec![members::genesis()];
+    for new in 2..=5 {
+        history.push(members::join(history.last().unwrap(), 1, new, true));
+    }
+    let base = history.last().unwrap();
+    let directory = group_of(&history);
+    let (path, own) = (directory.path(), members::key(1));
+    let mut store = MembershipStore::open(path, own).unwrap();
+    let ways = [10, 11].map(|new| members::join(base, 5, new, false));
+    store.append(&ways).unwrap();
+    store
+        .depart(&[members::leaves(3, &history[2], base)])
+        .unwrap();
+    drop(store);
+    for (target, left) in [(2, true), (4, false)] {
+        let fingerprint = DeviceId::from_public_key(&members::key(target)).fingerprint();
+        let done = remove(path, &device(1), &fingerprint, |question, _| {
+            assert_eq!(question.contains("LEFT the group"), left);
+            true
+        });
+        assert!(done.unwrap().contains(STOPPED));
+    }
+    let store = MembershipStore::open(path, own).unwrap();
+    assert_eq!(store.head(), Ok(base.body().id().unwrap()));
+    let trusted = store.trusted_members().unwrap();
+    assert_eq!(trusted, [1, 5].map(members::key).into());
+    // The two ways of device 5, and three removals in a line.
+    assert_eq!(store.revisions().unwrap().len(), history.len() + 5);
 }
 
 /// The removed device has signed another change after its removal elsewhere. That is nothing to decide.
