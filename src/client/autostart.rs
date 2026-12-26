@@ -1,9 +1,17 @@
 //! `client autostart`: let the system start `client run` when this user logs in. Only explicit
 //! commands write or remove anything, only for this user and never with more rights.
-#[cfg(any(target_os = "linux", test))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// Each system uses its own part; the tests check the content for all of them everywhere.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod background;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod launchd;
+#[cfg(any(unix, test))]
+#[cfg_attr(not(unix), allow(dead_code))]
 mod sealed;
 #[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod systemd;
 #[cfg(any(target_os = "linux", all(unix, test)))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -14,13 +22,15 @@ mod wait;
 
 use super::{Saved, session_options, stored, value, without_clipboard};
 use crate::transport::pilot::{host::launch_options, unattended};
+#[cfg(target_os = "macos")]
+use launchd as platform;
 use std::path::{Path, PathBuf};
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use unavailable as platform;
 #[cfg(target_os = "linux")]
 use units as platform;
 
-const HELP: &str = "Usage: our-clipboard client autostart enable --config FILE\n       our-clipboard client autostart status [--profile PROFILE]\n       our-clipboard client autostart disable [--profile PROFILE]\n\nenable lets the system start `client run --config FILE` whenever this user logs in. It first checks that the client could run with nobody there: a stored relay token (client relay set), a remembered clipboard consent (client consent grant) and the session idle option of this system in the launch file. It prints what it writes, and starts nothing now. disable removes that again and leaves a running client alone; client stop ends it. Neither touches anything which this program did not write itself. Only Linux with a systemd user manager so far. See docs/CLIENT.md.";
+const HELP: &str = "Usage: our-clipboard client autostart enable --config FILE\n       our-clipboard client autostart status [--profile PROFILE]\n       our-clipboard client autostart disable [--profile PROFILE]\n\nenable lets the system start `client run --config FILE` whenever this user logs in. It first checks that the client could run with nobody there: a stored relay token (client relay set), a remembered clipboard consent (client consent grant) and the session idle option of this system in the launch file. It prints what it writes, and starts nothing now. disable removes that again and leaves a running client alone; client stop ends it. Neither touches anything which this program did not write itself. Not on Windows yet. See docs/CLIENT.md.";
 const NO_CONSENT: &str = "No clipboard consent is remembered for this profile, and at login nobody gives it. Run `client consent grant` first.";
 const OTHER_DIRECTORY: &str = "OUR_CLIPBOARD_CONFIG_DIR is set here, but would not be at login, so the client would look for its profile elsewhere. Unset it first.";
 const PROGRAM: &str = "The path of this program could not be determined.";
@@ -62,6 +72,14 @@ pub(super) fn run(args: &[&str]) -> Result<String, &'static str> {
         ["status", rest @ ..] => {
             let profile = profile(rest)?;
             Ok(describe(&profile, &platform::state(&profile)?))
+        }
+        // Not for people: the command of an entry.
+        #[cfg(target_os = "macos")]
+        ["run", "--profile", profile, "--config", file] => {
+            let profile = checked(profile)?;
+            background::run(&profile, file, || {
+                matches!(platform::state(&profile), Ok(State::On(_)))
+            })
         }
         ["disable", rest @ ..] => platform::disable(&profile(rest)?),
         #[cfg(target_os = "linux")]
@@ -188,10 +206,10 @@ fn describe(profile: &str, state: &State) -> String {
 }
 
 /// Systems for which nothing has been built yet.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod unavailable {
     use super::{Entry, State};
-    const REFUSED: &str = "Starting at login is available only on Linux so far.";
+    const REFUSED: &str = "Starting at login is not available on Windows yet.";
     pub fn ready(_: &Entry) -> Result<(), &'static str> {
         Err(REFUSED)
     }

@@ -616,7 +616,7 @@ our-clipboard client autostart disable [--profile workstation]
 
 `enable` lets the system start `client run --config FILE` whenever you log in. It is for your user only,
 needs no administrator, starts nothing at once, and prints exactly what it writes and where. There is one
-entry for each identity profile; running it again replaces that. Only Linux with systemd is supported so far.
+entry for each identity profile; running it again replaces that. It works on Linux with systemd and on macOS.
 
 Nobody can type or confirm anything at login. So `enable` first checks what the client would need, and
 refuses with the reason before it writes anything:
@@ -624,8 +624,9 @@ refuses with the reason before it writes anything:
 - the relay address and token are [saved](#saved-relay-and-consent) (`client relay set`). A token in
   `OUR_CLIPBOARD_RELAY_TOKEN` does not count;
 - the consent is remembered (`client consent grant`), and valid for this device;
-- the launch file has the session gate of the system, on Linux `"logind_idle": true`, so that the client is
-  Idle while the screen is locked. `client run` itself does not ask for that on Linux;
+- the launch file has the session gate of the system, `"logind_idle": true` on Linux and
+  `"macos_session_idle": true` on macOS, so that the client is Idle while the screen is locked. `client run` itself does
+  not ask for that there;
 - the peer is approved, or the profile is in a group with another device. A client or a pairing which uses the group
   has to end first;
 - the clipboard of this session can be used;
@@ -702,6 +703,29 @@ real headless GNOME Shells 46 and 50, started before the Shell and behind its lo
 tried on a real desktop**: neither GNOME nor Plasma, no real lock screen, no suspend, and no
 Secret Service which is unlocked by the login.
 
+### macOS
+
+`enable` writes the launch agent `~/Library/LaunchAgents/org.daropotter.our-clipboard.client.PROFILE.plist`, mode 0600. It
+holds two paths and the name of the profile, and no secret. launchd reads it at the next login to the desktop. `enable` and
+`disable` do not talk to launchd.
+
+launchd can neither limit how much a program writes nor how often it is started again. So the agent runs `client autostart
+run`, which stays beside `client run` and does both:
+
+- What the client writes goes to `autostart.log` in the profile directory, with the time in UTC. At 256 KiB that becomes
+  `autostart.log.old`, which replaces the one before. Both are mode 0600 and hold no clipboard text and no token.
+- After `client stop`, a Pause marker or an error the client stays off until the next login. After a crash it is started
+  again after a minute, at most three times in ten minutes, and not at all once `disable` has removed the agent.
+  In that minute `client stop` finds no client and does not prevent the start; `disable` does.
+
+Lock and suspend are as on [Linux](#linux), with the [gate of macOS](OUTBOUND-PILOT.md#optional-macos-callerconsole-observation).
+At logout launchd ends both processes, by its documentation. macOS can tell you about the new login item, and lets you
+turn it off in System Settings; `status` does not see that. If the program is replaced by another build, macOS may ask again whether it
+may use the Keychain item, and the client waits for the answer.
+
+**It has never been started by launchd.** The tests check the file with `plutil`, and what it starts with synthetic clients. The
+login itself, the logout, the clipboard and the Keychain in a program without a terminal were not tried.
+
 ## Retries
 
 | Cause | Status | First delay | Longest delay |
@@ -741,7 +765,7 @@ still ends the client with `failed` and exit code 2; nothing restarts it, also n
   to notice that its connection is dead.
 - A Pause marker is not noticed during a TCP connect (at most 5 seconds per
   relay address).
-- [Start at login](#start-at-login) works only on Linux.
+- [Start at login](#start-at-login) does not work on Windows.
 - Saved consent and the stored token are protected only against other users:
   any program running as you can use an unlocked credential store.
 - Saving the token in the macOS Keychain has been tested only with an in-memory
