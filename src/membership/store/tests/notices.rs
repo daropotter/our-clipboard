@@ -1,5 +1,6 @@
 //! Notices of devices which have left: which membership they end, and that they are kept.
 use super::*;
+use std::slice::from_ref;
 
 const MANAGER: u8 = 2;
 const LEAVER: u8 = 3;
@@ -356,4 +357,55 @@ fn a_notice_is_not_kept_without_the_membership_which_it_ends() {
     drop(store);
     let store = open(directory.path()).unwrap();
     assert!(departed(&store).is_empty() && store.revoked().unwrap().left.is_empty());
+}
+
+/// The notice says what came before it, so nothing depends on whether the two arrive together.
+#[test]
+fn a_change_after_leaving_leads_nowhere_also_if_it_arrives_with_the_notice() {
+    let _serial = serial();
+    let history = base();
+    let base = &history[2];
+    let notice = leaves(MANAGER, &history[1], base);
+    for after in [
+        remove(base, MANAGER, LEAVER),
+        join(base, MANAGER, 8, true),
+        remove(base, MANAGER, OWNER),
+    ] {
+        let directory = profile();
+        let mut store = of(&directory, &history);
+        let both = (from_ref(&after), from_ref(&notice));
+        store.append_with(both.0, &[], both.1).unwrap();
+        assert_eq!(store.head(), Ok(id_of(base)));
+        assert!(trusts(&store, OWNER) && trusts(&store, LEAVER));
+        assert!(!trusts(&store, MANAGER) && !trusts(&store, 8));
+        // Nor beside another change.
+        let directory = profile();
+        let mut store = of(&directory, &history);
+        store.append(&[join(base, OWNER, 5, false)]).unwrap();
+        store.append_with(&[], both.0, both.1).unwrap();
+        assert!(trusts(&store, OWNER) && trusts(&store, LEAVER));
+    }
+}
+
+/// The device has left after a change which it has told to nobody. Those which it did tell to somebody have
+/// to count for the others as well, or the members could not agree any more.
+#[test]
+fn a_notice_which_names_an_unknown_head_stops_no_change_of_its_device() {
+    let _serial = serial();
+    let history = base();
+    let told = join(&history[2], MANAGER, 5, false);
+    let not_told = join(&told, MANAGER, 6, false);
+    let notice = leaves(MANAGER, &history[1], &not_told);
+    let directory = profile();
+    let mut store = of(&directory, &history);
+    store.depart(from_ref(&notice)).unwrap();
+    assert!(!trusts(&store, MANAGER));
+    store.append(from_ref(&told)).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&told)));
+    store.append(from_ref(&not_told)).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&not_told)));
+    // From then on it is known what came later.
+    store.append(&[join(&not_told, MANAGER, 7, false)]).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&not_told)));
+    assert!(!trusts(&store, MANAGER) && trusts(&store, 6));
 }
