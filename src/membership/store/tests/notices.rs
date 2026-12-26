@@ -94,6 +94,8 @@ fn an_old_notice_has_no_effect_once_the_device_has_joined_again() {
     store.depart(std::slice::from_ref(&notice)).unwrap();
     assert!(trusts(&store, LEAVER));
     assert_eq!(departed(&store), []);
+    // A session takes a change of this number for news, and connects again.
+    assert_eq!(store.entries(), Ok(history.len()));
     // Nor inside of a revision.
     let later = join(&history[4], OWNER, 9, false);
     store.append(std::slice::from_ref(&later)).unwrap();

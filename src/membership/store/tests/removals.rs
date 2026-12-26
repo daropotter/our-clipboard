@@ -357,7 +357,7 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
         (more(&own_removal), false),
         (unkept(9, last), false),
         (unkept(LOST, &fork.history[1]), false),
-        (unkept(LOST, &fork.removal), false),
+        (unkept(LOST, &fork.removal), true),
         // Not among the revisions.
         (unkept(LOST, &beside), false),
         (unkept(LOST, last), true),
