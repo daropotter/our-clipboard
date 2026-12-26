@@ -19,10 +19,10 @@ being assumed silently.
 | Windows 11 Home/Pro | 26H2 | x64 | same | same jobs | same gaps as 25H2 |
 | Windows 11 Home/Pro | 26H1 | Arm64 (new devices only) | same | none for Arm64 | Microsoft ships 26H1 only on select new devices; it is not a broad x64 target. Arm64 support follows after physical tests (owner decision Q17) |
 | macOS | 27 Golden Gate | arm64 (Apple silicon only) | NSPasteboard changeCount | local `cargo test` on macOS 27.3.1 arm64; CI `macos-15` runner for the repository | Native pasteboard, lock/sleep and permissions still need physical confirmation |
-| macOS | 26 Tahoe | arm64 (and Intel models supported by Apple) | same | CI `macos-15` runner only | no Tahoe-specific or Intel run yet |
-| macOS | 15 Sequoia | arm64 and Intel | same | CI `macos-15` runner | in the last three major versions receiving Apple security releases as of this review; full-vs-security interpretation is noted below |
-| Ubuntu LTS | 24.04 | x86_64 | X11, Wayland data-control, GNOME Shell 46 extension | Linux CI containers: `linux-clipboard`, `kwin-clipboard` (KWin 6.3 wlr), `wayland-relay-pilot`, `gnome-clipboard` (GNOME 46), `logind-idle` | X11 reference on Ubuntu 24.04; GNOME/KWin/Sway are headless containers, not a full desktop session |
-| Ubuntu LTS | 26.04 | x86_64 | X11, Wayland data-control, GNOME Shell 50 extension | same jobs with Sway 1.11 / ext-data-control, KWin 6.6 ext, GNOME 50 | same limits; other distributions are not separately certified |
+| macOS | 26 Tahoe | arm64; Intel pending | same | CI `macos-15` runner only | no Tahoe-specific or Intel run yet |
+| macOS | 15 Sequoia | arm64; Intel pending | same | CI `macos-15` runner | in the last three major versions receiving Apple security releases as of this review; full-vs-security interpretation is noted below |
+| Ubuntu LTS | 24.04 | x86_64 | X11, Wayland data-control, GNOME Shell 46 extension | Linux CI containers: `linux-clipboard` (Sway 1.9 wlr), `wayland-relay-pilot` (sway), `gnome-clipboard` (GNOME 46), `logind-idle`; KWin 6.3 wlr evidence is from Debian 13 (trixie) | X11 reference on Ubuntu 24.04; GNOME/Sway are headless containers, not a full desktop session |
+| Ubuntu LTS | 26.04 | x86_64 | X11, Wayland data-control, GNOME Shell 50 extension | Linux CI containers: `linux-clipboard` and `wayland-relay-pilot` (Sway 1.11 / ext-data-control), `kwin-clipboard` (ext) and `wayland-relay-pilot` (kwin ext) (KWin 6.6 / ext), `gnome-clipboard` (GNOME 50), `logind-idle` | same limits; other distributions are not separately certified |
 | Other X11 desktops | current desktops on the reference distributions | x86_64 | X11 backend (window-manager independent) | `linux-clipboard` on Xvfb; X11 pilot containers | GNOME/X11 reference; other window managers should work but are not tested individually |
 | Other Wayland compositors | current | x86_64 | data-control if advertised (`ext` preferred, then `wlr`) | only Sway and KWin versions above | detection is implemented; no promise for other compositors |
 | Other GNOME versions | not 46 or 50 | — | extension is not loaded | — | refused; the extension metadata lists `46` and `50` only |
@@ -40,9 +40,11 @@ being assumed silently.
   Whether Intel Macs on macOS 26/15 are a supported architecture is left open
   until tested; CI uses the repository's `macos-15` runner.
 - **Linux** support means the two Ubuntu LTS reference releases and the upstream
-  desktop versions listed above. Zorin OS, Hyprland, other distributions and
-  Linux arm64 are not certified yet. Linux containers run headless compositors
-  and are not a substitute for a physical desktop test.
+  desktop versions listed above. KWin 6.3 wlr evidence comes from the Debian 13
+  (trixie) container, not Ubuntu 24.04; Ubuntu 24.04 uses Sway 1.9. Zorin OS,
+  Hyprland, other distributions and Linux arm64 are not certified yet. Linux
+  containers run headless compositors and are not a substitute for a physical
+  desktop test.
 - **Owned versions and lifecycle**: Ubuntu 24.04 standard support runs to May
   2029 and 26.04 to May 2031. Windows 25H2 Home/Pro ends 13 October 2027, 26H2
   ends 10 October 2028, and 26H1 ends 14 March 2028. Apple's release dates are
