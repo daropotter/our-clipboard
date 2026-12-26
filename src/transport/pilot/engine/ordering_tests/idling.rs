@@ -189,6 +189,23 @@ fn an_idle_member_passes_nothing_on_over_a_connection_of_the_first_version() {
         assert_eq!(passing(steps.says(3, c)), []);
     });
 }
+/// Device 3 gets all of what it was offered, and device 2 hears that. The limit is only for the next one.
+fn reaches_third(steps: &mut Steps, b: &mut Peer, c: &mut Peer, event: &Event) {
+    let size = event.to_wire().len();
+    steps.gives(3, fetch(1, event, 0, size)).unwrap();
+    let pieces = (0..size).step_by(CHUNK_BYTES);
+    let expected: Vec<_> = pieces
+        .map(|from| part(1, event, from, size.min(from + CHUNK_BYTES)))
+        .collect();
+    let mut said = Vec::new();
+    for _ in 0..expected.len() {
+        said.extend(passing(steps.says(3, c)));
+    }
+    same(&said, &expected, "all of it");
+    let receipt = applied_by(c.protocol.own(), 3, event);
+    steps.gives(3, pass_receipt(&receipt)).unwrap();
+    assert_eq!(passed(steps.says(2, b)), [receipt]);
+}
 /// It buffers each of them at once, like before, but sends no more of them than one which is in use.
 #[test]
 fn an_idle_member_passes_on_only_as_many_large_texts_of_a_source_as_an_active_one() {
@@ -208,7 +225,11 @@ fn an_idle_member_passes_on_only_as_many_large_texts_of_a_source_as_an_active_on
                 let event = large(b, clock);
                 steps.gives(2, (Kind::Event, event.to_wire())).unwrap();
                 assert!(steps.remembered(2).buffered && steps.source(2).held.is_none());
-                offered.push(passing(steps.says(3, c)) == [offer(&event)]);
+                let is_offered = passing(steps.says(3, c)) == [offer(&event)];
+                offered.push(is_offered);
+                if is_offered {
+                    reaches_third(steps, b, c, &event);
+                }
             }
             assert_eq!(offered, [true, true, false, false]);
             // Any other one passes, and takes its place.
@@ -225,6 +246,7 @@ fn an_idle_member_passes_on_only_as_many_large_texts_of_a_source_as_an_active_on
             same(&passing(steps.says(3, c)), &[], "too early");
             pass(700);
             same(&passing(steps.says(3, c)), &[offer(&event)], "its turn");
+            reaches_third(steps, b, c, &event);
             steps.has_no_clipboard();
         },
     );
