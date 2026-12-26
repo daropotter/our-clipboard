@@ -169,10 +169,14 @@ With `--peer-name`, sequence, Lamport clock and replay watermarks
 [persist across restarts](PEER-TRUST.md#admission-state-of-a-named-peer); buffered
 text never does.
 
-Only the OS credential service stores the private device key. TLS private keys
-remain in memory. The relay still sees opaque inner TLS; no signer key is sent to
-it. On Linux the pilot may use local Secret Service Unix IPC before confirmation;
-it does not open TCP/WSS to the relay before confirmation, nor start a listener.
+Only the OS credential service stores the private device key, unless the profile
+is explicitly bound to an owner-only key file with `identity init --key-file`
+(see [peer trust](PEER-TRUST.md)); a bound profile never falls back to the
+credential service for its identity. TLS private keys remain in memory. The relay
+still sees opaque inner TLS; no signer key is sent to it. On Linux the pilot may
+use local Secret Service Unix IPC before confirmation for credentials kept in the
+credential service; it does not open TCP/WSS to the relay before confirmation,
+nor start a listener.
 
 CI uses a private Secret Service bus/collection inside a network-isolated
 container, fresh Xvfb clipboards and a private WSS relay. Two successive process

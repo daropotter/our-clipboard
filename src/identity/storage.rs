@@ -237,7 +237,7 @@ fn manage_at<S: SecretStore>(
                 let absolute = keyfile::key_path(path)?;
                 let text = absolute.to_str().ok_or(IdentityError::Configuration)?;
                 keyfile::check_key_text(text)?;
-                let profile_directory = keyfile::normalized(&root.join(profile))?;
+                let profile_directory = root.join(profile);
                 let resolved_profile = keyfile::resolved(&profile_directory)?;
                 let resolved_key = keyfile::resolved(&absolute)?;
                 if keyfile::starts_with(&profile_directory, &absolute)
@@ -245,9 +245,8 @@ fn manage_at<S: SecretStore>(
                 {
                     return Err(IdentityError::Configuration);
                 }
-                if marked
-                    .as_ref()
-                    .is_some_and(|existing| existing != &absolute)
+                if let Some(existing) = &marked
+                    && !keyfile::same_path(existing, &absolute)?
                 {
                     return Err(IdentityError::Configuration);
                 }
@@ -269,8 +268,7 @@ fn manage_at<S: SecretStore>(
     } else {
         match marked {
             Some(path) => {
-                let profile_directory = keyfile::normalized(&root.join(profile))?;
-                let store = keyfile::FileStore::bound(path.clone(), profile_directory);
+                let store = keyfile::FileStore::bound(path.clone(), root.join(profile));
                 let identity = load(&store, root, profile, false)?;
                 (identity, format!("owner-only key file {}", path.display()))
             }
@@ -311,15 +309,12 @@ fn open_existing_at<S: SecretStore>(
 ) -> Result<DeviceIdentity, IdentityError> {
     validate_profile(profile)?;
     match keyfile::read_marker(root, profile)? {
-        Some(path) => {
-            let profile_directory = keyfile::normalized(&root.join(profile))?;
-            load(
-                &keyfile::FileStore::bound(path, profile_directory),
-                root,
-                profile,
-                false,
-            )
-        }
+        Some(path) => load(
+            &keyfile::FileStore::bound(path, root.join(profile)),
+            root,
+            profile,
+            false,
+        ),
         None => {
             let store = platform()?;
             load(&store, root, profile, false)
@@ -775,6 +770,29 @@ mod tests {
             Err(IdentityError::Configuration)
         ));
         assert!(!root.join("server").exists());
+        assert!(!key.exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_root_with_dot_dot_cannot_hide_the_profile_metadata() {
+        use std::os::unix::fs::symlink;
+        let outer = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outer.path().join("some/dir")).unwrap();
+        let alias = outer.path().join("alias");
+        symlink(outer.path().join("some/dir"), &alias).unwrap();
+        let root = outer.path().join("alias/../config");
+        let key = outer.path().join("some/config/server/device.pub");
+        assert!(matches!(
+            manage_at(
+                "init",
+                "server",
+                &root,
+                Some(&key),
+                || -> Result<Memory, IdentityError> { panic!("credential store consulted") },
+            ),
+            Err(IdentityError::Configuration)
+        ));
+        assert!(!outer.path().join("some/config/server").exists());
         assert!(!key.exists());
     }
     #[test]

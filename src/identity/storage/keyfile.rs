@@ -105,6 +105,14 @@ pub(super) fn starts_with(base: &Path, path: &Path) -> bool {
     true
 }
 
+/// Whether two spellings resolve to the same existing path, including Windows
+/// case and symlinked ancestors.
+pub(super) fn same_path(left: &Path, right: &Path) -> Result<bool, IdentityError> {
+    let left = resolved(left)?;
+    let right = resolved(right)?;
+    Ok(starts_with(&left, &right) && starts_with(&right, &left))
+}
+
 /// Whether a marker value fits the header and the marker read bound.
 pub(super) fn check_key_text(text: &str) -> Result<(), IdentityError> {
     if text.is_empty()
@@ -378,10 +386,12 @@ pub(super) fn write_marker(
 ) -> Result<(), IdentityError> {
     let value = key_file.to_str().ok_or(IdentityError::Configuration)?;
     check_key_text(value)?;
-    match read_marker(root, profile)? {
-        Some(existing) if existing == key_file => return Ok(()),
-        Some(_) => return Err(IdentityError::Configuration),
-        None => {}
+    if let Some(existing) = read_marker(root, profile)? {
+        return if same_path(&existing, key_file)? {
+            Ok(())
+        } else {
+            Err(IdentityError::Configuration)
+        };
     }
     let directory = root.join(profile);
     let content = format!("{MARKER_HEADER}\n{value}");
@@ -399,7 +409,7 @@ pub(super) fn write_marker(
             Ok(())
         }
         Err(_) => match read_marker(root, profile)? {
-            Some(existing) if existing == key_file => Ok(()),
+            Some(existing) if same_path(&existing, key_file)? => Ok(()),
             _ => Err(IdentityError::Configuration),
         },
     }
