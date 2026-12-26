@@ -2,6 +2,7 @@
 //! step, where device 1 is the one in Idle, and in running sessions, where it is device 2.
 use super::passing::*;
 use super::pieces::*;
+use super::receipts::Counts;
 use super::relayed::{LASTING, cut, pass_first_moments, separate};
 use super::returning::*;
 use super::several::*;
@@ -14,7 +15,7 @@ impl Steps<'_, '_> {
         self.session.clipboard = None;
         self.session.set_idle(true).unwrap();
     }
-    fn has_no_clipboard(&self) {
+    pub(super) fn has_no_clipboard(&self) {
         assert!(self.session.clipboard.is_none(), "the clipboard was opened");
         assert_eq!(self.is_applied(), [""; 0]);
     }
@@ -100,10 +101,13 @@ fn a_transfer_goes_on_when_the_member_which_sends_it_becomes_idle() {
     });
 }
 
-/// The same ends as for a member which is not Idle.
 #[test]
 fn an_idle_member_passes_nothing_on_which_is_not_valid_any_more() {
     let _alone = alone();
+    passes_on_only_what_is_valid(|steps| steps.starts_idle());
+}
+/// The same ends as for a member which is in use.
+pub(super) fn passes_on_only_what_is_valid(starts: fn(&mut Steps)) {
     let Mode::Group(more) = next(&members_up_to(3), |head| {
         members::join(head, members::OWNER, 4, false)
     }) else {
@@ -132,7 +136,7 @@ fn an_idle_member_passes_nothing_on_which_is_not_valid_any_more() {
     for long in [false, true] {
         for (what, end) in &ends {
             Steps::pass_on(|steps, b, c| {
-                steps.starts_idle();
+                starts(steps);
                 steps.gives(3, able()).unwrap();
                 let text = text_for(if long { 1_000_000 } else { 1_000 });
                 let event = made(b, 1, &text);
@@ -259,15 +263,29 @@ fn large_texts_which_nobody_was_offered_do_not_hold_up_the_next_one() {
     );
 }
 
+pub(super) const WITHOUT: How = How {
+    no_clipboard: true,
+    ..LASTING
+};
 fn has(device: &Device, text: &str, what: &str) {
     device.until(what, |device| device.content() == text);
 }
-/// Devices 1 and 3 have met and lost each other. Device 2 has been Idle since its start.
-fn line(relay: &Harness) -> [Device; 3] {
+/// Devices 1 and 3 have met and lost each other. Device 2 has no clipboard, or has been Idle since its
+/// start.
+pub(super) fn line(relay: &Harness, without: bool) -> [Device; 3] {
     let mode = members_up_to(3);
-    let devices = [1, 2, 3].map(|seed| start_with(&mode, seed, relay, LASTING));
+    let devices = [1, 2, 3].map(|seed| {
+        let how = if without && seed == 2 {
+            WITHOUT
+        } else {
+            LASTING
+        };
+        start_with(&mode, seed, relay, how)
+    });
     let [a, b, c] = &devices;
-    b.go_idle();
+    if !without {
+        b.go_idle();
+    }
     devices.iter().for_each(|device| device.wait_ready_links(2));
     pass_first_moments();
     cut((a, 1), (c, 3));
@@ -275,26 +293,29 @@ fn line(relay: &Harness) -> [Device; 3] {
     c.wait_ready_links(1);
     devices
 }
-#[test]
-fn copies_pass_in_both_directions_through_a_member_behind_a_locked_screen() {
-    let _alone = alone();
-    let relay = Harness::new();
-    let devices = line(&relay);
-    let [a, b, c] = &devices;
+/// Short and long copies pass in both directions, and each source hears this about the other two.
+pub(super) fn pass_through([a, b, c]: &[Device; 3], said: Counts) {
     let long: &'static str = Box::leak(text_for(300_000).into_boxed_str());
     for (n, (from, to, text)) in [(a, c, "short"), (c, a, long), (a, c, long), (c, a, "back")]
         .into_iter()
         .enumerate()
     {
-        // The same text twice in a row would not show that it has come.
         from.copy(text);
+        // The same text twice in a row would not show that it has come.
         to.until("the text at the other end", |to| {
             to.count("local_applied") == n / 2 + 1 && to.content() == text
         });
-        // Device 2 only buffers it, and passes on that the other one has applied it.
-        from.wait_delivery([1, 1, 0, 0, 0, 0]);
+        from.wait_delivery(said);
         assert!(!b.opened.load(Ordering::Relaxed));
     }
+}
+#[test]
+fn copies_pass_in_both_directions_through_a_member_behind_a_locked_screen() {
+    let _alone = alone();
+    let relay = Harness::new();
+    let devices = line(&relay, false);
+    pass_through(&devices, [1, 1, 0, 0, 0, 0]);
+    let [_, b, c] = &devices;
     // Afterwards it has the latest one.
     b.end_idle();
     has(b, "back", "the buffered text");
@@ -306,20 +327,22 @@ fn copies_pass_in_both_directions_through_a_member_behind_a_locked_screen() {
 #[test]
 fn nothing_passes_through_an_idle_member_after_pause_or_the_ttl() {
     let _alone = alone();
-    for pauses in [true, false] {
+    for (pauses, without) in [(true, false), (false, false), (true, true), (false, true)] {
         let relay = Harness::new();
-        let [a, b, c] = line(&relay);
+        let [a, b, c] = line(&relay, without);
         cut((&b, 2), (&c, 3));
         c.wait_ready_links(0);
         a.copy("text");
-        a.wait_delivery([0, 1, 0, 0, 1, 0]);
+        let (buffered, skipped) = (u64::from(!without), u64::from(without));
+        a.wait_delivery([0, buffered, skipped, 0, 1, 0]);
         a.stop().unwrap();
         let mut left = vec![c];
         let c = &left[0];
         if pauses {
             // The client starts again at once, and has met device 3 before.
             b.stop().unwrap();
-            let b = start_with(&members_up_to(3), 2, &relay, LASTING);
+            let how = if without { WITHOUT } else { LASTING };
+            let b = start_with(&members_up_to(3), 2, &relay, how);
             c.cuts.lock().unwrap().remove(&members::key(2));
             c.wait_ready_links(1);
             pass(2_500);

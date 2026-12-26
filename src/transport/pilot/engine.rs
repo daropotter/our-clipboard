@@ -86,6 +86,9 @@ pub(super) struct Config {
     pub control: Option<Control>,
     /// Stay Idle unless the system session is confirmed Active.
     pub session_idle: bool,
+    /// Group only: never open a clipboard. The session is like one which is Idle for its whole life, but
+    /// says that it will not apply anything, and keeps a text only to pass it on.
+    pub no_clipboard: bool,
     /// See [`Own::wall`].
     pub wall: WallClock,
 }
@@ -232,6 +235,9 @@ pub(super) fn idle_requested(path: Option<&str>) -> Result<bool> {
     }
 }
 fn open_clipboard(o: &Config) -> Result<Box<dyn NativeSession>> {
+    if o.no_clipboard {
+        return Err(Error::Setup);
+    }
     #[cfg(test)]
     if let Some(fake) = ordering_tests::fake_clipboard() {
         return Ok(fake);
@@ -561,6 +567,14 @@ impl<'a> Session<'a> {
             verified(&channel.name);
         }
         supervision.connected(channel.id);
+        if o.no_clipboard {
+            // It never ends. Nothing can be published or applied like this either.
+            protocol.set_idle(true)?;
+            eprintln!(
+                "[{}] NO CLIPBOARD: this device only passes on what other members copy.",
+                o.role
+            );
+        }
         eprintln!(
             "[{}] Authenticated pilot connected. Waiting through the new-session quiet period; startup contents are ignored.",
             channel.name
@@ -583,7 +597,7 @@ impl<'a> Session<'a> {
             stated: 0,
             clock_writes: Allowance::default(),
             clipboard: None,
-            idle: false,
+            idle: o.no_clipboard,
             next_retry: now,
             announced_sync: false,
         };
@@ -617,7 +631,7 @@ impl<'a> Session<'a> {
                 );
             })?;
             let system_idle = gate.as_mut().is_some_and(|gate| gate.idle(role));
-            self.set_idle(marker_idle || system_idle)?;
+            self.set_idle(marker_idle || system_idle || o.no_clipboard)?;
             // Admissions, local copies and peer watermarks all move the clock.
             self.publish_clock();
             // Publish control changes before processing any resulting clipboard application.
@@ -661,6 +675,13 @@ impl<'a> Session<'a> {
         let source = self.protocol.pending_source();
         let at = source.and_then(|source| self.peers.source(source));
         at.is_some_and(|at| self.peers.channels[at].version == Version::Second)
+    }
+    /// What to say about a text which is here and not on the clipboard.
+    fn outcome_of_kept(&self) -> DeliveryOutcome {
+        match self.o.no_clipboard {
+            true => DeliveryOutcome::Skipped(SkipReason::NoClipboard),
+            false => DeliveryOutcome::Buffered,
+        }
     }
     /// The next local copy is ordered after this.
     fn clock(&self) -> u64 {
@@ -708,11 +729,13 @@ impl<'a> Session<'a> {
             if self.peers.roster.is_none() {
                 self.status.pair_ready(ready);
             }
+            // Without a clipboard there is nothing else to wait for.
+            let without = self.o.no_clipboard;
             self.status.state(StatusState::session(
                 true,
                 ready,
-                self.idle,
-                self.clipboard.is_some(),
+                self.idle && !without,
+                self.clipboard.is_some() || without,
             ))
         } else {
             let (state, retry_in_ms) = self.peers.overall(self.supervision);
@@ -1481,7 +1504,7 @@ impl<'a> Session<'a> {
             {
                 held.told = true;
                 let context = held.context;
-                let answered = self.answer(at, context, DeliveryOutcome::Buffered);
+                let answered = self.answer(at, context, self.outcome_of_kept());
                 return self.answered(link, at, answered);
             }
             return Ok(());
@@ -1615,7 +1638,8 @@ impl<'a> Session<'a> {
         let newer = source.held.as_ref().is_some_and(newer);
         let allowed = source.limits.next(event, self.o.ttl, large) <= now;
         // Somebody else may only repeat what is still needed here.
-        let repeated = known && !direct && !self.protocol.lost(&context);
+        let lost = self.protocol.lost(&context) && !self.passes_on_only(&context.envelope_hash);
+        let repeated = known && !direct && !lost;
         if !allowed || newer || repeated {
             // It may only take the place of another one if it is from the source.
             if let Some(flaw) = flaw(&self.protocol) {
@@ -1700,7 +1724,13 @@ impl<'a> Session<'a> {
         let held = source
             .held
             .take_if(|held| held.event.context().lamport <= lamport);
-        if let Some(outcome) = DeliveryOutcome::of(result) {
+        let mut outcome = DeliveryOutcome::of(result);
+        if self.o.no_clipboard && outcome == Some(DeliveryOutcome::Buffered) {
+            // What is passed on has a place of its own.
+            self.protocol.drop_pending_from(&key);
+            outcome = Some(self.outcome_of_kept());
+        }
+        if let Some(outcome) = outcome {
             if self.peers.channels[from].version == Version::Second {
                 let told = self
                     .acknowledge(from, context, outcome)
@@ -1726,6 +1756,9 @@ impl<'a> Session<'a> {
             }
             None => {
                 eprintln!("[{name}] Peer write failed; latest event retained for bounded retry.")
+            }
+            Some(DeliveryDecision::BufferedIdle { .. }) if self.o.no_clipboard => {
+                eprintln!("[{name}] Peer event kept only to be passed on; there is no clipboard.");
             }
             Some(DeliveryDecision::BufferedIdle { .. }) => {
                 self.status.event(StatusEvent::PeerBufferedIdle)?;
@@ -2226,6 +2259,7 @@ mod tests {
             pause_file: Some(pause.to_str().unwrap().into()),
             control: None,
             session_idle: false,
+            no_clipboard: false,
             wall: WallClock::at(1_800_000_000_000),
         });
         let (input, mut to_engine) = std::io::pipe().unwrap();

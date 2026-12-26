@@ -864,3 +864,39 @@ fn a_member_which_was_not_sent_the_event_is_expected_once_it_has_answered() {
     assert!(tracker.observe(&applied).is_err());
     assert_eq!(tracker.outcomes(1).applied, 1);
 }
+/// It has said that it will never apply anything, so nobody has to wait for it.
+#[test]
+fn a_member_without_a_clipboard_is_counted_as_skipped_and_not_expected() {
+    let [source, a, b] = [(); 3].map(|_| DeviceIdentity::generate().unwrap());
+    let event = event(&source);
+    let event = event.verify_with_trusted_key(&source.public_key()).unwrap();
+    let says = |tracker: &mut DeliveryTracker, device: &DeviceIdentity, outcome| {
+        let receipt = signed(&event, device, outcome);
+        let receipt = receipt.verify_with_trusted_key(&device.public_key());
+        assert_eq!(tracker.observe(&receipt.unwrap()), Ok(ReceiptDecision::New));
+    };
+    let mut tracker = DeliveryTracker::without_targets(&event);
+    for device in [&a, &b] {
+        let session = SESSION;
+        let device = device.id();
+        tracker
+            .expect(ExpectedReceiver { device, session })
+            .unwrap();
+    }
+    says(&mut tracker, &b, skipped(SkipReason::NoClipboard));
+    let progress = |tracker: &DeliveryTracker| {
+        let DeliveryProgress { expected, applied } = tracker.progress();
+        (expected, applied, tracker.confirmed())
+    };
+    assert_eq!(progress(&tracker), (1, 0, false));
+    says(&mut tracker, &a, DeliveryOutcome::Applied);
+    assert_eq!(progress(&tracker), (1, 1, true));
+    assert_eq!(tracker.is_applied(b.id()), Some(false));
+    let counts = tracker.outcomes(2);
+    assert_eq!((counts.applied, counts.skipped), (1, 1));
+    // What the other one has said stays true after it has left. Alone it is no confirmation.
+    tracker.withdraw(a.id());
+    assert_eq!(progress(&tracker), (0, 0, true));
+    tracker.forget(a.id());
+    assert_eq!(progress(&tracker), (0, 0, false));
+}

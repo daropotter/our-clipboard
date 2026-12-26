@@ -10,6 +10,7 @@ mod group;
 pub(crate) mod host;
 mod limit;
 mod link;
+mod no_clipboard;
 mod preflight;
 mod probe;
 mod relay_slot;
@@ -68,6 +69,8 @@ struct Options {
     approved_pair: bool,
     /// The peer is the other member of the profile's group. Accepted from the client only.
     group: bool,
+    /// Never open the clipboard, and only pass on what other members copy. Groups only.
+    no_clipboard: bool,
     seconds: u64,
     ttl: u32,
     drift: u32,
@@ -96,6 +99,7 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
         peer_name: None,
         approved_pair: false,
         group: false,
+        no_clipboard: false,
         seconds: 300,
         ttl: 30_000,
         drift: 0,
@@ -130,6 +134,10 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
         }
         if name == "--group" {
             o.group = true;
+            continue;
+        }
+        if name == no_clipboard::OPTION {
+            o.no_clipboard = true;
             continue;
         }
         if name == "--reconnect" {
@@ -239,7 +247,8 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
             _ => return Err("Unknown pilot option."),
         }
     }
-    if !consent {
+    no_clipboard::check(&o, consent)?;
+    if !consent && !o.no_clipboard {
         return Err("Pilot requires --replace-clipboard consent on both endpoints.");
     }
     if !drift || !gran {
@@ -354,6 +363,7 @@ fn session_config(o: &Options) -> engine::Config {
         control: None,
         // `platform_options` has refused the gates of the other systems.
         session_idle: o.logind_idle || o.macos_session_idle || o.windows_session_idle,
+        no_clipboard: o.no_clipboard,
         wall: WallClock::default(),
     }
 }

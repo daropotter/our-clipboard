@@ -42,6 +42,7 @@ mod sources;
 mod stopping;
 mod turns;
 mod waiting;
+mod without_clipboard;
 
 const WAIT: Duration = Duration::from_secs(20);
 /// Long enough that a busy test machine still delivers within it.
@@ -239,6 +240,7 @@ struct How {
     /// A group member which this device cannot reach.
     cut_off: Option<u8>,
     gate: Gate,
+    no_clipboard: bool,
     /// Whether this is a device from before the second version of the group protocol.
     first_version_only: bool,
     /// Instead of [`TTL`], also for the quiet period.
@@ -255,6 +257,7 @@ const COPIES_WHILE_MEETING: How = How {
     stored_clock: 0,
     cut_off: None,
     gate: Gate::Off,
+    no_clipboard: false,
     first_version_only: false,
     ttl: None,
     window: Some(Duration::from_secs(60)),
@@ -347,6 +350,7 @@ impl Device {
             pause_file: Some(path("pause").to_str().unwrap().into()),
             control: None,
             session_idle: !matches!(how.gate, Gate::Off),
+            no_clipboard: how.no_clipboard,
             wall: WallClock::at(date(how.wrong_by_ms)),
         };
         let wall = config.wall.clone();
@@ -572,6 +576,7 @@ fn by_hand() -> Config {
         pause_file: None,
         control: None,
         session_idle: false,
+        no_clipboard: false,
         wall: WallClock::at(date(0)),
     }
 }

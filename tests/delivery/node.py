@@ -108,9 +108,15 @@ def handle(request):
         settings = runtime / "client.json"
         settings.write_text(json.dumps(dict(request["settings"], relay_ca="relay.pem")))
         settings.chmod(0o600)
+        clipboard, env = "--replace-clipboard", dict(os.environ)
+        if request.get("without_clipboard"):
+            # Not even the display is known, as on a server.
+            clipboard = "--no-clipboard"
+            for name in ("DISPLAY", "XDG_SESSION_TYPE"):
+                env.pop(name)
         with open(log_path, "wb") as log, open(status_path, "wb") as status:
-            client = subprocess.Popen([BINARY, "client", "run", "--config", str(settings), "--replace-clipboard"],
-                                      stdin=subprocess.DEVNULL, stdout=status, stderr=log)
+            client = subprocess.Popen([BINARY, "client", "run", "--config", str(settings), clipboard],
+                                      stdin=subprocess.DEVNULL, stdout=status, stderr=log, env=env)
         return {}
     if operation == "client":
         read = lambda path: path.read_text() if path.exists() else ""

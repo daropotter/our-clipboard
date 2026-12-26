@@ -92,8 +92,8 @@ impl Host {
         }
         platform_options(&o)?;
         // Nobody watches a client which keeps running, so where its gate has
-        // been built for it, it is not left optional.
-        if cfg!(windows) && !o.windows_session_idle {
+        // been built for it, it is not left optional. It protects the clipboard and nothing else.
+        if cfg!(windows) && no_clipboard::needs_gate(&o) {
             return Err(NEEDS_GATE);
         }
         if pause_marker(o.pause_file.as_deref())? {
@@ -104,7 +104,9 @@ impl Host {
             }
             return Ok(None);
         }
-        backend_options(&o)?;
+        if !o.no_clipboard {
+            backend_options(&o)?;
+        }
         let output = output.isolated()?;
         let mut status = Reporter::new(o.status_json.then_some(output)).with_control(control);
         status.state(StatusState::Starting).map_err(|_| OUTPUT)?;
@@ -361,6 +363,7 @@ impl TestHost<'_> {
             pause_file: Some(pause),
             control: Some(self.control.clone()),
             session_idle: false,
+            no_clipboard: false,
             wall: WallClock::at(1_800_000_000_000),
         };
         Host {

@@ -25,6 +25,7 @@ pub(super) const PATIENT: How = How {
     stored_clock: 0,
     cut_off: None,
     gate: Gate::Off,
+    no_clipboard: false,
     first_version_only: false,
     ttl: None,
     window: None,

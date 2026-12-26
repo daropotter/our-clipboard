@@ -53,7 +53,8 @@ the same launch file.
 ## Windows
 
 `client run` requires `--windows-session-idle` (launch file:
-`"windows_session_idle": true`) and refuses to start without it. See the
+`"windows_session_idle": true`) and refuses to start without it, except as a [member without a
+clipboard](#a-member-without-a-clipboard). See the
 [session gate](WINDOWS-PILOT.md#session-gate): it has not been seen reacting to a
 real lock, and the client has not run on desktop Windows. `client relay` and
 `client consent` work; a token file has [its own rule](WINDOWS-PILOT.md#token-file).
@@ -255,6 +256,40 @@ source can sign two different texts as the same copy and send them to different 
 those keeps the one it got first, and nothing tells the user. They are the same again with the next copy which
 anybody makes, however long that takes. No connection between others is closed for it.
 
+### A member without a clipboard
+
+A computer which is always on, like a small server, can pass on copies without taking part in them:
+
+```sh
+our-clipboard client run --group --no-clipboard \
+  --relay wss://relay.example/our-clipboard/v1 --identity-profile workstation \
+  --max-drift-ppm 1000 --clock-granularity-ms 1
+```
+
+In a launch file that is `"no_clipboard": true` beside `"group": true`; `client run --config FILE --no-clipboard`
+does the same for one run. It works like a [member in between](#copies-through-another-member) which is Idle for
+its whole life:
+
+- **It never opens the clipboard**, not even to look for changes, and it never sends anything which is copied
+  there. It needs no display and no desktop session. So `--replace-clipboard` is not needed, and refused.
+- It is a full member all the same: pair it like every other one. It **can read each text which it passes on**, and
+  holds the latest one in memory until its TTL ends. The device key is in the system credential store, which has to
+  be there and unlocked, on Linux a Secret Service. Without a desktop you have to provide that.
+- It tells each source `skipped`, because there is no clipboard. That is final: the source does not send the text
+  to it again, and does not wait for it either. It never counts as `applied`. An
+  [older version](#versions-in-a-group) of a source hears nothing, and sends the text every half second until its
+  TTL ends.
+- Its state is `ready` as soon as one connection is. It has no Idle: the screen lock and the session gates only keep a
+  client away from the clipboard, and here there is none. `--idle-file`, `--logind-idle`,
+  `--macos-session-idle`, `--windows-session-idle` and `--experimental-wayland` are refused with it, and on
+  [Windows](#windows) this is the only way to run a client without the gate. Pause works as ever.
+- An approved pair has nobody to pass anything on to, so `--no-clipboard` is only for groups.
+- What was said about copies through others still holds: two members which cannot reach each other must have been
+  connected with each other within the last five minutes. This member cannot replace that.
+
+A member which runs with it on Windows or macOS was tested only by the tests of the session, with
+connections in memory and over a loopback relay. On Linux CI also runs the client without a display.
+
 ### Long copies
 
 A copy of more than 65,314 bytes passes in pieces of at most 64 KiB if both ends of the connection are of a
@@ -338,8 +373,8 @@ A device does only so much for the copies of one member, whatever that member se
 | all | 5 | 2 each second, or 4 in each TTL of this device if that is shorter than 2 seconds |
 | of more than 1,000,000 bytes which go to the clipboard, in addition (groups only) | 2 | 1 every 15 seconds, or every half of this device's TTL if that is shorter. 1 every 5 seconds if the member has an [older version](#versions-in-a-group) |
 
-The second limit does not hold for what a member in Idle keeps for later. But it passes on to others only as
-many of these as the table says, counted apart; one which has to wait is offered to them when its turn comes.
+The second limit does not hold for what a member in Idle keeps for later. But that one, and a member
+[without a clipboard](#a-member-without-a-clipboard), passes on to others only as many of these as the table says, counted apart; one which has to wait is offered to them when its turn comes.
 
 What is beyond that is not refused. The newest copy of the member waits, at most one, and is
 judged when the limit allows it: its age, its place in the order and the membership are checked

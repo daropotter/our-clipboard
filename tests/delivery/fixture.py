@@ -247,14 +247,17 @@ class Fixture:
         for name in self.names[1:]:
             self.pair(first, self.nodes[name], "node-" + name)
 
-    def start(self, *names):
-        """Start the clients and, once every pair of them is linked, return."""
+    def start(self, *names, without_clipboard=False):
+        """Start the clients and, once every pair of them is linked, return. Without a clipboard they run
+        with --no-clipboard and know of no display."""
         for name in names or self.names:
             settings = {"version": 1, "group": True, "identity_profile": "main", "relay": RELAY_URL,
                         "max_drift_ppm": 1000, "clock_granularity_ms": 1, "ttl_ms": self.ttl_ms,
                         "pause_file": "pause", "idle_file": "idle", "status_json": True}
+            if without_clipboard:
+                del settings["idle_file"]
             self.nodes[name].ask(do="marker", name="pause", present=False)
-            self.nodes[name].ask(do="start", settings=settings)
+            self.nodes[name].ask(do="start", settings=settings, without_clipboard=without_clipboard)
         self.wait_links_ready(names or self.names)
 
     def wait_links_ready(self, names=None, but=()):
