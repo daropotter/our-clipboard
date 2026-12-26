@@ -42,6 +42,7 @@ mod schedules;
 mod several;
 mod sources;
 mod stopping;
+mod too_large;
 mod turns;
 mod uncertain;
 mod waiting;
@@ -109,6 +110,8 @@ struct Fake {
     /// Copies which wait at a new baseline are never reported, as with a real clipboard.
     follows_baseline: bool,
     opened: Arc<AtomicBool>,
+    /// The next local clipboard read is above the text limit.
+    too_large: Arc<AtomicBool>,
 }
 impl NativeSession for Fake {
     fn rebaseline_observer(&mut self) -> std::result::Result<(), &'static str> {
@@ -137,6 +140,9 @@ impl NativeSession for Fake {
             *self.content.lock().unwrap() = text.into();
         }
         Ok(copy.map(String::from))
+    }
+    fn take_too_large(&mut self) -> bool {
+        self.too_large.swap(false, Ordering::Relaxed)
     }
 }
 
@@ -324,6 +330,8 @@ struct Device {
     content: Arc<Mutex<String>>,
     /// Whether the session has opened its clipboard.
     opened: Arc<AtomicBool>,
+    /// The next local clipboard read is above the text limit.
+    too_large: Arc<AtomicBool>,
     /// The date and time of this computer.
     wall: WallClock,
     /// The logical clock of a group session, as its next hello would state it.
@@ -402,6 +410,7 @@ impl Device {
         let content = Arc::new(Mutex::new(String::new()));
         let held = content.clone();
         let opened = Arc::new(AtomicBool::new(false));
+        let too_large = Arc::new(AtomicBool::new(false));
         let logical_clock = Arc::new(AtomicU64::new(0));
         let shown = logical_clock.clone();
         let fake = Fake {
@@ -412,6 +421,7 @@ impl Device {
             unreported: false,
             follows_baseline: how.extension.is_some(),
             opened: opened.clone(),
+            too_large: too_large.clone(),
         };
         let clock = scenario::clock();
         let (counted, commits) = channel();
@@ -482,6 +492,7 @@ impl Device {
             logical_clock,
             commits: commits.recv().unwrap(),
             cuts,
+            too_large,
             thread: Some(thread),
         }
     }
@@ -566,6 +577,10 @@ impl Device {
     fn copy(&self, text: &'static str) {
         self.copies.send(text).unwrap();
         self.taken.recv_timeout(WAIT).unwrap();
+    }
+    /// The next local clipboard read is above the text limit.
+    fn too_large_copy(&self) {
+        self.too_large.store(true, Ordering::Relaxed);
     }
     /// What the session next writes to this clipboard.
     fn receives(&self) -> Option<String> {
