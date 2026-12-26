@@ -568,7 +568,8 @@ fn answer(
 }
 
 /// Whether what a peer has shown, which does not fit to the own history, is the removal of this device: just
-/// that one revision, as [`dismiss`] shows it. Its signature counts if the signer may remove members
+/// that revision and the one before, as [`dismiss`] shows them. The removal names the other one by its
+/// hash, so together they prove who was taken out. The signature counts if the signer may remove members
 /// here, as for every other removal. It has to be later than the present memberships of both, or it means
 /// an earlier one.
 ///
@@ -581,7 +582,7 @@ fn puts_out(
     claimed: RevisionId,
     shown: &[Revision],
 ) -> Result<bool> {
-    let [removal] = shown else {
+    let [before, removal] = shown else {
         return Ok(false);
     };
     let (chain, head) = (store.chain()?, store.head()?);
@@ -601,6 +602,8 @@ fn puts_out(
         && body.group == Some(store.group())
         && body.id() == Ok(claimed)
         && chain.revision(claimed).is_none()
+        && (before.body().id()).is_ok_and(|id| body.parents == [id])
+        && (before.body().members.iter()).any(|member| member.key == *own)
         && body.members.iter().all(|member| member.key != *own)
         && is_later(own)
         && (body.signers.iter()).all(|signer| may_remove(signer) && is_later(signer))
@@ -619,10 +622,11 @@ pub enum Answer {
 }
 
 /// Tells a removed device that it is one, in the messages of [`meet_with`]. This device introduces itself
-/// as if it stood at `removal`, and shows only that revision. So the other one learns nothing which came
-/// later, not even that there is more, and nothing about this session.
+/// as if it stood at `removal`, and shows only that revision and the one before, whose list has the other
+/// device. So that one learns nothing which came later, not even that there is more, and nothing about
+/// this session.
 ///
-/// If the device lacks the revision before the removal, it cannot store that, and refuses. It knows the
+/// If the device lacks more than that revision before, it cannot store the removal, and refuses. It knows the
 /// reason then, but not any more when it starts again.
 ///
 /// This device can be the one which is behind. So it judges the history of the other one like that of any
@@ -650,7 +654,13 @@ pub fn dismiss(
             watermark: 0,
         },
     };
-    let mut shown = revisions_message([removal].into_iter());
+    let before = {
+        let store = lock(store)?;
+        let is_before =
+            |known: &&Revision| (known.body().id()).is_ok_and(|id| body.parents.contains(&id));
+        store.revisions()?.iter().find(is_before).cloned()
+    };
+    let mut shown = revisions_message(before.iter().chain([removal]));
     if contents == Contents::WithRemovals {
         shown.extend(revisions_message([].into_iter()));
     }
