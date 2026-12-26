@@ -269,6 +269,8 @@ pub(crate) struct Met {
     pub told: Vec<[u8; 32]>,
     /// They were met, but with an earlier version, which cannot be told.
     pub older: Vec<[u8; 32]>,
+    /// For them the notice is about an earlier membership of this device.
+    pub later: Vec<[u8; 32]>,
 }
 pub(crate) struct Relay<'a> {
     pub url: &'a str,
@@ -278,6 +280,7 @@ pub(crate) struct Relay<'a> {
 enum Heard {
     Yes,
     TooOld,
+    OfEarlier,
 }
 impl Goodbye {
     /// Looks for all members at once, until each of them has said that it knows, the time is over, or
@@ -314,6 +317,7 @@ impl Goodbye {
                 match met.recv_timeout(Duration::from_millis(50)) {
                     Ok((peer, Heard::Yes)) => all.told.push(peer),
                     Ok((peer, Heard::TooOld)) => all.older.push(peer),
+                    Ok((peer, Heard::OfEarlier)) => all.later.push(peer),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -357,11 +361,15 @@ impl Goodbye {
         thread::spawn(move || {
             let Goodbye { notice, height, .. } = goodbye;
             let said = exchange::say_goodbye(&notice, height, &peer, &mut input, &mut output);
-            let _ = sender.send(said == Ok(Answer::Stored));
+            let _ = sender.send(match said {
+                Ok(Answer::Stored) => Some(Heard::Yes),
+                Ok(Answer::NoEffect) => Some(Heard::OfEarlier),
+                _ => None,
+            });
         });
         while !stop.load(Ordering::Relaxed) && Instant::now() < until {
             match told.recv_timeout(Duration::from_millis(25)) {
-                Ok(told) => return told.then_some(Heard::Yes),
+                Ok(heard) => return heard,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             }

@@ -458,10 +458,15 @@ fn a_device_leaves_only_after_it_was_told_what_that_means() {
             older: vec![members::key(2)],
             ..Met::default()
         };
-        for met in [nobody, older] {
+        let later = Met {
+            later: vec![members::key(2)],
+            ..Met::default()
+        };
+        for met in [nobody, older, later] {
             let (shown, left) = told(path, own, notice, &met).unwrap();
             assert_eq!(left, Some(NOTIFY_LATER));
             assert_eq!(shown.contains("earlier version"), !met.older.is_empty());
+            assert_eq!(shown.contains("paired again"), !met.later.is_empty());
             assert!(shown.contains(&fingerprint(&members::key(2))));
             assert_eq!(waits(), goodbye.peers);
         }
