@@ -130,6 +130,16 @@ fn load(
     profile: &str,
     initialize: bool,
 ) -> Result<DeviceIdentity, IdentityError> {
+    load_complete(store, root, profile, initialize, || Ok(()))
+}
+
+fn load_complete(
+    store: &impl SecretStore,
+    root: &Path,
+    profile: &str,
+    initialize: bool,
+    mut complete: impl FnMut() -> Result<(), IdentityError>,
+) -> Result<DeviceIdentity, IdentityError> {
     let (_guard, path) = if initialize {
         lock(root, profile)?
     } else {
@@ -146,6 +156,7 @@ fn load(
             None => return Err(IdentityError::Missing),
             _ => {}
         }
+        complete()?;
         return Ok(identity);
     }
     if !initialize || pin.is_some() {
@@ -162,6 +173,7 @@ fn load(
         return Err(IdentityError::StorageFailed);
     }
     write_pin(&path, &identity.public_key())?;
+    complete()?;
     Ok(identity)
 }
 
@@ -251,8 +263,9 @@ fn manage_at<S: SecretStore>(
                     return Err(IdentityError::Configuration);
                 }
                 let store = keyfile::FileStore::bound(absolute.clone(), profile_directory);
-                let identity = load(&store, root, profile, true)?;
-                keyfile::write_marker(root, profile, &absolute)?;
+                let identity = load_complete(&store, root, profile, true, || {
+                    keyfile::write_marker(root, profile, &absolute)
+                })?;
                 let storage = format!("owner-only key file {}", absolute.display());
                 (identity, storage)
             }
@@ -687,6 +700,61 @@ mod tests {
         ));
         assert_eq!(keyfile::read_marker(root.path(), "pilot").unwrap(), None);
         assert_eq!(store.writes.get(), 1);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_replaced_by_a_symlink_cannot_be_rebound_to_its_target() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let keys = tempfile::tempdir().unwrap();
+        let key = std::path::absolute(keys.path().join("server.key")).unwrap();
+        let init = manage_at(
+            "init",
+            "server",
+            root.path(),
+            Some(&key),
+            || -> Result<Memory, IdentityError> { panic!("credential store consulted") },
+        )
+        .unwrap();
+        let moved = std::path::absolute(keys.path().join("moved.key")).unwrap();
+        std::fs::rename(&key, &moved).unwrap();
+        symlink(&moved, &key).unwrap();
+        assert!(matches!(
+            manage_at(
+                "init",
+                "server",
+                root.path(),
+                Some(&moved),
+                || -> Result<Memory, IdentityError> { panic!("credential store consulted") },
+            ),
+            Err(IdentityError::Configuration)
+        ));
+        assert_eq!(
+            keyfile::read_marker(root.path(), "server").unwrap(),
+            Some(key.clone())
+        );
+        assert!(matches!(
+            manage_at(
+                "show",
+                "server",
+                root.path(),
+                None,
+                || -> Result<Memory, IdentityError> { panic!("credential store consulted") },
+            ),
+            Err(IdentityError::UnsafeKeyFile)
+        ));
+        assert_eq!(
+            manage_at(
+                "init",
+                "server",
+                root.path(),
+                Some(&key),
+                || -> Result<Memory, IdentityError> { panic!("credential store consulted") },
+            )
+            .unwrap_err(),
+            IdentityError::UnsafeKeyFile
+        );
+        assert!(init.contains("Client device identity:"));
     }
     #[cfg(unix)]
     #[test]

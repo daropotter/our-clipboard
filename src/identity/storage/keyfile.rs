@@ -51,7 +51,7 @@ pub(super) fn key_path(path: &Path) -> Result<PathBuf, IdentityError> {
 /// Windows casing) and append the missing trailing components lexically.
 pub(super) fn resolved(path: &Path) -> Result<PathBuf, IdentityError> {
     let mut tail = Vec::new();
-    let mut current = path.to_path_buf();
+    let mut current = std::path::absolute(path).map_err(|_| IdentityError::Configuration)?;
     loop {
         match fs::canonicalize(&current) {
             Ok(mut target) => {
@@ -105,11 +105,26 @@ pub(super) fn starts_with(base: &Path, path: &Path) -> bool {
     true
 }
 
+fn comparable(path: &Path) -> Result<PathBuf, IdentityError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let parent = path.parent().ok_or(IdentityError::Configuration)?;
+            let name = path.file_name().ok_or(IdentityError::Configuration)?;
+            let mut resolved_parent = resolved(parent)?;
+            resolved_parent.push(name);
+            Ok(resolved_parent)
+        }
+        Ok(_) => resolved(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => resolved(path),
+        Err(_) => Err(IdentityError::Configuration),
+    }
+}
+
 /// Whether two spellings resolve to the same existing path, including Windows
-/// case and symlinked ancestors.
+/// case and symlinked ancestors. A final symlink is not treated as its target.
 pub(super) fn same_path(left: &Path, right: &Path) -> Result<bool, IdentityError> {
-    let left = resolved(left)?;
-    let right = resolved(right)?;
+    let left = comparable(left)?;
+    let right = comparable(right)?;
     Ok(starts_with(&left, &right) && starts_with(&right, &left))
 }
 
@@ -497,6 +512,12 @@ mod tests {
                 IdentityError::Configuration
             );
         }
+    }
+    #[test]
+    fn resolved_paths_handle_missing_relative_directories() {
+        let path = resolved(Path::new("missing-relative-parent/child")).unwrap();
+        assert!(path.is_absolute(), "{path:?}");
+        assert!(path.ends_with("missing-relative-parent/child"), "{path:?}");
     }
     #[test]
     fn the_key_file_is_created_owner_only_and_loaded_without_changes() {
