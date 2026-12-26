@@ -1,7 +1,7 @@
 //! `client autostart run`: what the system starts at login where it neither limits the output of a
 //! program nor how often it restarts one. It runs `client run`, keeps its output in a bounded log in
 //! the profile directory, and starts it again only after a crash, slowly and a few times.
-use super::{Entry, Started};
+use super::Entry;
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
@@ -29,16 +29,6 @@ pub(super) fn arguments(entry: &Entry) -> Vec<String> {
     words.extend(["--profile".into(), entry.profile.clone()]);
     words.extend(["--config".into(), entry.launch.clone()]);
     words
-}
-/// The program and the launch file in such a command line.
-pub(super) fn started(words: &[String]) -> Option<Started> {
-    // Before the program an agent also names itself; this looks at the end only.
-    let [.., program, a, b, c, profile, _, config, launch] = words else {
-        return None;
-    };
-    let fixed = [a, b, c].iter().zip(COMMAND).all(|(a, b)| *a == b);
-    (fixed && profile == "--profile" && config == "--config")
-        .then(|| (program.clone(), launch.clone()))
 }
 #[cfg(feature = "os-keyring")]
 fn directory(profile: &str) -> Result<PathBuf, &'static str> {

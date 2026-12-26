@@ -58,7 +58,10 @@ fn started(content: &str) -> Option<Started> {
                 .replace("&amp;", "&")
         })
         .collect();
-    background::started(&words)
+    match &words[..] {
+        [program, .., launch] => Some((program.clone(), launch.clone())),
+        _ => None,
+    }
 }
 
 /// The launch agents of this user.

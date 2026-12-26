@@ -1,8 +1,8 @@
 //! `client autostart`: let the system start `client run` when this user logs in. Only explicit
 //! commands write or remove anything, only for this user and never with more rights.
 // Each system uses its own part; the tests check the content for all of them everywhere.
-#[cfg(any(not(target_os = "linux"), test))]
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod background;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
