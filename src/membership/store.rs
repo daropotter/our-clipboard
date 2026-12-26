@@ -412,7 +412,7 @@ fn settle(
     // As it can be written down, because the next start has nothing else to judge by.
     let revoke = |at| {
         let mut revoked = chain.revoke(head, at, before);
-        let unkept = chain.unkept(at, revoked.removals.difference(&ids));
+        let unkept = chain.unkept(&ids, revoked.removals.difference(&ids));
         revoked.unkept.extend(unkept);
         revoked.removals.retain(|id| ids.contains(id));
         let left = new.iter().map(|(id, notice)| (*id, notice.last_head));
@@ -548,15 +548,13 @@ fn read_unkept(connection: &Connection) -> Result<BTreeSet<([u8; 32], RevisionId
 /// was a member where in the own history, and none which has to be applied is missing. One can be in the
 /// own history, if that is the only way which was left on. It has no other effect there than its own.
 fn is_consistent(chain: &Chain<'_>, head: RevisionId, revoked: &Revoked) -> bool {
-    let history: BTreeSet<RevisionId> = chain.lineage(head).collect();
     let is_removal = |id| {
         chain
             .revision(id)
             .is_some_and(|body| body.kind == RevisionKind::Remove)
     };
     revoked.removals.iter().all(|id| is_removal(*id))
-        && (revoked.unkept.iter())
-            .all(|(gone, known)| history.contains(known) && chain.admission(*known, gone).is_some())
+        && (revoked.unkept.iter()).all(|(gone, known)| chain.admission(*known, gone).is_some())
         && chain.revoke(head, head, revoked) == *revoked
 }
 

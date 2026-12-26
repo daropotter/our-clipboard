@@ -298,6 +298,75 @@ fn a_change_on_which_the_removal_builds_is_no_reason_to_stay_behind() {
     assert!(!trusts(&store, THIEF));
 }
 
+/// The same if there is no room for the removal. It is not known any more then, but on what it was built is.
+#[test]
+fn a_change_on_which_a_removal_without_room_builds_is_no_reason_either() {
+    let _serial = serial();
+    let Fork {
+        directory,
+        mut store,
+        ours,
+        ..
+    } = fork();
+    let theirs = join(&ours, THIEF, NEW, false);
+    let beside = join(&ours, OTHER, SPARE, false);
+    store.append(&[theirs.clone(), beside]).unwrap();
+    let others: Vec<_> = (10..16)
+        .map(|new| join(&genesis(), OWNER, new, false))
+        .collect();
+    store.append(&others).unwrap();
+    // It follows a head, so there is room for one more, but not for two.
+    let known = join(&theirs, OTHER, 20, false);
+    let removal = remove(&known, OTHER, THIEF);
+    let sibling = join(&theirs, OTHER, 21, false);
+    assert_eq!(
+        store.append(&[known, removal, sibling]),
+        Err(E::TooManyBranches)
+    );
+    for _ in 0..2 {
+        assert_eq!(store.head(), Ok(id_of(&ours)));
+        assert!(!trusts(&store, THIEF));
+        drop(store);
+        store = open(directory.path()).unwrap();
+    }
+}
+
+/// It was removed, paired again, and removed once more. If only that last removal is not kept, there is
+/// nothing which could be shown to the device: the first one is about its earlier membership.
+#[test]
+fn a_removal_which_was_not_kept_is_not_replaced_by_an_earlier_one() {
+    let _serial = serial();
+    let Fork {
+        directory: _directory,
+        mut store,
+        ours,
+        ..
+    } = fork();
+    let back = line(
+        &ours,
+        &[&|tip| remove(tip, OWNER, THIEF), &|tip| {
+            join(tip, OWNER, THIEF, true)
+        }],
+    );
+    let shown = |store: &MembershipStore| {
+        let mut dismissed = store.dismissed().unwrap().into_iter();
+        dismissed.find_map(|(gone, removal)| (gone == key(THIEF)).then_some(removal))
+    };
+    store.append(&back[..1]).unwrap();
+    assert_eq!(shown(&store).as_ref(), Some(&back[0]));
+    store.append(&back[1..]).unwrap();
+    assert_eq!(shown(&store), None);
+    store.append(&[join(&back[1], OWNER, NEW, false)]).unwrap();
+    let others: Vec<_> = (10..17)
+        .map(|new| join(&genesis(), OWNER, new, false))
+        .collect();
+    store.append(&others).unwrap();
+    let last = remove(&back[1], OTHER, THIEF);
+    assert_eq!(store.append(&[last]), Err(E::TooManyBranches));
+    assert!(!trusts(&store, THIEF));
+    assert_eq!(shown(&store), None);
+}
+
 /// Two ways on are known, and then one of them turns out to be by a removed device.
 #[test]
 fn a_removal_can_leave_only_one_way_on() {
