@@ -42,6 +42,7 @@ mod schedules;
 mod several;
 mod sources;
 mod stopping;
+mod too_large;
 mod turns;
 mod uncertain;
 mod waiting;
@@ -67,6 +68,15 @@ thread_local! {
     static SAMPLE_LIFETIME_MS: Cell<Option<u64>> = const { Cell::new(None) };
     static CUTS: RefCell<Cuts> = RefCell::default();
     static STEPS_TTL: Cell<u32> = const { Cell::new(TTL) };
+}
+thread_local! {
+    static TOO_LARGE_DEVICE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+/// The next local clipboard read of device 1 is above the text limit. Only the too-large test sets it.
+static TOO_LARGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The next local clipboard read of device 1 is above the text limit.
+pub(super) fn too_large_copy() {
+    TOO_LARGE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 /// The members which a device cannot reach at the moment.
 type Cuts = Arc<Mutex<std::collections::BTreeSet<[u8; 32]>>>;
@@ -137,6 +147,10 @@ impl NativeSession for Fake {
             *self.content.lock().unwrap() = text.into();
         }
         Ok(copy.map(String::from))
+    }
+    fn take_too_large(&mut self) -> bool {
+        TOO_LARGE_DEVICE.with(Cell::get) == Some(1)
+            && TOO_LARGE.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -419,6 +433,7 @@ impl Device {
         let shared_cuts = cuts.clone();
         let thread = thread::spawn(move || {
             clock.enter();
+            TOO_LARGE_DEVICE.set(Some(seed));
             CUTS.set(shared_cuts);
             counted.send(scenario::count_writes()).unwrap();
             if let Some(extension) = how.extension {

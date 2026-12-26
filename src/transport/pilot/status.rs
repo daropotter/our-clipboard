@@ -57,6 +57,8 @@ impl State {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Event {
     LocalCopySelected,
+    /// A new local copy was above the text limit and was not sent.
+    LocalCopyTooLarge,
     LocalApplied,
     PeerBufferedIdle,
     PeerApplicationConfirmed,
@@ -143,6 +145,25 @@ enum Record {
         /// How many copies were made here after it.
         later_copies: u64,
     },
+}
+/// At most one content-free notice about a local copy above the text limit in this interval.
+pub(super) const TOO_LARGE_NOTICE_INTERVAL_MS: u64 = 60_000;
+/// Limits how often a too-large local copy asks the UI for a notification.
+#[derive(Default)]
+pub(super) struct TooLargeNotice {
+    last: Option<u64>,
+}
+impl TooLargeNotice {
+    pub fn due(&mut self, now: u64) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_sub(last) < TOO_LARGE_NOTICE_INTERVAL_MS)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
 }
 pub(super) struct Reporter<W: Write = File> {
     output: Option<W>,
@@ -336,6 +357,18 @@ mod tests {
             let name = serde_json::json!(event);
             assert_eq!(name, event.notice().unwrap().name());
         }
+    }
+    #[test]
+    fn too_large_copies_are_noted_at_most_once_a_minute() {
+        let mut notice = TooLargeNotice::default();
+        assert!(notice.due(1_000));
+        assert!(!notice.due(1_000));
+        assert!(!notice.due(1_000 + TOO_LARGE_NOTICE_INTERVAL_MS - 1));
+        assert!(notice.due(1_000 + TOO_LARGE_NOTICE_INTERVAL_MS));
+        assert!(!notice.due(1_001 + TOO_LARGE_NOTICE_INTERVAL_MS));
+        let mut earlier = TooLargeNotice::default();
+        assert!(earlier.due(500));
+        assert!(!earlier.due(400), "a clock which went back did not flood");
     }
     #[test]
     fn state_changes_are_deduplicated_and_events_remain_distinct() {
