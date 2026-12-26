@@ -119,11 +119,18 @@ fn a_removal_beside_a_change_of_the_removed_device_itself_counts_there_too() {
     let base = with(pair(), |head| join(head, OWNER, LOST, true));
     let removal = remove(base.last().unwrap(), PEER, LOST);
     let owner = Device::new(OWNER, &[&base[..], from_ref(&removal)].concat());
-    let mut lost = Device::new(LOST, &with(base, |head| join(head, LOST, 9, false)));
-    let (said, met) = told(&owner, &lost, &removal, Contents::WithRemovals);
-    assert_eq!(said, Ok(Answer::Stored));
-    assert!(met.is_err());
-    assert!(!lost.trusts(LOST));
+    let own = with(base, |head| join(head, LOST, 9, false));
+    for contents in [Contents::History, Contents::WithRemovals] {
+        let mut lost = Device::new(LOST, &own);
+        let (said, met) = told(&owner, &lost, &removal, contents);
+        // One of an earlier version has no way to say so, if its head is another one.
+        assert_eq!(
+            said == Ok(Answer::Stored),
+            contents == Contents::WithRemovals
+        );
+        assert_eq!(met.unwrap_err(), ExchangeError::NotAMember);
+        assert!(!lost.trusts(LOST));
+    }
 }
 
 /// Who may not remove it here cannot make it believe that it is out.

@@ -121,8 +121,8 @@ pub struct Revoked {
     /// Applied removals which are among the revisions.
     pub removals: BTreeSet<RevisionId>,
     /// Those which could not be kept, because there was no room for their branch: the removed device, and
-    /// the last revision of the own history which its remover knew. More is not needed to judge
-    /// whom they take out here.
+    /// the last kept revision which its remover knew. More is not needed to judge whom they take out here,
+    /// and on which changes they build.
     pub unkept: BTreeSet<([u8; 32], RevisionId)>,
 }
 impl Revoked {
@@ -524,8 +524,8 @@ impl<'a> Chain<'a> {
         });
         let unkept = revoked.unkept.iter().filter(|(gone, _)| gone == key);
         kept.copied()
-            .filter(|removal| counts(*removal))
             .chain(unkept.map(|(_, known)| *known))
+            .filter(|known| counts(*known))
             .any(|known| self.puts_out(known, key, at))
     }
     fn is_revoked(&self, at: RevisionId, key: &[u8; 32], revoked: &Revoked) -> bool {
@@ -600,8 +600,17 @@ impl<'a> Chain<'a> {
         let trusted = self.trusted_members(at, revoked);
         let elsewhere = revoked.removals.iter().copied();
         let elsewhere = elsewhere.filter(|removal| self.ends_at(at, *removal));
+        // After a removal in its own history, a device which is listed has come back.
+        let listed = |key: &[u8; 32]| {
+            let own = self.revision(at);
+            own.is_some_and(|own| find(own, key).is_some())
+        };
+        let own = (self.lineage(at)).filter(|removal| {
+            let removed = self.accepted[removal].removed;
+            removed.is_some_and(|key| !listed(&key))
+        });
         let height = |removal: &RevisionId| self.accepted[removal].body.height;
-        let mut removals: Vec<RevisionId> = elsewhere.chain(self.lineage(at)).collect();
+        let mut removals: Vec<RevisionId> = elsewhere.chain(own).collect();
         removals.sort_by_key(|removal| std::cmp::Reverse(height(removal)));
         let mut out: Vec<([u8; 32], RevisionId)> = Vec::new();
         for removal in removals {
@@ -615,17 +624,16 @@ impl<'a> Chain<'a> {
         out
     }
 
-    /// These removals in the form for [`Revoked::unkept`], for a device at `at` which cannot keep them.
+    /// These removals in the form for [`Revoked::unkept`], for a device which keeps only `kept`.
     pub(super) fn unkept<'b>(
         &self,
-        at: RevisionId,
+        kept: &BTreeSet<RevisionId>,
         removals: impl Iterator<Item = &'b RevisionId>,
     ) -> BTreeSet<([u8; 32], RevisionId)> {
-        let history: BTreeSet<RevisionId> = self.lineage(at).collect();
         removals
             .filter_map(|removal| {
                 let gone = self.accepted.get(removal)?.removed?;
-                let known = self.lineage(*removal).find(|id| history.contains(id))?;
+                let known = self.lineage(*removal).find(|id| kept.contains(id))?;
                 Some((gone, known))
             })
             .collect()
