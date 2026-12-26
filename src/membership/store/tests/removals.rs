@@ -345,6 +345,7 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
         unkept: [(key(gone), id_of(known))].into(),
     };
     let last = fork.history.last().unwrap();
+    let beside = join(last, OWNER, 8, false);
     for (revoked, fits) in [
         (more(last), false),
         (more(&fork.history[0]), false),
@@ -354,12 +355,14 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
         (unkept(9, last), false),
         (unkept(LOST, &fork.history[1]), false),
         (unkept(LOST, &fork.removal), false),
+        (unkept(LOST, &beside), false),
         (unkept(LOST, last), true),
     ] {
         let directory = profile();
         let mut store = create(directory.path(), &fork.history).unwrap();
         store.append(std::slice::from_ref(&fork.ours)).unwrap();
         store.append(std::slice::from_ref(&fork.removal)).unwrap();
+        store.append(std::slice::from_ref(&beside)).unwrap();
         drop(store);
         let connection = Connection::open(database(directory.path())).unwrap();
         for id in &revoked.removals {
