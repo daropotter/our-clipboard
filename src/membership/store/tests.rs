@@ -3,6 +3,7 @@ use crate::freshness::STATE_TEST_LOCK;
 use StoreError as E;
 use std::{cell::Cell, sync::MutexGuard};
 
+mod notices;
 mod removals;
 
 const HELPER_PROFILE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_PROFILE";
@@ -82,6 +83,7 @@ fn child(parent: &Revision, kind: RevisionKind) -> RevisionBody {
         height: body.height + 1,
         parents: vec![id_of(parent)],
         entropy: None,
+        leave_notices: vec![],
         signers: vec![],
         ..body.clone()
     }
@@ -92,6 +94,18 @@ pub(crate) fn join(parent: &Revision, by: u8, new: u8, manages: bool) -> Revisio
     body.members.sort_by_key(|member| member.key);
     body.signers = vec![key(by), key(new)];
     body.signers.sort();
+    sign(body)
+}
+/// The notice of a device which was added at `admitted` and knows `head`.
+pub(crate) fn leaves(gone: u8, admitted: &Revision, head: &Revision) -> LeaveNotice {
+    LeaveNotice::sign(&device(gone), group(), id_of(admitted), id_of(head))
+}
+/// [`remove`] which carries this notice.
+pub(crate) fn remove_with(parent: &Revision, by: u8, gone: u8, notice: LeaveNotice) -> Revision {
+    let mut body = child(parent, RevisionKind::Remove);
+    body.members.retain(|member| member.key != key(gone));
+    body.signers = vec![key(by)];
+    body.leave_notices = vec![notice];
     sign(body)
 }
 pub(crate) fn remove(parent: &Revision, by: u8, gone: u8) -> Revision {
@@ -540,7 +554,7 @@ fn a_damaged_record_is_refused() {
 fn damaged_rows_and_unknown_versions_are_refused() {
     let _serial = serial();
     for (statement, error) in [
-        ("PRAGMA user_version=3", E::UnsupportedVersion),
+        ("PRAGMA user_version=4", E::UnsupportedVersion),
         ("PRAGMA user_version=0", E::UnsupportedVersion),
         ("DROP TABLE local", E::InvalidState),
         ("DROP TABLE revisions", E::InvalidState),
@@ -612,7 +626,10 @@ fn a_head_moved_back_on_disk_is_refused() {
         .unwrap()
         .execute(
             "UPDATE local SET head=?1,digest=?2",
-            params![older.0, digest_of(older, &ids, &Revoked::default())],
+            params![
+                older.0,
+                digest_of(older, &ids, &Revoked::default(), &Notices::new())
+            ],
         )
         .unwrap();
     assert_eq!(open_error(directory.path()), E::InvalidState);

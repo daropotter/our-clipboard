@@ -135,7 +135,14 @@ fn whoever_tells_shows_only_the_removal() {
     // The lost device claims everything it could to get more.
     let mut claim = hello(LOST, &later);
     claim.height = 0;
-    let script = [claim.to_wire(), batch(&known), batch(&[]), message(REFUSED)].concat();
+    let script = [
+        claim.to_wire(),
+        batch(&known),
+        batch(&[]),
+        notices_message(&[]),
+        message(REFUSED),
+    ]
+    .concat();
     let mut sent = Vec::new();
     let all = Contents::WithRemovals;
     dismiss(ends, &removal, all, &mut &script[..], &mut sent).unwrap();
@@ -148,6 +155,7 @@ fn whoever_tells_shows_only_the_removal() {
     assert_eq!(said.from.watermark, 0);
     assert_eq!(receive_revisions(&mut sent), Ok(vec![removal.clone()]));
     assert_eq!(receive_revisions(&mut sent), Ok(vec![]));
+    assert_eq!(receive_notices(&mut sent), Ok(vec![]));
     assert_eq!(sent.len(), 5 + 1 + 32 + 32);
     assert_eq!(&sent[6..38], id(&removal).0);
 
@@ -159,7 +167,13 @@ fn whoever_tells_shows_only_the_removal() {
         (elsewhere, ExchangeError::OtherGroup),
     ] {
         let mut sent = Vec::new();
-        let script = [wrong.to_wire(), batch(&known), batch(&[])].concat();
+        let script = [
+            wrong.to_wire(),
+            batch(&known),
+            batch(&[]),
+            notices_message(&[]),
+        ]
+        .concat();
         let result = dismiss(ends, &removal, all, &mut &script[..], &mut sent);
         assert_eq!(result, Err(error));
         assert_eq!(sent.len(), HELLO_BYTES);

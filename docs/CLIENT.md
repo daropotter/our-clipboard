@@ -192,11 +192,11 @@ has its own, so older and newer versions can be mixed, and the devices can be up
 | This connection | What passes |
 | --- | --- |
 | Both ends know `our-clipboard-group/2` | A receipt says applied, buffered, skipped or failed. A buffered or finally skipped text is not sent again. [Long copies](#long-copies) pass in pieces if both ends also know that, which they tell each other. |
-| Both ends know `our-clipboard-group/3` | The same. Each connection also begins with the removals from other sides of a split which are in force on the two devices. |
+| Both ends know `our-clipboard-group/3` | The same. Each connection also begins with the removals from other sides of a split which are in force on the two devices, and with the notices of members which have left. |
 | One end knows only `our-clipboard-group/1` | Exactly what it was before: only applied text is confirmed, and an unconfirmed one is sent again every half second until its TTL ends. An older member which is Idle counts as `unconfirmed`. |
 
 A member which does not know `our-clipboard-group/3` cannot be told of a removal from another side of a
-split. It would go on passing text to the removed device. So a device where such a removal is in force
+split, or that a member has left. It would go on passing text to the removed device. So a device which knows of such a thing
 shares nothing with it, and says `membership_conflict`, until the older member is updated or the device is
 removed from the list which both have.
 

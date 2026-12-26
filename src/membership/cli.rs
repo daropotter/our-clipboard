@@ -150,8 +150,25 @@ pub(crate) fn describe(local: &LocalGroup, own: &[u8; 32]) -> Result<String, Sto
         body.height,
         member_lines(&body.members, own, None),
     );
-    text.push_str(&removed_elsewhere(&body.members, &trusted));
+    let left: Vec<_> = store.departed()?;
+    let others: Vec<Member> = (body.members.iter())
+        .filter(|member| left.iter().all(|notice| notice.device != member.key))
+        .cloned()
+        .collect();
+    text.push_str(&removed_elsewhere(&others, &trusted));
+    if !left.is_empty() {
+        write!(text, "\n{}", departures(left)).expect("String write cannot fail");
+    }
     Ok(text)
+}
+/// Who has left, and that the next change says so in the list.
+pub(crate) fn departures<'a>(notices: impl IntoIterator<Item = &'a LeaveNotice>) -> String {
+    let mut text = "LEFT the group; the next change takes it out of the list as well:".to_owned();
+    for notice in notices {
+        let fingerprint = DeviceId::from_public_key(&notice.device).fingerprint();
+        write!(text, "\n  {fingerprint}").expect("String write cannot fail");
+    }
+    text
 }
 /// Who is out although this list names it.
 fn removed_elsewhere(members: &[Member], trusted: &BTreeSet<[u8; 32]>) -> String {
@@ -223,20 +240,23 @@ fn remove(
             return Err("A join is pending in this profile; see 'group show'.");
         }
     };
-    let (body, shown) = {
+    let (bodies, shown) = {
         let head = store.head().map_err(|e| e.message())?;
         let chain = store.chain().map_err(|e| e.message())?;
         let parent = chain.revision(head);
         let parent = parent.ok_or(StoreError::InvalidState.message())?;
         let target = find_member(&parent.members, device)?;
-        let body = change::removal(&store, own, target).map_err(|e| e.message())?;
+        let bodies = change::removal(&store, own, target).map_err(|e| e.message())?;
+        let (body, before) = bodies
+            .split_last()
+            .ok_or(StoreError::InvalidState.message())?;
         let gone: Vec<Member> = (parent.members.iter())
             .filter(|member| member.key == target)
             .cloned()
             .collect();
         let fingerprint = DeviceId::from_public_key(&target).fingerprint();
         let trusted = store.trusted_members().map_err(|e| e.message())?;
-        let shown = format!(
+        let mut shown = format!(
             "Remove {fingerprint} {:?}\n\nGroup {:?} after this change (it had {} members before):\n{}\n{}{}\n{REMOVAL}",
             gone[0].label,
             body.name,
@@ -245,13 +265,19 @@ fn remove(
             member_lines(&body.members, &own, None),
             removed_elsewhere(&body.members, &trusted),
         );
-        (body, shown)
+        if !before.is_empty() {
+            let left = before.iter().flat_map(|body| &body.leave_notices);
+            shown.push_str(&format!("\n{}", departures(left)));
+        }
+        (bodies, shown)
     };
     if !confirm(&shown, "Remove the device, with EXACTLY this result?") {
         return Err("Nothing was changed.");
     }
-    let revision = change::sign_alone(body, identity).map_err(|e| e.message())?;
-    store.append(&[revision]).map_err(|e| e.message())?;
+    let revisions: Result<Vec<_>, _> = (bodies.into_iter())
+        .map(|body| change::sign_alone(body, identity).map_err(|e| e.message()))
+        .collect();
+    store.append(&revisions?).map_err(|e| e.message())?;
     let text = describe(&LocalGroup::Member(store), &own).map_err(|e| e.message())?;
     Ok(format!(
         "Device removed.\n{text}\nThe other members learn of it when this device next runs 'our-clipboard client run --group' together with them. Until then they still trust the removed device."

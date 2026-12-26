@@ -24,6 +24,8 @@ mod tests;
 #[cfg(feature = "os-keyring")]
 pub mod upgrade;
 
+const NOTICE_DOMAIN: &[u8] = b"our-clipboard/leave-notice/v1\0";
+pub(crate) const NOTICE_BYTES: usize = 5 + 4 * 32 + 64;
 const SIGNATURE_DOMAIN: &[u8] = b"our-clipboard/membership-revision/v1\0";
 const REVISION_ID_DOMAIN: &[u8] = b"our-clipboard/membership-revision-id/v1\0";
 const GROUP_ID_DOMAIN: &[u8] = b"our-clipboard/group-id/v1\0";
@@ -148,10 +150,15 @@ pub struct Member {
     pub label: String,
 }
 
-/// A departing device's own statement, embedded in a later revision as evidence.
+/// A departing device's own statement that it has left. It is no revision, so it needs nobody's approval
+/// and splits no history. A later revision, which takes the device out of the list, carries it as evidence.
 ///
-/// Only its layout is defined here. **Its signature is carried, not verified**: a revision with
-/// verified signatures says nothing about the notices inside it.
+/// **A revision with verified signatures says nothing about the notices inside it.** Whoever makes a
+/// revision could put anything there. So a notice counts only if [`LeaveNotice::verify`] accepts it, and
+/// one which it does not accept is ignored: it is no reason to refuse the revision.
+///
+/// It ends exactly the membership which began with `admitted_at`. A device which has joined again since
+/// has another admission, and its old notice says nothing about that.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaveNotice {
     pub group: GroupId,
@@ -160,6 +167,48 @@ pub struct LeaveNotice {
     pub admitted_at: RevisionId,
     pub last_head: RevisionId,
     pub signature: [u8; 64],
+}
+
+impl LeaveNotice {
+    pub fn sign(
+        identity: &DeviceIdentity,
+        group: GroupId,
+        admitted_at: RevisionId,
+        last_head: RevisionId,
+    ) -> Self {
+        let mut notice = Self {
+            group,
+            device: identity.public_key(),
+            admitted_at,
+            last_head,
+            signature: [0; 64],
+        };
+        notice.signature = identity.sign(&notice.signature_input());
+        notice
+    }
+
+    /// The domain, and then everything which is sent except the signature.
+    fn signature_input(&self) -> Vec<u8> {
+        let wire = self.to_wire();
+        [NOTICE_DOMAIN, &wire[..wire.len() - self.signature.len()]].concat()
+    }
+
+    /// Whether the device itself has said that it leaves this group. That says nothing yet about
+    /// `admitted_at`, which only a history can tell.
+    pub fn verify(&self, group: GroupId) -> Result<(), MembershipError> {
+        if self.group != group {
+            return Err(MembershipError::InvalidRevision);
+        }
+        DeviceIdentity::verify(&self.device, &self.signature_input(), &self.signature)
+            .map_err(|_| MembershipError::InvalidSignature)
+    }
+
+    pub fn to_wire(&self) -> Vec<u8> {
+        codec::encode_notice(self)
+    }
+    pub fn from_wire(bytes: &[u8]) -> Result<Self, MembershipError> {
+        codec::decode_notice(bytes)
+    }
 }
 
 /// The signed content of a revision. Every list must already be in canonical order (strictly

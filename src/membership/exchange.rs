@@ -17,12 +17,16 @@
 //!
 //! **Removals from other branches** do not show in the head, so two devices at the same head can
 //! differ in them. From the third version of the group protocol on, which both ends have agreed on in
-//! the TLS handshake, both turns are always taken, and each has a second message:
+//! the TLS handshake, both turns are always taken, and each has more messages:
 //!
 //! ```text
 //! revisions   as above, or none if the heads are the same
 //! revisions   what its removals from other branches rest on     MembershipStore::beside
+//! notices     of the listed members which have left             MembershipStore::departed
 //! ```
+//!
+//! **A device which has left** has no member list any more. It says so with its notice in the same messages,
+//! see [`say_goodbye`], and a member which was told passes the notice on.
 //!
 //! The receiver judges those removals by its own rules. A sender says that they are in force there and
 //! cannot make them so elsewhere. The two can therefore still trust different devices. Then **nothing
@@ -73,6 +77,7 @@ const MAGIC: &[u8; 5] = b"OCmx\x01";
 const REVISIONS: u8 = 1;
 const HEAD: u8 = 2;
 const REFUSED: u8 = 3;
+const NOTICES: u8 = 4;
 const TRUSTED_DOMAIN: &[u8] = b"our-clipboard/trusted-members/v1\0";
 
 /// Why the two devices did not agree. Carries no name, key, identifier or content.
@@ -101,6 +106,8 @@ pub enum ExchangeError {
     Removed,
     /// The peer is not, or no longer, a member.
     PeerNotAMember,
+    /// The peer has said that it has left the group. That is stored now.
+    PeerLeft,
     /// The peer ended the exchange for a reason of its own.
     RefusedByPeer,
     /// Another connection moved this device's head meanwhile. Nothing is wrong; connect again.
@@ -126,6 +133,7 @@ impl ExchangeError {
                 "This device was removed from the group. It can return only by a new pairing."
             }
             Self::PeerNotAMember => "The peer is not a member of the group.",
+            Self::PeerLeft => "The other device has left the group.",
             Self::RefusedByPeer => "The peer refused the membership exchange.",
             Self::Superseded => "The group membership changed during the exchange.",
             Self::Store(error) => error.message(),
@@ -283,12 +291,67 @@ fn update(store: &MembershipStore, known: RevisionId, contents: Contents) -> Res
     let mut bytes = revisions_message(store.history()?.into_iter().filter(is_new));
     if contents == Contents::WithRemovals {
         bytes.extend(revisions_message(store.beside()?.into_iter()));
+        bytes.extend(notices_message(&store.departed()?));
     }
     Ok(bytes)
 }
+fn notices_message(notices: &[&LeaveNotice]) -> Vec<u8> {
+    let mut bytes = message(NOTICES);
+    bytes.extend((notices.len() as u32).to_be_bytes());
+    for notice in notices {
+        bytes.extend(notice.to_wire());
+    }
+    bytes
+}
+fn receive_notices(input: &mut impl Read) -> Result<Vec<LeaveNotice>> {
+    expect(input, NOTICES)?;
+    let count = length(input)?;
+    if count > MAX_LEAVE_NOTICES {
+        return Err(ExchangeError::InvalidMessage);
+    }
+    (0..count)
+        .map(|_| {
+            let wire = take::<NOTICE_BYTES>(input)?;
+            LeaveNotice::from_wire(&wire).map_err(|_| ExchangeError::InvalidMessage)
+        })
+        .collect()
+}
+/// What a peer has said in its turn.
+#[derive(Default)]
+struct Told {
+    history: Vec<Revision>,
+    beside: Vec<Revision>,
+    notices: Vec<LeaveNotice>,
+}
+impl Told {
+    fn receive(input: &mut impl Read, contents: Contents) -> Result<Self> {
+        let history = receive_revisions(input)?;
+        Ok(match contents {
+            Contents::History => Self {
+                history,
+                ..Self::default()
+            },
+            Contents::WithRemovals => Self {
+                history,
+                beside: receive_revisions(input)?,
+                notices: receive_notices(input)?,
+            },
+        })
+    }
+}
 /// Stores what a peer has said. If there is no room for the other branches, that is no reason to refuse
 /// its history: the store has then written down whom their removals take out.
-fn take_over(store: &mut MembershipStore, history: &[Revision], beside: &[Revision]) -> Result<()> {
+fn take_over(store: &mut MembershipStore, told: &Told) -> Result<()> {
+    take_over_revisions(store, &told.history, &told.beside)?;
+    // Last, since a notice can name an admission from this history. What the device has signed before it left
+    // counts, if both arrive together.
+    Ok(store.depart(&told.notices)?)
+}
+fn take_over_revisions(
+    store: &mut MembershipStore,
+    history: &[Revision],
+    beside: &[Revision],
+) -> Result<()> {
     let no_room = |result: &std::result::Result<(), StoreError>| {
         matches!(result, Err(StoreError::Full | StoreError::TooManyBranches))
     };
@@ -452,22 +515,19 @@ fn agree(
     if peer.from.key != *pinned || peer.from.key == own.from.key {
         return Err(ExchangeError::OtherDevice);
     }
+    let mut left = false;
     if peer.head != own.head || contents == Contents::WithRemovals {
         let first = goes_first(own, &peer);
         if first {
             let message = update(&*lock_at(store, place)?, peer.head, contents)?;
             send(output, &message)?;
         }
-        let received = receive_revisions(input)?;
-        let beside = match contents {
-            Contents::History => Vec::new(),
-            Contents::WithRemovals => receive_revisions(input)?,
-        };
+        let told = Told::receive(input, contents)?;
         let message = {
             let mut store = lock_at(store, place)?;
-            if let Err(error) = take_over(&mut store, &received, &beside) {
+            if let Err(error) = take_over(&mut store, &told) {
                 let removed = error == ExchangeError::InvalidHistory
-                    && puts_out(&store, &own.from.key, &received)?;
+                    && puts_out(&store, &own.from.key, &told.history)?;
                 return Err(if removed {
                     ExchangeError::Removed
                 } else {
@@ -475,6 +535,11 @@ fn agree(
                 });
             }
             place = Place::of(&store)?;
+            left = told
+                .notices
+                .iter()
+                .any(|notice| notice.device == peer.from.key)
+                && !store.trusted_members()?.contains(&peer.from.key);
             if first {
                 None
             } else {
@@ -510,6 +575,10 @@ fn agree(
         Contents::WithRemovals => Some(take(input)?),
     };
     let store = lock_at(store, place)?;
+    // It cannot know where this device stands, so its head says nothing.
+    if left {
+        return Err(ExchangeError::PeerLeft);
+    }
     judge(
         &store.chain()?,
         store.revoked()?,
@@ -579,27 +648,70 @@ pub fn dismiss(
             watermark: 0,
         },
     };
+    let members: Vec<[u8; 32]> = body.members.iter().map(|member| member.key).collect();
+    let said = (&[removal][..], &[][..], &members[..]);
+    tell(&hello, peer, contents, said, input, output)
+}
+
+/// A device which has left tells a member so, in the messages of [`meet_with`]. It presents itself at its own
+/// admission, of `height`, which every member knows that still lists it. What the member says is not
+/// stored. True means that the member has stored the notice. It then ends the connection, because this
+/// device is no member any more.
+pub fn say_goodbye(
+    notice: &LeaveNotice,
+    height: u64,
+    peer: &[u8; 32],
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<bool> {
+    let hello = GroupHello {
+        group: notice.group,
+        head: notice.admitted_at,
+        height,
+        from: Introduction {
+            key: notice.device,
+            session: SessionId::random().map_err(|_| ExchangeError::Transport)?,
+            ttl_ms: MAX_TTL_MS,
+            watermark: 0,
+        },
+    };
+    let all = Contents::WithRemovals;
+    tell(&hello, peer, all, (&[], &[notice], &[]), input, output)
+}
+
+/// One end of [`meet_with`] for a device which only has something to say: revisions and notices, and whom it
+/// claims to trust. It stores nothing and agrees to nothing. True if the peer has named its
+/// head, which it does after it has stored what it was told; false if it has refused after it was told.
+fn tell(
+    hello: &GroupHello,
+    peer: &[u8; 32],
+    contents: Contents,
+    (revisions, notices, trusted): (&[&Revision], &[&LeaveNotice], &[[u8; 32]]),
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<bool> {
     send(output, &hello.to_wire())?;
     let theirs = GroupHello::receive(input)?;
-    if theirs.group != group {
+    if theirs.group != hello.group {
         return Err(ExchangeError::OtherGroup);
     }
     if theirs.from.key != *peer {
         return Err(ExchangeError::OtherDevice);
     }
     let with_removals = contents == Contents::WithRemovals;
-    let mut shown = Vec::new();
+    let mut said = Vec::new();
     let mut first = true;
     if theirs.head != hello.head || with_removals {
-        first = goes_first(&hello, &theirs);
-        shown.extend(revisions_message([removal].into_iter()));
+        first = goes_first(hello, &theirs);
+        said.extend(revisions_message(revisions.iter().copied()));
         if with_removals {
-            shown.extend(revisions_message([].into_iter()));
+            said.extend(revisions_message([].into_iter()));
+            said.extend(notices_message(notices));
         }
     }
     let mut skip_theirs = || {
-        for _ in 0..usize::from(!shown.is_empty()) + usize::from(with_removals) {
-            receive_revisions(input)?;
+        if !said.is_empty() {
+            Told::receive(input, contents)?;
         }
         Ok(())
     };
@@ -609,11 +721,10 @@ pub fn dismiss(
     let mut last = message(HEAD);
     last.extend(hello.head.0);
     if with_removals {
-        let members: Vec<[u8; 32]> = body.members.iter().map(|member| member.key).collect();
-        last.extend(hash(TRUSTED_DOMAIN, &members.concat()));
+        last.extend(hash(TRUSTED_DOMAIN, &trusted.concat()));
     }
-    send(output, &shown)?;
-    // From here on a refusal is an answer as well, and may come before this.
+    send(output, &said)?;
+    // The peer may have refused before this.
     let _ = send(output, &last);
     let answer = if first { skip_theirs() } else { Ok(()) };
     match answer.and_then(|()| expect(input, HEAD)) {

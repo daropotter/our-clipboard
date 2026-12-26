@@ -226,7 +226,9 @@ fn first_version(directory: &Path) {
         )
         .unwrap();
     connection
-        .execute_batch("DROP TABLE removals; DROP TABLE ended; PRAGMA user_version=1;")
+        .execute_batch(
+            "DROP TABLE removals; DROP TABLE ended; DROP TABLE notices; PRAGMA user_version=1;",
+        )
         .unwrap();
 }
 fn version(directory: &Path) -> i64 {
@@ -271,7 +273,7 @@ fn a_store_of_the_first_version_keeps_the_removals_in_force() {
         .unwrap();
     assert!(!trusts(&store, LOST));
     drop(store);
-    assert_eq!(version(directory.path()), 2);
+    assert_eq!(version(directory.path()), SCHEMA_VERSION);
     assert!(!trusts(&open(directory.path()).unwrap(), LOST));
 
     // One which had no effect in the first version gets none now.
@@ -307,7 +309,7 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
     let redone = |directory: &Path, revoked: &Revoked| {
         let connection = Connection::open(database(directory)).unwrap();
         let ids = read_ids(&connection, "SELECT id FROM revisions").unwrap();
-        let digest = digest_of(id_of(&fork.ours), &ids, revoked);
+        let digest = digest_of(id_of(&fork.ours), &ids, revoked, &Notices::new());
         connection
             .execute("UPDATE local SET digest=?1", params![digest])
             .unwrap();

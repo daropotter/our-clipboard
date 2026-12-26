@@ -178,6 +178,7 @@ fn a_peer_cannot_remove_anybody_without_the_right() {
             hello(PEER, &fork.ours).to_wire(),
             batch(&[]),
             batch(beside),
+            notices_message(&[]),
             at(head),
             hash(TRUSTED_DOMAIN, &trusted.concat()).to_vec(),
         ]
@@ -219,11 +220,12 @@ fn a_removal_stored_meanwhile_ends_the_exchange() {
         hello(PEER, &fork.ours).to_wire(),
         batch(&[]),
         batch(&[]),
+        notices_message(&[]),
         at(id(&fork.ours)),
         vec![0; 32],
     ]
     .concat();
-    for after in [HELLO_BYTES, HELLO_BYTES + 2 * batch(&[]).len()] {
+    for after in [HELLO_BYTES, HELLO_BYTES + 3 * batch(&[]).len()] {
         let a = Device::new(OWNER, &own);
         let removal = std::slice::from_ref(&fork.removal);
         let mut input = Interrupted {

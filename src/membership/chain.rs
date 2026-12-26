@@ -120,8 +120,9 @@ impl Rejection {
 pub struct Revoked {
     /// Applied removals which are among the revisions.
     pub removals: BTreeSet<RevisionId>,
-    /// Admissions which were ended by a removal that could not be kept, because there was no room
-    /// for its branch. An admission is the revision which has added the device.
+    /// Admissions which were ended without a removal among the revisions: by the device itself, which has
+    /// left, or by a removal that could not be kept, because there was no room for its branch. An
+    /// admission is the revision which has added the device.
     pub admissions: BTreeSet<RevisionId>,
 }
 impl Revoked {
@@ -473,6 +474,28 @@ impl<'a> Chain<'a> {
         self.lineage(at).take_while(|id| is_member(*id)).last()
     }
 
+    /// Whether `at` has made `key` a member: the only kind of revision which a notice can end.
+    pub(super) fn admits(&self, at: RevisionId, key: &[u8; 32]) -> bool {
+        self.revision(at).is_some_and(|body| {
+            let earlier = body.parents.first().and_then(|id| self.revision(*id));
+            find(body, key).is_some() && earlier.is_none_or(|before| find(before, key).is_none())
+        })
+    }
+
+    /// The notices inside these accepted revisions which end a membership.
+    pub(super) fn embedded_notices(
+        &self,
+        group: GroupId,
+        within: impl Iterator<Item = RevisionId>,
+    ) -> Vec<&'a LeaveNotice> {
+        within
+            .filter_map(|id| self.revision(id))
+            .flat_map(|body| &body.leave_notices)
+            .filter(|notice| self.admits(notice.admitted_at, &notice.device))
+            .filter(|notice| notice.verify(group).is_ok())
+            .collect()
+    }
+
     /// Whether an applied removal has ended the membership which `key` has at `at`. A removal ends
     /// the memberships which it could know of: those from before it. One which began on another
     /// branch, or later, came from a pairing of its own and is not meant.
@@ -537,7 +560,8 @@ impl<'a> Chain<'a> {
     }
 
     /// The devices which were removed and are not trusted at `at`, the latest first, each with the
-    /// removal which has ended its last membership. One whose removal could not be kept is left out.
+    /// removal which has ended its last membership. One whose removal could not be kept is left out, and
+    /// one which had left before: it knows that.
     pub(super) fn dismissed(
         &self,
         at: RevisionId,
@@ -547,13 +571,24 @@ impl<'a> Chain<'a> {
         let elsewhere = revoked.removals.iter().copied();
         let elsewhere = elsewhere.filter(|removal| self.ends_at(at, *removal));
         let height = |removal: &RevisionId| self.accepted[removal].body.height;
-        let mut removals: Vec<RevisionId> = elsewhere.chain(self.lineage(at)).collect();
+        // After a removal in its own history, a device which is listed has come back.
+        let listed = |key: &[u8; 32]| {
+            self.revision(at)
+                .is_some_and(|own| find(own, key).is_some())
+        };
+        let own = (self.lineage(at)).filter(|removal| {
+            self.accepted[removal]
+                .removed
+                .is_some_and(|key| !listed(&key))
+        });
+        let mut removals: Vec<RevisionId> = elsewhere.chain(own).collect();
         removals.sort_by_key(|removal| std::cmp::Reverse(height(removal)));
-        let mut out: Vec<([u8; 32], RevisionId)> = Vec::new();
+        let (mut seen, mut out) = (trusted, Vec::new());
         for removal in removals {
-            if let Some(key) = self.accepted[&removal].removed
-                && !trusted.contains(&key)
-                && out.iter().all(|(known, _)| *known != key)
+            let Node { body, removed } = &self.accepted[&removal];
+            if let Some(key) = *removed
+                && seen.insert(key)
+                && body.leave_notices.iter().all(|notice| notice.device != key)
             {
                 out.push((key, removal));
             }

@@ -139,6 +139,8 @@ fn a_group_of_two_takes_nobody_else_yet() {
             group: crate::membership::GroupId([3; 32]),
             name: "Home".into(),
             approver_label: "desk".into(),
+            stored_head: crate::membership::RevisionId([5; 32]),
+            departures: vec![],
             head: crate::membership::RevisionId([5; 32]),
             rights: MANAGES_MEMBERS,
             members: members.iter().map(|m| [*m; 32]).collect(),
