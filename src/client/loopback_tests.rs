@@ -421,6 +421,66 @@ fn one_conflicting_member_does_not_stop_the_other_link() {
     }
 }
 
+/// Device 3 returns with a removal from another branch. The list of the group stays the same, so only
+/// the connections can tell that somebody has something new. Device 2 hears of it from device 1.
+#[test]
+fn a_removal_on_another_branch_reaches_running_members_and_ends_their_links() {
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let join = |new: u8, manages| move |head: &Revision| members::join(head, 1, new, manages);
+    let common = history(&[&join(3, true), &join(4, false)]);
+    let mut ours = common.clone();
+    ours.push(join(5, false)(common.last().unwrap()));
+    ours.push(members::remove(ours.last().unwrap(), 1, 5));
+    let removal = members::remove(common.last().unwrap(), 3, 4);
+    let profiles = [1, 2, 3, 4].map(|seed| Profile::new(seed, &ours));
+    let start =
+        |name: &str, seed: u8| Client::member(&relay, name, seed, &profiles[usize::from(seed) - 1]);
+    let (a, b, d) = (start("a", 1), start("b", 2), start("d", 4));
+    for client in [&a, &b, &d] {
+        client.wait("two links", "link_state", "ready", 2);
+    }
+    profiles[2].open().append(&[removal]).unwrap();
+    let c = start("c", 3);
+    for client in [&a, &b] {
+        client.wait("the link to d", "link_state", "ended", 1);
+    }
+    c.wait("links to a and b", "link_state", "ready", 2);
+    let ready = |client: &Client| {
+        let mut links = std::collections::BTreeMap::new();
+        for record in client.records() {
+            if let (Some(link), Some(state)) =
+                (record["link"].as_u64(), record["link_state"].as_str())
+            {
+                links.insert(link, state.to_owned());
+            }
+        }
+        links.values().filter(|state| *state == "ready").count()
+    };
+    let until = Instant::now() + WAIT;
+    while [&a, &b, &c].iter().any(|client| ready(client) != 2) || ready(&d) != 0 {
+        assert!(
+            Instant::now() < until,
+            "{:?} {:?}",
+            a.records(),
+            b.records()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    for client in [&a, &b] {
+        assert_eq!(client.count("event", "membership_updated"), 0);
+    }
+    for client in [a, b, c, d] {
+        client.pause("stop");
+    }
+    for (profile, knows) in profiles.iter().zip([true, true, true, false]) {
+        let store = profile.open();
+        assert_eq!(store.head().unwrap(), first_head(&ours));
+        let trusts = store.trusted_members().unwrap().contains(&members::key(4));
+        assert_eq!(trusts, !knows);
+    }
+}
+
 /// The answers follow the session of a pair, and callers which break the rules change nothing.
 #[cfg(unix)]
 #[test]

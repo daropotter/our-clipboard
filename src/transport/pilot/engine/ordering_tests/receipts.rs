@@ -259,7 +259,8 @@ impl Steps<'_, '_> {
             };
             let mut input = their_input;
             let key = members::key(1);
-            exchange::meet(&store, &key, introduction, &mut input, &mut their_output).unwrap();
+            let (all, output) = (Contents::WithRemovals, &mut their_output);
+            exchange::meet_with(&store, &key, introduction, all, &mut input, output).unwrap();
             (input, their_output)
         });
         let hello = Hello {
@@ -267,7 +268,8 @@ impl Steps<'_, '_> {
             ttl,
             watermark: clock,
         };
-        let end = (self.member.clone(), members::key(seed));
+        let all = Contents::WithRemovals;
+        let end = (self.member.clone(), members::key(seed), all);
         let link = Link::open_member(input, output, hello, end, Version::Second, None, None);
         let (link, _) = link.unwrap();
         let (their_input, their_output) = answers.join().unwrap();
@@ -974,7 +976,8 @@ fn a_membership_change_ends_what_is_outstanding() {
 
 /// By hand as a member of the second version.
 fn third(mode: &Mode, relay: &Harness) -> (Peer, impl Sized + use<>) {
-    let end = ApprovedPair::in_group(process(3).identity, members::group(), members::key(1));
+    let end =
+        ApprovedPair::in_group_up_to(2, process(3).identity, members::group(), members::key(1));
     let (peer, guard) = Peer::dial(&end.unwrap(), mode, 3, relay);
     assert!(peer.version == Version::Second);
     (peer, guard)

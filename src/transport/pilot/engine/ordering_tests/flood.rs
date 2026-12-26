@@ -91,7 +91,7 @@ impl Steps<'_, '_> {
         meanwhile(self);
         let ((input, output), theirs) = pipes();
         let (version, key) = (b.version, members::key(2));
-        let end = (self.member.clone(), key);
+        let end = (self.member.clone(), key, Contents::History);
         let clock = scenario::clock();
         let link = thread::scope(|scope| {
             scope.spawn(|| {

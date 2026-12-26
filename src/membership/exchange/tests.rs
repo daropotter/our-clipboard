@@ -4,6 +4,8 @@ use crate::membership::store::tests::{
 };
 use std::{io, sync::mpsc, thread};
 
+mod removals;
+
 /// The second device; it manages members, so either device can make a change.
 const PEER: u8 = 2;
 
@@ -69,6 +71,14 @@ impl Device {
 }
 /// Runs both devices over bounded pipes, so that a turn taken wrongly would block.
 fn run(a: &mut Device, b: &mut Device) -> (Result<RevisionId>, Result<RevisionId>) {
+    let (at_a, at_b) = run_with(Contents::History, a, b);
+    (at_a.map(|met| met.head), at_b.map(|met| met.head))
+}
+fn run_with(
+    contents: Contents,
+    a: &mut Device,
+    b: &mut Device,
+) -> (Result<Agreement>, Result<Agreement>) {
     let (mut from_b, mut to_a) = io::pipe().unwrap();
     let (mut from_a, mut to_b) = io::pipe().unwrap();
     let (key_a, key_b) = (key(a.seed), key(b.seed));
@@ -76,18 +86,12 @@ fn run(a: &mut Device, b: &mut Device) -> (Result<RevisionId>, Result<RevisionId
     let (store_a, store_b) = (a.shared(), b.shared());
     thread::scope(|scope| {
         let at_b = scope.spawn(move || {
-            let result = meet(store_b, &key_a, own_b, &mut from_a, &mut to_a);
-            result.map(|(hello, head)| {
-                assert_eq!(hello.from, own_a);
-                head
-            })
+            meet_with(store_b, &key_a, own_b, contents, &mut from_a, &mut to_a)
+                .inspect(|met| assert_eq!(met.hello.from, own_a))
         });
         let at_a = scope.spawn(move || {
-            let result = meet(store_a, &key_b, own_a, &mut from_b, &mut to_b);
-            result.map(|(hello, head)| {
-                assert_eq!(hello.from, own_b);
-                head
-            })
+            meet_with(store_a, &key_b, own_a, contents, &mut from_b, &mut to_b)
+                .inspect(|met| assert_eq!(met.hello.from, own_b))
         });
         (at_a.join().unwrap(), at_b.join().unwrap())
     })
@@ -491,6 +495,35 @@ fn a_head_moved_by_another_connection_ends_the_exchange_without_a_refusal() {
         let result = meet(a.shared(), &key(PEER), from, &mut input, &mut sent);
         assert_eq!(result.unwrap_err(), ExchangeError::Superseded);
         assert!(!sent.ends_with(&message(REFUSED)));
+    }
+}
+
+/// Such as the branch of a third device, which cannot agree with this one.
+#[test]
+fn a_branch_stored_by_another_connection_does_not_disturb_the_exchange() {
+    let _serial = serial();
+    let known = with(pair(), |head| join(head, OWNER, 3, false));
+    let base = known.last().unwrap();
+    let ours = with(known.clone(), |head| join(head, OWNER, 4, false));
+    let beside = join(base, OWNER, 5, false);
+    let last = ours.last().unwrap();
+    let equal = [hello(PEER, last).to_wire(), at(id(last))].concat();
+    for after in [0, HELLO_BYTES] {
+        let a = Device::new(OWNER, &ours);
+        let store_it = || {
+            let mut store = a.shared().lock().unwrap();
+            store.append(std::slice::from_ref(&beside)).unwrap();
+        };
+        let mut input = Interrupted {
+            script: &equal,
+            after,
+            read: 0,
+            during: store_it,
+        };
+        let from = introduction(OWNER);
+        let met = meet(a.shared(), &key(PEER), from, &mut input, &mut Vec::new());
+        assert_eq!(met.unwrap().1, id(last));
+        assert_eq!(a.shared().lock().unwrap().revisions().unwrap().len(), 5);
     }
 }
 

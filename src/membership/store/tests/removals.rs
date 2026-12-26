@@ -562,7 +562,12 @@ impl InMemory {
     pub fn take(&mut self, new: &[Revision]) {
         self.revisions.extend_from_slice(new);
         let chain = judge(group(), &self.revisions).unwrap();
-        (self.head, self.revoked) = settle(&chain, &self.revisions, self.head, &self.revoked);
+        (self.head, self.revoked) = settle(
+            &chain,
+            (&self.revisions, self.revisions.len()),
+            self.head,
+            &self.revoked,
+        );
         assert!(is_consistent(&chain, self.head, &self.revoked));
         self.trusted = chain.trusted_members(self.head, &self.revoked);
         let members = &chain.revision(self.head).unwrap().members;

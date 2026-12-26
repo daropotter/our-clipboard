@@ -144,7 +144,7 @@ It stores each removal together with whether it has applied it, because the orde
 | of a removal which was signed by a device before that one was removed and paired again | stays a member here; the removal ended with the membership of its signer |
 
 - A removal which finds no room, because there are too many versions of the list already, is not
-  kept, but still applied. The connection is refused as before.
+  kept, but still applied. What else the other device has to say counts as usual.
 - **A new pairing counts only if it is approved by somebody independent of the removed device**: a member which
   the one who removed it knew as well, or one which such a member has added.
 - **A change by a removed device is not followed** where its removal is known. It is kept as another version
@@ -156,9 +156,9 @@ It stores each removal together with whether it has applied it, because the orde
   same owner. It cannot bring the removed device back. Look at the list after a removal, and remove
   such a device as well.
 - **Two devices with the same member list can therefore trust different devices**, if one had heard of a
-  removal in time and the other one had not. Nobody can tell afterwards which of the two is right. Text
-  passes only between two devices which trust each other, so the member in question gets it from the
-  second one only.
+  removal in time and the other one had not. Nobody can tell afterwards which of the two is right. They
+  then share nothing with each other (`membership_conflict`), because the one would pass on the text of the
+  other to the device in question. Each goes on with the members which agree with it.
 - A member list which was stored by an earlier version of this application is converted when it is first
   opened. The removals which are in force at that moment stay so. The earlier version then
   refuses to open it.
