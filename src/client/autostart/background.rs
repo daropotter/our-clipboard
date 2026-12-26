@@ -57,6 +57,12 @@ pub(super) fn run(
     launch: &str,
     wanted: impl Fn() -> bool,
 ) -> Result<String, &'static str> {
+    #[cfg(windows)]
+    // Windows has opened a console window for this process alone. It closes with this.
+    // SAFETY: no pointer is involved, and nothing here uses the console.
+    unsafe {
+        windows_sys::Win32::System::Console::FreeConsole()
+    };
     let program = std::env::current_exe().map_err(|_| super::PROGRAM)?;
     let directory = directory(profile)?;
     let _guard = lock(&directory)?;
@@ -69,6 +75,12 @@ pub(super) fn run(
             .map_err(std::io::Error::other)?;
         let mut command = Command::new(&program);
         command.args(["client", "run", "--config", launch]);
+        // A console program without a console would open a window again.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut command,
+            windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+        );
         watch(log, command)
     };
     supervise(&mut log, client, |time| {
@@ -142,13 +154,21 @@ fn watch(log: &mut Log, mut client: Command) -> std::io::Result<ExitStatus> {
     }
     child.wait()
 }
-/// A signal which nobody sends to end a program, or a panic. An error of the client is no crash.
+/// A signal which nobody sends to end a program, an exception of Windows, or a panic. An error of the
+/// client is no crash, nor is its end by Ctrl+C, logout or the Task Manager.
 fn crashed(status: ExitStatus) -> bool {
     #[cfg(unix)]
     if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
         return ![libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGPIPE].contains(&signal);
     }
-    status.code() == Some(101)
+    status
+        .code()
+        .is_some_and(|code| code == 101 || (cfg!(windows) && exception(code)))
+}
+
+/// An NTSTATUS of severity "error", but for STATUS_CONTROL_C_EXIT.
+fn exception(code: i32) -> bool {
+    code as u32 >= 0xC000_0000 && code as u32 != 0xC000_013A
 }
 
 /// Two files of a limited size, the older one renamed. Each line gets the time. What cannot be

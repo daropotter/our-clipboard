@@ -46,3 +46,16 @@ fn status_says_what_would_not_start() {
     assert!(describe("work", &State::Absent).contains("Starts at login: no\n"));
     assert!(describe("work", &State::Foreign).contains("did not write"));
 }
+#[test]
+fn resolved_windows_paths_get_their_usual_form() {
+    assert_eq!(plain(r"\\?\C:\a b\ż.exe").as_deref(), Some(r"C:\a b\ż.exe"));
+    for other in [
+        r"\\?\UNC\server\share\x",
+        r"\\?\Volume{1}\x",
+        r"\\?\UNC\server\C:\x",
+        r"\\server\share\x",
+        "/x",
+    ] {
+        assert_eq!(plain(other), None, "{other}");
+    }
+}

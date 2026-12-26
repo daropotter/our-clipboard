@@ -54,6 +54,7 @@ behaviour of desktop Windows are untested.
 [`client status`, `pause`, `resume` and `stop`](CLIENT.md#status-and-control) reach the running
 client through its local named pipe; other users are refused by its access list and process-token
 checks.
+`client autostart` starts it [at login](CLIENT.md#windows-1).
 
 `our-clipboard pilot --replace-clipboard --relay ...` as in [the outbound
 pilot](OUTBOUND-PILOT.md): fresh unsigned or device-signed offers, saved peers,

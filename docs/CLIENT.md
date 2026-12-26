@@ -616,7 +616,7 @@ our-clipboard client autostart disable [--profile workstation]
 
 `enable` lets the system start `client run --config FILE` whenever you log in. It is for your user only,
 needs no administrator, starts nothing at once, and prints exactly what it writes and where. There is one
-entry for each identity profile; running it again replaces that. It works on Linux with systemd and on macOS.
+entry for each identity profile; running it again replaces that. It works on Linux with systemd, on macOS and on Windows.
 
 Nobody can type or confirm anything at login. So `enable` first checks what the client would need, and
 refuses with the reason before it writes anything:
@@ -626,7 +626,7 @@ refuses with the reason before it writes anything:
 - the consent is remembered (`client consent grant`), and valid for this device;
 - the launch file has the session gate of the system, `"logind_idle": true` on Linux and
   `"macos_session_idle": true` on macOS, so that the client is Idle while the screen is locked. `client run` itself does
-  not ask for that there;
+  not ask for that there. On Windows it is `"windows_session_idle": true`, as always;
 - the peer is approved, or the profile is in a group with another device. A client or a pairing which uses the group
   has to end first;
 - the clipboard of this session can be used;
@@ -726,6 +726,29 @@ may use the Keychain item, and the client waits for the answer.
 **It has never been started by launchd.** The tests check the file with `plutil`, and what it starts with synthetic clients. The
 login itself, the logout, the clipboard and the Keychain in a program without a terminal were not tried.
 
+### Windows
+
+`enable` writes the value `our-clipboard client PROFILE` under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`,
+which Windows starts when you log in, without more rights. It holds two paths and the name of the profile, and no secret. It is
+recognised by its exact form, so `disable` also removes one of this form with other paths.
+
+As on [macOS](#macos) it starts `client autostart run`, with the same log in the profile directory, the same limits and
+the same rules for another start. An exception of Windows counts as a crash; the end by the Task Manager does not.
+
+- **A console window can show for a moment** at login. The program closes it at once, and `client run` gets none.
+- The client has no window, so `client status`, `pause`, `resume` and `stop` are the way to reach it. After `client stop`
+  it stays off until the next login. If you end only `client autostart run` in the Task Manager, `client run` may go on,
+  and `client stop` ends that too.
+- Windows allows 260 characters for the whole command. Longer ones are refused, and so are paths with `%` and paths which
+  are not on a drive of this computer.
+- Windows can start it a while after the login, and lets you turn it off in the Task Manager; `status` does not see that.
+- When you lock the screen the client becomes Idle and goes on, as far as the [session
+  gate](WINDOWS-PILOT.md#session-gate) notices. At logout Windows ends it.
+
+**It has never been started by a login.** The tests on a hosted Windows Server write, read and remove the value in a key of their
+own, and run such a command with a launch file which is refused. The login, the window, lock, logout and an ordinary
+account were not tried.
+
 ## Retries
 
 | Cause | Status | First delay | Longest delay |
@@ -765,7 +788,6 @@ still ends the client with `failed` and exit code 2; nothing restarts it, also n
   to notice that its connection is dead.
 - A Pause marker is not noticed during a TCP connect (at most 5 seconds per
   relay address).
-- [Start at login](#start-at-login) does not work on Windows.
 - Saved consent and the stored token are protected only against other users:
   any program running as you can use an unlocked credential store.
 - Saving the token in the macOS Keychain has been tested only with an in-memory
