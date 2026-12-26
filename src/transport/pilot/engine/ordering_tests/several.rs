@@ -26,6 +26,7 @@ pub(super) const PATIENT: How = How {
     cut_off: None,
     gate: Gate::Off,
     no_clipboard: false,
+    extension: None,
     first_version_only: false,
     ttl: None,
     window: None,
@@ -681,6 +682,7 @@ impl Steps<'_, '_> {
             applied: applied_tx,
             content: Default::default(),
             unreported: false,
+            follows_baseline: false,
             opened: Default::default(),
         }));
         let until = Instant::now() + WAIT;

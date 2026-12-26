@@ -105,7 +105,7 @@ impl Host {
             return Ok(None);
         }
         if !o.no_clipboard {
-            backend_options(&o)?;
+            o.gnome = backend_options(&o)?;
         }
         let output = output.isolated()?;
         let mut status = Reporter::new(o.status_json.then_some(output)).with_control(control);
@@ -364,6 +364,7 @@ impl TestHost<'_> {
             control: Some(self.control.clone()),
             session_idle: false,
             no_clipboard: false,
+            gnome: false,
             wall: WallClock::at(1_800_000_000_000),
         };
         Host {

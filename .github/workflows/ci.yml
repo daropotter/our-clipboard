@@ -123,18 +123,27 @@ jobs:
             -v "$PWD/tests/linux/run-kwin.sh:/run-tests.sh:ro" \
             our-clipboard-kwin-tests bash /run-tests.sh /test-binary
   gnome-clipboard:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The versions in the extension's metadata.
+          - {name: gnome-clipboard, base: "ubuntu:24.04", shell: "46"}
+          - {name: gnome-clipboard (GNOME 50), base: "ubuntu:26.04", shell: "50"}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --locked --tests
-      - run: docker build -t our-clipboard-gnome-tests -f tests/linux/Dockerfile.gnome .
-      - name: GNOME 46 native Wayland clipboard tests
+      - run: docker build -t our-clipboard-gnome-tests --build-arg BASE=${{ matrix.base }} -f tests/linux/Dockerfile.gnome .
+      - name: GNOME ${{ matrix.shell }} native Wayland clipboard tests
         shell: bash
         run: |
           binary=$(python3 tests/ci/test-binary.py clipboard)
           test -n "$binary"
+          docker run --rm our-clipboard-gnome-tests gnome-shell --version | grep -F "GNOME Shell ${{ matrix.shell }}."
           docker run --rm --network none --memory 2g \
             -e OUR_CLIPBOARD_TEST_CLI=/our-clipboard \
             -v "$PWD/target/debug/our-clipboard:/our-clipboard:ro" \

@@ -5,9 +5,9 @@
 the same session, age, quiet-period, Idle/Pause and receipt rules as the relay
 pilot, with [approved-pair](OUTBOUND-PILOT.md#approved-pair-sessions-without-offers)
 authentication: no offers, room, side or duration. It only connects out and
-never listens on the network; on Linux and macOS it has a [local control
-socket](#status-and-control) for its own user. It is experimental and runs on Linux (X11, or [Wayland](WAYLAND-PILOT.md)
-with data-control), macOS and, with the limits of [Windows](#windows), Windows.
+never listens on the network; it has a [local control endpoint](#status-and-control)
+for its own user: a Unix socket on Linux and macOS, a named pipe on Windows. It is experimental and runs on Linux (X11, or [Wayland](WAYLAND-PILOT.md)
+with data-control or on GNOME with this project's Shell extension), macOS and, with the limits of [Windows](#windows), Windows.
 
 ## Prepare
 
@@ -486,7 +486,7 @@ The protocol has not been reviewed by anyone outside the project.
   also ends it, without a final status record.
 - Every start is a new session with a new quiet period. Nothing buffered is
   restored.
-- On Linux and macOS one client at a time can use an identity profile. A second one is
+- On Linux, macOS and Windows one client at a time can use an identity profile. A second one is
   refused with exit code 2, also for another approved peer of the same profile.
 - One client or named-peer pilot at a time can use a pair's
   [admission state](PEER-TRUST.md#admission-state-of-a-named-peer).
@@ -501,7 +501,7 @@ our-clipboard client stop   --profile workstation [--json]
 ```
 
 `--profile` is the identity profile which the client runs with, `default` if left out.
-This works on Linux and macOS. On Windows the commands say that they are not available.
+This works on Linux, macOS and Windows.
 
 **Pause ends the session.** All connections close and text which was not delivered or applied is
 dropped. The client keeps running without a session: it neither connects nor touches the
@@ -546,6 +546,7 @@ what to do.
 | `ttl_too_short_for_link` | the connection is lost, also if it has become faster meanwhile |
 | `peer_clock_beyond_date`, `own_clock_far_ahead` | a connection becomes ready |
 | `own_clock_lowered` | a connection becomes ready |
+| `clipboard_unavailable` ([GNOME](WAYLAND-PILOT.md#gnome) only) | the Shell extension answers again |
 
 `pause` and `resume` clear all of them. Without a reason the field is left out.
 
@@ -560,11 +561,12 @@ what to do.
 | 3 | No client runs with this profile |
 | 2 | Anything else, with a message on stderr and nothing on stdout |
 
-### Control socket
+### Control endpoint
 
-The client owns the Unix domain socket `control.sock` in the profile directory, beside
-`control.lock`, which it holds while it runs. Each connection takes one request and gives one
-answer, both one line of JSON:
+On Linux and macOS the client owns the Unix domain socket `control.sock` in the profile
+directory. On Windows it owns a named pipe in the local pipe namespace, named after a SHA-256
+digest of the canonical profile directory path. `control.lock` in the profile directory is held
+while it runs. Each connection takes one request and gives one answer, both one line of JSON:
 
 ```json
 {"version":1,"request":"status"}
@@ -581,21 +583,28 @@ never waits for a caller.
 
 What it protects against:
 
-- **Other local users:** the directory (0700) and the socket (0600) belong to you, and the
-  client asks the kernel who connected. Another user, root included, gets no answer.
+- **Other local users:** on Unix the directory (0700) and the socket (0600) belong to you, and
+  the client asks the kernel who connected. On Windows the pipe has a protected descriptor that
+  allows only you, rejects remote clients, and both ends check the other process runs as you.
+  Another user, root or administrator included where the platform allows it, gets no answer.
 - **Your own programs are trusted.** Malware running as you can already read the clipboard.
-- **Stale socket:** one left by a killed client is replaced only under the lock, if it is yours
-  and nobody serves it. A served one stops the start.
-- **Symlinks:** a link, or anything else which is not your socket, is refused at that path and
-  neither followed nor removed. So is a linked profile directory, or one open to others.
-- **Imitation:** the command checks that you own the other end before it sends anything.
+- **Stale endpoint:** a Unix socket left by a killed client is replaced only under the lock, if it
+  is yours and nobody serves it. A Windows named pipe disappears with the process; a pipe which
+  somebody else created stops the client from starting and is never taken over.
+- **Symlinks:** on Unix a link, or anything else which is not your socket, is refused at that path
+  and neither followed nor removed. So is a linked profile directory, or one open to others. On
+  Windows the profile directory must be a real private directory of yours, not a reparse point.
+- **Imitation:** the command checks that you own the other end before it sends anything. On
+  Windows it opens the pipe with identification-level impersonation protection and checks the
+  server process token.
 
-If the lock is held but the socket cannot be reached, for example because the client is
-suspended or the file was deleted, the command fails with exit code 2 instead of saying that
-no client runs.
+If the lock is held but the endpoint cannot be reached, for example because the client is
+suspended or the Unix socket was deleted, the command fails with exit code 2 instead of saying
+that no client runs. On Windows a caller waits up to five seconds while the single pipe instance
+serves another caller.
 
-A socket path can have only about 100 bytes. With a longer one the client prints `CONTROL:`
-and runs without a socket.
+A Unix socket path can have only about 100 bytes. With a longer one the client prints `CONTROL:`
+and runs without a socket. Windows named pipes have no such path limit.
 
 ## Start at login
 
@@ -657,6 +666,9 @@ text and no token. `client status` asks a running client.
 
 - The desktop has to use `graphical-session.target`, as GNOME and KDE Plasma do. Others, for example Xfce or a
   plain Sway, may not. There `enable` refuses, and so it does outside a desktop session.
+- On GNOME `enable` needs the [Shell extension](WAYLAND-PILOT.md#gnome), and so does each start. If the extension does
+  not answer yet when the client starts, the client ends with an error and stays off. Whether that happens at a real
+  login was not tried.
 - A unit does not belong to a login session itself, so the gate takes the session of the display server. If the X server
   runs outside the login session, as some display managers start it, the client stays Idle. `client status` then shows
   `idle` although the screen is not locked.
@@ -684,10 +696,11 @@ run`, which stays beside `client run` and does both:
   `autostart.log.old`, which replaces the one before. Both are mode 0600 and hold no clipboard text and no token.
 - After `client stop`, a Pause marker or an error the client stays off until the next login. After a crash it is started
   again after a minute, at most three times in ten minutes, and not at all once `disable` has removed the agent.
+  In that minute `client stop` finds no client and does not prevent the start; `disable` does.
 
 Lock and suspend are as on [Linux](#linux), with the [gate of macOS](OUTBOUND-PILOT.md#optional-macos-callerconsole-observation).
-At logout launchd ends both processes, by its documentation. macOS can tell you about the new login item, and lets you turn it off in System
-Settings; `status` does not see that. If the program is replaced by another build, macOS may ask again whether it
+At logout launchd ends both processes, by its documentation. macOS can tell you about the new login item, and lets you
+turn it off in System Settings; `status` does not see that. If the program is replaced by another build, macOS may ask again whether it
 may use the Keychain item, and the client waits for the answer.
 
 **It has never been started by launchd.** The tests check the file with `plutil`, and what it starts with synthetic clients. The
@@ -732,7 +745,7 @@ still ends the client with `failed` and exit code 2; nothing restarts it, also n
   to notice that its connection is dead.
 - A Pause marker is not noticed during a TCP connect (at most 5 seconds per
   relay address).
-- On Windows there is no control socket. [Start at login](#start-at-login) does not work there either.
+- [Start at login](#start-at-login) does not work on Windows.
 - Saved consent and the stored token are protected only against other users:
   any program running as you can use an unlocked credential store.
 - Saving the token in the macOS Keychain has been tested only with an in-memory

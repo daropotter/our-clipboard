@@ -18,7 +18,8 @@ A [separately hosted relay](docs/RELAY-HOSTING.md), transport access credential 
 fingerprint confirmations are required. Signed events, original TTL and receiver
 ACKs remain active. Wait for both READY statuses before copying.
 In a [Wayland session](docs/WAYLAND-PILOT.md) it uses the compositor's data-control
-protocol, tested with headless Sway and KWin. GNOME offers none and is refused.
+protocol, tested with headless Sway and KWin. GNOME offers none: there you have to install
+this project's [Shell extension](gnome/README.md) first.
 The optional [SSH pilot](docs/PILOT.md) is available only where policy allows it.
 A limited [Windows relay pilot](docs/WINDOWS-PILOT.md) runs, including identity
 profiles, saved peers and launch files. It reacts to screen lock only with
@@ -116,7 +117,7 @@ The prototype uses `arboard` for Windows/macOS/X11 and `wl-clipboard-rs`
 for native Wayland data-control. Wayland sessions never silently fall back to
 XWayland. The probe reports the backend used after successful verification. It requires
 a graphical session and its permissions. GNOME Wayland without compatible data-control can use the explicitly installed
-[GNOME Shell 46 adapter prototype](gnome/README.md).
+[GNOME Shell extension](gnome/README.md).
 
 Opt-in integration tests write synthetic multiline Unicode in one process and
 verify it in a second process while the clipboard owner remains alive:
@@ -130,7 +131,7 @@ and KWin 6 with a virtual output. Sway 1.9 and KWin 6.3 cover wlr-data-control;
 Sway 1.11 and KWin 6.6 cover ext-data-control. The KWin environments use
 software rendering, with no XWayland, physical GPU, or host clipboard access.
 This tests native clipboard data-control, not a full Plasma desktop session.
-A separate headless GNOME Shell 46 job tests the extension adapter without XWayland.
+Separate headless GNOME Shell 46 and 50 jobs test the extension adapter without XWayland.
 Normal `cargo test` skips these destructive graphical tests explicitly.
 permission denial, notifications, lock/unlock, and suspend/resume still
 need dedicated coverage before platform support can be claimed. Runner tests do

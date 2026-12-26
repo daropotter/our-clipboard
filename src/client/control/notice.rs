@@ -9,14 +9,16 @@ pub(crate) enum Notice {
     PeerClockBeyondDate,
     OwnClockFarAhead,
     OwnClockLowered,
+    ClipboardUnavailable,
 }
 impl Notice {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ClockRoundTripTooLong,
         Self::TtlTooShortForLink,
         Self::PeerClockBeyondDate,
         Self::OwnClockFarAhead,
         Self::OwnClockLowered,
+        Self::ClipboardUnavailable,
     ];
     /// The name of its event.
     pub fn name(self) -> &'static str {
@@ -26,15 +28,16 @@ impl Notice {
             Self::PeerClockBeyondDate => "peer_clock_beyond_date",
             Self::OwnClockFarAhead => "own_clock_far_ahead",
             Self::OwnClockLowered => "own_clock_lowered",
+            Self::ClipboardUnavailable => "clipboard_unavailable",
         }
     }
     /// It was measured on one connection.
     pub(super) fn ends_with_connection(self) -> bool {
         matches!(self, Self::ClockRoundTripTooLong | Self::TtlTooShortForLink)
     }
-    /// A link which is too slow for its TTL is ready all the same.
+    /// A link which is too slow for its TTL is ready all the same, and one without a clipboard too.
     pub(super) fn ends_when_ready(self) -> bool {
-        self != Self::TtlTooShortForLink
+        !matches!(self, Self::TtlTooShortForLink | Self::ClipboardUnavailable)
     }
     /// For people, with what they can do. A name from a later version is shown as it is.
     pub(super) fn describe(name: &str) -> String {
@@ -56,6 +59,9 @@ impl Notice {
             }
             Self::OwnClockLowered => {
                 "Clock: this device's logical clock was beyond what this computer's date and time allow, so the date is wrong now or was wrong before; it was lowered. Check this computer's date and time. Unconfirmed text is not resent."
+            }
+            Self::ClipboardUnavailable => {
+                "Clipboard: the Our Clipboard extension of GNOME Shell does not answer, so the client is Idle. GNOME turns extensions off while the screen is locked. Otherwise enable it again; the client then goes on by itself."
             }
         };
         format!("{text} ({name})")
