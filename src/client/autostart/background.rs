@@ -77,10 +77,14 @@ pub(super) fn run(
         );
         command
     };
-    supervise(&mut log, client, |time| {
-        std::thread::sleep(time);
-        wanted()
-    })
+    supervise(
+        &mut log,
+        |log| watch(log, client()),
+        |time| {
+            std::thread::sleep(time);
+            wanted()
+        },
+    )
 }
 /// One at a time for a profile, so that nobody else writes to the log.
 fn lock(directory: &Path) -> Result<File, &'static str> {
@@ -93,10 +97,10 @@ fn lock(directory: &Path) -> Result<File, &'static str> {
         .map_err(|_| "A client which was started at login already runs with this profile.")?;
     Ok(file)
 }
-/// `wait` sleeps and returns whether to go on after that.
+/// `client` runs it until it ends. `wait` sleeps and returns whether to go on after that.
 fn supervise(
     log: &mut Log,
-    client: impl Fn() -> Command,
+    client: impl Fn(&mut Log) -> std::io::Result<ExitStatus>,
     wait: impl Fn(Duration) -> bool,
 ) -> Result<String, &'static str> {
     const FAILED: &str = "The client could not be started.";
@@ -104,7 +108,7 @@ fn supervise(
     loop {
         starts.push(Instant::now());
         log.line("--- client started");
-        let status = watch(log, client()).map_err(|_| {
+        let status = client(log).map_err(|_| {
             log.line("--- the client could not be started");
             FAILED
         })?;

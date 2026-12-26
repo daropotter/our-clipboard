@@ -1,37 +1,54 @@
 use super::*;
 use crate::membership::store::tests::serial;
 use std::cell::Cell;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
+#[cfg(windows)]
+use std::os::windows::process::ExitStatusExt;
 
 const CHILD: &str = "OUR_CLIPBOARD_TEST_AUTOSTART_CHILD";
-/// Not a test by itself: the client which the others start.
+/// Not a test by itself: the client which the next one starts.
 #[test]
 fn child() {
-    match std::env::var(CHILD).as_deref() {
-        Ok("panic") => std::process::exit(101),
-        #[cfg(unix)]
-        Ok("killed") => {
-            let own = rustix::process::getpid();
-            rustix::process::kill_process(own, rustix::process::Signal::KILL).unwrap();
-        }
-        Ok(code) => {
-            println!("written to stdout");
-            eprintln!("written to stderr");
-            eprint!("no line end");
-            std::process::exit(code.parse().unwrap());
-        }
-        Err(_) => {}
+    if std::env::var_os(CHILD).is_some() {
+        println!("written to stdout");
+        eprintln!("written to stderr");
+        eprint!("no line end");
+        std::process::exit(7);
     }
 }
-/// Its process briefly inherits the locks of other tests, so whoever runs it has to be [`serial`].
-fn client(behaviour: &str) -> impl Fn() -> Command {
-    move || {
+#[test]
+fn the_output_and_the_end_of_a_client_are_in_the_log() {
+    // Its process briefly inherits the locks of other tests. So only this test starts one.
+    let _serial = serial();
+    let root = profile();
+    let mut log = Log::open(root.path(), MAX_LOG).unwrap();
+    let client = |log: &mut Log| {
         let mut command = Command::new(std::env::current_exe().unwrap());
         let name = "client::autostart::background::tests::child";
-        command
-            .args(["--exact", name, "--nocapture"])
-            .env(CHILD, behaviour);
-        command
+        command.args(["--exact", name, "--nocapture"]);
+        command.env(CHILD, "1");
+        watch(log, command)
+    };
+    let ended = supervise(&mut log, client, |_| panic!("started again"));
+    assert!(ended.is_err());
+    let text = read(&root);
+    for line in [
+        "written to stdout\n",
+        "written to stderr\n",
+        "no line end\n",
+    ] {
+        assert_eq!(text.matches(line).count(), 1, "{text}");
     }
+    assert!(text.contains("--- client started\n"), "{text}");
+    assert!(text.contains(": 7)\n"), "{text}");
+    assert!(text.lines().all(|l| l.as_bytes()[19] == b'Z'), "{text}");
+}
+fn code(code: u8) -> ExitStatus {
+    #[cfg(unix)]
+    return ExitStatus::from_raw(i32::from(code) << 8);
+    #[cfg(windows)]
+    ExitStatus::from_raw(code.into())
 }
 fn profile() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
@@ -41,30 +58,31 @@ fn profile() -> tempfile::TempDir {
 fn read(root: &tempfile::TempDir) -> String {
     std::fs::read_to_string(root.path().join(LOG)).unwrap()
 }
+fn starts(root: &tempfile::TempDir) -> usize {
+    read(root).matches("--- client started").count()
+}
 #[test]
-fn a_client_which_ends_by_itself_is_not_started_again() {
-    let _serial = serial();
-    for (behaviour, good) in [("0", true), ("2", false)] {
+fn a_client_which_ends_or_is_ended_is_not_started_again() {
+    let mut ends = vec![(code(0), true), (code(2), false)];
+    // By `kill`, the end of the session or Ctrl+C.
+    #[cfg(unix)]
+    ends.extend(
+        [libc::SIGTERM, libc::SIGHUP, libc::SIGINT].map(|s| (ExitStatus::from_raw(s), false)),
+    );
+    for (status, good) in ends {
         let root = profile();
         let mut log = Log::open(root.path(), MAX_LOG).unwrap();
-        let ended = supervise(&mut log, client(behaviour), |_| panic!("started again"));
-        assert_eq!(ended.is_ok(), good);
-        let text = read(&root);
-        for line in [
-            "written to stdout\n",
-            "written to stderr\n",
-            "no line end\n",
-        ] {
-            assert_eq!(text.matches(line).count(), 1, "{text}");
-        }
-        assert_eq!(text.matches("--- client started").count(), 1);
-        assert!(text.lines().all(|l| l.as_bytes()[19] == b'Z'), "{text}");
+        let wait = |_| panic!("started again after {status}");
+        assert_eq!(supervise(&mut log, |_| Ok(status), wait).is_ok(), good);
+        assert_eq!(starts(&root), 1);
     }
 }
 #[test]
 fn a_crash_is_followed_by_few_and_slow_starts() {
-    let _serial = serial();
-    for behaviour in ["panic", if cfg!(unix) { "killed" } else { "panic" }] {
+    let mut crashes = vec![code(101)];
+    #[cfg(unix)]
+    crashes.extend([libc::SIGKILL, libc::SIGSEGV, libc::SIGABRT].map(ExitStatus::from_raw));
+    for status in crashes {
         let (root, waits) = (profile(), Cell::new(0));
         let mut log = Log::open(root.path(), MAX_LOG).unwrap();
         let wait = |time| {
@@ -72,17 +90,15 @@ fn a_crash_is_followed_by_few_and_slow_starts() {
             waits.set(waits.get() + 1);
             true
         };
-        assert!(supervise(&mut log, client(behaviour), wait).is_err());
-        assert_eq!(waits.get(), 3);
-        let text = read(&root);
-        assert_eq!(text.matches("--- client started").count(), 4);
-        assert!(text.contains("too many crashes"));
+        assert!(supervise(&mut log, |_| Ok(status), wait).is_err());
+        assert_eq!((waits.get(), starts(&root)), (3, 4), "{status}");
+        assert!(read(&root).contains("too many crashes"));
     }
     // Once the entry is removed, nothing is started again.
     let root = profile();
     let mut log = Log::open(root.path(), MAX_LOG).unwrap();
-    assert!(supervise(&mut log, client("panic"), |_| false).is_err());
-    assert_eq!(read(&root).matches("--- client started").count(), 1);
+    assert!(supervise(&mut log, |_| Ok(code(101)), |_| false).is_err());
+    assert_eq!(starts(&root), 1);
 }
 #[test]
 fn the_log_is_private_continued_and_bounded() {
