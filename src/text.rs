@@ -12,6 +12,8 @@ pub enum TextError {
     InvalidUtf8,
     ReadFailed,
     ReadTimedOut,
+    /// The owner answered with a failure, or changed while it was asked. Only reported on GNOME.
+    NotProvided,
     /// Another program holds the clipboard open. Only reported on Windows.
     Busy,
 }
@@ -26,6 +28,7 @@ impl TextError {
             Self::InvalidUtf8 => "Clipboard text is not valid UTF-8; skipped.",
             Self::ReadFailed => "Clipboard read failed.",
             Self::ReadTimedOut => "Clipboard payload read timed out.",
+            Self::NotProvided => "Clipboard owner did not provide its text; skipped.",
             Self::Busy => "Another program is holding the clipboard open.",
         }
     }

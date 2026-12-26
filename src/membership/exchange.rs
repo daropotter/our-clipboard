@@ -280,23 +280,6 @@ fn update(store: &MembershipStore, known: RevisionId, contents: Contents) -> Res
     }
     Ok(bytes)
 }
-/// Stores what a peer has said. If there is no room for the other branches, that is no reason to refuse
-/// its history: the store has then written down whom their removals take out.
-fn take_over(store: &mut MembershipStore, history: &[Revision], beside: &[Revision]) -> Result<()> {
-    let no_room = |result: &std::result::Result<(), StoreError>| {
-        matches!(result, Err(StoreError::Full | StoreError::TooManyBranches))
-    };
-    let mut result = store.append_with(history, beside);
-    if !beside.is_empty() && no_room(&result) {
-        store.append(history)?;
-        result = store.append(beside);
-        if no_room(&result) {
-            return Ok(());
-        }
-    }
-    Ok(result?)
-}
-
 /// Every limit is checked before the memory it stands for is taken.
 fn receive_revisions(input: &mut impl Read) -> Result<Vec<Revision>> {
     expect(input, REVISIONS)?;
@@ -455,7 +438,7 @@ fn agree(
         };
         let message = {
             let mut store = lock_at(store, place)?;
-            take_over(&mut store, &received, &beside)?;
+            store.append_with(&received, &beside)?;
             place = Place::of(&store)?;
             if first {
                 None

@@ -22,7 +22,8 @@ impl TaggedClipboard {
 
     pub fn apply(&mut self, text: &str, marker: &[u8; 32]) -> Result<(), &'static str> {
         match self {
-            Self::Gnome(adapter) => adapter.apply(text, marker),
+            // Its observer does that; see `Watcher::apply`.
+            Self::Gnome(_) => Err(FAILED),
             Self::X11(context) => context
                 .set(vec![
                     ClipboardContent::Other(FORMAT.into(), marker.to_vec()),

@@ -44,7 +44,9 @@ use windows_sys::Win32::{
     },
     System::{
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
-        Threading::{GetCurrentProcess, OpenProcessToken},
+        Threading::{
+            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
     },
 };
 
@@ -111,6 +113,60 @@ impl User {
         };
         String::from_utf16(units).map_err(|_| io::Error::other("invalid SID"))
     }
+}
+
+/// Run `call` with attributes which name the current user as owner and carry a
+/// protected DACL with one entry: full access for that user.
+pub(super) fn with_owner_only_security<T>(
+    directory: bool,
+    call: impl FnOnce(&SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
+    let descriptor = Descriptor::owner_only(directory)?;
+    let attributes = descriptor.attributes();
+    call(&attributes)
+}
+
+/// Whether the process of `pid` runs as the same user as this process, from its token.
+pub(super) fn process_belongs_to_current_user(pid: u32) -> io::Result<bool> {
+    if pid == 0 {
+        return Ok(false);
+    }
+    // SAFETY: the call takes plain scalar arguments and returns a handle or null.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so this is a new handle that we own.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut token = null_mut();
+    // SAFETY: the process handle is open and `token` is a writable handle slot.
+    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so this is a new handle that we own.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let user = User::current()?;
+    let mut buffer = vec![0u64; 64];
+    let mut length = 0;
+    // SAFETY: the buffer is writable for the stated number of bytes, which
+    // exceeds the largest TOKEN_USER with its SID.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            (buffer.len() * 8) as u32,
+            &mut length,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: GetTokenInformation filled the aligned buffer with a TOKEN_USER;
+    // moving the Vec does not move its heap contents.
+    let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    // SAFETY: both SIDs are valid while their owners live.
+    Ok(unsafe { EqualSid(user.sid(), sid) } != 0)
 }
 
 /// A security descriptor built from SDDL text.

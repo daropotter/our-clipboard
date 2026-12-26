@@ -36,20 +36,24 @@ pub enum Mode {
     StallMidTransfer,
     /// Accepts ownership but never answers.
     Silent,
+    /// GNOME only: answers Mutter, which keeps a copy of each text, and gives the clipboard up in the
+    /// middle of the next answer.
+    Once,
     /// Complete transfers of small fixed contents.
     Unicode,
     Nul,
     InvalidUtf8,
 }
 
-const UNICODE: &str = "\u{feff} Zażółć 🦀\r\n\n\te\u{301} \n";
+pub const UNICODE: &str = "\u{feff} Zażółć 🦀\r\n\n\te\u{301} \n";
 
 impl Mode {
-    const ALL: [(Self, &'static str); 7] = [
+    const ALL: [(Self, &'static str); 8] = [
         (Self::Whole, "whole"),
         (Self::Incremental, "incremental"),
         (Self::StallMidTransfer, "stall"),
         (Self::Silent, "silent"),
+        (Self::Once, "once"),
         (Self::Unicode, "unicode"),
         (Self::Nul, "nul"),
         (Self::InvalidUtf8, "invalid"),
@@ -57,7 +61,7 @@ impl Mode {
     /// Replaces the synthetic `x` payload.
     fn fixed(self) -> Option<&'static [u8]> {
         match self {
-            Self::Unicode => Some(UNICODE.as_bytes()),
+            Self::Unicode | Self::Once => Some(UNICODE.as_bytes()),
             Self::Nul => Some(b"before\0after"),
             Self::InvalidUtf8 => Some(b"before\xffafter"),
             _ => None,
@@ -75,7 +79,7 @@ fn ready() {
     println!("OWNER-READY");
 }
 
-struct Owner(Child);
+pub struct Owner(Child);
 
 impl Drop for Owner {
     fn drop(&mut self) {
@@ -91,7 +95,7 @@ fn helper(name: &str) -> Command {
 }
 
 impl Owner {
-    fn start(mode: Mode, bytes: usize) -> Self {
+    pub fn start(mode: Mode, bytes: usize) -> Self {
         let mut child = helper("bounds::bounds_owner")
             .env("OUR_CLIPBOARD_TEST_OWNER", mode.name())
             .env("OUR_CLIPBOARD_TEST_OWNER_BYTES", bytes.to_string())

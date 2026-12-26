@@ -4,6 +4,7 @@ use StoreError as E;
 use std::{cell::Cell, sync::MutexGuard};
 
 mod removals;
+mod returns;
 
 const HELPER_PROFILE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_PROFILE";
 const HELPER_MODE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_MODE";
@@ -341,7 +342,7 @@ fn a_full_history_takes_nothing_more() {
     let (directory, history) = populated();
     let mut store = open(directory.path()).unwrap();
     // Stand in for a full history; building a real one is the chain's test, and slow.
-    store.revisions = vec![history[0].clone(); MAX_REVISIONS];
+    store.revisions.resize(MAX_REVISIONS, history[0].clone());
     assert_eq!(store.append(&[remove(&history[2], OWNER, 3)]), Err(E::Full));
     drop(store);
     assert_eq!(

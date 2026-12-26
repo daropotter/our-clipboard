@@ -1,0 +1,528 @@
+//! What a device which was removed goes on signing: it neither comes back by that nor moves anybody else.
+use super::removals::{InMemory, Random, permutations, trusts};
+use super::*;
+
+const OTHER: u8 = 2;
+/// The device to be removed. It manages members, and has more keys of its own.
+const THIEF: u8 = 3;
+const FRIEND: u8 = 4;
+const SPARE: u8 = 7;
+const NEW: u8 = 5;
+
+/// Four devices which all manage members.
+fn start() -> Vec<Revision> {
+    let mut history = vec![genesis()];
+    for new in [OTHER, THIEF, FRIEND] {
+        history.push(join(history.last().unwrap(), OWNER, new, true));
+    }
+    history
+}
+/// Each change follows the one before.
+fn line(from: &Revision, changes: &[&dyn Fn(&Revision) -> Revision]) -> Vec<Revision> {
+    let mut line: Vec<Revision> = Vec::new();
+    for change in changes {
+        line.push(change(line.last().unwrap_or(from)));
+    }
+    line
+}
+/// The thief lets itself in again with its other key. The list is the same afterwards.
+fn own_way_back(from: &Revision) -> Vec<Revision> {
+    line(
+        from,
+        &[
+            &|tip| join(tip, THIEF, SPARE, true),
+            &|tip| remove(tip, SPARE, THIEF),
+            &|tip| join(tip, SPARE, THIEF, true),
+            &|tip| remove(tip, THIEF, SPARE),
+        ],
+    )
+}
+/// A store at `ours`, which another member has removed the thief from without knowing of that change.
+struct Fork {
+    directory: tempfile::TempDir,
+    store: MembershipStore,
+    ours: Revision,
+    removal: Revision,
+}
+fn fork() -> Fork {
+    let history = start();
+    let base = history.last().unwrap();
+    let ours = remove(base, OWNER, FRIEND);
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    store.append(std::slice::from_ref(&ours)).unwrap();
+    Fork {
+        removal: remove(base, OTHER, THIEF),
+        directory,
+        store,
+        ours,
+    }
+}
+
+#[test]
+fn a_removed_device_cannot_move_the_head() {
+    let _serial = serial();
+    type Changes<'a> = &'a dyn Fn(&Revision) -> Vec<Revision>;
+    let changes: [Changes; 5] = [
+        &own_way_back,
+        &|tip| vec![remove(tip, THIEF, OTHER)],
+        &|tip| vec![join(tip, THIEF, SPARE, true)],
+        // Two at once do not stop the device either.
+        &|tip| vec![remove(tip, THIEF, OTHER), join(tip, THIEF, SPARE, true)],
+        // It knows nothing of the removal, and adds somebody after that change.
+        &|tip| {
+            line(
+                tip,
+                &[&|tip| join(tip, THIEF, SPARE, true), &|tip| {
+                    join(tip, OTHER, NEW, false)
+                }],
+            )
+        },
+    ];
+    for theirs in changes {
+        let Fork {
+            directory,
+            mut store,
+            ours,
+            removal,
+        } = fork();
+        store.append(&[removal]).unwrap();
+        let theirs = theirs(&ours);
+        store.append(&theirs).unwrap();
+        for _ in 0..2 {
+            assert_eq!(store.head(), Ok(id_of(&ours)));
+            let expected = BTreeSet::from([key(OWNER), key(OTHER)]);
+            assert_eq!(store.trusted_members(), Ok(expected));
+            // It is kept and reported.
+            assert!(store.revisions().unwrap().contains(&theirs[0]));
+            assert!(matches!(
+                store.chain().unwrap().status(),
+                Status::Conflict { .. }
+            ));
+            drop(store);
+            store = open(directory.path()).unwrap();
+        }
+        // The others go on, although there are more versions now.
+        let next = remove(&ours, OTHER, THIEF);
+        store.append(std::slice::from_ref(&next)).unwrap();
+        assert_eq!(store.head(), Ok(id_of(&next)));
+        drop(store);
+        open(directory.path()).unwrap();
+    }
+}
+
+/// The change came first, or at the same time. Then it counts, but not for the thief itself.
+#[test]
+fn a_device_which_has_let_itself_in_again_is_out_when_the_removal_arrives() {
+    let _serial = serial();
+    for together in [false, true] {
+        let Fork {
+            directory,
+            mut store,
+            ours,
+            removal,
+        } = fork();
+        let back = own_way_back(&ours);
+        if together {
+            store
+                .append(&[&back[..], std::slice::from_ref(&removal)].concat())
+                .unwrap();
+        } else {
+            store.append(&back).unwrap();
+            assert!(trusts(&store, THIEF));
+            store.append(std::slice::from_ref(&removal)).unwrap();
+        }
+        let tip = back.last().unwrap();
+        assert_eq!(store.head(), Ok(id_of(tip)));
+        assert!(!trusts(&store, THIEF) && trusts(&store, OTHER));
+        // Only a member which does not owe its own place to the thief can let it in.
+        let pairing = [remove(tip, OTHER, THIEF)];
+        let pairing = [&pairing[..], &[join(&pairing[0], OTHER, THIEF, true)]].concat();
+        store.append(&pairing).unwrap();
+        assert!(trusts(&store, THIEF));
+        // From then on it is a member like any other, and may change the list.
+        let later = join(&pairing[1], THIEF, NEW, false);
+        store.append(std::slice::from_ref(&later)).unwrap();
+        assert_eq!(store.head(), Ok(id_of(&later)));
+        drop(store);
+        assert!(trusts(&open(directory.path()).unwrap(), THIEF));
+    }
+}
+
+/// A key which it had added in time stays a member. It cannot bring the thief back, whoever adds that.
+#[test]
+fn a_device_which_the_removed_one_has_added_cannot_bring_it_back() {
+    let _serial = serial();
+    let Fork {
+        directory,
+        mut store,
+        ours,
+        removal,
+    } = fork();
+    let added = line(
+        &ours,
+        &[&|tip| join(tip, THIEF, SPARE, true), &|tip| {
+            join(tip, SPARE, NEW, true)
+        }],
+    );
+    store.append(&added).unwrap();
+    store.append(&[removal]).unwrap();
+    assert!(!trusts(&store, THIEF) && trusts(&store, SPARE) && trusts(&store, NEW));
+    let back = line(
+        &added[1],
+        &[&|tip| remove(tip, OWNER, THIEF), &|tip| {
+            join(tip, NEW, THIEF, true)
+        }],
+    );
+    store.append(&back).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&back[1])));
+    assert!(!trusts(&store, THIEF));
+    // Once an independent member has paired that key itself, it counts like any other.
+    let again = line(
+        &back[1],
+        &[
+            &|tip| remove(tip, OTHER, NEW),
+            &|tip| remove(tip, OTHER, THIEF),
+            &|tip| join(tip, OTHER, NEW, true),
+            &|tip| join(tip, NEW, THIEF, true),
+        ],
+    );
+    store.append(&again).unwrap();
+    assert!(trusts(&store, THIEF));
+    drop(store);
+    assert!(trusts(&open(directory.path()).unwrap(), THIEF));
+}
+
+/// A removal which could not be kept judges the same.
+#[test]
+fn a_removed_device_does_not_come_back_without_room_for_its_removal() {
+    let _serial = serial();
+    let Fork {
+        directory,
+        mut store,
+        ours,
+        removal,
+    } = fork();
+    let spare = join(&ours, THIEF, SPARE, true);
+    store.append(std::slice::from_ref(&spare)).unwrap();
+    let others: Vec<_> = (10..17)
+        .map(|new| join(&genesis(), OWNER, new, false))
+        .collect();
+    store.append(&others).unwrap();
+    let kept = store.append(std::slice::from_ref(&removal));
+    assert_eq!(kept, Err(E::TooManyBranches));
+    // There is room for this one, but it is not followed.
+    let saved = fs::read(database(directory.path())).unwrap();
+    let theirs = remove(&spare, THIEF, OTHER);
+    store.append(&[theirs]).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&spare)));
+    assert!(!trusts(&store, THIEF) && trusts(&store, OTHER));
+    drop(store);
+    fs::write(database(directory.path()), saved).unwrap();
+    let mut store = open(directory.path()).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&spare)));
+    assert!(!trusts(&store, THIEF) && trusts(&store, OTHER));
+    let back = line(
+        &spare,
+        &[&|tip| remove(tip, SPARE, THIEF), &|tip| {
+            join(tip, SPARE, THIEF, true)
+        }],
+    );
+    store.append(&back).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&back[1])));
+    assert!(!trusts(&store, THIEF));
+    drop(store);
+    let mut store = open(directory.path()).unwrap();
+    assert!(!trusts(&store, THIEF));
+    let paired = line(
+        &back[1],
+        &[&|tip| remove(tip, OTHER, THIEF), &|tip| {
+            join(tip, OTHER, THIEF, true)
+        }],
+    );
+    store.append(&paired).unwrap();
+    assert!(trusts(&store, THIEF));
+}
+
+/// The device stands before two changes. The removal says which of them is by a removed device, and is not
+/// kept. The store has to agree with that when it is opened.
+#[test]
+fn a_removal_without_room_can_leave_only_one_way_on() {
+    let _serial = serial();
+    let Fork {
+        directory,
+        mut store,
+        ours,
+        removal,
+    } = fork();
+    let good = join(&ours, OTHER, NEW, false);
+    store
+        .append(&[join(&ours, THIEF, SPARE, true), good.clone()])
+        .unwrap();
+    let others: Vec<_> = (10..16)
+        .map(|new| join(&genesis(), OWNER, new, false))
+        .collect();
+    store.append(&others).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&ours)));
+    assert_eq!(store.append(&[removal]), Err(E::TooManyBranches));
+    for _ in 0..2 {
+        assert_eq!(store.head(), Ok(id_of(&good)));
+        assert!(!trusts(&store, THIEF) && trusts(&store, NEW));
+        drop(store);
+        store = open(directory.path()).unwrap();
+    }
+}
+
+/// The removal follows this change, so whoever has signed it has accepted the change.
+#[test]
+fn a_change_on_which_the_removal_builds_is_no_reason_to_stay_behind() {
+    let _serial = serial();
+    let Fork {
+        directory: _directory,
+        mut store,
+        ours,
+        ..
+    } = fork();
+    let theirs = line(
+        &ours,
+        &[&|tip| join(tip, THIEF, NEW, false), &|tip| {
+            remove(tip, OTHER, THIEF)
+        }],
+    );
+    let beside = remove(&ours, OWNER, OTHER);
+    store
+        .append(&[&theirs[..], std::slice::from_ref(&beside)].concat())
+        .unwrap();
+    // Two ways on, and none of them is by a device which was out. Nobody chooses.
+    assert_eq!(store.head(), Ok(id_of(&ours)));
+    assert!(!trusts(&store, THIEF));
+}
+
+/// Two ways on are known, and then one of them turns out to be by a removed device.
+#[test]
+fn a_removal_can_leave_only_one_way_on() {
+    let _serial = serial();
+    let Fork {
+        directory,
+        mut store,
+        ours,
+        removal,
+    } = fork();
+    let theirs = join(&ours, THIEF, SPARE, true);
+    let good = line(
+        &ours,
+        &[&|tip| join(tip, OTHER, NEW, false), &|tip| {
+            remove(tip, OTHER, NEW)
+        }],
+    );
+    for order in permutations(&[theirs, good[0].clone(), good[1].clone(), removal.clone()]) {
+        let portion = [&order[..3], &order[3..]];
+        // Only orders in which the removal comes last and by itself start with an undecided device.
+        if portion[1][0] != removal {
+            continue;
+        }
+        let undecided = profile();
+        let mut other = create(undecided.path(), &start()).unwrap();
+        other.append(std::slice::from_ref(&ours)).unwrap();
+        other.append(portion[0]).unwrap();
+        assert_eq!(other.head(), Ok(id_of(&ours)));
+        other.append(portion[1]).unwrap();
+        assert_eq!(other.head(), Ok(id_of(&good[1])));
+        drop(other);
+        open(undecided.path()).unwrap();
+        store.append(&order).unwrap();
+        assert!(!trusts(&store, THIEF));
+    }
+    drop(store);
+    open(directory.path()).unwrap();
+}
+
+/// The first version stayed where two changes followed. One of them can be by a device which is out now.
+#[test]
+fn a_store_of_the_first_version_goes_on_where_only_one_way_is_left() {
+    let _serial = serial();
+    let Fork {
+        directory,
+        mut store,
+        ours,
+        removal,
+    } = fork();
+    let next = join(&ours, OTHER, NEW, false);
+    let revisions = [join(&ours, THIEF, SPARE, true), next.clone()];
+    store.append(&revisions).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&ours)));
+    drop(store);
+    // As that version has kept the removal: without any effect on the head.
+    let connection = Connection::open(database(directory.path())).unwrap();
+    connection
+        .execute(
+            "INSERT INTO revisions VALUES (?1,?2)",
+            params![id_of(&removal).0, removal.to_wire()],
+        )
+        .unwrap();
+    drop(connection);
+    super::removals::first_version(directory.path());
+    for _ in 0..2 {
+        assert_eq!(open(directory.path()).unwrap().head(), Ok(id_of(&next)));
+    }
+}
+
+/// The thief has removed the owner while it was a member. It was removed itself, and then paired again.
+#[test]
+fn what_a_device_has_signed_in_an_ended_membership_gets_no_effect_by_a_new_one() {
+    let _serial = serial();
+    let history = start();
+    let base = history.last().unwrap();
+    let revenge = remove(base, THIEF, OWNER);
+    let gone = remove(base, OWNER, THIEF);
+    let back = join(&gone, OWNER, THIEF, true);
+    for parts in [[&gone, &back, &revenge], [&gone, &revenge, &back]] {
+        let directory = profile();
+        let mut store = create(directory.path(), &history).unwrap();
+        for part in parts {
+            store.append(std::slice::from_ref(part)).unwrap();
+        }
+        assert!(trusts(&store, OWNER) && trusts(&store, THIEF));
+        assert!(store.revoked().unwrap().is_empty());
+        // What it signs now counts.
+        let ahead = join(&back, OWNER, NEW, false);
+        store.append(&[ahead, remove(&back, THIEF, OTHER)]).unwrap();
+        assert!(!trusts(&store, OTHER));
+        drop(store);
+        assert!(trusts(&open(directory.path()).unwrap(), OWNER));
+    }
+    // Also together, at a device which knows that the signer was removed.
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    store.append(&[gone]).unwrap();
+    store.append(&[revenge, back]).unwrap();
+    assert!(trusts(&store, OWNER));
+}
+
+/// The members at `id`.
+fn listed(chain: &Chain<'_>, id: RevisionId) -> BTreeSet<[u8; 32]> {
+    let body = chain.revision(id).unwrap();
+    body.members.iter().map(|member| member.key).collect()
+}
+fn parent(chain: &Chain<'_>, id: RevisionId) -> RevisionId {
+    chain.revision(id).unwrap().parents[0]
+}
+/// Whom this revision takes out.
+fn gone(chain: &Chain<'_>, removal: RevisionId) -> [u8; 32] {
+    let before = listed(chain, parent(chain, removal));
+    let after = listed(chain, removal);
+    let mut gone = before.difference(&after).copied();
+    gone.next().unwrap()
+}
+/// Whether whoever is removed there owes its place at `at` to nobody but itself. This walks forward from the
+/// common past and notes whom it has let in, while the store follows the approvals back.
+fn is_on_its_own(chain: &Chain<'_>, removal: RevisionId, at: RevisionId) -> bool {
+    let theirs: BTreeSet<RevisionId> = chain.lineage(removal).collect();
+    let own = chain.lineage(at).take_while(|id| !theirs.contains(id));
+    let mut own: Vec<RevisionId> = own.collect();
+    own.reverse();
+    let gone = gone(chain, removal);
+    let mut owing = BTreeSet::from([gone]);
+    for change in own {
+        let signers = &chain.revision(change).unwrap().signers;
+        let before = listed(chain, parent(chain, change));
+        for new in listed(chain, change).difference(&before) {
+            if signers.iter().any(|by| by != new && owing.contains(by)) {
+                owing.insert(*new);
+            } else {
+                owing.remove(new);
+            }
+        }
+    }
+    listed(chain, at).contains(&gone) && owing.contains(&gone)
+}
+
+/// Three honest devices act on what they know and trust. The thief knows everything, and signs with two keys
+/// wherever one of them is listed. Everything reaches the honest ones in random orders and portions.
+#[test]
+fn whatever_a_removed_device_signs_it_stays_out_until_an_independent_member_adds_it() {
+    let (mut kept_out, mut refused, mut returned) = (0, 0, 0);
+    for case in 1..=30u64 {
+        let mut random = Random::new(case);
+        let mut all = start();
+        let honest = [OWNER, OTHER, FRIEND];
+        let mut devices = honest.map(|seed| (seed, InMemory::new(&all), BTreeSet::new()));
+        for _ in 0..24 {
+            let signed = if random.below(2) == 0 {
+                let (seed, device, _) = &devices[random.below(3)];
+                let head = (all.iter()).find(|known| id_of(known) == device.head);
+                let target =
+                    [THIEF, THIEF, THIEF, SPARE, OWNER, OTHER, FRIEND, NEW][random.below(8)];
+                sign_as(head.unwrap(), *seed, target)
+                    .filter(|_| device.trusted.contains(&key(*seed)))
+            } else {
+                let parent = &all[all.len() - 1 - random.below(all.len().min(6))];
+                let by = [THIEF, SPARE][random.below(2)];
+                let target = [THIEF, SPARE, OWNER, OTHER, FRIEND][random.below(5)];
+                sign_as(parent, by, target)
+            };
+            all.extend(signed.filter(|new| !all.contains(new)));
+            let (_, device, applied) = &mut devices[random.below(3)];
+            let missing: Vec<Revision> = (all.iter())
+                .filter(|known| !device.revisions.contains(known) && random.below(3) > 0)
+                .cloned()
+                .collect();
+            let mut portion: Vec<Revision> = Vec::new();
+            for new in missing {
+                // Parents come before in `all`.
+                let mut known = device.revisions.iter().chain(&portion).map(id_of);
+                let parent = new.body().parents[0];
+                if known.any(|id| id == parent) {
+                    portion.push(new);
+                }
+            }
+            let before = device.head;
+            device.take(&portion);
+            let chain = judge(group(), &device.revisions).unwrap();
+
+            // Nobody who was out has moved the head, unless its removal builds on that change.
+            for change in chain.lineage(device.head).take_while(|id| *id != before) {
+                let from = parent(&chain, change);
+                let signers = &chain.revision(change).unwrap().signers;
+                for removal in applied.iter() {
+                    let by_it = signers.contains(&gone(&chain, *removal))
+                        && is_on_its_own(&chain, *removal, from);
+                    assert!(!by_it || chain.is_ancestor(change, *removal), "case {case}");
+                }
+            }
+            refused += usize::from(chain.status() != Status::Head(device.head));
+
+            applied.extend(device.revoked.removals.iter().copied());
+            for removal in applied.iter() {
+                let gone = gone(&chain, *removal);
+                if is_on_its_own(&chain, *removal, device.head) {
+                    kept_out += 1;
+                    assert!(!device.trusted.contains(&gone), "case {case}");
+                }
+                returned += usize::from(device.trusted.contains(&gone));
+                // Its signer belonged to the own history with that very membership.
+                let signer = chain.revision(*removal).unwrap().signers[0];
+                let signed_as = chain.admission(parent(&chain, *removal), &signer);
+                let own = chain.is_ancestor(signed_as.unwrap(), device.head);
+                assert!(own, "case {case}");
+            }
+        }
+    }
+    assert!(
+        kept_out > 100 && refused > 100 && returned > 0,
+        "{kept_out} {refused} {returned}"
+    );
+}
+/// Adds or removes `target` after `parent`, if `by` may do that there.
+fn sign_as(parent: &Revision, by: u8, target: u8) -> Option<Revision> {
+    let members = &parent.body().members;
+    let listed = |seed| members.iter().any(|member| member.key == key(seed));
+    if !listed(by) || by == target {
+        return None;
+    }
+    if listed(target) {
+        Some(remove(parent, by, target))
+    } else {
+        (members.len() < MAX_MEMBERS).then(|| join(parent, by, target, true))
+    }
+}
