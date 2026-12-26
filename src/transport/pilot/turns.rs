@@ -25,6 +25,10 @@
 //! lost. That is a small part of a turn, since the [`Flow`](super::flow::Flow) begins with less for who
 //! takes turns and learns from one which has ended too early.
 //!
+//! This bound does not hold on slow connections with round trips of about 600 ms and more. There most of
+//! each turn passes until the window has grown, so it can take several times as long, and the text can miss
+//! its TTL.
+//!
 //! An honest source alone takes N, since nobody interrupts it. One which is not honest can take longer
 //! turns than others by looking as if it were in time, but only with a text of its own.
 //!

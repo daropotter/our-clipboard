@@ -316,7 +316,9 @@ still gets each copy of the source in one message, and nothing long through othe
   asked again as soon as each of the others had one turn. Nobody can tell before the end whether what one of them
   sends is right. Each compares a hash of what is there already with its own copy and goes on after the longest part
   which is the same, so it is answerable for the whole, and no member loses what has arrived from it because of
-  another one. What is wrong in the end costs only its sender the connection.
+  another one. What is wrong in the end costs only its sender the connection. On slow connections with a round trip
+  of about 600 ms and more, most of each turn passes until the connection is used well. Then a copy can take several
+  times as long as the turns alone would explain, and can miss its TTL.
 - **Nobody sends it more than twice** on one connection, however often it is asked for a part of it.
 - **It stops at the next piece** when the copy expires, something newer is copied or the membership changes. What
   is there of a text which is not needed any more is overwritten in memory.
