@@ -1,11 +1,13 @@
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// A manager which takes everything, or fails at one command, and never the real one.
 struct Fixture {
     root: tempfile::TempDir,
     asked: RefCell<Vec<String>>,
     fails: Option<&'static str>,
+    /// Whether the unit runs.
+    active: Cell<bool>,
 }
 impl Fixture {
     fn new(fails: Option<&'static str>) -> Self {
@@ -13,11 +15,15 @@ impl Fixture {
             root: tempfile::tempdir().unwrap(),
             asked: RefCell::default(),
             fails,
+            active: Cell::new(false),
         }
     }
     fn with<T>(&self, work: impl FnOnce(&Units) -> T) -> T {
         let systemctl = |args: &[&str]| {
             self.asked.borrow_mut().push(args.join(" "));
+            if args == ["is-active", UNIT] {
+                return Some(self.active.get());
+            }
             Some(self.fails != Some(args[0]))
         };
         work(&Units {
@@ -52,6 +58,7 @@ fn entry(without_clipboard: bool) -> Entry {
         launch: "/home/u/client.json".into(),
     }
 }
+const UNIT: &str = "our-clipboard-client-work.service";
 const FILE: &str = "systemd/user/our-clipboard-client-work.service";
 const FOR_DESKTOP: &str =
     "systemd/user/graphical-session.target.wants/our-clipboard-client-work.service";
@@ -85,12 +92,41 @@ fn enable_writes_one_unit_and_one_link_and_disable_removes_both() {
     let allowed = [
         "daemon-reload",
         "is-enabled our-clipboard-client-work.service",
+        "is-active our-clipboard-client-work.service",
     ];
     let asked = fixture.asked.borrow();
     assert!(
         asked.iter().all(|a| allowed.contains(&a.as_str())),
         "{asked:?}"
     );
+}
+#[test]
+fn a_running_unit_keeps_its_file_until_it_has_ended() {
+    let fixture = Fixture::new(None);
+    fixture.with(|units| {
+        units.enable(&entry(false)).unwrap();
+        fixture.active.set(true);
+        for _ in 0..2 {
+            let said = units.disable("work").unwrap();
+            assert!(
+                said.contains("One runs now") && said.contains(FILE),
+                "{said}"
+            );
+            assert_eq!(fixture.files(), [FILE]);
+            assert!(matches!(units.state("work"), Ok(State::Off(_))));
+        }
+        units.enable(&entry(false)).unwrap();
+        assert!(matches!(units.state("work"), Ok(State::On(_))));
+        units.disable("work").unwrap();
+        fixture.active.set(false);
+        assert!(!units.disable("work").unwrap().contains("One runs now"));
+        assert!(fixture.files().is_empty());
+
+        // A file of somebody else is named also while the unit runs.
+        fs::write(fixture.root.path().join(FILE), "[Service]\n").unwrap();
+        fixture.active.set(true);
+        assert_eq!(units.disable("work"), Err(sealed::FOREIGN));
+    });
 }
 #[test]
 fn what_others_wrote_stays() {

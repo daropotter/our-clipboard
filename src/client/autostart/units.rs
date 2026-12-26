@@ -100,7 +100,7 @@ impl Units<'_> {
         {
             self.disable(profile)?;
             return Err(
-                "The systemd user manager did not take the unit. It was removed again, and nothing starts at login.",
+                "The systemd user manager did not take the unit, so nothing starts at login. The unit was removed again, or stays without its link while a client runs.",
             );
         }
         let (file, link) = (file.display(), link.display());
@@ -115,18 +115,30 @@ impl Units<'_> {
         ))
     }
     fn disable(&self, profile: &str) -> Result<String, &'static str> {
-        let file = sealed::remove(&self.file(profile))?;
+        let file = self.file(profile);
+        // Without its file systemd forgets that a running unit ends with the desktop session, and the
+        // client would go on into the next one. Without the link nothing starts it again.
+        let stays = (self.systemctl)(&["is-active", &unit(profile)]) == Some(true)
+            && matches!(sealed::find(&file)?, sealed::Found::Ours(_));
+        let removed = !stays && sealed::remove(&file)?;
         let link = self.unlink(profile)?;
-        if !file && !link {
+        if !stays && !removed && !link {
             return Ok(format!(
                 "Nothing started a client of profile {profile} at login."
             ));
         }
         // Without a manager there is nothing which could still know the unit.
         let _ = (self.systemctl)(&["daemon-reload"]);
-        Ok(format!(
+        let mut text = format!(
             "The client of profile {profile} does not start at login any more. One which runs goes on until `our-clipboard client stop --profile {profile}` or the end of the session."
-        ))
+        );
+        if stays {
+            text.push_str(&format!(
+                "\nOne runs now, and systemd needs {} to end it with the session. The file starts nothing at login. To remove it, run this again once the client has ended.",
+                file.display()
+            ));
+        }
+        Ok(text)
     }
     fn ready(&self, entry: &Entry) -> Result<(), &'static str> {
         content(entry)?;

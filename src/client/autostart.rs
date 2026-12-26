@@ -28,6 +28,7 @@ const TEMPORARY: &str = "is in a temporary directory and may be gone at the next
 
 /// What is started at login, with absolute paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Entry {
     profile: String,
     /// The launch file says so, so it needs no desktop session.
