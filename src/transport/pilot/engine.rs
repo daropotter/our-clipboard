@@ -1085,7 +1085,7 @@ impl<'a> Session<'a> {
         // Never publish a retained local copy after a pause; already queued frames
         // cannot be recalled. Fresh native changes are required after resuming. A long copy takes its
         // time, so one which has begun to go out goes on like a frame which was queued.
-        self.check_slot(wire::now()?);
+        self.check_slot();
         let slot = self.slot.as_ref();
         let own = slot.is_some_and(|slot| self.protocol.is_own(slot.offer.source));
         match &mut self.outgoing {
@@ -1700,7 +1700,7 @@ impl<'a> Session<'a> {
         if self.protocol.is_winner(event) {
             let refused = matches!(result, Some(DeliveryDecision::Skipped(_)));
             if !refused {
-                self.keep_for_others(from, event, now);
+                self.keep_for_others(from, event);
             }
             for (i, channel) in self.peers.channels.iter_mut().enumerate() {
                 if i != from {
@@ -1938,7 +1938,7 @@ impl<'a> Session<'a> {
         let send_after = event.context().created_boot_ms + send_holdback_ms(o);
         let group = self.peers.roster.is_some();
         if group && channel::is_long(&event) {
-            self.slot = Some(Slot::of(&event, event.context().created_boot_ms));
+            self.slot = Some(Slot::of(&event));
         }
         self.outgoing = Some(Outgoing {
             event,

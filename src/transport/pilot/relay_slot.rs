@@ -47,26 +47,19 @@ pub(super) struct Slot {
     /// It was judged while Idle, where the limit for large texts does not hold, and has not counted yet for
     /// that of what is passed on.
     pub uncounted: bool,
-    /// By the latest clock sample it could be past its TTL, or from before this session. A sample from
-    /// before a connection was lost has wider bounds, so the next one can settle that. The source does not
-    /// send the text again once it was answered.
+    /// It is surely within its TTL, but by the latest clock sample it could be from before this session. A
+    /// sample from before a connection was lost has wider bounds, so the next one can settle that. The source
+    /// does not send the text again once it was answered.
     pub uncertain: bool,
-    /// By the boot clock of this device.
-    arrived: u64,
 }
 impl Slot {
-    pub fn of(event: &SignedTextEvent, now: u64) -> Self {
+    pub fn of(event: &SignedTextEvent) -> Self {
         Self {
             offer: Offer::of(event),
             wire: Zeroizing::new(event.to_wire()),
             uncounted: false,
             uncertain: false,
-            arrived: now,
         }
-    }
-    /// It was made before it arrived, so it is past its TTL by now whatever any sample says.
-    pub fn is_over(&self, ttl: u32, now: u64) -> bool {
-        now.saturating_sub(self.arrived) >= u64::from(self.offer.ttl_ms.min(ttl))
     }
     /// The bytes which the source has signed.
     pub fn wire(&self) -> Vec<u8> {

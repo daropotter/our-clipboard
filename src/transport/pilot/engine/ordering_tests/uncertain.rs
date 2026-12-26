@@ -110,54 +110,9 @@ fn a_long_text_stops_while_its_age_is_uncertain_and_is_offered_again_after_that(
         });
     }
 }
-/// Its source never comes back. The text was not made after it arrived, so its TTL is over by then.
+/// Its source never comes back. The text is wiped as soon as its TTL could be over, like every other one.
 #[test]
-fn a_text_of_uncertain_age_is_wiped_one_ttl_after_it_arrived_at_the_latest() {
-    let _alone = alone();
-    // By the sample alone the first two could still be valid then: one could be from before this session for
-    // ever, and the other one just in time. The third one is surely too old even before that.
-    for (later_ms, ago_ms, most_ms) in [
-        (0, 200, TTL_MS),
-        (5_000, 200, TTL_MS),
-        (5_000, 2_900, TTL_MS - 500),
-    ] {
-        for (what, starts) in MEMBERS {
-            right_after_the_start(|steps, b, c| {
-                pass(later_ms);
-                starts(steps);
-                let event = arrives(steps, b, "text", ago_ms);
-                assert_eq!(passing(steps.says(3, c)), [offer(&event)], "{what}");
-                steps.gives(3, answer(&event, Wish::Want)).unwrap();
-                steps.loses(2);
-                // It is certain at first if it was made long enough after the quiet period.
-                let mut over = 0;
-                while over < most_ms - 1 {
-                    let step = (most_ms - 1 - over).min(500);
-                    pass(step);
-                    over += step;
-                    if later_ms == 0 || ago_ms + over + 2_000 >= TTL_MS {
-                        assert_eq!(passing(steps.says(3, c)), [], "{what}: {over}");
-                    } else {
-                        passing(steps.says(3, c));
-                    }
-                }
-                if ago_ms == 200 {
-                    assert!(steps.is_uncertain(), "{what}");
-                }
-                pass(1);
-                assert_eq!(passing(steps.says(3, c)), [], "{what}");
-                assert!(!steps.holds_for_others(), "{what}");
-                // A new sample does not bring it back.
-                steps.meets_source_again(b);
-                assert_eq!(passing(steps.says(3, c)), [], "{what}");
-                assert!(!steps.holds_for_others(), "{what}");
-            });
-        }
-    }
-}
-/// A new sample can also say that it is too late.
-#[test]
-fn a_text_which_has_expired_while_its_age_was_uncertain_is_not_passed_on() {
+fn a_text_which_waits_for_a_clock_sample_is_never_kept_beyond_its_ttl() {
     let _alone = alone();
     for (what, starts) in MEMBERS {
         right_after_the_start(|steps, b, c| {
@@ -166,11 +121,15 @@ fn a_text_which_has_expired_while_its_age_was_uncertain_is_not_passed_on() {
             assert_eq!(passing(steps.says(3, c)), [offer(&event)], "{what}");
             steps.loses(2);
             steps.gives(3, answer(&event, Wish::Want)).unwrap();
-            pass(TTL_MS - 150);
+            pass(TTL_MS - 200 - 2_500);
             assert_eq!(passing(steps.says(3, c)), [], "{what}");
             assert!(steps.is_uncertain(), "{what}");
+            // A sample from before the loss can be wrong by two seconds.
+            pass(500);
+            assert_eq!(passing(steps.says(3, c)), [], "{what}");
+            assert!(!steps.holds_for_others(), "{what}");
+            // A new one does not bring it back.
             steps.meets_source_again(b);
-            pass(49);
             assert_eq!(passing(steps.says(3, c)), [], "{what}");
             assert!(!steps.holds_for_others(), "{what}");
         });

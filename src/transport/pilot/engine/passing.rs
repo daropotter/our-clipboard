@@ -20,14 +20,14 @@ impl Session<'_> {
     ///
     /// A device in Idle does all of this too. Idle is about the native clipboard, which nothing here
     /// touches, and about new copies of this device.
-    pub(super) fn keep_for_others(&mut self, from: usize, event: &SignedTextEvent, now: u64) {
+    pub(super) fn keep_for_others(&mut self, from: usize, event: &SignedTextEvent) {
         if self.peers.roster.is_none() || self.peers.channels[from].version != Version::Second {
             self.slot = None;
             return;
         }
         let offer = Offer::of(event);
         if (self.slot.as_ref()).is_none_or(|slot| slot.offer != offer) {
-            let mut slot = Slot::of(event, now);
+            let mut slot = Slot::of(event);
             slot.uncounted = self.idle;
             self.slot = Some(slot);
         }
@@ -38,8 +38,9 @@ impl Session<'_> {
         }
     }
     /// A local copy, a newer event, the end of its TTL, of its source or of the session of that, or a
-    /// missing clock sample all end it. An uncertain age only holds it back.
-    pub(super) fn check_slot(&mut self, now: u64) {
+    /// missing clock sample all end it. Also if its TTL could be over. That it could be from before this
+    /// session only holds it back.
+    pub(super) fn check_slot(&mut self) {
         // Whether its age is uncertain, if it stays.
         let current = |slot: &Slot| {
             let offer = &slot.offer;
@@ -52,13 +53,13 @@ impl Session<'_> {
             let from = self.peers.source(offer.source)?;
             let source = &self.peers.channels[from].source;
             let (peer, _) = source.known?;
-            let uncertain = match self.protocol.freshness_of(offer, source.estimate.as_ref()?) {
+            let estimate = source.estimate.as_ref()?;
+            let uncertain = match self.protocol.freshness_of(offer, estimate) {
                 Ok(Freshness::Fresh | Freshness::TooYoung) => false,
-                Ok(Freshness::Uncertain) => true,
+                Ok(Freshness::Uncertain) if self.protocol.left_ms(offer, estimate)? > 0 => true,
                 _ => return None,
             };
-            let stays = wins && peer.session == offer.session && !slot.is_over(self.o.ttl, now);
-            stays.then_some(uncertain)
+            (wins && peer.session == offer.session).then_some(uncertain)
         };
         let uncertain = self.slot.as_ref().and_then(current);
         match (&mut self.slot, uncertain) {
@@ -92,7 +93,7 @@ impl Session<'_> {
     }
     /// Ask for what is needed here, and offer or send what others may need.
     pub(super) fn pass_on(&mut self, now: u64) -> Result<()> {
-        self.check_slot(now);
+        self.check_slot();
         for channel in &mut self.peers.channels {
             channel.exchange.check_supply(now);
         }

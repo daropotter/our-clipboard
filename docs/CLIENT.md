@@ -243,8 +243,7 @@ connection. So nobody can keep back, by sending many, what a member brings itsel
 through another member can still be lost if somebody sends many older ones of the same member just before.
 
 The text is held in memory only, at most one for the whole device in addition to the others. That copy is
-overwritten when its TTL ends, something newer is copied, or the membership changes. If its age is not certain,
-that is one TTL after it arrived at the latest. One which was
+overwritten when its TTL ends, something newer is copied, or the membership changes. One which was
 already handed to a connection is overwritten when it was sent, or when that connection ends. As for
 every other copy, that is not so for what the decoder, the encryption or the clipboard of the system
 have used: that memory is only released. What is passed on counts for the
