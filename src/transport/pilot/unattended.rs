@@ -11,9 +11,6 @@ const NEEDS_GATE: &str = if cfg!(target_os = "macos") {
 };
 #[cfg(feature = "os-keyring")]
 const NO_TOKEN: &str = "No relay token is stored for this profile, and at login nobody provides OUR_CLIPBOARD_RELAY_TOKEN. Run `client relay set` first.";
-#[cfg(feature = "os-keyring")]
-const NO_GROUP: &str =
-    "This profile is in no group, so the client could not run; see our-clipboard pair --help.";
 
 /// What the options alone say, without the credential store. True if a Pause marker exists, which
 /// would end the client at once.
@@ -38,15 +35,12 @@ pub(crate) fn credentials(args: &[String]) -> std::result::Result<(), &'static s
     #[cfg(feature = "os-keyring")]
     {
         let profile = o.identity_profile.as_deref().unwrap_or_default();
-        let owner = crate::identity::open_existing(profile).map_err(|e| e.message())?;
+        let owner = Arc::new(crate::identity::open_existing(profile).map_err(|e| e.message())?);
         if let Some(name) = o.peer_name.as_deref() {
             crate::identity::load_peer(profile, name, &owner).map_err(|e| e.message())?;
         } else {
-            // Only whether there is one: a running client keeps it to itself.
             let directory = crate::identity::profile_directory(profile).map_err(|e| e.message())?;
-            if !directory.join(crate::membership::store::DIRECTORY).is_dir() {
-                return Err(NO_GROUP);
-            }
+            in_a_group(&directory, owner.clone())?;
         }
         if !o.no_clipboard {
             crate::client::verify_consent(profile, &owner.public_key())?;
@@ -63,10 +57,26 @@ pub(crate) fn credentials(args: &[String]) -> std::result::Result<(), &'static s
     #[cfg(not(feature = "os-keyring"))]
     Err("Starting at login needs a stored relay token, and this build has no os-keyring feature.")
 }
+/// Whether the profile is a member of a group with another device. A pairing which was approved here
+/// but never completed is no membership.
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+fn in_a_group(
+    directory: &Path,
+    owner: Arc<crate::identity::DeviceIdentity>,
+) -> std::result::Result<(), &'static str> {
+    use crate::membership::store::{MembershipStore, StoreError};
+    match MembershipStore::open(directory, owner.public_key()) {
+        Ok(store) => group::Member::new(owner, store).map(drop),
+        // Most likely a client which runs with it, so it can be used.
+        Err(StoreError::Busy) => Ok(()),
+        Err(error) => Err(error.message()),
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::membership::{pending::PendingJoin, store::tests as members};
     const GATE: &str = if cfg!(target_os = "macos") {
         "--macos-session-idle"
     } else if cfg!(windows) {
@@ -111,5 +121,37 @@ mod tests {
         std::fs::write(&marker, b"").unwrap();
         assert_eq!(paused(), Ok(true));
         assert!(settings(&args(&["--no-clipboard", "--relay-ca", file])).is_err());
+    }
+    #[test]
+    fn only_a_member_with_another_device_is_in_a_group() {
+        let _serial = members::serial();
+        let owner = || Arc::new(members::device(members::OWNER));
+        let genesis = members::genesis();
+        let join = members::join(&genesis, members::OWNER, 2, false);
+
+        let pending = members::profile();
+        let missing = in_a_group(pending.path(), owner());
+        assert!(missing.unwrap_err().contains("no group membership"));
+        // The other device of the join, which has approved it and waits for its completion.
+        let other = members::device(2);
+        PendingJoin::new(
+            other.public_key(),
+            members::key(members::OWNER),
+            join.body().clone(),
+        )
+        .unwrap()
+        .save(pending.path())
+        .unwrap();
+        let waiting = in_a_group(pending.path(), Arc::new(other));
+        assert!(waiting.unwrap_err().contains("no group membership"));
+
+        for (history, member) in [(vec![genesis.clone()], false), (vec![genesis, join], true)] {
+            let profile = members::profile();
+            let store = members::create(profile.path(), &history).unwrap();
+            assert_eq!(in_a_group(profile.path(), owner()), Ok(()), "in use");
+            drop(store);
+            let alone = in_a_group(profile.path(), owner());
+            assert_eq!(alone.is_ok(), member, "{alone:?}");
+        }
     }
 }

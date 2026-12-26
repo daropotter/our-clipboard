@@ -2,7 +2,7 @@
 //! which starts it.
 use super::{
     Entry, State, sealed,
-    systemd::{DESKTOP, MANAGER, content, started, target, unit},
+    systemd::{DESKTOP, MANAGER, content, started, target},
 };
 use std::{
     fs,
@@ -23,6 +23,9 @@ fn systemctl(args: &[&str]) -> Option<bool> {
     status.ok().map(|status| status.success())
 }
 
+fn unit(profile: &str) -> String {
+    format!("our-clipboard-client-{profile}.service")
+}
 /// The unit files of this user.
 struct Units<'a> {
     directory: PathBuf,

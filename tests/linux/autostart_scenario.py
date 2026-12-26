@@ -79,19 +79,31 @@ def unit(unit=UNIT):
     return dict(line.split("=", 1) for line in shown.splitlines())
 
 
-def confirm(*args):
-    """Run in a terminal and type yes."""
-    leader, follower = pty.openpty()
-    child = subprocess.Popen([str(PROGRAM), *args], env=user_env(), user=USER, group=USER, extra_groups=[],
-                             stdin=follower, stdout=follower, stderr=follower, start_new_session=True)
-    os.close(follower)
-    shown = b""
-    while b"Type yes" not in shown:
-        assert select.select([leader], [], [], 20)[0], f"{current_step}: no question"
-        shown += os.read(leader, 4096)
-    os.write(leader, b"yes\n")
-    assert child.wait(timeout=20) == 0, f"{current_step}: {shown!r}"
-    os.close(leader)
+def confirm(*commands, question="Type yes", **extra):
+    """Run commands side by side, each in a terminal of its own, and answer the one question of each."""
+    running = []
+    for command in commands:
+        leader, follower = pty.openpty()
+        child = subprocess.Popen([str(PROGRAM), *command], env=user_env(**extra), user=USER, group=USER, extra_groups=[],
+                                 stdin=follower, stdout=follower, stderr=follower, start_new_session=True)
+        children.append(child)
+        os.close(follower)
+        running.append((child, leader, bytearray()))
+    def read(leader, shown):
+        try:
+            shown += os.read(leader, 4096)
+        except OSError:
+            return False
+        return True
+    for child, leader, shown in running:
+        while question.encode() not in shown:
+            assert select.select([leader], [], [], 40)[0] and read(leader, shown), f"{current_step}: {shown.decode()}"
+        os.write(leader, b"yes\n")
+    for child, leader, shown in running:
+        while read(leader, shown):
+            pass
+        assert child.wait(timeout=20) == 0, f"{current_step}: {shown.decode()}"
+        os.close(leader)
 
 
 def spawn(args, log, **options):
@@ -228,7 +240,7 @@ def refusals():
         assert reason in output, f"{current_step}: {output}"
         assert nothing_written(), f"{current_step}: something was written"
     refused("client consent grant")
-    confirm("client", "consent", "grant", "--profile", "pilot-a")
+    confirm(["client", "consent", "grant", "--profile", "pilot-a"])
     refused("logind_idle", logind_idle=None)
     refused("temporary directory", path=Path("/tmp/client.json"))
     Path("/tmp/client.json").unlink()
@@ -278,9 +290,9 @@ def scenario():
     logout()
 
     step("login-starts-the-client")
-    peer = launch(HOME / "peer.json", "b", logind_idle=None)
-    spawn([str(PROGRAM), "client", "run", "--replace-clipboard", "--config", peer], "/root/peer.log", user=USER,
-          group=USER, extra_groups=[], env=user_env(DISPLAY=":92", XDG_SESSION_TYPE="x11"))
+    settings = launch(HOME / "peer.json", "b", logind_idle=None)
+    peer = spawn([str(PROGRAM), "client", "run", "--replace-clipboard", "--config", settings], "/root/peer.log", user=USER,
+                 group=USER, extra_groups=[], env=user_env(DISPLAY=":92", XDG_SESSION_TYPE="x11"))
     login()
     wait_state("ready")
     assert unit()["ActiveState"] == "active"
@@ -376,19 +388,26 @@ def scenario():
     time.sleep(2)
     assert status()["running"] is False, f"{current_step}: still started"
     logout()
+    return peer
 
 
-def without_a_desktop():
+def without_a_desktop(peer):
     step("member-without-a-clipboard-needs-no-desktop")
-    profile = "server"
-    cli("identity", "init", "--profile", profile)
-    cli("client", "relay", "set", "--profile", profile, "--relay", URL, "--relay-ca", str(HOME / "relay.pem"),
-        data=token.encode())
-    settings = launch(HOME / "server.json", "a", identity_profile=profile, approved_pair=None, peer_name=None,
-                      logind_idle=None, group=True, no_clipboard=True)
-    assert "in no group" in cli("client", "autostart", "enable", "--config", settings, code=2)
+    profile = "pilot-a"
+    settings = launch(HOME / "server.json", "a", approved_pair=None, peer_name=None, logind_idle=None, group=True,
+                      no_clipboard=True)
+    enable = ["client", "autostart", "enable", "--config", settings]
+    assert "no group membership" in cli(*enable, code=2)
     cli("group", "create", "--name", "test", "--profile", profile)
-    cli("client", "autostart", "enable", "--config", settings)
+    assert "no other device yet" in cli(*enable, code=2)
+    assert nothing_written()
+    # The approved pair becomes a group. No client may run with it meanwhile.
+    peer.terminate()
+    peer.wait(timeout=10)
+    confirm(*(["peer", "upgrade", "--name", "remote", "--profile", f"pilot-{side}", "--relay", URL, "--relay-ca",
+               str(HOME / "relay.pem"), *label] for side, label in (("a", []), ("b", ["--label", "laptop"]))),
+            question="Approve EXACTLY this member list?", OUR_CLIPBOARD_RELAY_TOKEN=token)
+    cli(*enable)
     # A Secret Service which is unlocked before the client starts is up to who runs the server.
     early = UNITS / "test-keyring.service.d"
     early.mkdir()
@@ -397,7 +416,7 @@ def without_a_desktop():
     (wants / "test-keyring.service").symlink_to("/etc/systemd/user/test-keyring.service")
     uid = pwd.getpwnam(USER).pw_uid
     subprocess.run(["systemctl", "restart", f"user@{uid}.service"], check=True, timeout=60)
-    wait_for(lambda: status(profile).get("running") is True, "client without a desktop")
+    wait_for(lambda: status(profile).get("state") == "waiting_for_peer", "client without a desktop")
     assert systemctl("is-active", "graphical-session.target").returncode != 0
     cli("client", "stop", "--profile", profile)
     cli("client", "autostart", "disable", "--profile", profile)
@@ -408,8 +427,7 @@ try:
     step("prepare")
     prepare()
     refusals()
-    scenario()
-    without_a_desktop()
+    without_a_desktop(scenario())
     print("Autostart scenario passed.")
 except BaseException:
     # Statuses and diagnostics are content-free.

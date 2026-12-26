@@ -6,9 +6,6 @@ pub(super) const DESKTOP: &str = "graphical-session.target";
 /// The user manager itself, which needs no desktop.
 pub(super) const MANAGER: &str = "default.target";
 
-pub(super) fn unit(profile: &str) -> String {
-    format!("our-clipboard-client-{profile}.service")
-}
 pub(super) fn target(entry: &Entry) -> &'static str {
     if entry.without_clipboard {
         MANAGER
