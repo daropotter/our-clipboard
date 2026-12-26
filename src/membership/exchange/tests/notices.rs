@@ -176,7 +176,7 @@ fn an_old_goodbye_is_not_taken_for_a_new_one() {
     let again = with(again, |head| join(head, OWNER, LEAVER, false));
     let mut member = Device::new(PEER, &again);
     let (said, met) = goodbye(&mut member, &notice);
-    assert_eq!(said, Ok(Answer::Nothing));
+    assert_eq!(said, Ok(Answer::NoEffect));
     assert_eq!(met.unwrap_err(), ExchangeError::NothingNew);
     assert!(member.trusts(LEAVER));
     // One which lacks the pairing cannot judge it.
@@ -184,6 +184,61 @@ fn an_old_goodbye_is_not_taken_for_a_new_one() {
     let (said, met) = goodbye(&mut member, &notice);
     assert_eq!(said, Ok(Answer::Refused));
     assert_eq!(met.unwrap_err(), ExchangeError::UnknownHead);
+}
+
+/// Another member has passed the notice on. This one does not connect to the device any more, but tells it
+/// that it knows. Whoever was paired again since is not told that it has left.
+#[test]
+fn a_member_which_knows_already_says_so() {
+    let _serial = serial();
+    let history = history();
+    let notice = notice(&history);
+    let gone = with(history.clone(), |head| remove(head, OWNER, LEAVER));
+    let again = with(gone.clone(), |head| join(head, OWNER, LEAVER, false));
+    for (own, listed) in [(&history, true), (&gone, false)] {
+        let mut member = Device::new(PEER, own);
+        member
+            .store()
+            .depart(std::slice::from_ref(&notice))
+            .unwrap();
+        assert_eq!(
+            member.store().departed().unwrap().len(),
+            usize::from(listed)
+        );
+        assert_eq!(member.store().farewells(), Ok(vec![&notice]));
+        let (store, notice) = (member.shared(), &notice);
+        let (mut from_member, mut to_leaver) = io::pipe().unwrap();
+        let (mut from_leaver, mut to_member) = io::pipe().unwrap();
+        let answers = thread::scope(|scope| {
+            let leaver = scope.spawn(move || {
+                say_goodbye(notice, 2, &key(PEER), &mut from_member, &mut to_member)
+            });
+            let ends = (&key(PEER), &key(LEAVER));
+            let answer = acknowledge(store, ends, notice, &mut from_leaver, &mut to_leaver);
+            drop((from_leaver, to_leaver));
+            [leaver.join().unwrap(), answer]
+        });
+        assert_eq!(answers, [Ok(Answer::Stored); 2]);
+
+        let mut back = Device::new(LEAVER, &again);
+        let (mut from_member, mut to_leaver) = io::pipe().unwrap();
+        let (mut from_leaver, mut to_member) = io::pipe().unwrap();
+        thread::scope(|scope| {
+            let member = scope.spawn(move || {
+                let ends = (&key(PEER), &key(LEAVER));
+                acknowledge(store, ends, notice, &mut from_leaver, &mut to_leaver)
+            });
+            let (from, all) = (introduction(LEAVER), Contents::WithRemovals);
+            let (input, output) = (&mut from_member, &mut to_member);
+            let met = meet_with(back.shared(), &key(PEER), from, all, input, output);
+            assert!(met.is_err());
+            drop((from_member, to_member));
+            assert_eq!(member.join().unwrap(), Ok(Answer::Nothing));
+        });
+        assert!(back.trusts(LEAVER) && member.trusts(LEAVER));
+        assert_eq!(member.store().farewells(), Ok(vec![]));
+        let _ = member.stored_head();
+    }
 }
 
 /// The member does not trust the device any more, but this notice is about no membership, so it is not kept.

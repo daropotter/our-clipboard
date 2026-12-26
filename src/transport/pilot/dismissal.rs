@@ -5,12 +5,15 @@
 //! removed last, for one at a time, and gives whoever it finds the revision which removes it:
 //! see [`crate::membership::exchange::dismiss`]. That is a connection of its own. It never becomes a [`super::link::Link`],
 //! no text can pass on it, and the session is not told of it.
+//!
+//! In the same way it looks for a device which has left by itself. That one may have told another member, and
+//! goes on looking for this one until it hears that it knows.
 use super::group::Member;
 use super::link::{Relay, contents_of};
 use super::*;
 use crate::{
     identity::DeviceId,
-    membership::{Revision, RevisionId, exchange::Answer},
+    membership::{LeaveNotice, Revision, RevisionId, exchange::Answer},
 };
 use std::{
     collections::BTreeSet,
@@ -28,12 +31,27 @@ const PAUSE_MS: u64 = if cfg!(test) { 100 } else { 30_000 };
 /// A device which was found answers at once, or not at all.
 const TELL_LIMIT: Duration = Duration::from_secs(30);
 
-/// A removed device and the revision which has removed it.
-pub(super) type Dismissed = ([u8; 32], Revision);
+/// Why a device is no member any more.
+#[derive(Clone)]
+pub(super) enum End {
+    Removed(Revision),
+    Left(LeaveNotice),
+}
+impl End {
+    /// A removal and an admission are never the same revision.
+    fn id(&self) -> Option<RevisionId> {
+        match self {
+            Self::Removed(removal) => removal.body().id().ok(),
+            Self::Left(notice) => Some(notice.admitted_at),
+        }
+    }
+}
+/// Such a device, with its key.
+pub(super) type Dismissed = ([u8; 32], End);
 
 struct Search {
     key: [u8; 32],
-    removal: RevisionId,
+    end: RevisionId,
     /// What the device has answered, if it was found.
     result: Receiver<Option<Answer>>,
     cancel: Arc<AtomicBool>,
@@ -47,7 +65,7 @@ impl Drop for Search {
 pub(super) struct Dismissal {
     /// Whom to look for, as the store said when it last changed.
     due: Vec<Dismissed>,
-    /// The removals which their devices have stored in this run. Once is enough.
+    /// The ends which their devices know, as they have said in this run. Once is enough.
     told: BTreeSet<RevisionId>,
     /// Those which a device could not store. It has to hear it again whenever it starts.
     refused: BTreeSet<RevisionId>,
@@ -68,15 +86,11 @@ impl Dismissal {
         }
     }
     pub fn go_on(&mut self, member: &Arc<Member>, relay: &Relay, now: u64) {
-        self.go_on_with(now, |key, removal, id| {
-            search(member.clone(), relay.clone(), key, removal, id)
+        self.go_on_with(now, |key, end, id| {
+            search(member.clone(), relay.clone(), key, end, id)
         });
     }
-    fn go_on_with(
-        &mut self,
-        now: u64,
-        search: impl FnOnce([u8; 32], Revision, RevisionId) -> Search,
-    ) {
+    fn go_on_with(&mut self, now: u64, search: impl FnOnce([u8; 32], End, RevisionId) -> Search) {
         if let Some(search) = &self.search {
             let answer = match search.result.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return,
@@ -84,11 +98,14 @@ impl Dismissal {
                 Err(mpsc::TryRecvError::Disconnected) => None,
             };
             let first = match answer {
-                Some(Answer::Stored) => self.told.insert(search.removal),
-                Some(Answer::Refused) => self.refused.insert(search.removal),
-                Some(Answer::Nothing) | None => false,
+                Some(Answer::Stored) => self.told.insert(search.end),
+                Some(Answer::Refused) => self.refused.insert(search.end),
+                Some(Answer::NoEffect | Answer::Nothing) | None => false,
             };
-            if first {
+            // One which has left knows it, so that is no news to the user here.
+            let was_removed = (self.due.iter())
+                .any(|(_, end)| matches!(end, End::Removed(_)) && end.id() == Some(search.end));
+            if first && was_removed {
                 let but = match answer {
                     Some(Answer::Refused) => {
                         ", but cannot check it, since it has missed other changes"
@@ -106,27 +123,20 @@ impl Dismissal {
         if now < self.next {
             return;
         }
-        let id = |removal: &Revision| removal.body().id().ok();
         let waiting: Vec<_> = (self.due.iter())
-            .filter_map(|(key, removal)| Some((key, removal, id(removal)?)))
+            .filter_map(|(key, end)| Some((key, end, end.id()?)))
             .filter(|(_, _, id)| !self.told.contains(id))
             .collect();
         if waiting.is_empty() {
             self.next = now + PAUSE_MS;
             return;
         }
-        let (key, removal, id) = waiting[self.turns % waiting.len()];
+        let (key, end, id) = waiting[self.turns % waiting.len()];
         self.turns += 1;
-        self.search = Some(search(*key, removal.clone(), id));
+        self.search = Some(search(*key, end.clone(), id));
     }
 }
-fn search(
-    member: Arc<Member>,
-    relay: Relay,
-    key: [u8; 32],
-    removal: Revision,
-    id: RevisionId,
-) -> Search {
+fn search(member: Arc<Member>, relay: Relay, key: [u8; 32], end: End, id: RevisionId) -> Search {
     let (sender, result) = mpsc::sync_channel(1);
     let cancel = Arc::new(AtomicBool::new(false));
     let control = outbound::SetupControl {
@@ -135,12 +145,12 @@ fn search(
         finished: Arc::new(AtomicBool::new(false)),
     };
     thread::spawn(move || {
-        let told = find_and_tell(&member, &relay, key, removal, &control);
+        let told = find_and_tell(&member, &relay, key, end, &control);
         let _ = sender.send(told);
     });
     Search {
         key,
-        removal: id,
+        end: id,
         result,
         cancel,
     }
@@ -149,7 +159,7 @@ fn find_and_tell(
     member: &Arc<Member>,
     relay: &Relay,
     key: [u8; 32],
-    removal: Revision,
+    end: End,
     control: &outbound::SetupControl,
 ) -> Option<Answer> {
     let pair = member.pair_with_removed(&key)?;
@@ -175,7 +185,7 @@ fn find_and_tell(
     let (sender, told) = mpsc::sync_channel(1);
     // Dropping the guard ends the transport, and with it this thread.
     thread::spawn(move || {
-        let result = teller.dismiss(&key, &removal, contents, &mut input, &mut output);
+        let result = teller.dismiss(&key, &end, contents, &mut input, &mut output);
         let _ = sender.send(result.ok());
     });
     let until = Instant::now() + TELL_LIMIT;
@@ -203,7 +213,7 @@ mod tests {
         let mut dismissal = Dismissal {
             search: Some(Search {
                 key,
-                removal: RevisionId([1; 32]),
+                end: RevisionId([1; 32]),
                 result,
                 cancel: cancel.clone(),
             }),
@@ -213,17 +223,17 @@ mod tests {
         assert!(!cancel.load(Ordering::Relaxed));
         let other = members::remove(&members::join(&members::genesis(), 1, 4, false), 1, 4);
         let trusted = BTreeSet::from([members::key(2), key]);
-        dismissal.follow(vec![(members::key(4), other)], &trusted);
+        dismissal.follow(vec![(members::key(4), End::Removed(other))], &trusted);
         assert!(cancel.load(Ordering::Relaxed));
         // The next one waits for its end, and for the pause.
         let mut at = |now| {
             let mut found = false;
-            dismissal.go_on_with(now, |key, _, removal| {
+            dismissal.go_on_with(now, |key, _, end| {
                 found = true;
                 let (_, result) = mpsc::sync_channel(1);
                 Search {
                     key,
-                    removal,
+                    end,
                     result,
                     cancel: Arc::default(),
                 }
@@ -242,9 +252,13 @@ mod tests {
     fn each_device_has_its_turn_until_it_knows() {
         let base = members::join(&members::genesis(), 1, 3, false);
         let base = members::join(&base, 1, 4, false);
-        let due: Vec<Dismissed> = [3, 4]
-            .map(|seed| (members::key(seed), members::remove(&base, 1, seed)))
-            .into();
+        // One was removed, and one has left by itself.
+        let removal = members::remove(&base, 1, 3);
+        let notice = members::leaves(4, &base, &base);
+        let due: Vec<Dismissed> = vec![
+            (members::key(3), End::Removed(removal)),
+            (members::key(4), End::Left(notice)),
+        ];
         let mut dismissal = Dismissal::default();
         dismissal.follow(due, &BTreeSet::new());
         let mut now = 0;
@@ -263,7 +277,7 @@ mod tests {
                 found = Some(key);
                 Search {
                     key,
-                    removal: end,
+                    end,
                     result,
                     cancel: Arc::default(),
                 }

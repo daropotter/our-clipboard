@@ -53,14 +53,24 @@ fn options_and_actions_are_strict_and_fail_before_the_identity_is_opened() {
         "remove --profile default",
         "remove laptop --name a",
         "remove laptop desk",
+        "remove laptop --relay wss://localhost/",
+        "leave laptop",
+        "leave --relay-ca file",
+        "leave --name a",
+        "notify",
     ] {
         assert!(run(&args(wrong)).is_err(), "{wrong}");
     }
     assert!(run(&args("--help")).unwrap().contains("EXPERIMENTAL"));
     // The name of the profile is not valid either, so that no real one could be opened.
-    let removal = args("remove laptop --profile ../none");
-    assert!(run_in(&removal, false).unwrap_err().contains("terminal"));
-    assert!(!run_in(&removal, true).unwrap_err().contains("terminal"));
+    for asks in ["remove laptop --profile ../none", "leave --profile ../none"] {
+        assert!(run_in(&args(asks), false).unwrap_err().contains("terminal"));
+        assert!(!run_in(&args(asks), true).unwrap_err().contains("terminal"));
+    }
+    for tells in ["leave", "notify"] {
+        let command = format!("{tells} --relay wss://localhost --profile ../none");
+        assert_eq!(run_in(&args(&command), true), Err(WRONG_RELAY));
+    }
 }
 #[test]
 fn a_profile_gets_one_group_and_shows_it() {
@@ -405,6 +415,112 @@ fn the_next_removal_also_takes_out_who_has_left() {
         let told: Vec<_> = store.dismissed().unwrap();
         assert!(told.iter().all(|(key, _)| *key != members::key(3)));
     }
+}
+
+#[test]
+fn a_device_leaves_only_after_it_was_told_what_that_means() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, false);
+    let third = members::join(&second, 1, 3, true);
+    let history = [first, second, third];
+    let own = members::key(1);
+    // Device 2 manages nobody, so with it alone the group cannot change any more.
+    for (known, last_manager) in [(2, true), (3, false)] {
+        let directory = group_of(&history[..known]);
+        let path = directory.path();
+        let mut shown = String::new();
+        let refused = leave(path, &device(1), |text, _| {
+            shown = text.to_owned();
+            false
+        });
+        assert_eq!(refused, Err("Nothing was changed."));
+        assert_eq!(shown.contains("WARNING"), last_manager, "{shown}");
+        assert!(shown.contains(&format!("Members: {}\n", known - 1)));
+        assert!(!shown.contains(&DeviceId::from_public_key(&own).fingerprint()));
+        let store = MembershipStore::open(path, own).unwrap();
+        assert_eq!(leave(path, &device(1), |_, _| panic!("asked")), Err(IN_USE));
+        drop(store);
+
+        let goodbye = leave(path, &device(1), |_, _| true).unwrap().unwrap();
+        assert_eq!(goodbye.peers.len(), known - 1);
+        assert_eq!(
+            leave(path, &device(1), |_, _| panic!("asked")),
+            Err("This profile has no group.")
+        );
+        create(path, &device(1), "Mine", "").unwrap();
+
+        // Only a member which knows it is a reason to forget that it has to be told.
+        let notice = &goodbye.notice;
+        let waits = || {
+            let goodbye = still_to_tell(path, own).unwrap();
+            goodbye.map_or(vec![], |goodbye| goodbye.peers)
+        };
+        let fingerprint = |key: &[u8; 32]| DeviceId::from_public_key(key).fingerprint();
+        let nobody = Met::default();
+        let older = Met {
+            older: vec![members::key(2)],
+            ..Met::default()
+        };
+        let later = Met {
+            later: vec![members::key(2)],
+            ..Met::default()
+        };
+        for met in [nobody, older, later] {
+            let (shown, left) = told(path, own, notice, &met).unwrap();
+            assert_eq!(left, Some(NOTIFY_LATER));
+            assert_eq!(shown.contains("earlier version"), !met.older.is_empty());
+            assert_eq!(shown.contains("paired again"), !met.later.is_empty());
+            assert!(shown.contains(&fingerprint(&members::key(2))));
+            assert_eq!(waits(), goodbye.peers);
+        }
+        // Each of them has to say so, and the command names them.
+        for (count, peer) in goodbye.peers.iter().enumerate() {
+            let met = Met {
+                told: vec![*peer],
+                ..Met::default()
+            };
+            let (shown, left) = told(path, own, notice, &met).unwrap();
+            let rest = &goodbye.peers[count + 1..];
+            assert_eq!(waits(), rest);
+            assert_eq!(left.is_none(), rest.is_empty());
+            assert!(shown.starts_with(&format!("Told:\n  {}\n", fingerprint(peer))));
+            let (_, not_told) = shown.split_once("Not told:").unwrap_or_default();
+            for other in &goodbye.peers {
+                let named = not_told.contains(&fingerprint(other));
+                assert_eq!(named, rest.contains(other));
+            }
+        }
+        // So the next `notify` has nothing to do and does not fail.
+        assert!(still_to_tell(path, own).unwrap().is_none());
+    }
+}
+
+/// Another member managed the group before. That is no news which this device could tell.
+#[test]
+fn only_the_last_device_which_manages_members_is_warned_when_it_leaves() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, false);
+    let third = members::join(&second, 1, 3, false);
+    let history = [first.clone(), second, third.clone()];
+    let warned = |own: u8, gone: Option<LeaveNotice>| {
+        let directory = members::profile();
+        let (path, key, group) = (directory.path(), members::key(own), members::group());
+        let mut store = MembershipStore::initialize(path, key, group, &history).unwrap();
+        store.depart(gone.as_slice()).unwrap();
+        drop(store);
+        let mut shown = String::new();
+        let refused = leave(path, &device(own), |text, _| {
+            shown = text.to_owned();
+            false
+        });
+        assert!(refused.is_err());
+        shown.contains("WARNING")
+    };
+    assert!(warned(1, None));
+    assert!(!warned(2, None));
+    assert!(!warned(2, Some(members::leaves(1, &first, &third))));
 }
 
 /// The removed device has signed another change after its removal elsewhere. That is nothing to decide.

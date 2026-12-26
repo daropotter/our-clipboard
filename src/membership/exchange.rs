@@ -26,7 +26,8 @@
 //! ```
 //!
 //! **A device which has left** has no member list any more. It says so with its notice in the same messages,
-//! see [`say_goodbye`], and a member which was told passes the notice on.
+//! see [`say_goodbye`], and a member which was told passes the notice on. Whoever has heard of it from another
+//! member does not connect to that device any more, but still says that it knows: see [`acknowledge`].
 //!
 //! The receiver judges those removals by its own rules. A sender says that they are in force there and
 //! cannot make them so elsewhere. The two can therefore still trust different devices. Then **nothing
@@ -658,11 +659,13 @@ fn puts_out(
 /// What came of telling a device something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
-    /// It has stored it, and does as it says.
+    /// It has stored it, and does as it says. Or it knew that already.
     Stored,
     /// It has heard it, but could not store it.
     Refused,
-    /// It does not count as told: it had nothing to judge that by, knows better, or only tells as well.
+    /// It has judged it, and it changes nothing: that membership was over, and there is a later one.
+    NoEffect,
+    /// It does not count as told, because it only tells as well or was the one to learn something.
     Nothing,
 }
 
@@ -705,22 +708,44 @@ pub fn dismiss(
             |known: &&Revision| (known.body().id()).is_ok_and(|id| body.parents.contains(&id));
         store.revisions()?.iter().find(is_before).cloned()
     };
-    let mut shown = revisions_message(before.iter().chain([removal]));
-    if contents == Contents::WithRemovals {
-        shown.extend(revisions_message([].into_iter()));
-        shown.extend(notices_message(&[]));
-    }
-    let learn = |told: Told| {
-        let news = |trusted: &BTreeSet<_>| trusted.contains(peer) || !trusted.contains(own);
-        let told = (&told.history[..], &told.beside[..], &told.notices[..]);
-        let learned = lock(store)?.append_if(told, news);
-        match learned.map_err(ExchangeError::from) {
-            // Whatever is wrong with it is no reason not to tell the device.
-            Err(ExchangeError::InvalidHistory) => Ok(false),
-            learned => learned,
-        }
+    let shown: Vec<&Revision> = before.iter().chain([removal]).collect();
+    let said = (contents, &shown[..], None);
+    let learn = |told: &Told| learn(store, (own, peer), told);
+    tell(&hello, peer, said, learn, input, output)
+}
+
+/// The same for a device which has left by itself. It may still be looking for somebody who has not heard it.
+pub fn acknowledge(
+    store: &Mutex<MembershipStore>,
+    (own, peer): (&[u8; 32], &[u8; 32]),
+    notice: &LeaveNotice,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<Answer> {
+    let height = {
+        let store = lock(store)?;
+        let chain = store.chain()?;
+        let admission = chain.revision(notice.admitted_at);
+        admission.ok_or(StoreError::InvalidState)?.height
     };
-    tell(&hello, peer, (contents, shown), learn, input, output)
+    let learn = |told: &Told| learn(store, (own, peer), told);
+    tell_of(notice, height, (own, peer), learn, input, output)
+}
+
+/// What a device which only tells takes from the peer: see [`dismiss`].
+fn learn(
+    store: &Mutex<MembershipStore>,
+    (own, peer): (&[u8; 32], &[u8; 32]),
+    told: &Told,
+) -> Result<bool> {
+    let news = |trusted: &BTreeSet<_>| trusted.contains(peer) || !trusted.contains(own);
+    let told = (&told.history[..], &told.beside[..], &told.notices[..]);
+    let learned = lock(store)?.append_if(told, news);
+    match learned.map_err(ExchangeError::from) {
+        // Whatever is wrong with it is no reason not to tell the device.
+        Err(ExchangeError::InvalidHistory) => Ok(false),
+        learned => learned,
+    }
 }
 
 /// A device which has left tells a member so, in the messages of [`meet_with`]. It presents itself at its own
@@ -733,32 +758,43 @@ pub fn say_goodbye(
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> Result<Answer> {
+    let ends = (&notice.device, peer);
+    tell_of(notice, height, ends, |_| Ok(false), input, output)
+}
+
+fn tell_of(
+    notice: &LeaveNotice,
+    height: u64,
+    (own, peer): (&[u8; 32], &[u8; 32]),
+    learn: impl FnOnce(&Told) -> Result<bool>,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<Answer> {
     let hello = GroupHello {
         group: notice.group,
         head: notice.admitted_at,
         height,
         from: Introduction {
-            key: notice.device,
+            key: *own,
             session: SessionId::random().map_err(|_| ExchangeError::Transport)?,
             ttl_ms: MAX_TTL_MS,
             watermark: 0,
         },
     };
-    let mut shown = revisions_message([].into_iter());
-    shown.extend(revisions_message([].into_iter()));
-    shown.extend(notices_message(&[notice]));
-    let said = (Contents::WithRemovals, shown);
-    tell(&hello, peer, said, |_| Ok(false), input, output)
+    let said = (Contents::WithRemovals, &[][..], Some(notice));
+    tell(&hello, peer, said, learn, input, output)
 }
 
 /// One end of [`meet_with`] for a device which only has something to say. It agrees to nothing. `learn` gets
 /// what the peer says, and tells whether that settles it. Then this end just hangs up, before the peer
 /// can take its claimed head for a real one.
+///
+/// If both only tell, that settles something in one case: both show the same notice, so both know it.
 fn tell(
     hello: &GroupHello,
     peer: &[u8; 32],
-    (contents, shown): (Contents, Vec<u8>),
-    learn: impl FnOnce(Told) -> Result<bool>,
+    (contents, revisions, notice): (Contents, &[&Revision], Option<&LeaveNotice>),
+    learn: impl FnOnce(&Told) -> Result<bool>,
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> Result<Answer> {
@@ -771,7 +807,13 @@ fn tell(
         return Err(ExchangeError::OtherDevice);
     }
     let with_removals = contents == Contents::WithRemovals;
+    let mut same_notice = false;
     if theirs.head != hello.head || with_removals {
+        let mut shown = revisions_message(revisions.iter().copied());
+        if with_removals {
+            shown.extend(revisions_message([].into_iter()));
+            shown.extend(notices_message(notice.as_slice()));
+        }
         let first = goes_first(hello, &theirs);
         if first {
             send(output, &shown)?;
@@ -779,9 +821,11 @@ fn tell(
         match Told::receive(input, contents) {
             Err(ExchangeError::RefusedByPeer) => return Ok(Answer::Refused),
             told => {
-                if learn(told?)? {
+                let told = told?;
+                if learn(&told)? {
                     return Ok(Answer::Nothing);
                 }
+                same_notice = notice.is_some_and(|notice| told.notices.contains(notice));
             }
         }
         if !first {
@@ -799,7 +843,10 @@ fn tell(
         kind => kind?,
     };
     if kind == TOLD {
-        return Ok(Answer::Nothing);
+        return Ok(match same_notice {
+            true => Answer::Stored,
+            false => Answer::Nothing,
+        });
     }
     let head = RevisionId(take(input)?);
     let stored = if with_removals {
@@ -812,7 +859,7 @@ fn tell(
     };
     Ok(match stored {
         true => Answer::Stored,
-        false => Answer::Nothing,
+        false => Answer::NoEffect,
     })
 }
 

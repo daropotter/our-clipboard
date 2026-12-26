@@ -3,11 +3,9 @@ use super::*;
 pub mod enroll;
 mod pair;
 mod signed_offer;
-#[cfg(feature = "clipboard")]
-pub(crate) use pair::connect_pair_controlled;
-#[cfg(feature = "clipboard")]
-pub(crate) use pair::group_version;
 pub use pair::{ApprovedPair, connect_pair};
+#[cfg(any(feature = "clipboard", feature = "os-keyring"))]
+pub(crate) use pair::{connect_pair_controlled, group_version};
 use rustls::pki_types::pem::PemObject;
 pub use signed_offer::SignedRelayOffer;
 use std::{
@@ -561,7 +559,7 @@ fn relay_request(url: &str) -> R<tungstenite::http::Request<()>> {
     Ok(request)
 }
 /// Static address validation only: no DNS, socket, credential or clipboard access.
-#[cfg(feature = "clipboard")]
+#[cfg(any(feature = "clipboard", feature = "os-keyring"))]
 pub(crate) fn validate_relay_address(url: &str) -> R<()> {
     relay_request(url).map(|_| ())
 }

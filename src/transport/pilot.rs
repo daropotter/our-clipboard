@@ -568,13 +568,18 @@ type GroupProfile = (Arc<group::Member>, SigningPeer, PeerState, File);
 fn group_member(o: &Options) -> std::result::Result<GroupProfile, &'static str> {
     #[cfg(feature = "os-keyring")]
     {
+        use crate::membership::{pending::LocalGroup, store::StoreError};
         let profile = o.identity_profile.as_deref().unwrap();
         let signing = persistent_signing(profile)?;
         let own = signing.public().key;
         let directory = crate::identity::profile_directory(profile).map_err(|e| e.message())?;
         let runtime = runtime_lock(profile, true)?;
-        let store = crate::membership::store::MembershipStore::open(&directory, own)
-            .map_err(|e| e.message())?;
+        // Not the store itself: this also finishes a leave which was interrupted.
+        let store = match LocalGroup::open(&directory, own) {
+            Ok(LocalGroup::Member(store)) => store,
+            Ok(_) => return Err(StoreError::NotInitialized.message()),
+            Err(error) => return Err(error.message()),
+        };
         let member = group::Member::new(signing.identity.clone(), store)?;
         let group = member.group();
         let members = member

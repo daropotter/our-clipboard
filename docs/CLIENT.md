@@ -182,7 +182,9 @@ our-clipboard client run --group --replace-clipboard \
   shorter on this device.
 - Five devices use 20 relay connections in 10 rooms; a [relay](RELAY-HOSTING.md) has 32
   connections. Each running member uses one more, about two thirds of the time, while it looks for a
-  [removed device](PAIRING.md#removing-a-device) which was not told yet: the last eight, in turn. `pilot` and `pilot preflight` do not support groups.
+  [removed device](PAIRING.md#removing-a-device) which was not told yet, or for one which has
+  [left](PAIRING.md#leaving-a-group) and may not know that this member has heard of it: the last eight of
+  each, in turn. `pilot` and `pilot preflight` do not support groups.
 
 ### Versions in a group
 

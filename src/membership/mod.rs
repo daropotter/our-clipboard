@@ -17,6 +17,8 @@ pub mod change;
 pub mod cli;
 mod codec;
 pub mod exchange;
+#[cfg(feature = "os-keyring")]
+pub(crate) mod farewell;
 pub mod pending;
 pub mod store;
 #[cfg(test)]

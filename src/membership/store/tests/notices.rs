@@ -400,6 +400,33 @@ fn what_a_device_has_signed_before_it_left_counts_in_every_order() {
     }
 }
 
+/// It has left once, and was removed after it had come back. Only the last end is told.
+#[test]
+fn a_device_is_told_only_how_its_last_membership_has_ended() {
+    let _serial = serial();
+    let mut history = base();
+    let notice = leaves(LEAVER, &history[2], &history[2]);
+    history.push(remove_with(&history[2], OWNER, LEAVER, notice.clone()));
+    let directory = profile();
+    let mut store = of(&directory, &history);
+    assert_eq!(store.farewells(), Ok(vec![&notice]));
+    assert_eq!(store.dismissed(), Ok(vec![]));
+    let back = join(&history[3], OWNER, LEAVER, false);
+    store.append(std::slice::from_ref(&back)).unwrap();
+    assert_eq!(store.farewells(), Ok(vec![]));
+    let gone = remove(&back, OWNER, LEAVER);
+    store.append(std::slice::from_ref(&gone)).unwrap();
+    assert_eq!(store.farewells(), Ok(vec![]));
+    assert_eq!(store.dismissed(), Ok(vec![(key(LEAVER), gone)]));
+    // Or it has left twice.
+    let directory = profile();
+    let mut store = of(&directory, &history);
+    let again = leaves(LEAVER, &back, &back);
+    store.append(&[back]).unwrap();
+    store.depart(std::slice::from_ref(&again)).unwrap();
+    assert_eq!(store.farewells(), Ok(vec![&again]));
+}
+
 /// There is no room for the pairing of a device which has left again. Then its notice means nothing here,
 /// and a store which kept it would not open any more.
 #[test]

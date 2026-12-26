@@ -398,7 +398,7 @@ fn a_failed_commit_poisons_the_handle_and_keeps_the_old_state() {
 }
 
 /// Runs this test binary again as [`crash_helper`].
-fn helper(directory: &Path, mode: &str, succeeds: bool) {
+pub(crate) fn helper(directory: &Path, mode: &str, succeeds: bool) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["membership::store::tests::crash_helper", "--exact"])
         .env(HELPER_PROFILE, directory)
@@ -412,7 +412,11 @@ thread_local! {
     /// How many crash points this thread still passes. None in all tests but the helper.
     static CRASH_AFTER: Cell<Option<u32>> = const { Cell::new(None) };
 }
-pub(super) fn crash_point() {
+/// The process ends at the crash point after so many others.
+pub(crate) fn crash_after(points: u32) {
+    CRASH_AFTER.set(Some(points));
+}
+pub(crate) fn crash_point() {
     if let Some(left) = CRASH_AFTER.get() {
         CRASH_AFTER.set(Some(
             left.checked_sub(1).unwrap_or_else(|| std::process::abort()),
@@ -435,6 +439,10 @@ fn crash_helper() {
     }
     if let Some(at) = mode.strip_prefix("change ") {
         removals::die_in_a_change(&directory, at.parse().unwrap());
+    }
+    #[cfg(feature = "os-keyring")]
+    if let Some(at) = mode.strip_prefix("leave ") {
+        crate::membership::farewell::tests::die_while_leaving(&directory, at.parse().unwrap());
     }
     let store = open(&directory).unwrap();
     // Die inside a transaction which already rewrote pages of the database file.

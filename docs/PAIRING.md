@@ -75,8 +75,8 @@ fingerprint and one device label.
 - `group show` prints what **this** computer has stored. It does not ask the other one.
 - Unless a device was added with `--manage-members no`, it will be able to add and remove members
   itself, and the others will accept that without being asked.
-- Rights cannot be changed, and a device cannot leave yet. A member can [remove it](#removing-a-device).
-- Two groups cannot be merged; a device in a group cannot join another one.
+- Rights cannot be changed. A device can [leave](#leaving-a-group), and a member can [remove it](#removing-a-device).
+- Two groups cannot be merged; a device has to [leave](#leaving-a-group) its group before it joins another one.
 
 ## From an approved pair to a group
 
@@ -135,8 +135,53 @@ So it also works for a computer which is lost or switched off.
 - The device returns only by a new pairing.
 - If two members change the list without knowing of each other's change, the group splits, as when two members
   [add devices](#what-joining-means). A removal still counts on both sides.
-- No device can remove itself, and one which may not manage members can remove nobody.
+- No device can remove itself: it [leaves](#leaving-a-group). One which may not manage members can remove nobody.
 - The last 32 of the 1,024 changes which a group can have are kept for removals.
+
+## Leaving a group
+
+```sh
+our-clipboard client stop
+# Without --relay it only leaves, also offline
+our-clipboard group leave --relay wss://HOST/our-clipboard/v1
+# Later, as long as a member has not said that it knows
+our-clipboard group notify --relay wss://HOST/our-clipboard/v1
+```
+
+The command shows who stays, and asks. **From the answer on, this device is no member any more**, whether
+the others know it or not. It needs no right and nobody else's approval. An interrupted leave is finished by
+the next command or client which looks at the group. The device can then found a group or join one, with
+the same identity. It can also come back to this one, by a new pairing.
+
+- **The others hear it from a notice**, which only the leaving device can sign. It is for this
+  membership alone: if the device joins again, the old notice has no effect on that.
+- `--relay` looks for all other members whose clients are running, until each has said that it knows, for up to
+  two minutes. The command then names who was told and who was not. A member which knows ends its
+  links to this device, and tells the others when it is connected to them.
+- `group notify` looks for those which are left. It ends with an error (exit code 2) until the last one has said
+  that it knows, and with success from then on. A member which has heard it from another one says so as
+  well, when it next looks for this device. If the members meet each other, nothing depends on this command.
+- Two devices which leave at the same time cannot tell each other anything, and neither counts as told. The same
+  holds for a member which has removed this device without knowing that it has left: that one is not
+  told, but does not trust this device either.
+- **The member list stays as it is until somebody changes it.** The next `pair` or `group remove`
+  takes the device out as well, with its notice. Until then `group show` names it as having left.
+- Until they are told, the others list this device and look for it. They can also use `group remove`. A
+  device which nobody was told about can join the same group again only after that.
+- If the last member leaves which may manage members, nobody can add or remove devices any more. The
+  last one is warned of it.
+- A member with an [older version](CLIENT.md#versions-in-a-group) cannot be told, and members which know it share
+  nothing with that one until the device is taken out of the list. It accepts that change as any other.
+- A device which was removed uses `group leave` to delete its old member list, before it is paired again.
+
+| Stays on this computer | What for |
+| --- | --- |
+| Its identity, peer approvals and their counters | They do not belong to the group |
+| The directory of the group in `state/` | Counters without any text or name. A later copy in the same group must not count as an old one |
+| `membership/farewell` | The notice and the keys of the members which have not said that they know, until there are none or the device leaves another group |
+| `membership/membership.lock` and the pairing counts | As without a group |
+
+The member list and its history are deleted. Texts were never on disk.
 
 ## If a join is interrupted
 

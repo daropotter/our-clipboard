@@ -320,7 +320,7 @@ impl<S: Write, N: Write> Terminal<S, N> {
             }
         }
     }
-    fn cancelled(&mut self) -> bool {
+    pub(crate) fn cancelled(&mut self) -> bool {
         matches!(self.event(), Some(Event::Cancel))
     }
 }
