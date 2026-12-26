@@ -229,7 +229,11 @@ pub(super) fn idle_requested(path: Option<&str>) -> Result<bool> {
             match std::fs::symlink_metadata(path) {
                 Ok(_) => Ok(true),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(_) => Err(Error::Worker),
+                Err(e) => {
+                    // TEMPORARY: which code does Windows give for a file being deleted?
+                    eprintln!("DIAG marker {:?} {:?}", e.raw_os_error(), e.kind());
+                    Err(Error::Worker)
+                }
             }
         }
     }

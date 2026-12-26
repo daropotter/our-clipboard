@@ -1027,6 +1027,41 @@ mod relay_tests {
             assert_eq!(idle_requested(link.to_str()), Ok(true));
         }
     }
+    #[cfg(windows)]
+    #[test]
+    fn idle_marker_removed_while_polled_is_no_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paused");
+        let name = path.to_str().unwrap();
+        let done = AtomicBool::new(false);
+        let (mut present, mut absent, mut errors) = (0u64, 0u64, 0u64);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let end = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < end {
+                    // Either may fail while the previous entry is going away.
+                    let _ = std::fs::write(&path, []);
+                    let _ = std::fs::remove_file(&path);
+                }
+                done.store(true, Ordering::Relaxed);
+            });
+            while !done.load(Ordering::Relaxed) {
+                match idle_requested(Some(name)) {
+                    Ok(true) => present += 1,
+                    Ok(false) => absent += 1,
+                    Err(_) => errors += 1,
+                }
+            }
+        });
+        assert_eq!(errors, 0, "present {present}, absent {absent}");
+        // The entry did come and go under the polls.
+        assert!(
+            present > 0 && absent > 0,
+            "present {present}, absent {absent}"
+        );
+    }
     #[test]
     fn relay_requires_complete_role_and_never_mixes_with_ssh() {
         let base = [
