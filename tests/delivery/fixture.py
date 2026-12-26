@@ -249,7 +249,7 @@ class Fixture:
 
     def start(self, *names, without_clipboard=False):
         """Start the clients and, once every pair of them is linked, return. Without a clipboard they run
-        with --no-clipboard and know of no display."""
+        with --no-clipboard, know of no X display and have no Wayland compositor."""
         for name in names or self.names:
             settings = {"version": 1, "group": True, "identity_profile": "main", "relay": RELAY_URL,
                         "max_drift_ppm": 1000, "clock_granularity_ms": 1, "ttl_ms": self.ttl_ms,

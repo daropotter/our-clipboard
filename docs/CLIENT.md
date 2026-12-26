@@ -214,7 +214,8 @@ which the source itself has given to the receiver. So a copy comes this way only
   computer which was suspended meanwhile, and is certain of the age only from two to three seconds after
   the copy was made until two to three seconds before its TTL ends. With `--ttl-ms` below about 6000
   nothing passes this way. The same holds for what was copied in the first three seconds
-  after the quiet period of the receiver;
+  after the quiet period of the receiver. A member in between which has such a copy already keeps it, tells
+  nobody about it, and passes it on if the connection to the source is back in time;
 - if it has more than 65,314 bytes: the members on the way know [pieces](#long-copies), and there is enough
   time, since each of them has to have all of it before it passes on any of it.
 

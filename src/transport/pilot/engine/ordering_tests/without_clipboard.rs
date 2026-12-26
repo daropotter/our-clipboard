@@ -15,7 +15,7 @@ const OLDER: DeliveryOutcome = DeliveryOutcome::Skipped(SkipReason::Older);
 
 impl Steps<'_, '_> {
     /// As if the client had been started like that.
-    fn works_without_clipboard(&mut self) {
+    pub(super) fn works_without_clipboard(&mut self) {
         self.session.o = Box::leak(Box::new(Config {
             no_clipboard: true,
             ..by_hand()

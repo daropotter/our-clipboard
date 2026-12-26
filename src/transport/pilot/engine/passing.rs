@@ -38,25 +38,33 @@ impl Session<'_> {
         }
     }
     /// A local copy, a newer event, the end of its TTL, of its source or of the session of that, or a
-    /// missing clock sample all end it.
+    /// missing clock sample all end it. Also if its TTL could be over. That it could be from before this
+    /// session only holds it back.
     pub(super) fn check_slot(&mut self) {
+        // Whether its age is uncertain, if it stays.
         let current = |slot: &Slot| {
             let offer = &slot.offer;
             let wins = self.protocol.winner_hash() == Some(offer.hash);
             if self.protocol.is_own(offer.source) {
                 // It is not sent any more after its TTL, see [`Self::publish`].
                 let out = self.outgoing.as_ref()?;
-                return (wins && out.event.context().sequence == offer.sequence).then_some(());
+                return (wins && out.event.context().sequence == offer.sequence).then_some(false);
             }
             let from = self.peers.source(offer.source)?;
             let source = &self.peers.channels[from].source;
             let (peer, _) = source.known?;
-            let valid = self.protocol.freshness_of(offer, source.estimate.as_ref()?);
-            let valid = matches!(valid, Ok(Freshness::Fresh | Freshness::TooYoung));
-            (valid && wins && peer.session == offer.session).then_some(())
+            let estimate = source.estimate.as_ref()?;
+            let uncertain = match self.protocol.freshness_of(offer, estimate) {
+                Ok(Freshness::Fresh | Freshness::TooYoung) => false,
+                Ok(Freshness::Uncertain) if self.protocol.left_ms(offer, estimate)? > 0 => true,
+                _ => return None,
+            };
+            (wins && peer.session == offer.session).then_some(uncertain)
         };
-        if self.slot.as_ref().and_then(current).is_none() {
-            self.slot = None;
+        let uncertain = self.slot.as_ref().and_then(current);
+        match (&mut self.slot, uncertain) {
+            (Some(slot), Some(uncertain)) => slot.uncertain = uncertain,
+            _ => self.slot = None,
         }
     }
     /// Whether the source is over the limit for large texts, for one which was judged while Idle. Every other
@@ -119,7 +127,8 @@ impl Session<'_> {
             return false;
         };
         if !self.protocol.is_own(slot.offer.source) {
-            return slot.offer.source != channel.device && !self.is_held_up(slot, now);
+            let others = slot.offer.source != channel.device;
+            return others && !slot.uncertain && !self.is_held_up(slot, now);
         }
         self.outgoing.as_ref().is_some_and(|out| {
             let outcome = out.tracker.outcome(channel.device);

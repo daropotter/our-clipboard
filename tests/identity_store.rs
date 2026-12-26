@@ -362,6 +362,24 @@ fn windows_pilots_run_with_identity_profiles_and_launch_files() {
         let errors = String::from_utf8(refused.stderr).unwrap();
         assert!(errors.contains("needs --windows-session-idle"), "{errors}");
     }
+    // Only a member without a clipboard gets past it. The marker ends both runs right after that.
+    std::fs::write(root.join("paused"), []).unwrap();
+    for (clipboard, passes) in [("--no-clipboard", true), ("--replace-clipboard", false)] {
+        let run = call(&["client", "run", "--group", clipboard, "--relay", &address])
+            .args(["--identity-profile", &profiles[0]])
+            .args(["--pause-file", "paused"])
+            .args(["--max-drift-ppm", "1000", "--clock-granularity-ms", "1"])
+            .output()
+            .unwrap();
+        let [said, errors] = [run.stdout, run.stderr].map(|s| String::from_utf8(s).unwrap());
+        assert_eq!(run.status.success(), passes, "{errors}");
+        let refused = errors.contains("needs --windows-session-idle");
+        assert_eq!(
+            (said.contains("PAUSED: client not started"), refused),
+            (passes, !passes),
+            "{said} {errors}"
+        );
+    }
     // With it, two clients run from the same launch files. The first one takes the
     // relay and its token from what `client relay set` saved.
     let token_file = root.join("token");

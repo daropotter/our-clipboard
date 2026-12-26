@@ -39,13 +39,18 @@ const LONG_BYTES: usize = 4 * 1024;
 /// is still valid by the clock of its source. Or it is the latest copy of this device, if that is too
 /// long to be sent without a question. Whoever uses it checks that again. As soon as that ends,
 /// this copy of the text is overwritten in memory. One which was handed to a connection before is
-/// overwritten when it was sent, or when that connection ends.
+/// overwritten when it was sent, or when that connection ends. While its age is only `uncertain`, it is kept
+/// and nobody hears of it.
 pub(super) struct Slot {
     pub offer: Offer,
     wire: Zeroizing<Vec<u8>>,
     /// It was judged while Idle, where the limit for large texts does not hold, and has not counted yet for
     /// that of what is passed on.
     pub uncounted: bool,
+    /// It is surely within its TTL, but by the latest clock sample it could be from before this session. A
+    /// sample from before a connection was lost has wider bounds, so the next one can settle that. The source
+    /// does not send the text again once it was answered.
+    pub uncertain: bool,
 }
 impl Slot {
     pub fn of(event: &SignedTextEvent) -> Self {
@@ -53,6 +58,7 @@ impl Slot {
             offer: Offer::of(event),
             wire: Zeroizing::new(event.to_wire()),
             uncounted: false,
+            uncertain: false,
         }
     }
     /// The bytes which the source has signed.
