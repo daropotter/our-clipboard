@@ -332,10 +332,29 @@ mod tests {
             Event::PeerClockBeyondDate,
             Event::OwnClockFarAhead,
             Event::OwnClockLowered,
+            Event::ClipboardUnavailable,
         ] {
             let name = serde_json::json!(event);
             assert_eq!(name, event.notice().unwrap().name());
         }
+    }
+    #[test]
+    fn a_missing_clipboard_is_a_reason_until_it_is_available_again() {
+        let control = Control::default();
+        let mut reporter = Reporter::new(None::<Vec<u8>>).with_control(&control);
+        reporter.event(Event::OwnClockLowered).unwrap();
+        reporter.event(Event::ClipboardUnavailable).unwrap();
+        reporter.pair_ready(true);
+        assert_eq!(
+            control.answer()["reasons"],
+            serde_json::json!(["clipboard_unavailable"])
+        );
+        reporter.event(Event::TtlTooShortForLink).unwrap();
+        reporter.event(Event::ClipboardAvailable).unwrap();
+        assert_eq!(
+            control.answer()["reasons"],
+            serde_json::json!(["ttl_too_short_for_link"])
+        );
     }
     #[test]
     fn state_changes_are_deduplicated_and_events_remain_distinct() {
