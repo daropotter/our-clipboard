@@ -46,9 +46,11 @@ being assumed silently.
   containers run headless compositors and are not a substitute for a physical
   desktop test.
 - **Owned versions and lifecycle**: Ubuntu 24.04 standard support runs to May
-  2029 and 26.04 to May 2031. Windows 25H2 Home/Pro ends 13 October 2027, 26H2
-  ends 10 October 2028, and 26H1 ends 14 March 2028. Apple's release dates are
-  listed on its security releases page; the matrix is reviewed at each release.
+  2029 and 26.04 to May 2031. Microsoft Lifecycle lists these Home/Pro end
+  dates in Pacific Time: 25H2 at 06:59:59 PT on 13 October 2027, 26H2 at
+  06:59:59 PT on 10 October 2028, and 26H1 at 06:59:59 PT on 15 March 2028.
+  Apple's release dates are listed on its security releases page; the matrix is
+  reviewed at each release.
 
 ## Sources read on 2026-12-26
 
