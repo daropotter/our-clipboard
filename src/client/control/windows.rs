@@ -188,6 +188,18 @@ fn wait_millis(deadline: Instant) -> io::Result<u32> {
         u32::try_from(millis).unwrap_or(u32::MAX)
     })
 }
+/// Cancel a pending operation and wait until the system is done with its `OVERLAPPED`.
+/// # Safety
+/// `overlapped` must be the structure of an operation started on `handle` which may still be
+/// pending, and must stay at its address until this returns.
+unsafe fn cancel(handle: HANDLE, overlapped: &OVERLAPPED) {
+    // SAFETY: the caller promises that `overlapped` belongs to a pending operation on `handle`.
+    unsafe {
+        CancelIoEx(handle, overlapped);
+        let mut count = 0_u32;
+        GetOverlappedResult(handle, overlapped, &mut count, 1);
+    }
+}
 /// Start one overlapped operation and wait for it until `deadline`. It returns the number of
 /// bytes transferred, or `TimedOut` after cancelling the operation.
 fn overlapped(
@@ -215,8 +227,16 @@ fn overlapped(
         return Err(error);
     }
     loop {
+        let millis = match wait_millis(deadline) {
+            Ok(millis) => millis,
+            Err(error) => {
+                // SAFETY: the operation is pending on this stack structure.
+                unsafe { cancel(handle, &overlapped) };
+                return Err(error);
+            }
+        };
         // SAFETY: the event handle is open and `overlapped` is pending on `handle`.
-        let wait = unsafe { WaitForSingleObject(event.handle(), wait_millis(deadline)?) };
+        let wait = unsafe { WaitForSingleObject(event.handle(), millis) };
         if wait == WAIT_OBJECT_0 {
             let mut count = 0_u32;
             // SAFETY: the event signalled completion of this operation.
@@ -233,17 +253,15 @@ fn overlapped(
             if Instant::now() < deadline {
                 continue;
             }
-            // SAFETY: `overlapped` belongs to the pending operation on this handle. Waiting
-            // for its completion keeps the stack memory alive until the system is done with it.
-            unsafe {
-                CancelIoEx(handle, &overlapped);
-                let mut count = 0_u32;
-                GetOverlappedResult(handle, &overlapped, &mut count, 1);
-            }
+            // SAFETY: the operation is pending on this stack structure.
+            unsafe { cancel(handle, &overlapped) };
             return Err(ErrorKind::TimedOut.into());
         }
         if wait == WAIT_FAILED {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            // SAFETY: the operation is pending on this stack structure.
+            unsafe { cancel(handle, &overlapped) };
+            return Err(error);
         }
     }
 }
@@ -268,12 +286,8 @@ fn connect(pipe: HANDLE, event: &WaitEvent, ended: &AtomicBool) -> io::Result<bo
     }
     loop {
         if ended.load(Ordering::Relaxed) {
-            // SAFETY: `overlapped` belongs to the pending connection; wait for cancellation.
-            unsafe {
-                CancelIoEx(pipe, &overlapped);
-                let mut count = 0_u32;
-                GetOverlappedResult(pipe, &overlapped, &mut count, 1);
-            }
+            // SAFETY: `overlapped` belongs to the pending connection.
+            unsafe { cancel(pipe, &overlapped) };
             return Ok(false);
         }
         // SAFETY: the pipe handle and the event are open.
@@ -291,7 +305,10 @@ fn connect(pipe: HANDLE, event: &WaitEvent, ended: &AtomicBool) -> io::Result<bo
             return Err(error);
         }
         if wait == WAIT_FAILED {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            // SAFETY: the connection is still pending on this stack structure.
+            unsafe { cancel(pipe, &overlapped) };
+            return Err(error);
         }
     }
 }
