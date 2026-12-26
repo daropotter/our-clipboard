@@ -83,7 +83,7 @@ pub(super) fn run(args: &[&str]) -> Result<String, &'static str> {
         }
         ["disable", rest @ ..] => platform::disable(&profile(rest)?),
         #[cfg(target_os = "linux")]
-        ["start", "--config", file] => Err(wait::run(file)),
+        ["start", "--config", file] => wait::run(file),
         _ => Err(USAGE),
     }
 }
