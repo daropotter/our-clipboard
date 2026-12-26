@@ -36,9 +36,16 @@ if signed_offers and external:
     raise SystemExit("Signed-offer fixtures require a private disposable keyring and relay")
 if wayland_mode and (external or os.geteuid() == 0):
     raise SystemExit("Wayland fixture requires a disposable non-root container without an external relay")
-if compositor not in {"sway", "kwin"} or (compositor != "sway" and not wayland_mode):
+if compositor not in {"sway", "kwin", "gnome"} or (compositor != "sway" and not wayland_mode):
     raise SystemExit("Unsupported compositor fixture configuration")
 backend_env = {}
+if compositor == "gnome":
+    # No protocol, but the extension of this project. Both are the user's choice there.
+    import gnome_session
+    backend, observer = "GNOME Shell adapter", "GNOME Shell owner-change counter"
+else:
+    backend = "Wayland data-control"
+    observer = "Wayland " + os.environ.get("OUR_CLIPBOARD_TEST_PROTOCOL", "")
 # A copy must reach its receiver and be committed there within this time. The sender uses
 # about 300 ms of it, so 1000 ms left 700 ms for the disk, which a CI runner once exceeded.
 ttl_ms = 30000 if reconnect_mode == "stale" else 3000
@@ -161,6 +168,13 @@ with tempfile.TemporaryDirectory() as directory:
                     command = ["dbus-run-session", "--", "kwin_wayland", "--virtual", "--no-lockscreen",
                                "--no-global-shortcuts", "--socket", "wayland-pilot"]
                     version_command = ["kwin_wayland", "--version"]
+                elif compositor == "gnome":
+                    native = gnome_session.shell_environment(os.environ, runtime)
+                    # On the same session bus as the keyring. Nothing here needs a system bus.
+                    native["DBUS_SYSTEM_BUS_ADDRESS"] = native["DBUS_SESSION_BUS_ADDRESS"]
+                    gnome_session.install(native)
+                    command = gnome_session.shell_command()
+                    version_command = ["gnome-shell", "--version"]
                 else:
                     native.update(WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1", WLR_RENDERER="pixman")
                     command = ["sway", "--unsupported-gpu", "--config", "/dev/null"]
@@ -170,6 +184,8 @@ with tempfile.TemporaryDirectory() as directory:
                 display_workers[display] = spawn(command, env=native, log=root / "compositor.log")
                 named_processes["compositor"] = display_workers[display]
                 wait_for(lambda: any(p.is_socket() for p in runtime.glob("wayland-*")), name="compositor-socket")
+                if compositor == "gnome":
+                    wait_for(lambda: gnome_session.started(root / "compositor.log"), 20, name="compositor-started")
                 wayland_socket = next(p.name for p in runtime.glob("wayland-*") if p.is_socket())
                 # A valid X11 display deliberately remains reachable: fallback must not use it.
                 backend_env[display] = {k: native[k] for k in ("XDG_RUNTIME_DIR", "XDG_SESSION_TYPE")}
@@ -177,15 +193,14 @@ with tempfile.TemporaryDirectory() as directory:
             else:
                 display_workers[display] = spawn(["Xvfb", display, "-screen", "0", "1280x720x24", "-nolisten", "tcp"])
                 named_processes["xvfb-" + display[1:]] = display_workers[display]
-            wait_for(lambda: inspect(display, "check-display"), name="display-ready")
+            wait_for(lambda: inspect(display, "check-display"), 20, name="display-ready")
         if wayland_mode:
             step("wayland-backend-selection")
             doctor = subprocess.run([binary, "doctor", "--clipboard"], env=display_environment(":91"), capture_output=True, timeout=5)
-            assert doctor.returncode == 0 and b"Wayland data-control" in doctor.stdout, "Fixture did not select native Wayland"
-            expected = os.environ["OUR_CLIPBOARD_TEST_PROTOCOL"]
+            assert doctor.returncode == 0 and backend.encode() in doctor.stdout, "Fixture did not select native Wayland"
             probe = subprocess.run([binary, "watch-probe", "--observe-clipboard", "1"], env=display_environment(":91"), capture_output=True, timeout=5)
-            assert probe.stdout.decode().startswith(f"Watching: Wayland {expected}."), "Compositor uses another data-control protocol"
-            print("Data-control protocol: " + expected, flush=True)
+            assert probe.stdout.decode().startswith(f"Watching: {observer}."), "Compositor uses another clipboard interface"
+            print("Clipboard interface: " + observer, flush=True)
             missing_env = display_environment(":91")
             missing_env["WAYLAND_DISPLAY"] = "missing-wayland-socket"
             refused = subprocess.run([helper, "--replace-clipboard", "check-data-control"],
@@ -723,9 +738,9 @@ with tempfile.TemporaryDirectory() as directory:
             assert "listen(" not in (root / f"{side}.trace").read_text(), "Endpoint tried to listen"
         if wayland_mode:
             assert "X11-unix" not in (root / "a.trace").read_text(), "Wayland pilot connected to X11"
-            assert f"Clipboard changes come from Wayland {os.environ['OUR_CLIPBOARD_TEST_PROTOCOL']}." in status(root / "a.log"), "No native data-control session"
+            assert f"Clipboard changes come from {observer}." in status(root / "a.log"), "No native clipboard session"
             assert ("DEPRECATED: --experimental-wayland" in status(root / "a.log")) == launch_config, "Wrong deprecation notice"
-            print("Wayland/X11 pilot passed with data-control, a reachable unused X11 display and no XWayland fallback")
+            print(f"Wayland/X11 pilot passed with {backend}, a reachable unused X11 display and no XWayland fallback")
         step("untrusted-peer-rejected")
         bad_args = ["strace", "-f", "-qq", "-e", "trace=listen,connect", "-o", str(root / "bad.trace"),
                      binary, "pilot", "--replace-clipboard", "--relay", f"wss://localhost:{relay_port}/our-clipboard/v1",
