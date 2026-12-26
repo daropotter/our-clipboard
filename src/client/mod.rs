@@ -4,8 +4,11 @@
 mod backoff;
 mod commands;
 mod contact;
-// Elsewhere there is no endpoint yet, only its types.
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+// Elsewhere there is no endpoint, only its types.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    allow(dead_code)
+)]
 pub(crate) mod control;
 mod links;
 #[cfg(test)]
@@ -113,8 +116,8 @@ fn session(mut host: Host) -> Result<Finished, &'static str> {
         }
     }
 }
-/// The control socket of the profile, which other programs of this user can ask while the client
-/// runs. None where there is none, or where the run is about to fail for want of a profile.
+/// The control endpoint of the profile, which other programs of this user can ask while the
+/// client runs. None where there is none, or where the run is about to fail for want of a profile.
 #[cfg(all(feature = "os-keyring", any(target_os = "linux", target_os = "macos")))]
 fn open_control(
     options: &[String],
@@ -127,7 +130,22 @@ fn open_control(
         .map(|directory| control::endpoint::Endpoint::open(&directory, control.clone()))
         .transpose()
 }
-#[cfg(not(all(feature = "os-keyring", any(target_os = "linux", target_os = "macos"))))]
+#[cfg(all(feature = "os-keyring", windows))]
+fn open_control(
+    options: &[String],
+    control: &Control,
+) -> Result<Option<control::windows::Endpoint>, &'static str> {
+    let directory = value(options, "--identity-profile")
+        .and_then(|profile| crate::identity::profile_directory(profile).ok())
+        .filter(|directory| directory.symlink_metadata().is_ok());
+    directory
+        .map(|directory| control::windows::Endpoint::open(&directory, control.clone()))
+        .transpose()
+}
+#[cfg(not(all(
+    feature = "os-keyring",
+    any(target_os = "linux", target_os = "macos", windows)
+)))]
 fn open_control(_: &[String], _: &Control) -> Result<Option<()>, &'static str> {
     Ok(None)
 }

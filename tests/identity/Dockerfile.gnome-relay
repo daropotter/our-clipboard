@@ -1,0 +1,10 @@
+FROM our-clipboard-gnome-tests
+USER root
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    openssl python3 python3-gi strace gnome-keyring xvfb xauth \
+    && rm -rf /var/lib/apt/lists/*
+# GNOME asks for this directory to know whether login1 is there; without it there is no lock screen.
+RUN mkdir -p /run/systemd/seats
+USER tester
+WORKDIR /tmp
+COPY tests/identity/credential_probe.py /credential_probe.py

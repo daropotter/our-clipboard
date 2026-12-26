@@ -21,7 +21,7 @@ gnome-shell --wayland --no-x11 --headless --virtual-monitor 1280x720 \
 compositor_pid=$!
 trap 'kill "$compositor_pid" 2>/dev/null || true' EXIT
 for attempt in {1..150}; do
-    if timeout 1s gdbus call --session --dest org.gnome.Shell \
+    if grep -q "GNOME Shell started at" "$XDG_RUNTIME_DIR/gnome.log" && timeout 1s gdbus call --session --dest org.gnome.Shell \
         --object-path /org/gnome/Shell/Extensions/OurClipboard \
         --method org.gnome.Shell.Extensions.OurClipboard1.Version >/dev/null 2>&1; then break; fi
     if ! kill -0 "$compositor_pid" 2>/dev/null; then break; fi
