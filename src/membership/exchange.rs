@@ -96,6 +96,9 @@ pub enum ExchangeError {
     TrustDiffers,
     /// This device is not, or no longer, a member.
     NotAMember,
+    /// The peer has shown a removal of this device by a member which may remove it. This device lacks the
+    /// changes before that, and it is not told them, so its own store does not change.
+    Removed,
     /// The peer is not, or no longer, a member.
     PeerNotAMember,
     /// The peer ended the exchange for a reason of its own.
@@ -119,6 +122,9 @@ impl ExchangeError {
                 "The devices do not agree on who was removed; nothing is shared. Update the older one, or remove that device from the list which both have."
             }
             Self::NotAMember => "This device is not a member of the group.",
+            Self::Removed => {
+                "This device was removed from the group. It can return only by a new pairing."
+            }
             Self::PeerNotAMember => "The peer is not a member of the group.",
             Self::RefusedByPeer => "The peer refused the membership exchange.",
             Self::Superseded => "The group membership changed during the exchange.",
@@ -426,6 +432,11 @@ pub fn meet_with(
     result
 }
 
+fn goes_first(own: &GroupHello, peer: &GroupHello) -> bool {
+    let order = |hello: &GroupHello| (std::cmp::Reverse(hello.height), hello.from.key);
+    order(own) < order(peer)
+}
+
 fn agree(
     (store, mut place): (&Mutex<MembershipStore>, Place),
     pinned: &[u8; 32],
@@ -442,8 +453,7 @@ fn agree(
         return Err(ExchangeError::OtherDevice);
     }
     if peer.head != own.head || contents == Contents::WithRemovals {
-        let order = |hello: &GroupHello| (std::cmp::Reverse(hello.height), hello.from.key);
-        let first = order(own) < order(&peer);
+        let first = goes_first(own, &peer);
         if first {
             let message = update(&*lock_at(store, place)?, peer.head, contents)?;
             send(output, &message)?;
@@ -455,7 +465,15 @@ fn agree(
         };
         let message = {
             let mut store = lock_at(store, place)?;
-            take_over(&mut store, &received, &beside)?;
+            if let Err(error) = take_over(&mut store, &received, &beside) {
+                let removed = error == ExchangeError::InvalidHistory
+                    && puts_out(&store, &own.from.key, &received)?;
+                return Err(if removed {
+                    ExchangeError::Removed
+                } else {
+                    error
+                });
+            }
             place = Place::of(&store)?;
             if first {
                 None
@@ -510,6 +528,98 @@ fn agree(
         head,
         revoked: store.revoked()?.len(),
     })
+}
+
+/// Whether one of `revisions`, which do not fit to the own history, shows that this device was removed. Its
+/// signature counts if the signer may remove members here, as for every other removal.
+fn puts_out(store: &MembershipStore, own: &[u8; 32], revisions: &[Revision]) -> Result<bool> {
+    let trusted = store.trusted_members()?;
+    let chain = store.chain()?;
+    let members = chain
+        .revision(store.head()?)
+        .map_or(&[][..], |body| &body.members);
+    let may_remove = |key: &[u8; 32]| {
+        let mut signer = members.iter().filter(|member| member.key == *key);
+        key != own && trusted.contains(key) && signer.any(|member| member.rights.may_remove)
+    };
+    Ok(trusted.contains(own)
+        && revisions.iter().any(|revision| {
+            let body = revision.body();
+            body.kind == RevisionKind::Remove
+                && body.group == Some(store.group())
+                && body.members.iter().all(|member| member.key != *own)
+                && body.signers.iter().all(may_remove)
+                && revision.verify_signatures().is_ok()
+        }))
+}
+
+/// Tells a removed device that it is one, in the messages of [`meet_with`]. This device introduces itself
+/// as if it stood at `removal`, and shows only that revision. So the other one learns nothing which came
+/// later, not even that there is more, and nothing about this session. What it says is not stored.
+///
+/// True means that it has stored that it is no member. If it lacks the revision before the removal, it
+/// cannot, and refuses. It knows the reason then, but not any more when it starts again.
+pub fn dismiss(
+    ((group, own), peer): ((GroupId, [u8; 32]), &[u8; 32]),
+    removal: &Revision,
+    contents: Contents,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<bool> {
+    let body = removal.body();
+    let invalid = |_| ExchangeError::Store(StoreError::InvalidState);
+    let hello = GroupHello {
+        group,
+        head: body.id().map_err(invalid)?,
+        height: body.height,
+        from: Introduction {
+            key: own,
+            session: SessionId::random().map_err(|_| ExchangeError::Transport)?,
+            ttl_ms: MAX_TTL_MS,
+            watermark: 0,
+        },
+    };
+    send(output, &hello.to_wire())?;
+    let theirs = GroupHello::receive(input)?;
+    if theirs.group != group {
+        return Err(ExchangeError::OtherGroup);
+    }
+    if theirs.from.key != *peer {
+        return Err(ExchangeError::OtherDevice);
+    }
+    let with_removals = contents == Contents::WithRemovals;
+    let mut shown = Vec::new();
+    let mut first = true;
+    if theirs.head != hello.head || with_removals {
+        first = goes_first(&hello, &theirs);
+        shown.extend(revisions_message([removal].into_iter()));
+        if with_removals {
+            shown.extend(revisions_message([].into_iter()));
+        }
+    }
+    let mut skip_theirs = || {
+        for _ in 0..usize::from(!shown.is_empty()) + usize::from(with_removals) {
+            receive_revisions(input)?;
+        }
+        Ok(())
+    };
+    if !first {
+        skip_theirs()?;
+    }
+    let mut last = message(HEAD);
+    last.extend(hello.head.0);
+    if with_removals {
+        let members: Vec<[u8; 32]> = body.members.iter().map(|member| member.key).collect();
+        last.extend(hash(TRUSTED_DOMAIN, &members.concat()));
+    }
+    send(output, &shown)?;
+    // From here on a refusal is an answer as well, and may come before this.
+    let _ = send(output, &last);
+    let answer = if first { skip_theirs() } else { Ok(()) };
+    match answer.and_then(|()| expect(input, HEAD)) {
+        Err(ExchangeError::RefusedByPeer) => Ok(false),
+        answer => answer.map(|()| true),
+    }
 }
 
 /// `own` and `peer` are a head and a key each.

@@ -63,6 +63,8 @@ pub(crate) const POLICY: ChainPolicy = ChainPolicy {
 pub const MAX_STORED_HEADS: usize = 8;
 /// Most revisions kept outside the history of this device's head.
 pub const MAX_BRANCH_REVISIONS: usize = 64;
+/// How many removed devices are still told that they are.
+const MAX_DISMISSED: usize = 8;
 const MAX_REVISIONS: usize = super::chain::MAX_CHAIN_REVISIONS;
 /// Far above what a full chain needs; a larger file is not read.
 const MAX_DATABASE_BYTES: u64 = 16 * 1024 * 1024;
@@ -867,6 +869,16 @@ impl MembershipStore {
     /// The devices which this one trusts at its head: [`Chain::trusted_members`].
     pub fn trusted_members(&self) -> Result<BTreeSet<[u8; 32]>, StoreError> {
         Ok(self.chain()?.trusted_members(self.head, &self.revoked))
+    }
+
+    /// The devices which were removed last and are not trusted here, each with the revision which has
+    /// removed it. That one may be shown to the device; see [`super::exchange::dismiss`].
+    pub fn dismissed(&self) -> Result<Vec<([u8; 32], Revision)>, StoreError> {
+        let removals = self.chain()?.dismissed(self.head, &self.revoked);
+        let revision = |id| self.revisions.iter().find(|known| id_of(known) == id);
+        Ok((removals.into_iter().take(MAX_DISMISSED))
+            .filter_map(|(key, id)| Some((key, revision(id)?.clone())))
+            .collect())
     }
 
     /// What another device at this head needs to apply the removals from other branches which are in

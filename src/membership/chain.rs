@@ -536,6 +536,31 @@ impl<'a> Chain<'a> {
         revoked
     }
 
+    /// The devices which were removed and are not trusted at `at`, the latest first, each with the
+    /// removal which has ended its last membership. One whose removal could not be kept is left out.
+    pub(super) fn dismissed(
+        &self,
+        at: RevisionId,
+        revoked: &Revoked,
+    ) -> Vec<([u8; 32], RevisionId)> {
+        let trusted = self.trusted_members(at, revoked);
+        let elsewhere = revoked.removals.iter().copied();
+        let elsewhere = elsewhere.filter(|removal| self.ends_at(at, *removal));
+        let height = |removal: &RevisionId| self.accepted[removal].body.height;
+        let mut removals: Vec<RevisionId> = elsewhere.chain(self.lineage(at)).collect();
+        removals.sort_by_key(|removal| std::cmp::Reverse(height(removal)));
+        let mut out: Vec<([u8; 32], RevisionId)> = Vec::new();
+        for removal in removals {
+            if let Some(key) = self.accepted[&removal].removed
+                && !trusted.contains(&key)
+                && out.iter().all(|(known, _)| *known != key)
+            {
+                out.push((key, removal));
+            }
+        }
+        out
+    }
+
     /// The memberships at `at` which `revoked` has ended, as their admissions. This says the same as
     /// the removals themselves, for a device which cannot keep those.
     pub(super) fn ended(&self, at: RevisionId, revoked: &Revoked) -> BTreeSet<RevisionId> {

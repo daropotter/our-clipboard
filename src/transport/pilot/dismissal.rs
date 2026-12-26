@@ -1,0 +1,204 @@
+//! Telling a device which was removed why nobody meets it any more.
+//!
+//! A removed device which was away goes on waiting for the members which it knows. None of them connects to
+//! it, so it could not even learn the reason. Each running member therefore looks for the devices which were
+//! removed last, for one at a time, and gives whoever it finds the revision which removes it:
+//! see [`exchange::dismiss`]. That is a connection of its own. It never becomes a [`super::link::Link`],
+//! no text can pass on it, and the session is not told of it.
+use super::group::Member;
+use super::link::{Relay, contents_of};
+use super::*;
+use crate::{
+    identity::DeviceId,
+    membership::{Revision, RevisionId, exchange},
+};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Between two attempts. The relay has room for few connections, and most of these find nobody.
+const PAUSE_MS: u64 = if cfg!(test) { 100 } else { 30_000 };
+/// A device which was found answers at once, or not at all.
+const TELL_LIMIT: Duration = Duration::from_secs(30);
+
+/// A removed device and the revision which has removed it.
+pub(super) type Dismissed = ([u8; 32], Revision);
+
+struct Search {
+    key: [u8; 32],
+    removal: RevisionId,
+    /// What the device has answered, if it was found: whether it has stored the removal.
+    result: Receiver<Option<bool>>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+#[derive(Default)]
+pub(super) struct Dismissal {
+    /// Whom to look for, as the store said when it last changed.
+    due: Vec<Dismissed>,
+    /// The removals which their devices have stored in this run. Once is enough.
+    told: BTreeSet<RevisionId>,
+    /// Those which a device could not store. It has to hear it again whenever it starts.
+    refused: BTreeSet<RevisionId>,
+    search: Option<Search>,
+    /// How many searches there were, so that each device has its turn.
+    turns: usize,
+    next: u64,
+}
+impl Dismissal {
+    /// `trusted` are the devices which the session itself may meet, in the same rooms.
+    pub fn follow(&mut self, due: Vec<Dismissed>, trusted: &BTreeSet<[u8; 32]>) {
+        self.due = due;
+        if (self.search.as_ref()).is_some_and(|search| trusted.contains(&search.key)) {
+            self.search = None;
+        }
+    }
+    pub fn go_on(&mut self, member: &Arc<Member>, relay: &Relay, now: u64) {
+        if let Some(search) = &self.search {
+            let stored = match search.result.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Ok(stored) => stored,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            };
+            let first = match stored {
+                Some(true) => self.told.insert(search.removal),
+                Some(false) => self.refused.insert(search.removal),
+                None => false,
+            };
+            if first {
+                eprintln!(
+                    "GROUP MEMBERSHIP: a removed device came back and was told so: {}",
+                    DeviceId::from_public_key(&search.key).fingerprint()
+                );
+            }
+            self.search = None;
+            self.next = now + PAUSE_MS;
+        }
+        if now < self.next {
+            return;
+        }
+        let id = |removal: &Revision| removal.body().id().ok();
+        let waiting: Vec<_> = (self.due.iter())
+            .filter_map(|(key, removal)| Some((key, removal, id(removal)?)))
+            .filter(|(_, _, id)| !self.told.contains(id))
+            .collect();
+        if waiting.is_empty() {
+            self.next = now + PAUSE_MS;
+            return;
+        }
+        let (key, removal, id) = waiting[self.turns % waiting.len()];
+        self.turns += 1;
+        self.search = Some(search(
+            member.clone(),
+            relay.clone(),
+            *key,
+            removal.clone(),
+            id,
+        ));
+    }
+}
+fn search(
+    member: Arc<Member>,
+    relay: Relay,
+    key: [u8; 32],
+    removal: Revision,
+    id: RevisionId,
+) -> Search {
+    let (sender, result) = mpsc::sync_channel(1);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let control = outbound::SetupControl {
+        until: Instant::now() + relay.window,
+        cancel: cancel.clone(),
+        finished: Arc::new(AtomicBool::new(false)),
+    };
+    thread::spawn(move || {
+        let told = find_and_tell(&member, &relay, key, removal, &control);
+        let _ = sender.send(told);
+    });
+    Search {
+        key,
+        removal: id,
+        result,
+        cancel,
+    }
+}
+fn find_and_tell(
+    member: &Member,
+    relay: &Relay,
+    key: [u8; 32],
+    removal: Revision,
+    control: &outbound::SetupControl,
+) -> Option<bool> {
+    let pair = member.pair_with_removed(&key)?;
+    let patience = outbound::Patience {
+        tcp_wait: relay.tcp_wait,
+        joined: Arc::default(),
+    };
+    let (mut input, mut output, _guard) = outbound::connect_pair_controlled(
+        &pair,
+        &relay.url,
+        &relay.token,
+        relay.outer.clone(),
+        Some(control),
+        Some(&patience),
+    )
+    .ok()?;
+    let contents = contents_of(outbound::group_version(&input).ok()?);
+    // It may have been paired again while this waited.
+    member.pair_with_removed(&key)?;
+    let (own, group) = (member.key(), member.group());
+    let (sender, told) = mpsc::sync_channel(1);
+    // Dropping the guard ends the transport, and with it this thread.
+    thread::spawn(move || {
+        let ends = ((group, own), &key);
+        let result = exchange::dismiss(ends, &removal, contents, &mut input, &mut output);
+        let _ = sender.send(result.ok());
+    });
+    let until = Instant::now() + TELL_LIMIT;
+    while !control.cancel.load(Ordering::Relaxed) && Instant::now() < until {
+        match told.recv_timeout(Duration::from_millis(25)) {
+            Ok(answer) => return answer,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::membership::store::tests as members;
+
+    /// The search waits in the room in which the session itself would now meet the device.
+    #[test]
+    fn a_search_ends_when_its_device_is_a_member_again() {
+        let key = members::key(3);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_sender, result) = mpsc::sync_channel(1);
+        let mut dismissal = Dismissal {
+            search: Some(Search {
+                key,
+                removal: RevisionId([1; 32]),
+                result,
+                cancel: cancel.clone(),
+            }),
+            ..Dismissal::default()
+        };
+        dismissal.follow(vec![], &BTreeSet::from([members::key(2)]));
+        assert!(!cancel.load(Ordering::Relaxed));
+        dismissal.follow(vec![], &BTreeSet::from([members::key(2), key]));
+        assert!(dismissal.search.is_none() && cancel.load(Ordering::Relaxed));
+    }
+}

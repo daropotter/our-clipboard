@@ -2,6 +2,7 @@
 //! membership store again for every connection, and both ends agree on one membership head before
 //! the session engine sees the link.
 use super::channel::Channel;
+use super::dismissal::{Dismissal, Dismissed};
 use super::link::{Context, Failure, Relay};
 use super::*;
 use crate::{
@@ -105,6 +106,25 @@ impl Member {
             peers,
         })
     }
+    pub fn key(&self) -> [u8; 32] {
+        self.identity.public_key()
+    }
+    /// See [`MembershipStore::dismissed`]. Nobody, if this device is out itself.
+    fn dismissed(&self) -> Result<Vec<Dismissed>> {
+        let store = self.store.lock().map_err(|_| Error::Worker)?;
+        if self.peers(&store).is_ok() {
+            return store.dismissed().map_err(|_| Error::Worker);
+        }
+        Ok(Vec::new())
+    }
+    /// One end of a connection which only tells `key` that it was removed. None if it is trusted.
+    pub fn pair_with_removed(&self, key: &[u8; 32]) -> Option<ApprovedPair> {
+        let store = self.store.lock().ok()?;
+        if self.peers(&store).ok()?.contains(key) {
+            return None;
+        }
+        ApprovedPair::in_group(self.identity.clone(), self.group, *key).ok()
+    }
     pub fn standing(&self) -> Result<Standing> {
         self.read(&*self.store.lock().map_err(|_| Error::Worker)?)
     }
@@ -186,15 +206,31 @@ pub(super) struct Roster {
     /// None only where a test supplies every connection.
     relay: Option<Relay>,
     next: link::LinkId,
+    /// Boxed, since a pair has none and most groups need none.
+    dismissal: Box<Dismissal>,
 }
 impl Roster {
     pub fn new(member: Arc<Member>, relay: Option<Relay>) -> Result<Self> {
-        Ok(Self {
+        let mut roster = Self {
             standing: member.standing()?,
             member,
             relay,
             next: 0,
-        })
+            dismissal: Box::default(),
+        };
+        roster.follow(roster.standing.clone())?;
+        Ok(roster)
+    }
+    pub fn follow(&mut self, standing: Standing) -> Result<()> {
+        self.standing = standing;
+        (self.dismissal).follow(self.member.dismissed()?, &self.standing.peers);
+        Ok(())
+    }
+    /// Look for removed devices which do not know it. Never waits.
+    pub fn dismiss(&mut self, now: u64) {
+        if let Some(relay) = &self.relay {
+            self.dismissal.go_on(&self.member, relay, now);
+        }
     }
     fn reconnector(&self, key: [u8; 32]) -> Option<Arc<Reconnector>> {
         self.relay.as_ref().map(|relay| {
@@ -252,6 +288,7 @@ fn refused(error: ExchangeError) -> Failure {
         | ExchangeError::InvalidHistory
         | ExchangeError::UnknownHead
         | ExchangeError::NotAMember
+        | ExchangeError::Removed
         | ExchangeError::PeerNotAMember
         | ExchangeError::RefusedByPeer
         // The peer's revisions do not fit beside the stored ones.

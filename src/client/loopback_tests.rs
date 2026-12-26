@@ -481,6 +481,56 @@ fn a_removal_on_another_branch_reaches_running_members_and_ends_their_links() {
     }
 }
 
+/// Device 1 has removed device 4 while that one was away. Device 4 comes back with its old list, which both
+/// others are on, and one of them tells it. Then it connects to nobody any more.
+#[test]
+fn a_removed_device_which_comes_back_is_refused_and_learns_it() {
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let known = history(&[&|head| members::join(head, 1, 3, false), &|head| {
+        members::join(head, 1, 4, false)
+    }]);
+    let head = known.last().unwrap();
+    let removal = members::remove(head, 1, 4);
+    let later = members::join(&removal, 1, 5, false);
+    let ours = [&known[..], &[removal.clone(), later.clone()]].concat();
+    // Device 3 has missed one of these, so it cannot store its removal.
+    let gone = members::remove(&later, 1, 3);
+    let ours = [&ours[..], std::slice::from_ref(&gone)].concat();
+    let profiles = [(1, &ours), (2, &ours), (4, &known)];
+    let [one, two, lost] = profiles.map(|(seed, history)| Profile::new(seed, history));
+    let a = Client::member(&relay, "a", 1, &one);
+    let b = Client::member(&relay, "b", 2, &two);
+    for client in [&a, &b] {
+        client.wait("the others", "link_state", "ready", 1);
+    }
+    let d = Client::member(&relay, "d", 4, &lost);
+    d.wait("the reason", "state", "membership_refused", 1);
+    d.pause("stop d");
+    let store = lost.open();
+    let own = members::key(4);
+    assert!(!store.trusted_members().unwrap().contains(&own));
+    let ids = |revisions: &[Revision]| -> std::collections::BTreeSet<_> {
+        revisions.iter().map(|r| r.body().id().unwrap()).collect()
+    };
+    let expected = [&known[..], &[removal]].concat();
+    assert_eq!(ids(store.revisions().unwrap()), ids(&expected));
+    drop(store);
+    // It hears it again each time, although the members go on running.
+    let behind = Profile::new(3, &known);
+    for name in ["c", "c once more"] {
+        let c = Client::member(&relay, name, 3, &behind);
+        c.wait("the reason", "state", "membership_refused", 1);
+        c.pause("stop c");
+        assert_eq!(behind.open().revisions().unwrap().len(), known.len());
+    }
+    for (client, name) in [(a, "stop a"), (b, "stop b")] {
+        // Nothing of this is a link of the session.
+        assert_eq!(client.count("link_state", "ready"), 1);
+        client.pause(name);
+    }
+}
+
 /// The answers follow the session of a pair, and callers which break the rules change nothing.
 #[cfg(unix)]
 #[test]
