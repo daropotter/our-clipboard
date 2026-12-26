@@ -323,6 +323,51 @@ fn both_users_approve_one_exact_list_and_both_stores_have_it() {
     );
 }
 
+/// Device 2 has left. The next pairing takes it out with its notice, together with the join or not at all.
+/// It can be the one which joins.
+#[test]
+fn a_pairing_takes_out_who_has_left_together_with_the_join() {
+    use crate::membership::LeaveNotice;
+    let _serial = serial();
+    for joiner in [3, 2] {
+        let (a, b) = (Device::founder(1), Device::new(2));
+        assert!(joined(&pair(&a, &b, Script::default())));
+        let (admission, _) = a.state().unwrap();
+        let group = a.store().group();
+        let notice = LeaveNotice::sign(&b.identity, group, admission, admission);
+        a.store().depart(std::slice::from_ref(&notice)).unwrap();
+        let before = a.state();
+
+        let new = Device::new(joiner);
+        for end in [M, N] {
+            let script = Script {
+                answer: Some((end, || Event::Refuse)),
+                ..Script::default()
+            };
+            assert!(!joined(&pair(&a, &new, script)));
+            assert_eq!(a.state(), before);
+            assert_eq!(a.store().revisions().unwrap().len(), 2);
+        }
+
+        let seen = pair(&a, &new, Script::default());
+        assert!(joined(&seen));
+        assert_eq!(a.state(), new.state());
+        let (_, members) = a.state().unwrap();
+        assert!(members.iter().any(|member| member.key == new.key()));
+        assert_eq!(members.len(), 2);
+        let store = a.store();
+        let history = store.history().unwrap();
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[2].body().kind, RevisionKind::Remove);
+        assert_eq!(history[2].body().leave_notices, [notice]);
+        drop(store);
+        // Everybody in the new list is trusted on both, also who had left and is back.
+        for device in [&a, &new] {
+            assert_eq!(device.store().trusted_members().unwrap().len(), 2);
+        }
+    }
+}
+
 type Connect = fn(&Device, &Device, Script) -> Seen;
 /// The states two devices may be in after any interruption, and how they leave them.
 fn settle(a: &Device, b: &Device, before: &(RevisionId, Vec<Member>), context: &str) {

@@ -226,7 +226,9 @@ pub(super) fn first_version(directory: &Path) {
         )
         .unwrap();
     connection
-        .execute_batch("DROP TABLE removals; DROP TABLE unkept; PRAGMA user_version=1;")
+        .execute_batch(
+            "DROP TABLE removals; DROP TABLE unkept; DROP TABLE notices; PRAGMA user_version=1;",
+        )
         .unwrap();
 }
 fn version(directory: &Path) -> i64 {
@@ -271,7 +273,7 @@ fn a_store_of_the_first_version_keeps_the_removals_in_force() {
         .unwrap();
     assert!(!trusts(&store, LOST));
     drop(store);
-    assert_eq!(version(directory.path()), 2);
+    assert_eq!(version(directory.path()), SCHEMA_VERSION);
     assert!(!trusts(&open(directory.path()).unwrap(), LOST));
 
     // One which had no effect in the first version gets none now.
@@ -343,6 +345,7 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
     let unkept = |gone, known: &Revision| Revoked {
         removals: [applied].into(),
         unkept: [(key(gone), id_of(known))].into(),
+        ..Revoked::default()
     };
     let last = fork.history.last().unwrap();
     let beside = join(last, OWNER, 8, false);
@@ -623,6 +626,7 @@ impl InMemory {
             (&self.revisions, self.revisions.len()),
             self.head,
             &self.revoked,
+            &Notices::new(),
         );
         assert!(is_consistent(&chain, self.head, &self.revoked));
         self.trusted = chain.trusted_members(self.head, &self.revoked);

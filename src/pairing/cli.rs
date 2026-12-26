@@ -15,7 +15,7 @@ use crate::{
     membership::{
         MAX_GROUP_DEVICES,
         change::{JoinOffer, MANAGES_MEMBERS, NO_RIGHTS, valid_label},
-        cli::{describe, member_lines},
+        cli::{departures, describe, member_lines},
         pending::{LocalGroup, PendingJoin},
         store::{MembershipStore, StoreError},
     },
@@ -523,6 +523,12 @@ pub(crate) fn change_group(
         channel
             .authenticated(verified)
             .map_err(CommitFailure::Channel)?;
+    }
+    if let (Some(offer), Met::Agreed(_)) = (&offer, &met)
+        && !offer.departures.is_empty()
+    {
+        let left = offer.departures.iter().flat_map(|body| &body.leave_notices);
+        terminal.note(&departures(left));
     }
     let commit = commit(device, &mut group, offer, met, Instant::now())?;
     drive_commit(channel, commit, terminal)

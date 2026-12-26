@@ -5,6 +5,7 @@ use crate::membership::store::tests::{
 use std::{io, sync::mpsc, thread};
 
 mod dismissal;
+mod notices;
 mod removals;
 
 /// The second device; it manages members, so either device can make a change.

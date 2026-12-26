@@ -3,6 +3,11 @@
 //! Both devices of a pairing build the body of a join **themselves**, with [`join_body`], from the
 //! parent revision, the new device and the values of the pairing. The body received from the other
 //! device only has to be equal, so there is no field which one side chose and the other missed.
+//!
+//! **Who has left is taken out by the next change, and never on its own account**, since each change can
+//! split the history. A revision changes the list by exactly one device, and earlier versions of this
+//! application insist on that. So the change is preceded by one removal for each device which has left,
+//! with its notice as evidence. They are stored together with it or not at all.
 use super::{
     chain::{Rejection, Status},
     store::{MembershipStore, StoreError, check_change},
@@ -111,6 +116,11 @@ pub struct JoinOffer {
     pub(crate) group: GroupId,
     pub(crate) name: String,
     pub(crate) approver_label: String,
+    /// Where the store has to stand for this offer.
+    pub(crate) stored_head: RevisionId,
+    /// The removals of those who have left, which come first. They are not stored yet.
+    pub(crate) departures: Vec<RevisionBody>,
+    /// The last one of these, or the stored head.
     pub(crate) head: RevisionId,
     pub(crate) rights: Rights,
     /// Everybody at `head`.
@@ -129,10 +139,11 @@ impl JoinOffer {
         if chain.status() != Status::Head(head) {
             return Err(ChangeError::Conflict);
         }
-        let body = chain.revision(head).ok_or(StoreError::InvalidState)?;
+        let (departures, body) = without_departed(store, approver, None)?;
         // The new device would trust everybody in the list. It could not be told of a removal which had no
         // room here. An ordinary one in the list itself settles that.
-        if store.trusted_members()?.len() != body.members.len() {
+        let trusted = store.trusted_members()?;
+        if body.members.iter().any(|m| !trusted.contains(&m.key)) {
             return Err(ChangeError::Conflict);
         }
         let own = body
@@ -150,11 +161,16 @@ impl JoinOffer {
             group: store.group(),
             name: body.name.clone(),
             approver_label: own.label.clone(),
-            head,
+            stored_head: head,
+            head: body
+                .id()
+                .map_err(|_| ChangeError::Store(StoreError::InvalidState))?,
             rights,
             members: body.members.iter().map(|member| member.key).collect(),
             full: body.members.len() >= MAX_MEMBERS
-                || store.revisions()?.len() >= chain::MAX_CHAIN_REVISIONS - KEPT_FOR_REMOVALS,
+                || store.revisions()?.len() + departures.len()
+                    >= chain::MAX_CHAIN_REVISIONS - KEPT_FOR_REMOVALS,
+            departures,
         })
     }
     /// Refuses new devices from `limit` members on. An interrupted join can still be finished.
@@ -222,16 +238,67 @@ pub(crate) fn join_body(
     Ok(body)
 }
 
-/// The body which takes `target` out of the list at the own head. Other versions of the list are no
-/// reason to refuse it, as long as this device follows one: it is the common way to make all members
-/// agree on who is out. So `target` may also be one which another version has already put out here.
+/// The removals of all who have left, except `other`, and the list which then results.
+fn without_departed(
+    store: &MembershipStore,
+    own: [u8; 32],
+    other: Option<[u8; 32]>,
+) -> Result<(Vec<RevisionBody>, RevisionBody), ChangeError> {
+    let chain = store.chain()?;
+    let mut body = (chain.revision(store.head()?).cloned()).ok_or(StoreError::InvalidState)?;
+    let mut departures = Vec::new();
+    for notice in store.departed()? {
+        if ![Some(own), other].contains(&Some(notice.device)) {
+            body = without(store.group(), &body, own, notice.device, Some(notice))?;
+            departures.push(body.clone());
+        }
+    }
+    Ok((departures, body))
+}
+
+/// The body which takes `target` out after `parent`.
+fn without(
+    group: GroupId,
+    parent: &RevisionBody,
+    own: [u8; 32],
+    target: [u8; 32],
+    notice: Option<&LeaveNotice>,
+) -> Result<RevisionBody, ChangeError> {
+    let mut members = parent.members.clone();
+    members.retain(|member| member.key != target);
+    let parent_id = parent
+        .id()
+        .map_err(|_| ChangeError::Store(StoreError::InvalidState))?;
+    let body = RevisionBody {
+        kind: RevisionKind::Remove,
+        group: Some(group),
+        height: parent.height.saturating_add(1),
+        parents: vec![parent_id],
+        entropy: None,
+        pairing_request: [0; 16],
+        pairing_binding: [0; 32],
+        name: parent.name.clone(),
+        aliases: parent.aliases.clone(),
+        members,
+        leave_notices: notice.cloned().into_iter().collect(),
+        signers: vec![own],
+    };
+    body.validate()
+        .map_err(|_| ChangeError::Refused(Rejection::WrongMemberChange))?;
+    check_change(&body, parent).map_err(ChangeError::Refused)?;
+    Ok(body)
+}
+
+/// The bodies which take `target` out of the list at the own head: the last one, after those for whoever
+/// has left. Other versions of the list are no reason to refuse it, as long as this device follows one:
+/// it is the common way to make all members agree on who is out. So `target` may also be one which
+/// another version has already put out here.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 pub(crate) fn removal(
     store: &MembershipStore,
     own: [u8; 32],
     target: [u8; 32],
-) -> Result<RevisionBody, ChangeError> {
-    let head = store.head()?;
+) -> Result<Vec<RevisionBody>, ChangeError> {
     if store.is_undecided()? {
         return Err(ChangeError::Undecided);
     }
@@ -241,31 +308,13 @@ pub(crate) fn removal(
     if !store.trusted_members()?.contains(&own) {
         return Err(ChangeError::Refused(Rejection::SignerNotAMember));
     }
-    let chain = store.chain()?;
-    let parent = chain.revision(head).ok_or(StoreError::InvalidState)?;
-    let mut members = parent.members.clone();
-    members.retain(|member| member.key != target);
-    let body = RevisionBody {
-        kind: RevisionKind::Remove,
-        group: Some(store.group()),
-        height: parent.height.saturating_add(1),
-        parents: vec![head],
-        entropy: None,
-        pairing_request: [0; 16],
-        pairing_binding: [0; 32],
-        name: parent.name.clone(),
-        aliases: parent.aliases.clone(),
-        members,
-        leave_notices: vec![],
-        signers: vec![own],
-    };
-    body.validate()
-        .map_err(|_| ChangeError::Refused(Rejection::WrongMemberChange))?;
-    check_change(&body, parent).map_err(ChangeError::Refused)?;
-    Ok(body)
+    let (mut bodies, parent) = without_departed(store, own, Some(target))?;
+    let departed = store.departed()?;
+    let notice = departed.into_iter().find(|notice| notice.device == target);
+    bodies.push(without(store.group(), &parent, own, target, notice)?);
+    Ok(bodies)
 }
 /// Signs a change which needs no other device.
-#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 pub(crate) fn sign_alone(
     body: RevisionBody,
     identity: &DeviceIdentity,

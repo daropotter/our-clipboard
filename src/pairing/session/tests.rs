@@ -143,6 +143,8 @@ fn offer() -> JoinOffer {
         group: GROUP,
         name: "Home".into(),
         approver_label: "desk".into(),
+        stored_head: RevisionId([5; 32]),
+        departures: vec![],
         head: RevisionId([5; 32]),
         rights: MANAGES_MEMBERS,
         members: [DISPLAYER].into(),

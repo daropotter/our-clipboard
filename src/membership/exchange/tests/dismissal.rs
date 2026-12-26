@@ -1,5 +1,6 @@
 //! A removed device which comes back learns that, and nothing else.
 use super::*;
+use crate::membership::store::tests::{leaves, remove_with};
 use std::slice::from_ref;
 
 /// The removed device. Its peer is the owner, or whoever else is still a member.
@@ -64,7 +65,13 @@ fn shown(
     claimed: Option<&Revision>,
 ) -> ExchangeError {
     let claimed = claimed.or(history.last()).unwrap();
-    let script = [hello(by, claimed).to_wire(), batch(history), batch(beside)].concat();
+    let script = [
+        hello(by, claimed).to_wire(),
+        batch(history),
+        batch(beside),
+        notices_message(&[]),
+    ]
+    .concat();
     let (from, all) = (introduction(member.seed), Contents::WithRemovals);
     let (input, output) = (&mut &script[..], &mut vec![]);
     meet_with(member.shared(), &key(by), from, all, input, output).unwrap_err()
@@ -131,6 +138,7 @@ fn nothing_is_sent_while_the_store_is_locked() {
         hello(OWNER, &story.removal).to_wire(),
         batch(&shown),
         batch(&[]),
+        notices_message(&[]),
         message(TOLD),
     ]
     .concat();
@@ -146,6 +154,7 @@ fn nothing_is_sent_while_the_store_is_locked() {
         hello(LOST, last).to_wire(),
         batch(&[]),
         batch(&[]),
+        notices_message(&[]),
         message(TOLD),
     ]
     .concat();
@@ -296,7 +305,14 @@ fn whoever_tells_shows_only_the_removal_and_the_change_before() {
     // The lost device claims everything it could to get more.
     let mut claim = hello(LOST, &later);
     claim.height = 0;
-    let script = [claim.to_wire(), batch(&known), batch(&[]), message(REFUSED)].concat();
+    let script = [
+        claim.to_wire(),
+        batch(&known),
+        batch(&[]),
+        notices_message(&[]),
+        message(REFUSED),
+    ]
+    .concat();
     let mut sent = Vec::new();
     let all = Contents::WithRemovals;
     let answer = dismiss(
@@ -320,6 +336,7 @@ fn whoever_tells_shows_only_the_removal_and_the_change_before() {
         Ok(vec![known.last().unwrap().clone(), removal.clone()])
     );
     assert_eq!(receive_revisions(&mut sent), Ok(vec![]));
+    assert_eq!(receive_notices(&mut sent), Ok(vec![]));
     assert_eq!(sent, message(TOLD));
 
     // Not to another device or group.
@@ -330,7 +347,13 @@ fn whoever_tells_shows_only_the_removal_and_the_change_before() {
         (elsewhere, ExchangeError::OtherGroup),
     ] {
         let mut sent = Vec::new();
-        let script = [wrong.to_wire(), batch(&known), batch(&[])].concat();
+        let script = [
+            wrong.to_wire(),
+            batch(&known),
+            batch(&[]),
+            notices_message(&[]),
+        ]
+        .concat();
         let result = dismiss(
             owner.shared(),
             ends,
@@ -560,4 +583,27 @@ fn a_removal_of_an_earlier_membership_of_its_signer_does_not_say_that_either() {
     let known = (&elsewhere[3..], from_ref(&junk));
     assert_eq!(shown(&member, 4, known, None), refused);
     assert!(member.trusts(LOST) && member.trusts(4));
+}
+
+/// The lost device has removed the owner on a branch, then left by itself, and was paired again. What it did
+/// before belongs to its earlier membership.
+#[test]
+fn a_removal_by_a_device_which_has_left_and_come_back_puts_nobody_out() {
+    let _serial = serial();
+    let base = with(pair(), |head| join(head, OWNER, LOST, true));
+    let last = base.last().unwrap();
+    let notice = leaves(LOST, last, last);
+    let revenge = remove(last, LOST, OWNER);
+    let gone = with(base.clone(), |head| {
+        remove_with(head, OWNER, LOST, notice.clone())
+    });
+    let again = with(gone, |head| join(head, OWNER, LOST, true));
+    for contents in [Contents::History, Contents::WithRemovals] {
+        let friend = Device::new(PEER, &[&base[..], from_ref(&revenge)].concat());
+        let mut owner = Device::new(OWNER, &again);
+        told(&friend, &owner, &revenge, contents).1.unwrap_err();
+        assert!(owner.trusts(OWNER) && owner.trusts(LOST));
+        assert_eq!(owner.stored_head(), id(again.last().unwrap()));
+        assert!(owner.trusts(OWNER) && owner.trusts(LOST));
+    }
 }

@@ -303,6 +303,7 @@ fn refused(error: ExchangeError) -> Failure {
         | ExchangeError::UnknownHead
         | ExchangeError::NotAMember
         | ExchangeError::Removed
+        | ExchangeError::PeerLeft
         | ExchangeError::PeerNotAMember
         | ExchangeError::RefusedByPeer
         // The peer's revisions do not fit beside the stored ones.

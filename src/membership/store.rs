@@ -34,7 +34,11 @@
 //! detected. The device trusts that older state until a peer shows it newer revisions. Deleting
 //! both the record and the database looks like a profile which never had a group.
 //!
-//! One group per profile. Leave notices are not stored yet. Pairing limits have their own database
+//! **A device which has left** says so itself, in a [`LeaveNotice`]. Its membership ends when that arrives,
+//! alone or inside a revision. The list stays as it is until somebody changes it for another
+//! reason, and the notice is kept for that. See [`super::change`].
+//!
+//! One group per profile. Pairing limits have their own database
 //! beside this one ([`crate::pairing::limits`]), and a pending join its own file
 //! ([`super::pending`]): a device which is only asking to join has no group, and so no database of
 //! this store.
@@ -70,15 +74,21 @@ const MAX_DISMISSED: usize = 8;
 const MAX_REVISIONS: usize = super::chain::MAX_CHAIN_REVISIONS;
 /// Far above what a full chain needs; a larger file is not read.
 const MAX_DATABASE_BYTES: u64 = 16 * 1024 * 1024;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 /// Without the applied removals. Such a store is brought to the present version when it is opened.
 const FIRST_SCHEMA_VERSION: i64 = 1;
-/// Those of version 2.
+/// Without the notices of devices which have left.
+const SECOND_SCHEMA_VERSION: i64 = 2;
+/// Those which version 2 has added.
 const REVOKED_TABLES: &str = "CREATE TABLE removals (id BLOB PRIMARY KEY NOT NULL);
     CREATE TABLE unkept (
         gone BLOB NOT NULL, known BLOB NOT NULL, PRIMARY KEY (gone, known)
     );
     PRAGMA user_version=2;";
+/// The one which version 3 has added. A notice is stored by the admission which it ends.
+const NOTICES_TABLE: &str =
+    "CREATE TABLE notices (admission BLOB PRIMARY KEY NOT NULL, wire BLOB NOT NULL);
+    PRAGMA user_version=3;";
 pub(crate) const DIRECTORY: &str = "membership";
 const DATABASE: &str = "membership.sqlite3";
 const LOCK: &str = "membership.lock";
@@ -87,7 +97,8 @@ const RECORD_MAGIC: &[u8; 4] = b"OCMS";
 const RECORD_VERSION: u8 = 1;
 const RECORD_BYTES: usize = 4 + 1 + 32 + 32;
 const FIRST_DIGEST_DOMAIN: &[u8] = b"our-clipboard/membership-store/v1\0";
-const DIGEST_DOMAIN: &[u8] = b"our-clipboard/membership-store/v2\0";
+const SECOND_DIGEST_DOMAIN: &[u8] = b"our-clipboard/membership-store/v2\0";
+const DIGEST_DOMAIN: &[u8] = b"our-clipboard/membership-store/v3\0";
 
 /// Carries no name, key, identifier or path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +182,7 @@ pub struct MembershipStore {
     ids: BTreeSet<RevisionId>,
     head: RevisionId,
     revoked: Revoked,
+    notices: Notices,
     poisoned: bool,
 }
 
@@ -292,7 +304,20 @@ fn first_digest_of(head: RevisionId, ids: &BTreeSet<RevisionId>) -> [u8; 32] {
     }
     hash(FIRST_DIGEST_DOMAIN, &content)
 }
+fn second_digest_of(head: RevisionId, ids: &BTreeSet<RevisionId>, revoked: &Revoked) -> [u8; 32] {
+    hash(SECOND_DIGEST_DOMAIN, &digest_content(head, ids, revoked))
+}
+/// What a store has to hold together, so that nothing of it can get lost unnoticed. The notices themselves
+/// are signed.
 fn digest_of(head: RevisionId, ids: &BTreeSet<RevisionId>, revoked: &Revoked) -> [u8; 32] {
+    let mut content = digest_content(head, ids, revoked);
+    content.extend((revoked.left.len() as u64).to_be_bytes());
+    for admission in revoked.left.keys() {
+        content.extend(admission.0);
+    }
+    hash(DIGEST_DOMAIN, &content)
+}
+fn digest_content(head: RevisionId, ids: &BTreeSet<RevisionId>, revoked: &Revoked) -> Vec<u8> {
     let mut content = head.0.to_vec();
     for set in [ids, &revoked.removals] {
         content.extend((set.len() as u64).to_be_bytes());
@@ -305,7 +330,7 @@ fn digest_of(head: RevisionId, ids: &BTreeSet<RevisionId>, revoked: &Revoked) ->
         content.extend(gone);
         content.extend(known.0);
     }
-    hash(DIGEST_DOMAIN, &content)
+    content
 }
 
 fn id_of(revision: &Revision) -> RevisionId {
@@ -353,6 +378,10 @@ fn advance(
 /// change which arrives together with the removal of its signer still counts, like one which came
 /// just before. If somebody is out after that, only one of two ways may be left, so it looks again.
 ///
+/// For a device which has left by itself this does not hold, since its notice, one of `notices`, says up to
+/// where it knew the history. What it has signed later does not count, unless this device had applied or
+/// followed that before it heard of the notice: neither is ever taken back.
+///
 /// The first `in_history` of `kept` are the history which it follows before the removals and all others are
 /// looked at. What a peer says beside its history must not look like a second way on, nor like the only
 /// one if a removal which comes with it says that it is none.
@@ -361,8 +390,13 @@ fn settle(
     (kept, in_history): (&[Revision], usize),
     head: RevisionId,
     before: &Revoked,
+    notices: &Notices,
 ) -> (RevisionId, Revoked) {
     let ids: BTreeSet<RevisionId> = kept.iter().map(id_of).collect();
+    let before = &Revoked {
+        left: ends_of(notices, &ids),
+        ..before.clone()
+    };
     // As it can be written down, because the next start has nothing else to judge by.
     let revoke = |at| {
         let mut revoked = chain.revoke(head, at, before);
@@ -411,12 +445,66 @@ fn no_room(chain: &Chain<'_>, kept: &[Revision], head: RevisionId) -> Option<Sto
     (!fits).then_some(StoreError::TooManyBranches)
 }
 
+/// The verified notices, by the admission which each of them ends.
+type Notices = BTreeMap<RevisionId, LeaveNotice>;
+
+/// In the form for [`Revoked::left`], for a device which keeps only `kept`.
+fn ends_of(
+    notices: &Notices,
+    kept: &BTreeSet<RevisionId>,
+) -> BTreeMap<RevisionId, Option<RevisionId>> {
+    let last = |notice: &LeaveNotice| Some(notice.last_head).filter(|id| kept.contains(id));
+    (notices.iter())
+        .map(|(admission, notice)| (*admission, last(notice)))
+        .collect()
+}
+/// Reads and checks the notices again.
+fn read_notices(
+    connection: &Connection,
+    chain: &Chain<'_>,
+    group: GroupId,
+) -> Result<Notices, StoreError> {
+    let corrupt = |_| StoreError::InvalidState;
+    let mut statement = connection
+        .prepare("SELECT admission,wire FROM notices")
+        .map_err(corrupt)?;
+    let mut rows = statement.query([]).map_err(corrupt)?;
+    let mut notices = Notices::new();
+    while let Some(row) = rows.next().map_err(corrupt)? {
+        let admission = RevisionId(row.get(0).map_err(corrupt)?);
+        let wire: [u8; NOTICE_BYTES] = row.get(1).map_err(corrupt)?;
+        let notice = LeaveNotice::from_wire(&wire).map_err(|_| StoreError::InvalidState)?;
+        let valid = notice.admitted_at == admission
+            && chain.admits(admission, &notice.device)
+            && notice.verify(group).is_ok();
+        if !valid || notices.insert(admission, notice).is_some() {
+            return Err(StoreError::InvalidState);
+        }
+    }
+    Ok(notices)
+}
+/// Those which end a membership for the first time. A device can have signed several for the same one, with
+/// different heads. The first counts, and of those which come together always the same.
+fn first_notices<'a>(offered: impl Iterator<Item = &'a LeaveNotice>, known: &Notices) -> Notices {
+    let mut new = Notices::new();
+    for notice in offered.filter(|notice| !known.contains_key(&notice.admitted_at)) {
+        let first = new
+            .entry(notice.admitted_at)
+            .or_insert_with(|| notice.clone());
+        if notice.to_wire() < first.to_wire() {
+            *first = notice.clone();
+        }
+    }
+    new
+}
+
 struct Saved {
     group: GroupId,
     revisions: Vec<Revision>,
     ids: BTreeSet<RevisionId>,
     head: RevisionId,
     revoked: Revoked,
+    notices: Notices,
     version: i64,
 }
 
@@ -481,7 +569,7 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
         return Err(StoreError::InvalidState);
     }
     let version = number(connection, "PRAGMA user_version")?;
-    if ![FIRST_SCHEMA_VERSION, SCHEMA_VERSION].contains(&version) {
+    if !(FIRST_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&version) {
         return Err(StoreError::UnsupportedVersion);
     }
     let (saved_owner, group, head, digest): ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) = connection
@@ -533,26 +621,37 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
     {
         return Err(StoreError::InvalidState);
     }
-    let stays = |revoked: &Revoked| advance(&chain, &revisions, head, revoked) == head;
-    let (head, revoked) = if version == FIRST_SCHEMA_VERSION {
-        let none = Revoked::default();
-        if digest != first_digest_of(head, &ids) || !stays(&none) {
-            return Err(StoreError::InvalidState);
-        }
-        // What that version applied, except for the memberships which a removal or its signer does not mean.
-        settle(&chain, (&revisions, revisions.len()), head, &none)
-    } else {
-        let revoked = Revoked {
+    let mut notices = match version {
+        SCHEMA_VERSION => read_notices(connection, &chain, group)?,
+        _ => Notices::new(),
+    };
+    let known = match version {
+        FIRST_SCHEMA_VERSION => Revoked::default(),
+        _ => Revoked {
             removals: read_ids(connection, "SELECT id FROM removals")?,
             unkept: read_unkept(connection)?,
-        };
-        if digest != digest_of(head, &ids, &revoked)
-            || !is_consistent(&chain, head, &revoked)
-            || !stays(&revoked)
-        {
-            return Err(StoreError::InvalidState);
-        }
-        (head, revoked)
+            left: ends_of(&notices, &ids),
+        },
+    };
+    let expected = match version {
+        FIRST_SCHEMA_VERSION => first_digest_of(head, &ids),
+        SECOND_SCHEMA_VERSION => second_digest_of(head, &ids, &known),
+        _ => digest_of(head, &ids, &known),
+    };
+    let consistent = version == FIRST_SCHEMA_VERSION || is_consistent(&chain, head, &known);
+    if digest != expected || !consistent || advance(&chain, &revisions, head, &known) != head {
+        return Err(StoreError::InvalidState);
+    }
+    let (head, revoked) = if version == SCHEMA_VERSION {
+        (head, known)
+    } else {
+        // The second version has kept the notices inside of the revisions, and not looked at them. The first one
+        // has written down no removals. It applied them, except that a removal means only the
+        // memberships of its device and of its signer which it knew.
+        let embedded = chain.embedded_notices(group, ids.iter().copied());
+        notices = first_notices(embedded.into_iter(), &notices);
+        let all = (&revisions[..], revisions.len());
+        settle(&chain, all, head, &known, &notices)
     };
     drop(chain);
     Ok(Saved {
@@ -561,6 +660,7 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
         ids,
         head,
         revoked,
+        notices,
         version,
     })
 }
@@ -621,7 +721,7 @@ fn insert(
     added: &[Revision],
     head: RevisionId,
     ids: &BTreeSet<RevisionId>,
-    revoked: &Revoked,
+    (revoked, notices): (&Revoked, &Notices),
 ) -> rusqlite::Result<()> {
     for revision in added {
         connection.execute(
@@ -638,6 +738,12 @@ fn insert(
             params![gone, known.0],
         )?;
     }
+    for (admission, notice) in notices {
+        connection.execute(
+            "INSERT OR IGNORE INTO notices VALUES (?1,?2)",
+            params![admission.0, notice.to_wire()],
+        )?;
+    }
     connection.execute(
         "UPDATE local SET head=?1,digest=?2 WHERE id=1",
         params![head.0, digest_of(head, ids, revoked)],
@@ -645,11 +751,15 @@ fn insert(
     Ok(())
 }
 
-/// Brings a store of the first version to the present one, in one transaction.
+/// Brings a store of an earlier version to the present one, in one transaction.
 fn migrate(connection: &mut Connection, saved: &Saved) -> rusqlite::Result<()> {
     let transaction = connection.transaction()?;
-    transaction.execute_batch(REVOKED_TABLES)?;
-    insert(&transaction, &[], saved.head, &saved.ids, &saved.revoked)?;
+    if saved.version == FIRST_SCHEMA_VERSION {
+        transaction.execute_batch(REVOKED_TABLES)?;
+    }
+    transaction.execute_batch(NOTICES_TABLE)?;
+    let ended = (&saved.revoked, &saved.notices);
+    insert(&transaction, &[], saved.head, &saved.ids, ended)?;
     crash_point();
     transaction.commit()
 }
@@ -681,6 +791,12 @@ impl MembershipStore {
         if !member {
             return Err(StoreError::NotAMember);
         }
+        let embedded = chain.embedded_notices(group, ids.iter().copied());
+        let notices = first_notices(embedded.into_iter(), &Notices::new());
+        let revoked = Revoked {
+            left: ends_of(&notices, &ids),
+            ..Revoked::default()
+        };
         drop(chain);
 
         let paths = Paths::new(profile);
@@ -713,11 +829,12 @@ impl MembershipStore {
                 CREATE TABLE revisions (id BLOB PRIMARY KEY NOT NULL, wire BLOB NOT NULL);",
             )?;
             transaction.execute_batch(REVOKED_TABLES)?;
+            transaction.execute_batch(NOTICES_TABLE)?;
             transaction.execute(
                 "INSERT INTO local VALUES (1,?1,?2,?3,?3)",
                 params![owner, group.0, head.0],
             )?;
-            insert(&transaction, &revisions, head, &ids, &Revoked::default())?;
+            insert(&transaction, &revisions, head, &ids, (&revoked, &notices))?;
             transaction.commit()
         })();
         created.map_err(|_| StoreError::Storage)?;
@@ -731,7 +848,8 @@ impl MembershipStore {
             revisions,
             ids,
             head,
-            revoked: Revoked::default(),
+            revoked,
+            notices,
             poisoned: false,
         })
     }
@@ -783,6 +901,7 @@ impl MembershipStore {
             ids: saved.ids,
             head: saved.head,
             revoked: saved.revoked,
+            notices: saved.notices,
             poisoned: false,
         })
     }
@@ -792,7 +911,7 @@ impl MembershipStore {
     /// stored are ignored. The head moves as far as the history allows without choosing between
     /// branches.
     pub fn append(&mut self, offered: &[Revision]) -> Result<(), StoreError> {
-        self.append_with(offered, &[])
+        self.append_with(offered, &[], &[])
     }
 
     /// Stores the history which a peer stands at, and in the same transaction revisions from beside it,
@@ -805,23 +924,34 @@ impl MembershipStore {
         &mut self,
         history: &[Revision],
         beside: &[Revision],
+        notices: &[LeaveNotice],
     ) -> Result<(), StoreError> {
-        self.append_if(history, beside, |_| true).map(|_| ())
+        self.append_if((history, beside, notices), |_| true)
+            .map(|_| ())
     }
 
-    /// The same, but only if `accept` agrees with whom this device would trust then. Otherwise nothing is
-    /// stored, and this is false.
+    /// Takes over what devices have said about their own leaving. All of them have to be signed by their
+    /// devices, for this group. One which names no admission known here, or an earlier one of a device which
+    /// is listed again, has no effect and is not kept.
+    pub fn depart(&mut self, notices: &[LeaveNotice]) -> Result<(), StoreError> {
+        self.append_with(&[], &[], notices)
+    }
+
+    /// [`Self::append_with`], but only if `accept` agrees with whom this device would trust then. Otherwise
+    /// nothing is stored, and this is false.
     pub fn append_if(
         &mut self,
-        history: &[Revision],
-        beside: &[Revision],
+        (history, beside, notices): (&[Revision], &[Revision], &[LeaveNotice]),
         accept: impl FnOnce(&BTreeSet<[u8; 32]>) -> bool,
     ) -> Result<bool, StoreError> {
         self.healthy()?;
+        if (notices.iter()).any(|notice| notice.verify(self.group).is_err()) {
+            return Err(StoreError::Rejected(Rejection::InvalidSignature));
+        }
         let new = unknown(history, &self.ids)?;
         let known = self.ids.iter().chain(new.keys()).copied().collect();
         let others = unknown(beside, &known)?;
-        if new.is_empty() && others.is_empty() {
+        if new.is_empty() && others.is_empty() && notices.is_empty() {
             return Ok(accept(&self.trusted_members()?));
         }
         let stored = self.revisions.len();
@@ -833,9 +963,23 @@ impl MembershipStore {
         let chain =
             Chain::evaluate_histories(3, self.group, &all, POLICY).map_err(|_| StoreError::Full)?;
         require_accepted(&chain, new.keys().chain(others.keys()))?;
+        // A notice needs no room, but the admission which it ends has to be kept.
+        let embedded = chain.embedded_notices(self.group, all[stored..].iter().map(id_of));
+        let good = notices.iter();
+        let good = good.filter(|notice| chain.admits(notice.admitted_at, &notice.device));
+        // Whoever repeats an old one changes nothing, not even what is stored.
+        let good = good.filter(|notice| chain.is_about_the_last(self.head, notice));
+        let left = first_notices(good.chain(embedded), &self.notices);
+        let left_of = |kept: usize| -> Notices {
+            let known = |id: &RevisionId| all[..kept].iter().any(|known| id_of(known) == *id);
+            let left = left.iter().filter(|(admission, _)| known(admission));
+            left.map(|(id, notice)| (*id, notice.clone())).collect()
+        };
         let settled = |kept: usize| {
-            let kept = (&all[..kept], kept.min(in_history));
-            settle(&chain, kept, self.head, &self.revoked)
+            let part = (&all[..kept], kept.min(in_history));
+            let mut notices = self.notices.clone();
+            notices.extend(left_of(kept));
+            settle(&chain, part, self.head, &self.revoked, &notices)
         };
         let too_many = |kept: usize| no_room(&chain, &all[..kept], settled(kept).0);
         // Everything, or the history alone, or nothing but whom the removals take out.
@@ -851,25 +995,45 @@ impl MembershipStore {
         if !accept(&chain.trusted_members(head, &revoked)) {
             return Ok(false);
         }
+        let left = left_of(kept);
         drop(chain);
         if kept > stored || revoked != self.revoked {
-            self.commit(&all[stored..kept], head, revoked)?;
+            self.commit(&all[stored..kept], head, revoked, left)?;
         }
         refused.map_or(Ok(true), Err)
     }
 
-    /// Stores `added`, which have been judged, with where they lead.
+    /// Whether this notice, or another one for the same membership, has ended the last membership of its
+    /// device.
+    pub fn is_over(&self, notice: &LeaveNotice) -> Result<bool, StoreError> {
+        let stored = self.notices.get(&notice.admitted_at);
+        Ok(stored.is_some_and(|stored| stored.device == notice.device)
+            && !self.trusted_members()?.contains(&notice.device)
+            && self.chain()?.is_about_the_last(self.head, notice))
+    }
+
+    /// The members of the list which have left, each with its own word for it.
+    pub fn departed(&self) -> Result<Vec<&LeaveNotice>, StoreError> {
+        let chain = self.chain()?;
+        let current = |notice: &&LeaveNotice| {
+            chain.admission(self.head, &notice.device) == Some(notice.admitted_at)
+        };
+        Ok(self.notices.values().filter(current).collect())
+    }
+
+    /// Stores `added`, which have been judged, with where they lead. `left` are the new notices.
     fn commit(
         &mut self,
         added: &[Revision],
         head: RevisionId,
         revoked: Revoked,
+        left: Notices,
     ) -> Result<(), StoreError> {
         let mut ids = self.ids.clone();
         ids.extend(added.iter().map(id_of));
         let committed = (|| {
             let transaction = self.connection.transaction()?;
-            insert(&transaction, added, head, &ids, &revoked)?;
+            insert(&transaction, added, head, &ids, (&revoked, &left))?;
             crash_point();
             transaction.commit()
         })();
@@ -882,6 +1046,7 @@ impl MembershipStore {
         self.ids = ids;
         self.head = head;
         self.revoked = revoked;
+        self.notices.extend(left);
         #[cfg(test)]
         self.assert_it_opens_again();
         Ok(())
@@ -895,6 +1060,7 @@ impl MembershipStore {
             .expect("an owner");
         let saved = load(&self.connection, &owner).expect("what was written is accepted");
         assert!(saved.head == self.head && saved.revoked == self.revoked);
+        assert!(saved.notices == self.notices);
     }
 
     #[cfg(test)]

@@ -124,10 +124,14 @@ pub struct Revoked {
     /// the last kept revision which its remover knew. More is not needed to judge whom they take out here,
     /// and on which changes they build.
     pub unkept: BTreeSet<([u8; 32], RevisionId)>,
+    /// The memberships which their own devices have ended by leaving, by the revision which has added the
+    /// device, each with the last head which the device says it has known. None if that head is not known
+    /// here: then nobody can tell which of its changes are later than that.
+    pub left: BTreeMap<RevisionId, Option<RevisionId>>,
 }
 impl Revoked {
     pub fn len(&self) -> usize {
-        self.removals.len() + self.unkept.len()
+        self.removals.len() + self.unkept.len() + self.left.len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -509,16 +513,24 @@ impl<'a> Chain<'a> {
         }
     }
 
-    /// Whether an applied removal has ended the membership which `key` has at `at`. One which follows
-    /// `but_for` does not count.
+    /// Whether the membership which `key` has at `at` has ended, by an applied removal or because the device has
+    /// left. If the question is whether the device could still sign `signed`, an end does not count which
+    /// came after that for certain: a removal which follows it, or a notice which names it as known.
     fn is_out(
         &self,
         at: RevisionId,
         key: &[u8; 32],
         revoked: &Revoked,
-        but_for: Option<RevisionId>,
+        signed: Option<RevisionId>,
     ) -> bool {
-        let counts = |removal| but_for.is_none_or(|change| !self.is_ancestor(change, removal));
+        let counts = |end| signed.is_none_or(|change| !self.is_ancestor(change, end));
+        if !revoked.left.is_empty()
+            && let Some(admission) = self.admission(at, key)
+            && let Some(last) = revoked.left.get(&admission)
+            && (signed.is_none() || last.is_some_and(counts))
+        {
+            return true;
+        }
         let kept = (revoked.removals.iter()).filter(|removal| {
             (self.accepted.get(removal)).is_some_and(|node| node.removed == Some(*key))
         });
@@ -533,7 +545,8 @@ impl<'a> Chain<'a> {
     }
     /// Whether a device which is out here has approved this change, as the remover or for the new device. The
     /// own head must not follow it. A change on which the removal itself builds is older than that, and
-    /// whoever has signed the removal has accepted it.
+    /// whoever has signed the removal has accepted it. The same holds for one which a device had known when
+    /// it left.
     pub(super) fn is_by_revoked(&self, change: RevisionId, revoked: &Revoked) -> bool {
         self.approver(change)
             .is_some_and(|(by, parent)| self.is_out(parent, &by, revoked, Some(change)))
@@ -553,7 +566,8 @@ impl<'a> Chain<'a> {
     /// arrives **together** with the removal of its signer counts, as if it had come first: it only
     /// narrows access, and whoever delivers the two could have delivered them one after the other. A
     /// removal by a device which was out before it arrived has no effect, and gets none by a later
-    /// pairing of that device. Nor has one which ends no membership at `to`: see [`Self::puts_out`].
+    /// pairing of that device. Except if that one has left itself, and says that it knew the removal. Nor
+    /// has one which ends no membership at `to`: see [`Self::puts_out`].
     ///
     /// Removals which were known but had no effect are judged again each time, because their signer
     /// may have become a member here meanwhile. This makes the result the same as if they came now.
@@ -574,7 +588,7 @@ impl<'a> Chain<'a> {
             };
             history.contains(&admission)
                 && self.admission(at, &signer) == Some(admission)
-                && !self.is_revoked(at, &signer, before)
+                && !self.is_out(at, &signer, before, Some(removal))
         };
         let mut revoked = before.clone();
         for (id, node) in &self.accepted {
@@ -591,37 +605,78 @@ impl<'a> Chain<'a> {
     }
 
     /// The devices which were removed and are not trusted at `at`, the latest first, each with the
-    /// removal which has ended its last membership. One whose removal could not be kept is left out.
+    /// removal which has ended its last membership. One whose removal could not be kept is left out, and
+    /// one which has ended that membership by itself: it knows that.
     pub(super) fn dismissed(
         &self,
         at: RevisionId,
         revoked: &Revoked,
     ) -> Vec<([u8; 32], RevisionId)> {
-        let trusted = self.trusted_members(at, revoked);
-        let elsewhere = revoked.removals.iter().copied();
-        let elsewhere = elsewhere.filter(|removal| self.ends_at(at, *removal));
-        // After a removal in its own history, a device which is listed has come back.
+        let height = |removal: &RevisionId| self.accepted[removal].body.height;
         let listed = |key: &[u8; 32]| {
             let own = self.revision(at);
             own.is_some_and(|own| find(own, key).is_some())
         };
+        let elsewhere = revoked.removals.iter().copied();
+        let elsewhere = elsewhere.filter(|removal| self.ends_at(at, *removal));
+        // After a removal in its own history, a device which is listed has come back.
         let own = (self.lineage(at)).filter(|removal| {
             let removed = self.accepted[removal].removed;
             removed.is_some_and(|key| !listed(&key))
         });
-        let height = |removal: &RevisionId| self.accepted[removal].body.height;
         let mut removals: Vec<RevisionId> = elsewhere.chain(own).collect();
         removals.sort_by_key(|removal| std::cmp::Reverse(height(removal)));
-        let mut out: Vec<([u8; 32], RevisionId)> = Vec::new();
+        let (mut seen, mut out) = (self.trusted_members(at, revoked), Vec::new());
         for removal in removals {
-            if let Some(key) = self.accepted[&removal].removed
-                && !trusted.contains(&key)
-                && out.iter().all(|(known, _)| *known != key)
+            let Node { body, removed } = &self.accepted[&removal];
+            if let Some(key) = *removed
+                && seen.insert(key)
             {
-                out.push((key, removal));
+                let member_at = match listed(&key) {
+                    true => Some(at),
+                    false => body.parents.first().copied(),
+                };
+                let admission = member_at.and_then(|at| self.admission(at, &key));
+                if admission.is_none_or(|admission| !revoked.left.contains_key(&admission)) {
+                    out.push((key, removal));
+                }
             }
         }
         out
+    }
+
+    /// Whether `at` has made `key` a member: the only kind of revision which a notice can end.
+    pub(super) fn admits(&self, at: RevisionId, key: &[u8; 32]) -> bool {
+        self.revision(at).is_some_and(|body| {
+            let earlier = body.parents.first().and_then(|id| self.revision(*id));
+            find(body, key).is_some() && earlier.is_none_or(|before| find(before, key).is_none())
+        })
+    }
+
+    /// Whether the membership which this notice ends is the last one of its device as far as `at` tells.
+    pub(super) fn is_about_the_last(&self, at: RevisionId, notice: &LeaveNotice) -> bool {
+        (self.lineage(at).find(|id| self.admits(*id, &notice.device))).is_none_or(|last| {
+            last == notice.admitted_at || !self.is_ancestor(notice.admitted_at, last)
+        })
+    }
+
+    /// The notices inside these accepted revisions which end a membership. Only a removal of the device itself
+    /// can carry one. If any other could, a device would still be in the list after it, and could go on to
+    /// change that list for those who come later, while all others count it as gone.
+    pub(super) fn embedded_notices(
+        &self,
+        group: GroupId,
+        within: impl Iterator<Item = RevisionId>,
+    ) -> Vec<&'a LeaveNotice> {
+        within
+            .filter_map(|id| self.accepted.get(&id))
+            .flat_map(|Node { body, removed }| {
+                let own = move |notice: &&LeaveNotice| *removed == Some(notice.device);
+                body.leave_notices.iter().filter(own)
+            })
+            .filter(|notice| self.admits(notice.admitted_at, &notice.device))
+            .filter(|notice| notice.verify(group).is_ok())
+            .collect()
     }
 
     /// These removals in the form for [`Revoked::unkept`], for a device which keeps only `kept`.
