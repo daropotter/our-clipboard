@@ -783,6 +783,7 @@ def group_scenario(env):
 
     assert notify(0).split("Told:")[1].split()[0] == fingerprints["a"], f"{current_step}: a was not told"
     assert not farewell.exists(), "a delivered notice was kept"
+    assert "No member is waiting" in notify(0), f"{current_step}: somebody was still to be told"
     a.wait_log("The other device has left the group.")
     a.wait_state("membership_refused")
     a.pause()
