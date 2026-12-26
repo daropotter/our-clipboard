@@ -1141,3 +1141,112 @@ fn a_client_which_does_not_run_has_its_own_exit_code() {
         assert_eq!(status(args).0, Some(2), "{args:?}");
     }
 }
+
+/// An explicit owner-only key file, without touching the OS credential store.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn an_explicit_key_file_initializes_and_opens_a_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config");
+    let key = root.path().join("server.key");
+    let other = root.path().join("other.key");
+    let call = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_our-clipboard"))
+            .args(args)
+            .current_dir(root.path())
+            .env("OUR_CLIPBOARD_CONFIG_DIR", &config)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let (code, stdout, stderr) = call(&[
+        "identity",
+        "init",
+        "--profile",
+        "server",
+        "--key-file",
+        "--help",
+    ]);
+    assert_eq!(code, Some(2));
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("Usage: our-clipboard identity"), "{stderr}");
+    assert!(!root.path().join("--help").exists());
+    assert!(!config.join("server").exists());
+    let key_text = key.to_str().unwrap().to_owned();
+    let init = [
+        "identity",
+        "init",
+        "--profile",
+        "server",
+        "--key-file",
+        &key_text,
+    ];
+    let (code, stdout, stderr) = call(&init);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+    assert!(
+        stdout.contains("Client device identity: ed25519-sha256-v1:"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("Storage: owner-only key file {key_text}")),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("OCSK"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let marker = config.join("server/identity.key-file");
+    assert!(
+        std::fs::read_to_string(&marker)
+            .unwrap()
+            .ends_with(&key_text)
+    );
+    let show = ["identity", "show", "--profile", "server"];
+    assert_eq!(call(&show), (Some(0), stdout.clone(), String::new()));
+    assert_eq!(call(&init), (Some(0), stdout, String::new()));
+    let other_text = other.to_str().unwrap().to_owned();
+    let (code, _, stderr) = call(&[
+        "identity",
+        "init",
+        "--profile",
+        "server",
+        "--key-file",
+        &other_text,
+    ]);
+    assert_eq!(code, Some(2));
+    assert!(
+        stderr.contains("Identity configuration could not be accessed safely."),
+        "{stderr}"
+    );
+    assert!(!other.exists());
+    let (code, _, stderr) = call(&["identity", "init", "--profile", "server"]);
+    assert_eq!(code, Some(2));
+    assert!(
+        stderr.contains("Identity configuration could not be accessed safely."),
+        "{stderr}"
+    );
+    let (code, _, stderr) = call(&[
+        "identity",
+        "show",
+        "--profile",
+        "server",
+        "--key-file",
+        &key_text,
+    ]);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("only for init"), "{stderr}");
+    std::fs::remove_file(&key).unwrap();
+    let (code, _, stderr) = call(&show);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("Identity is missing."), "{stderr}");
+    assert!(!key.exists());
+}

@@ -274,8 +274,9 @@ its whole life:
 - **It never opens the clipboard**, not even to look for changes, and it never sends anything which is copied
   there. It needs no display and no desktop session. So `--replace-clipboard` is not needed, and refused.
 - It is a full member all the same: pair it like every other one. It **can read each text which it passes on**, and
-  holds the latest one in memory until its TTL ends. The device key is in the system credential store, which has to
-  be there and unlocked, on Linux a Secret Service. Without a desktop you have to provide that.
+  holds the latest one in memory until its TTL ends. The device key is in the system credential store (which has to
+  be there and unlocked, on Linux a Secret Service), or in the explicit key file of a profile bound with
+  `identity init --key-file`. Without a desktop you have to provide one of those.
 - It tells each source `skipped`, because there is no clipboard. That is final: the source does not send the text
   to it again, and does not wait for it either. It never counts as `applied`. An
   [older version](#versions-in-a-group) of a source hears nothing, and sends the text every half second until its

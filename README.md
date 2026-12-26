@@ -322,15 +322,21 @@ An explicit `init` creates a client Ed25519 signing key in the platform credenti
 store: Windows Credential Manager, macOS Keychain, or Linux Secret Service.
 Repeated initialization and later processes keep the same public fingerprint.
 `show` never generates a key. Locked/unavailable stores, corrupt records, and a
-key that differs from its saved public pin fail without replacement or plaintext
+key that differs from its saved public pin fail without replacement or automatic
 file fallback. The CLI prints the fingerprint, never seed/key bytes.
 
-The configuration directory holds only a versioned public-key pin and an empty
-profile lock; writes are serialized and public pins are created atomically without
-overwriting existing metadata. If credential saving succeeded before a crash but
-the public pin was not created, explicit initialization recovers the pin from that
-same credential. A missing credential with an existing pin requires recovery,
-not automatic key rotation. Replacement/reset/export commands are not provided.
+For a server without a usable OS credential service, `identity init --profile NAME
+--key-file FILE` explicitly binds that profile to one owner-only key file instead;
+see [peer trust](docs/PEER-TRUST.md). A key file is never selected without that
+explicit flag.
+
+The configuration directory holds a versioned public-key pin, an empty profile
+lock, and for a key-file profile the bound path marker; writes are serialized and
+public pins are created atomically without overwriting existing metadata. If
+credential saving succeeded before a crash but the public pin was not created,
+explicit initialization recovers the pin from that same credential. A missing
+credential with an existing pin requires recovery, not automatic key rotation.
+Replacement/reset/export commands are not provided.
 
 Profiles accept 1–64 ASCII letters/digits/hyphens/underscores. The default metadata
 root is the platform configuration location; `OUR_CLIPBOARD_CONFIG_DIR` explicitly
