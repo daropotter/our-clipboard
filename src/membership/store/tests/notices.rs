@@ -326,3 +326,32 @@ fn what_a_device_has_signed_before_it_left_counts_in_every_order() {
         }
     }
 }
+
+/// There is no room for the pairing of a device which has left again. Then its notice means nothing here,
+/// and a store which kept it would not open any more.
+#[test]
+fn a_notice_is_not_kept_without_the_membership_which_it_ends() {
+    let _serial = serial();
+    let history = base();
+    let directory = profile();
+    let mut store = of(&directory, &history);
+    let base = &history[2];
+    store.append(&[join(base, OWNER, 5, false)]).unwrap();
+    let others: Vec<_> = (10..17)
+        .map(|new| join(&history[0], OWNER, new, false))
+        .collect();
+    store.append(&others).unwrap();
+    let added = join(base, OWNER, 8, false);
+    let notice = leaves(8, &added, &added);
+    let refused = store.append_with(
+        std::slice::from_ref(&added),
+        &[],
+        std::slice::from_ref(&notice),
+    );
+    assert_eq!(refused, Err(E::TooManyBranches));
+    // Beside the history, that is no reason to refuse it.
+    store.append_with(&[], &[added], &[notice]).unwrap();
+    drop(store);
+    let store = open(directory.path()).unwrap();
+    assert!(departed(&store).is_empty() && store.revoked().unwrap().left.is_empty());
+}
