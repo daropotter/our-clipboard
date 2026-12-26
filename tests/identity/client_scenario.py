@@ -748,7 +748,10 @@ def group_scenario(env):
     assert head("a") == head("b") != agreed, "members disagree after a removal"
     for side in "ab":
         assert "REMOVED in another version" in show(side), f"{current_step}: {side} forgot the removal"
-    assert "NOT A MEMBER" in show("d"), f"{current_step}: d did not store its removal"
+    # Both had met the other side of the split, so they could check it, and say why they are refused.
+    for client, side in zip(gone, "cd"):
+        assert "NOT A MEMBER" in show(side), f"{current_step}: {side} did not store its removal"
+        assert client.log("This device is not a member of the group."), f"{current_step}: {side} gives no reason"
     remove("a", "c")
     assert "REMOVED" not in show("a"), f"{current_step}: c is still listed"
 
