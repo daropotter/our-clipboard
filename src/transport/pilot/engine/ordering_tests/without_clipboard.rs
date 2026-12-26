@@ -138,6 +138,7 @@ fn a_session_without_a_clipboard_cannot_open_one() {
         unreported: false,
         follows_baseline: false,
         opened: opened.clone(),
+        too_large: Default::default(),
     }));
     assert_eq!(open_clipboard(&without).err(), Some(Error::Setup));
     assert!(!opened.load(Ordering::Relaxed));
