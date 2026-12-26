@@ -418,7 +418,13 @@ fn a_removal_of_an_earlier_membership_of_its_signer_does_not_say_that_either() {
     let junk = join(&higher, 5, 9, false);
     let mut member = Device::new(LOST, &again);
     let shown = |member: &mut Device, old: &Revision, beside: &[Revision]| {
-        let script = [hello(4, old).to_wire(), batch(from_ref(old)), batch(beside)].concat();
+        let script = [
+            hello(4, old).to_wire(),
+            batch(from_ref(old)),
+            batch(beside),
+            notices_message(&[]),
+        ]
+        .concat();
         let (from, all) = (introduction(LOST), Contents::WithRemovals);
         let met = meet_with(
             member.shared(),
