@@ -74,7 +74,7 @@ def systemctl(*args):
 
 def unit(unit=UNIT):
     """Without the start limit, which only counts how often this scenario logs in."""
-    names = ("ActiveState", "SubState", "Result", "NRestarts", "MainPID", "ExecMainStatus")
+    names = ("ActiveState", "SubState", "Result", "NRestarts", "MainPID", "ExecMainPID", "ExecMainStatus")
     shown = systemctl("show", unit, "--property=" + ",".join(names)).stdout.decode()
     return dict(line.split("=", 1) for line in shown.splitlines())
 
@@ -306,11 +306,14 @@ def scenario():
     session = next(s["session"] for s in sessions if s["user"] == USER and s.get("class", "user") == "user")
     path = "/org/freedesktop/login1/session/" + "".join(c if c.isalnum() and (i or not c.isdigit()) else f"_{ord(c):02x}"
                                                        for i, c in enumerate(session))
-    for locked, state in (("true", "idle"), ("false", "ready")):
+    def lock(locked):
         result = as_user("busctl", "call", "org.freedesktop.login1", path, "org.freedesktop.login1.Session",
-                         "SetLockedHint", "b", locked)
+                         "SetLockedHint", "b", str(locked).lower())
         assert result.returncode == 0, result.stderr.decode()
-        wait_state(state)
+    lock(True)
+    wait_state("idle")
+    lock(False)
+    wait_state("ready")
 
     step("journal")
     wait_for(lambda: "Applied peer event." in journal(), "the output of the client")
@@ -324,6 +327,13 @@ def scenario():
     time.sleep(1)
     after = unit()
     assert (after["SubState"], after["Result"], after["NRestarts"]) == ("dead", "success", "0"), after
+
+    step("start-while-locked")
+    lock(True)
+    assert systemctl("start", UNIT).returncode == 0
+    wait_state("idle")
+    lock(False)
+    wait_state("ready")
 
     step("logout-stops-the-client")
     logout()
@@ -341,6 +351,34 @@ def scenario():
     wait_for(lambda: unit()["SubState"] == "running", "restart", 80)
     assert time.monotonic() - crashed > 50, f"{current_step}: restarted at once"
     assert unit()["NRestarts"] == "1", unit()
+    wait_state("ready")
+
+    step("a-late-desktop-is-waited-for")
+    logout()
+    # A compositor which does not answer, as at a login which is not finished.
+    systemctl("set-environment", "WAYLAND_DISPLAY=wayland-late")
+    login()
+    wait_for(lambda: "WAITING for the clipboard" in journal(), "the reason of the wait")
+    logout()
+    ended = unit()
+    assert (ended["SubState"], ended["Result"], ended["NRestarts"]) == ("dead", "success", "0"), ended
+    login()
+    waiting = time.monotonic()
+    wait_for(lambda: journal().count("WAITING for the clipboard") == 2, "the reason of the wait")
+    process = unit()["MainPID"]
+    refused = cli("client", "run", "--config", str(LAUNCH), code=2, WAYLAND_DISPLAY="wayland-late",
+                  XDG_SESSION_TYPE="wayland")
+    assert "WAITING" not in refused, f"{current_step}: an ordinary client waited"
+    systemctl("unset-environment", "WAYLAND_DISPLAY")
+    time.sleep(100)
+    assert status()["running"] is False and unit()["MainPID"] == process, unit()
+    # Then the same process becomes a client, which says what is wrong. That is no crash.
+    wait_for(lambda: unit()["SubState"] == "failed", "the end of the wait", 40)
+    assert time.monotonic() - waiting > 115, f"{current_step}: gave up early"
+    assert (unit()["ExecMainPID"], unit()["ExecMainStatus"], unit()["NRestarts"]) == (process, "2", "0"), unit()
+    assert "not waiting any longer" in journal(), journal()
+    logout()
+    login()
     wait_state("ready")
 
     step("pause-marker-is-not-restarted")

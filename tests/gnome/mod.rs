@@ -7,6 +7,10 @@ use std::{
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
+use wayland_client::{
+    Connection, Dispatch, QueueHandle,
+    protocol::wl_registry::{self, WlRegistry},
+};
 
 const LOCAL: &str = "Synthetic local copy";
 const REMOTE: &str = "Synthetic received text";
@@ -23,6 +27,44 @@ fn observes(session: &mut ClipboardSession, expected: Option<&str>, what: &str) 
         None => SOON,
     });
     assert!(observed.unwrap().as_deref() == expected, "{what}");
+}
+
+#[derive(Default)]
+struct Seats(usize);
+impl Dispatch<WlRegistry, ()> for Seats {
+    fn event(
+        seats: &mut Self,
+        _: &WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global { interface, .. } = event {
+            seats.0 += usize::from(interface == "wl_seat");
+        }
+    }
+}
+
+/// So the client does not have to refuse several seats, which have separate clipboards elsewhere.
+/// Not even a remote desktop, which has input devices and a selection of its own, adds one.
+#[test]
+#[ignore = "replaces the clipboard; requires a disposable graphical session"]
+fn gnome_has_one_seat_and_one_clipboard() {
+    let Some(mut external) = external() else {
+        return;
+    };
+    let _remote_desktop = Owner::start(Mode::Unicode, 0);
+    assert!(
+        external.get_text().unwrap() == UNICODE,
+        "a clipboard of its own"
+    );
+    let connection = Connection::connect_to_env().unwrap();
+    let mut queue = connection.new_event_queue();
+    connection.display().get_registry(&queue.handle(), ());
+    let mut seats = Seats::default();
+    queue.roundtrip(&mut seats).unwrap();
+    assert_eq!(seats.0, 1);
 }
 
 /// Mutter keeps the text of a program which has ended, as a new owner. Sending it again would give
@@ -192,10 +234,10 @@ fn a_pilot_needs_the_extension_and_says_why() {
     }
     let directory = tempfile::tempdir().unwrap();
     let offer = directory.path().join("own.offer");
+    let executable = std::env::var_os("OUR_CLIPBOARD_TEST_CLI")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_our-clipboard").into());
     let pilot = |bus: Option<&Bus>| -> Output {
-        let executable = std::env::var_os("OUR_CLIPBOARD_TEST_CLI")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_our-clipboard").into());
-        let mut command = Command::new(executable);
+        let mut command = Command::new(&executable);
         command
             .args(["pilot", "--replace-clipboard", "--side", "a"])
             .args(["--relay", "wss://relay.invalid/our-clipboard/v1"])
@@ -235,4 +277,9 @@ fn a_pilot_needs_the_extension_and_says_why() {
         .build()
         .unwrap();
     refused(pilot(Some(&bus)), "belongs to another version");
+    let probe = Command::new(&executable)
+        .args(["watch-probe", "--observe-clipboard", "1"])
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+        .output();
+    refused(probe.unwrap(), "belongs to another version");
 }

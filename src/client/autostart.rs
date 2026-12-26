@@ -19,6 +19,9 @@ mod systemd;
 #[cfg(any(target_os = "linux", all(unix, test)))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod units;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod wait;
 
 use super::{Saved, session_options, stored, value, without_clipboard};
 use crate::transport::pilot::{host::launch_options, unattended};
@@ -86,6 +89,8 @@ pub(super) fn run(args: &[&str]) -> Result<String, &'static str> {
             })
         }
         ["disable", rest @ ..] => platform::disable(&profile(rest)?),
+        #[cfg(target_os = "linux")]
+        ["start", "--config", file] => Err(wait::run(file)),
         _ => Err(USAGE),
     }
 }

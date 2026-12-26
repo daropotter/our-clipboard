@@ -3,7 +3,9 @@
 
 Every process, key, approval and clipboard belongs to this disposable container.
 With OUR_CLIPBOARD_TEST_SCENARIO=group only the group part runs. OUR_CLIPBOARD_TEST_WAYLAND=1
-then gives side a the native clipboard of a private headless Sway instead of X11.
+then gives side a the native clipboard of a private headless Sway instead of X11, or of GNOME
+with OUR_CLIPBOARD_TEST_COMPOSITOR=gnome. With OUR_CLIPBOARD_TEST_SCENARIO=gnome only two GNOME
+sessions with a lock screen meet, each on its own buses.
 """
 import hashlib
 import json
@@ -32,7 +34,9 @@ TTL_MS = 15000
 DISPLAYS = {"a": ":91", "b": ":92", "c": ":93", "d": ":94"}
 GROUP_ONLY = os.environ.get("OUR_CLIPBOARD_TEST_SCENARIO") == "group"
 WAYLAND = os.environ.get("OUR_CLIPBOARD_TEST_WAYLAND") == "1"
-wayland_env = {}
+COMPOSITOR = os.environ.get("OUR_CLIPBOARD_TEST_COMPOSITOR", "sway")
+GNOME_ONLY = os.environ.get("OUR_CLIPBOARD_TEST_SCENARIO") == "gnome"
+native_env = {}  # Of the displays which are no X11 servers.
 children, handles = [], []
 current_step = "setup"
 root = None
@@ -77,8 +81,7 @@ def display_env(display, base):
     env = dict(base, DISPLAY=display, XDG_SESSION_TYPE="x11")
     env.pop("WAYLAND_DISPLAY", None)
     env.pop("WAYLAND_SOCKET", None)
-    if display == DISPLAYS["a"]:
-        env.update(wayland_env)
+    env.update(native_env.get(display, {}))
     return env
 
 
@@ -101,8 +104,8 @@ def relay_url():
     return f"wss://127.0.0.1:{PORT}/our-clipboard/v1"
 
 
-def launch_file(name, side, *, peer="remote", saved=False, group=None, prefix="pilot", owner=None):
-    """`group`: the prefix of the profiles of the group members, as `prefix` for a pair."""
+def launch_file(name, side, *, peer="remote", saved=False, group=None, prefix="pilot", owner=None, more=()):
+    """`group`: the prefix of the profiles of the group members, as `prefix` for a pair. `more`: other settings."""
     settings = root / f"{name}.json"
     data = {
         "version": 1, "approved_pair": True, "identity_profile": f"{prefix}-{side}", "peer_name": peer,
@@ -113,6 +116,7 @@ def launch_file(name, side, *, peer="remote", saved=False, group=None, prefix="p
         for field in ("approved_pair", "peer_name"):
             del data[field]
         data.update(group=True, identity_profile=f"{group}-{side}", idle_file=f"{name}.idle")
+    data.update(more)
     if not saved:
         data.update(relay=relay_url(), relay_ca="relay.pem")
     settings.write_text(json.dumps(data))
@@ -124,10 +128,12 @@ def launch_file(name, side, *, peer="remote", saved=False, group=None, prefix="p
 
 class Client:
     """One `client run` under strace; `name` keeps its files apart."""
-    def __init__(self, name, side, env, *, peer="remote", saved=False, group=None, prefix="pilot", user=None):
-        """`saved`: no relay in the launch file and no consent flag. `user`: who runs it, if not this one."""
+    def __init__(self, name, side, env, *, peer="remote", saved=False, group=None, prefix="pilot", user=None, more=(),
+                 command=("run",)):
+        """`saved`: no relay in the launch file and no consent flag. `user`: who runs it, if not this one. `command`: one
+        which becomes `client run`, and takes no consent flag either."""
         self.name, self.side = name, side
-        settings = launch_file(name, side, peer=peer, saved=saved, group=group, prefix=prefix, owner=user)
+        settings = launch_file(name, side, peer=peer, saved=saved, group=group, prefix=prefix, owner=user, more=more)
         self.profile = Path(env["OUR_CLIPBOARD_CONFIG_DIR"]) / json.loads(settings.read_text())["identity_profile"]
         self.trace = root / f"{name}.trace"
         self.trace.touch()
@@ -135,9 +141,9 @@ class Client:
             shutil.chown(self.trace, user)
         self.log_path = root / f"{name}.log"
         self.status_path = root / f"{name}.jsonl"
-        consent = [] if saved else ["--replace-clipboard"]
+        consent = [] if saved or command != ("run",) else ["--replace-clipboard"]
         self.process = spawn(["strace", "-f", "-qq", "-e", "trace=listen,connect,bind", "-o", str(self.trace),
-                              binary, "client", "run", "--config", str(settings), *consent],
+                              binary, "client", *command, "--config", str(settings), *consent],
                              env=display_env(DISPLAYS[side], env), log=self.log_path, out=self.status_path, user=user)
 
     def log(self, label):
@@ -258,11 +264,11 @@ def initialize(profile, env, **user):
     return result.stdout.decode().splitlines()[0].split(": ", 1)[1]
 
 
-def issue(profile, offer, room, side, env, user=None):
+def issue(profile, offer, room, side, env, user=None, display=":91"):
     """A real signed offer, from a pilot which is stopped as soon as it has saved it."""
     maker = spawn([binary, "pilot", "--replace-clipboard", "--relay", relay_url(), "--room", room, "--side", side,
                    "--identity-profile", profile, "--offer", str(offer), "--peer-offer", str(root / "never.offer"),
-                   "--max-drift-ppm", "1000", "--clock-granularity-ms", "1"], env=display_env(":91", env), user=user)
+                   "--max-drift-ppm", "1000", "--clock-granularity-ms", "1"], env=display_env(display, env), user=user)
     wait_for(lambda: offer.exists() and len(offer.read_bytes()) > 154
              and len(offer.read_bytes()) == 154 + int.from_bytes(offer.read_bytes()[86:90], "big"), "signed offer")
     maker.kill()
@@ -701,7 +707,7 @@ def group_scenario(env):
         assert "X11-unix" not in a.trace.read_text(), "the Wayland member connected to X11"
     print("Group scenario passed: pairing, copies both ways, Idle, relay restart, member restart, Pause, "
           "a third and a fourth member without a question to the running ones, receipts of each and a refused link"
-          + (" between Sway and X11." if WAYLAND else "."))
+          + (f" between {COMPOSITOR} and X11." if WAYLAND else "."))
 
 
 def upgrade_scenario(env):
@@ -800,6 +806,211 @@ def upgrade_scenario(env):
     assert trust().items() >= approvals.items(), "the pair changed an approval"
     print("Upgrade scenario passed: interruption, one group without a code, continued clock, copies both ways, "
           "unchanged approvals and a pair which still works.")
+
+
+def gnome_scenario(env):
+    """Two approved clients, each in a GNOME session of its own. What a lock does here is done by GNOME."""
+    from gnome_session import GnomeSession
+    step("gnome-sessions")
+    sessions, envs = {}, {}
+    for side in "ab":
+        session = sessions[side] = GnomeSession(root / f"gnome-{side}", spawn, os.environ)
+        # An X11 server stays reachable, which nothing here may use.
+        native_env[DISPLAYS[side]] = dict(session.env, DISPLAY=DISPLAYS["c"])
+        envs[side] = display_env(DISPLAYS[side], env)
+        subprocess.run(["gnome-keyring-daemon", "--unlock", "--components=secrets"], env=envs[side], check=True,
+                       timeout=10, input=secrets.token_urlsafe(32).encode() + b"\n", capture_output=True)
+        wait_for(lambda: inspect(side, "check-display"), "the clipboard of a session")
+
+    step("gnome-extension-is-needed")
+    sessions["a"].enable(False)
+    config = str(launch_file("a-refused", "a"))
+
+    def stored():
+        places = Path(envs["a"]["OUR_CLIPBOARD_CONFIG_DIR"]), Path(envs["a"]["HOME"], ".local/share/keyrings")
+        return {path: path.read_bytes() if path.is_file() else None for place in places for path in place.rglob("*")}
+    before = stored()
+    assert before, "no credential store"
+    # Neither an identity nor a token is there yet, and nobody has asked for one.
+    no_token = {key: value for key, value in envs["a"].items() if key != "OUR_CLIPBOARD_RELAY_TOKEN"}
+    refused = subprocess.run(["strace", "-f", "-qq", "-e", "trace=connect", "-o", str(root / "refused.trace"),
+                              binary, "client", "run", "--config", config, "--replace-clipboard"],
+                             env=no_token, capture_output=True, text=True, timeout=20)
+    assert refused.returncode == 2 and "Shell extension does not answer" in refused.stderr, refused.stderr
+    trace = (root / "refused.trace").read_text()
+    assert not refused.stdout and "AF_INET" not in trace, "it went on"
+    assert "X11-unix" not in trace, "it tried X11 instead"
+    assert stored() == before, "it changed an identity, an approval or a credential"
+    sessions["a"].enable()
+
+    room = secrets.token_hex(32)
+    fingerprints = {side: initialize("pilot-" + side, envs[side]) for side in "ab"}
+    for side in "ab":
+        issue("pilot-" + side, root / f"{side}.offer", room, side, envs[side], display=DISPLAYS[side])
+    for side, peer in ("ab", "ba"):
+        trust("pilot-" + side, "remote", root / f"{peer}.offer", fingerprints[peer], room, peer, envs[side])
+
+    def reasons(client):
+        result = subprocess.run([binary, "client", "status", "--profile", "pilot-" + client.side, "--json"],
+                                env=envs[client.side], capture_output=True, text=True, timeout=10, check=True)
+        return json.loads(result.stdout).get("reasons", [])
+
+    def events(client, name):
+        return sum(record.get("event") == name for record in client.records())
+
+    def goes_away(client, action):
+        """The clipboard of this client goes away while a copy of the other one is still valid."""
+        other = b if client is a else a
+        idle, away = client.states().count("idle"), events(client, "clipboard_unavailable")
+        buffered, applied = client.log("Peer event buffered while Idle"), client.log("Applied p")
+        action()
+        # Either can come first where login1 is asked, too.
+        client.wait_state("idle", times=idle + 1)
+        wait_for(lambda: events(client, "clipboard_unavailable") > away, "the reason")
+        assert events(client, "clipboard_unavailable") == away + 1, f"{current_step}: the reason was repeated"
+        assert reasons(client) == ["clipboard_unavailable"], f"{current_step}: {reasons(client)}"
+        seed(other.side, "seed-request")
+        client.wait_log("Peer event buffered while Idle", buffered + 1)
+        time.sleep(1)
+        assert client.log("Applied p") == applied, f"{current_step}: applied without a clipboard"
+
+    def comes_back(client, action):
+        """The same session applies what is still valid, and both directions work."""
+        other = b if client is a else a
+        back = events(client, "clipboard_available")
+        action()
+        wait_for(lambda: inspect(client.side, "inspect-request"), "the copy which waited", TTL_MS / 1000)
+        assert events(client, "clipboard_available") == back + 1 and reasons(client) == [], f"{current_step}: still away"
+        copies_both_ways(*sorted((client, other), key=lambda c: c.side))
+        assert client.process.poll() is None and client.log("Authenticated pilot connected.") == 1, \
+            f"{current_step}: the session did not go on"
+
+    step("gnome-startup-contents-stay")
+    seed("a", "seed-request")
+    seed("b", "seed-response")
+    wait_for(lambda: inspect("a", "inspect-request") and inspect("b", "inspect-response"), "startup clipboards")
+    # Neither asks login1. What they know of a lock is that their extension is gone.
+    a = Client("a", "a", envs["a"])
+    b = Client("b", "b", envs["b"], more={"idle_file": "b.idle"})
+    for client in (a, b):
+        client.wait_state("ready", 60)
+        client.wait_log("Clipboard changes come from GNOME Shell owner-change counter.")
+    time.sleep(1)
+    assert inspect("a", "inspect-request") and inspect("b", "inspect-response"), "startup contents propagated"
+    assert not a.log("New local copy selected.") + b.log("New local copy selected."), "startup contents were read"
+
+    step("gnome-copies-both-ways")
+    copies_both_ways(a, b)
+    seed("b", "seed-response")  # The same text again is a new copy.
+    a.wait_log("Applied peer event.", 2)
+    b.wait_log("Peer confirmed application.", 2)
+    a.wait_log("Peer confirmed application.")
+    time.sleep(1)
+    assert (a.log("New local copy selected."), b.log("New local copy selected.")) == (1, 2), "an echo was published"
+    assert (a.log("Applied peer event."), b.log("Applied peer event.")) == (2, 1), "a copy was applied twice"
+
+    step("gnome-copying-program-ends")
+    program = spawn([sys.executable, "/gnome_session.py", "own", "Synthetic text of a program"],
+                    env=envs["a"], log=root / "own.log")
+    b.wait_log("Applied peer event.", 2)
+    program.kill()
+    program.wait()
+    time.sleep(1.5)
+    assert a.log("New local copy selected.") == 2 and b.log("Applied peer event.") == 2, "its text was sent again"
+
+    step("gnome-idle-and-ttl")
+    copies_both_ways(a, b)
+    (root / "b.idle").touch()
+    b.wait_log("IDLE:")
+    selected = b.log("New local copy selected.")
+    seed("a", "seed-request")
+    b.wait_log("Peer event buffered while Idle")
+    assert inspect("b", "inspect-response"), "Idle event wrote the clipboard"
+    a.wait_log("Latest local event expired", 1, TTL_MS / 1000 + 10)
+    seed("b", "seed-response")  # Made while Idle, so it is not sent afterwards either.
+    time.sleep(1)
+    (root / "b.idle").unlink()
+    b.wait_log("ACTIVE:")
+    time.sleep(1.5)
+    assert inspect("b", "inspect-response"), "expired text was applied"
+    assert b.log("New local copy selected.") == selected, "a copy made while Idle was sent"
+    copies_both_ways(a, b)
+
+    step("gnome-lock")
+    # GNOME empties the clipboard, turns the extension off, and only then tells login1.
+    goes_away(a, sessions["a"].lock)
+    comes_back(a, sessions["a"].unlock)
+
+    step("gnome-extension-turned-off")
+    goes_away(a, lambda: sessions["a"].enable(False))
+    comes_back(a, sessions["a"].enable)
+
+    step("gnome-client-restart")
+    b.kill()
+    a.wait_log("DISCONNECTED:")
+    seed("b", "seed-response")
+    selected = a.log("New local copy selected.")
+    seed("a", "seed-request")
+    a.wait_log("New local copy selected.", selected + 1)
+    b = Client("b-restarted", "b", envs["b"], more={"logind_idle": True})
+    b.wait_state("ready", 60)
+    time.sleep(1)
+    assert inspect("b", "inspect-response") and b.log("Applied") == 0, "pre-restart text reached the restarted client"
+    copies_both_ways(a, b)
+
+    step("gnome-lock-with-session-gate")
+    # This client asks login1 as well, so both have to agree that it can go on.
+    active = b.log("System session: Active")
+    goes_away(b, sessions["b"].lock)
+    b.wait_log("System session: Idle")
+    comes_back(b, sessions["b"].unlock)
+    b.wait_log("System session: Active", active + 1)
+
+    step("gnome-desktop-ends")
+    # Unlike an extension, a desktop does not come back.
+    sessions["b"].shell.kill()
+    assert b.process.wait(timeout=15) == 2, "the client outlived its desktop"
+    assert b.state() == "failed" and b.log("GNOME Shell or the session bus is gone"), "no reason was given"
+    b.checked()
+
+    Saved(envs["b"]).terminal("client", "consent", "grant", "--profile", "pilot-b", prompt="Type yes", answer="yes\n")
+
+    def waiting(name):
+        """The client as the unit of `client autostart` starts it."""
+        client = Client(name, "b", envs["b"], command=("autostart", "start"), more={"logind_idle": True})
+        client.wait_log("WAITING for the clipboard")
+        return client
+
+    def starts(client):
+        client.wait_state("ready", 90)
+        copies_both_ways(a, client)
+
+    step("gnome-start-at-login")
+    # The client is started before the Shell is there, and the Shell answers before it is ready.
+    b = waiting("b-login")
+    time.sleep(3)
+    sessions["b"].start_shell()
+    starts(b)
+
+    step("gnome-start-while-locked")
+    # As after a crash. An ordinary client is refused.
+    b.kill()
+    sessions["b"].lock()
+    b = waiting("b-locked")
+    refused = subprocess.run([binary, "client", "run", "--config", str(root / "b-locked.json"), "--replace-clipboard"],
+                             env=envs["b"], capture_output=True, text=True, timeout=20)
+    assert refused.returncode == 2 and "Shell extension does not answer" in refused.stderr, refused.stderr
+    time.sleep(8)
+    assert b.process.poll() is None and not b.records(), "it did not wait for the unlock"
+    sessions["b"].unlock()
+    starts(b)
+    b.pause()
+    a.pause()
+    for client in (a, b):
+        assert "X11-unix" not in client.trace.read_text(), "a GNOME client connected to X11"
+    print("GNOME scenario passed: refusal without the extension, startup isolation, copies both ways, no echo, no second "
+          "copy when a program ends, Idle and TTL, GNOME's own lock on both sides, the extension turned off and on, "
+          "restart and end of the desktop, a start before the Shell and while the screen is locked.")
 
 
 class Saved:
@@ -1145,6 +1356,8 @@ with tempfile.TemporaryDirectory() as directory:
     try:
         assert os.environ.get("OUR_CLIPBOARD_PRIVATE_KEYRING_BUS") == "1", "private keyring required"
         for side, display in DISPLAYS.items():
+            if GNOME_ONLY and side != "c":
+                continue
             if WAYLAND and side == "a":
                 runtime = root / "wayland-runtime"
                 runtime.mkdir(mode=0o700)
@@ -1152,15 +1365,24 @@ with tempfile.TemporaryDirectory() as directory:
                               WLR_LIBINPUT_NO_DEVICES="1", WLR_RENDERER="pixman")
                 for variable in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
                     native.pop(variable, None)
-                spawn(["sway", "--unsupported-gpu", "--config", "/dev/null"], env=native, log=root / "compositor.log")
+                command = ["sway", "--unsupported-gpu", "--config", "/dev/null"]
+                if COMPOSITOR == "gnome":
+                    import gnome_session
+                    native = gnome_session.shell_environment(os.environ, runtime)
+                    native["DBUS_SYSTEM_BUS_ADDRESS"] = native["DBUS_SESSION_BUS_ADDRESS"]
+                    gnome_session.install(native)
+                    command = gnome_session.shell_command()
+                spawn(command, env=native, log=root / "compositor.log")
                 sockets = lambda: [p.name for p in runtime.glob("wayland-*") if p.is_socket()]
                 wait_for(sockets, "compositor socket")
+                if COMPOSITOR == "gnome":
+                    wait_for(lambda: gnome_session.started(root / "compositor.log"), "the Shell", 20)
                 # The other side's X11 display stays reachable: falling back to it must not happen.
-                wayland_env.update(XDG_RUNTIME_DIR=str(runtime), XDG_SESSION_TYPE="wayland",
-                                   WAYLAND_DISPLAY=sockets()[0], DISPLAY=DISPLAYS["b"])
+                native_env[display] = dict(XDG_RUNTIME_DIR=str(runtime), XDG_SESSION_TYPE="wayland",
+                                           WAYLAND_DISPLAY=sockets()[0], DISPLAY=DISPLAYS["b"])
             else:
                 spawn(["Xvfb", display, "-screen", "0", "1280x720x24", "-nolisten", "tcp"])
-            wait_for(lambda: inspect(side, "check-display"), "display ready")
+            wait_for(lambda: inspect(side, "check-display"), "display ready", 20)
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-days", "1",
                         "-keyout", str(root / "relay.key"), "-out", str(root / "relay.pem"), "-subj", "/CN=localhost",
                         "-addext", "subjectAltName=IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:FALSE",
@@ -1171,6 +1393,9 @@ with tempfile.TemporaryDirectory() as directory:
         env = dict(os.environ, OUR_CLIPBOARD_RELAY_TOKEN=token)
         relay = Relay(env, token)
         relay.start()
+        if GNOME_ONLY:
+            gnome_scenario(env)
+            raise SystemExit(0)
         if not GROUP_ONLY:
             step("approve-peers")
             approve(env)
