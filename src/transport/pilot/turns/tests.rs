@@ -40,6 +40,9 @@ fn a_member_is_asked_for_one_text_a_limited_number_of_times() {
     for asked in 0..MAX_REQUESTS {
         assert!(turns.may_ask(1, &text(1)), "{asked}");
         turns.asked(1, &text(1), 0, 30_000);
+        // One which is asked again without having had a turn is not at fault.
+        turns.asked(1, &text(1), 0, 30_000);
+        turns.ended(1, &text(1), 0);
     }
     assert!(!turns.may_ask(1, &text(1)));
     assert!(turns.may_ask(1, &text(2)) && turns.may_ask(2, &text(1)));

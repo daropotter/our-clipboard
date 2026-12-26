@@ -103,6 +103,11 @@ pub(super) struct Channel {
     pub announced_resume: bool,
 }
 impl Channel {
+    /// Of a clock probe, if there was one.
+    pub fn round_trip_ms(&self) -> u64 {
+        let estimate = self.source.estimate.as_ref();
+        estimate.map_or(0, |estimate| estimate.round_trip_ms())
+    }
     pub fn new(
         id: LinkId,
         name: String,

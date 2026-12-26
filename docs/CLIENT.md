@@ -262,7 +262,8 @@ still gets each copy of the source in one message, and nothing long through othe
   next one has. That can happen at the start on a connection with less than about 1.2 Mbit/s, where the first 128
   KiB take that long, and with a round trip of more than half a second. A connection is used almost completely,
   but with such a round trip it takes some seconds until that is so. If something else uses the connection or
-  its round trip becomes longer, that slows a copy down but does not stop it.
+  its round trip becomes longer, that slows a copy down but does not stop it. If the connection itself becomes
+  much slower, what is already on its way takes accordingly longer once.
 - **Nothing counts before all of it is here.** Then the receiver checks that it is what was offered, and the
   signature, membership, order and age as for every copy. If it is not what was offered, the connection
   to who has sent the last piece is closed.
@@ -293,6 +294,7 @@ one for the whole device a single member could keep out the texts of all others:
 promise something newer and send it slowly. A member which offers something else gives up only its own.
 
 What this can take in memory at worst, in a group of five and with 10 MB each: 40 MB for unfinished texts, 40
+MB for parts whose member sends something else now, until who was told of them has answered, 40
 MB for texts which wait for the [limits](#limits-for-each-member), 10 MB for a text buffered in Idle, 10 MB for
 the one which is passed on, 10 MB for the latest own copy, and for a moment three more copies while a text is
 checked. Usually there is one text on its way and one which is passed on. An older member can in addition

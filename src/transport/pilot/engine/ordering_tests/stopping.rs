@@ -243,6 +243,7 @@ fn no_piece_is_taken_and_none_is_asked_for_once_the_head_has_moved() {
             pass(5_000);
             let mut ends = Ends { b, c };
             steps.gives(3, able()).unwrap();
+            steps.is_fast(3);
             steps.loses(2);
             let event = long(ends.b, 1, FIRST);
             steps.gives(3, offer(&event)).unwrap();
@@ -320,6 +321,7 @@ fn a_text_goes_on_after_a_reconnect() {
         pass(5_000);
         let mut ends = Ends { b, c };
         steps.gives(3, able()).unwrap();
+        steps.is_fast(3);
         let event = long(ends.b, 1, MEGABYTE);
         steps.loses(2);
         steps.gives(3, offer(&event)).unwrap();

@@ -8,6 +8,7 @@ use super::*;
 use crate::transport::{
     chunks::{CHUNK_BYTES, Fetch},
     offer::Offer,
+    pilot::flow::Flow,
 };
 
 pub(super) const LASTING: u32 = 30_000;
@@ -51,9 +52,15 @@ impl Steps<'_, '_> {
             let away = steps.has_met_fourth();
             for seed in [2, 3] {
                 steps.gives(seed, able()).unwrap();
+                steps.is_fast(seed);
             }
             test(steps, &mut Ends { b, c }, away);
         });
+    }
+    /// The connection is known to hold the first window.
+    pub(super) fn is_fast(&mut self, seed: u8) {
+        let at = self.at(seed);
+        self.session.peers.channels[at].exchange.flow = Flow::known();
     }
     pub(super) fn long_by(&self, away: PublicPeer, clock: u64, wire: usize) -> Event {
         self.made_by(away, 4, clock, &text_for(wire))
@@ -99,7 +106,7 @@ impl Steps<'_, '_> {
                     until = until.max(room.until as usize);
                 }
             }
-            assert!(until <= size && until - at <= 64 * CHUNK_BYTES);
+            assert!(until <= size && until - at <= 16 * CHUNK_BYTES);
         }
     }
     pub(super) fn has_applied(&mut self, event: &SignedTextEvent) -> bool {
@@ -363,6 +370,7 @@ fn a_part_which_the_next_member_does_not_have_like_that_is_not_gone_on_with() {
         // This one goes on after a wrong part, so it is wrong as well.
         let event = steps.long_by(away, 2, FIRST);
         for seed in [2, 3] {
+            steps.is_fast(seed);
             steps.gives(seed, offer(&event)).unwrap();
         }
         assert_eq!(ends.asked(steps, 2), Some((2, 0)));

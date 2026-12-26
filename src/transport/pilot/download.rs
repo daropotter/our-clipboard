@@ -31,7 +31,8 @@ const BLOCK_BYTES: usize = 64;
 
 /// The text up to some byte, as this member has it.
 struct Part {
-    link: LinkId,
+    /// None if that member sends something else now, and somebody may still go on with this.
+    link: Option<LinkId>,
     /// It has room for the whole text from the start, so that nothing of it is ever moved and left
     /// behind in memory. The memory itself is only used up by what comes.
     bytes: Vec<u8>,
@@ -49,7 +50,7 @@ impl Drop for Part {
 impl Part {
     fn new(link: LinkId, size: usize) -> Self {
         Self {
-            link,
+            link: Some(link),
             bytes: Vec::with_capacity(size),
             hash: Context::new(&SHA256),
             hashed: 0,
@@ -84,8 +85,8 @@ struct Supplier {
     room: usize,
     /// It may send the text up to here.
     until: usize,
-    /// When it was given room up to where, while that has not come.
-    given: VecDeque<(usize, u64)>,
+    /// It was given room up to where, when, and how much was here then, while that has not come.
+    given: VecDeque<(usize, u64, usize)>,
     /// What was given before this says nothing about the window of now.
     round: u64,
     /// When its first piece came, and how much has come from it since then. How long it took until then
@@ -123,7 +124,7 @@ impl Download {
         self.offer.size as usize
     }
     fn part(&self, link: LinkId) -> Option<&Part> {
-        self.parts.iter().find(|part| part.link == link)
+        self.parts.iter().find(|part| part.link == Some(link))
     }
     /// The longest part.
     pub fn here(&self) -> usize {
@@ -137,9 +138,25 @@ impl Download {
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty() && self.supplier.is_none()
     }
-    /// This member sends something else now. What others have got from it stays.
-    pub fn forget_part(&mut self, link: LinkId) {
-        self.parts.retain(|part| part.link != link);
+    /// This member sends something else now. What others have got from it stays. If somebody was told of
+    /// this part and has not answered yet, it can stay until then as well. Else that answer would be lost,
+    /// and with it all which is on its way.
+    pub fn forget_part(&mut self, link: LinkId, may_stay: bool) {
+        let stays = may_stay && self.supplier.as_ref().is_some_and(|s| s.silent);
+        let mut parts = self.parts.iter_mut();
+        if let Some(part) = parts.find(|part| part.link == Some(link)) {
+            part.link = None;
+        }
+        if !stays {
+            self.drop_left_parts();
+        }
+    }
+    fn drop_left_parts(&mut self) {
+        self.parts.retain(|part| part.link.is_some());
+    }
+    /// How many parts are only here for who goes on with one of them.
+    pub fn left_parts(&self) -> usize {
+        self.parts.iter().filter(|part| part.link.is_none()).count()
     }
     #[cfg(test)]
     pub fn parts(&self) -> usize {
@@ -149,7 +166,7 @@ impl Download {
     pub fn request(&self, link: LinkId, number: u32, flow: &Flow) -> Fetch {
         // The part of the member itself first, since it has said that this one is right.
         let mut parts: Vec<_> = self.parts.iter().filter(|part| part.len() > 0).collect();
-        parts.sort_by_key(|part| (part.link != link, std::cmp::Reverse(part.len())));
+        parts.sort_by_key(|part| (part.link != Some(link), std::cmp::Reverse(part.len())));
         let mut told: Vec<(u32, [u8; 32])> = Vec::new();
         for part in parts {
             // The answer tells them apart by their length.
@@ -188,6 +205,7 @@ impl Download {
     }
     pub fn leave_supplier(&mut self) {
         self.supplier = None;
+        self.drop_left_parts();
     }
     /// How long ago the supplier was asked.
     pub fn asked_for_ms(&self, now: u64) -> u64 {
@@ -224,7 +242,8 @@ impl Download {
         };
         let link = supplier.link;
         let mut parts = self.parts.iter_mut();
-        let part = parts.find(|part| part.link == link).ok_or(Error::Setup)?;
+        let part = parts.find(|part| part.link == Some(link));
+        let part = part.ok_or(Error::Setup)?;
         let end = part.len() + piece.bytes.len();
         if piece.offset as usize != part.len() || end > supplier.until.min(size) {
             return Err(Error::Frame);
@@ -238,12 +257,13 @@ impl Download {
             Some(_) => supplier.received += piece.bytes.len() as u64,
         }
         let mut asked = None;
-        while let Some((_, at)) = supplier.given.pop_front_if(|(until, _)| *until <= end) {
-            asked = Some(at);
+        while let Some((_, at, from)) = supplier.given.pop_front_if(|(until, ..)| *until <= end) {
+            asked = Some((at, from));
         }
-        if let Some(at) = asked.filter(|at| *at >= supplier.round) {
+        if let Some((at, from)) = asked.filter(|(at, _)| *at >= supplier.round) {
             supplier.round = now;
-            flow.round(now.saturating_sub(at), round_trip_ms);
+            let took_ms = now.saturating_sub(at);
+            flow.round(end - from, end == size, took_ms, round_trip_ms);
         }
         Ok(match end == size {
             true => Progress::All,
@@ -259,7 +279,7 @@ impl Download {
         let link = supplier.link;
         let told = supplier.parts.iter();
         let told = told.copied().find(|(length, _)| *length as usize == offset);
-        let own = self.parts.iter().position(|part| part.link == link);
+        let own = self.parts.iter().position(|part| part.link == Some(link));
         // It has said before that its own part is right.
         let own_length = own.map_or(0, |own| self.parts[own].len());
         if (told.is_none() && offset != 0) || offset < own_length {
@@ -267,8 +287,9 @@ impl Download {
         }
         supplier.silent = false;
         supplier.until = offset + supplier.room;
-        supplier.given = [(supplier.until.min(size), supplier.since)].into();
+        supplier.given = [(supplier.until.min(size), supplier.since, offset)].into();
         if own.is_some() && offset == own_length {
+            self.drop_left_parts();
             return Ok(true);
         }
         let mut part = Part::new(link, size);
@@ -285,6 +306,7 @@ impl Download {
             Some(own) => self.parts[own] = part,
             None => self.parts.push(part),
         }
+        self.drop_left_parts();
         Ok(true)
     }
     /// More room which can be given now. There is none before the first piece, since that shows where the
@@ -303,9 +325,18 @@ impl Download {
         })
     }
     pub fn gave(&mut self, room: Room, now: u64) {
+        let here = self.supplier().map_or(0, |link| self.text(link).len());
         if let Some(supplier) = &mut self.supplier {
             supplier.until = room.until as usize;
-            supplier.given.push_back((supplier.until, now));
+            supplier.given.push_back((supplier.until, now, here));
+        }
+    }
+    /// The supplier is left. If its window has not come by now, that shows how slow the connection is.
+    pub fn cut_off(&self, round_trip_ms: u64, flow: &mut Flow, now: u64) {
+        let here = self.supplier().map_or(0, |link| self.text(link).len());
+        let given = self.supplier.as_ref().and_then(|s| s.given.front());
+        if let Some((_, at, from)) = given.filter(|(_, _, from)| here > *from) {
+            flow.round(here - from, true, now.saturating_sub(*at), round_trip_ms);
         }
     }
     /// How far a supplier may send the text which goes on here.
@@ -337,7 +368,7 @@ impl Download {
             let known = |since: u64| now.saturating_sub(since) >= SPEED_KNOWN_AFTER_MS;
             // It may become faster, unless even the room which it was given long ago is not used up.
             let growing =
-                flow.is_growing() && !supplier.given.front().is_some_and(|(_, at)| known(*at));
+                flow.is_growing() && !supplier.given.front().is_some_and(|(_, at, _)| known(*at));
             let sending = supplier.first.filter(|first| known(*first));
             !growing
                 && sending

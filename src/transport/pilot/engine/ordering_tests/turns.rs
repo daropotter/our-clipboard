@@ -494,6 +494,32 @@ fn nobody_can_throw_away_what_somebody_else_has_sent() {
         assert_eq!(ends.asked(steps, 3), Some((1, 100_000)));
     });
 }
+/// Device 2 adds one byte, and offers something else while device 3 is about to go on after that byte.
+#[test]
+fn a_part_stays_until_who_was_told_of_it_has_answered() {
+    let _alone = alone();
+    Steps::fetches(|steps, ends, away| {
+        let event = steps.long_by(away, 1, 1_000_000);
+        steps.gives(2, offer(&event)).unwrap();
+        assert_eq!(ends.asked(steps, 2), Some((1, 0)));
+        steps.sends(2, 1, &event, (0, 1_000)).unwrap();
+        steps.gives(2, end(1)).unwrap();
+        steps.gives(3, offer(&event)).unwrap();
+        assert_eq!(ends.asked(steps, 3), Some((1, 1_000)));
+        let promised = steps.long_by(away, 2, 900_000);
+        steps.gives(2, offer(&promised)).unwrap();
+        assert_eq!(ends.asked(steps, 2), Some((2, 0)));
+        steps.gives(2, offer(&event)).unwrap();
+        assert_eq!(ends.asked(steps, 2), None);
+        let parts = |steps: &Steps| steps.session.downloads.iter().map(|d| d.parts()).sum();
+        assert_eq!(parts(steps), 1_usize);
+        // It is no less than what was asked for, and only one place is used again.
+        steps.sends(3, 1, &event, (1_000, 20_000)).unwrap();
+        assert_eq!((steps.has_from(3), parts(steps)), (20_000, 1));
+        steps.finishes(ends, 3, 1, &event, 20_000);
+        assert!(steps.has_applied(&event));
+    });
+}
 /// Each request says how much is here, and each answer may cost the supplier a look at all of it.
 #[test]
 fn a_member_which_changes_its_offer_again_and_again_is_not_asked_for_ever() {
