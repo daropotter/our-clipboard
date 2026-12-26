@@ -1,5 +1,6 @@
 //! Removals from other branches, which two devices at the same head can lack.
 use super::*;
+use crate::membership::{change, store::tests::device};
 
 /// The members of [`Fork::history`] beside the two devices which meet. `LOST` is removed by `FRIEND`.
 const LOST: u8 = 3;
@@ -140,6 +141,45 @@ fn a_device_where_the_history_splits_keeps_its_peer_there() {
     assert!(meet_all(&mut a, &mut b));
     assert_eq!(b.stored_head(), head);
     assert!(!a.trusts(LOST) && !b.trusts(LOST));
+}
+
+/// Below the split there is another one, and only one of the two devices knows both. The other one has a
+/// removal which leaves a single way on from the first split. Both then have to stop at the second one,
+/// whichever of them speaks first.
+#[test]
+fn a_device_before_two_splits_tells_of_both() {
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let elsewhere = remove(history.last().unwrap(), FRIEND, LOST);
+    let history = with(history, |head| join(head, OWNER, 5, true));
+    let base = history.last().unwrap();
+    let by_lost = join(base, LOST, 6, false);
+    let way_on = join(base, 5, 7, false);
+    let further = join(&way_on, 5, 8, false);
+    // A removal is told in any case, its sibling only as a way on.
+    let below = [
+        remove(&further, FRIEND, 7),
+        join(&further, 5, 9, false),
+        join(&further, FRIEND, 10, false),
+    ];
+    for split in [&below[..], &below[..2], &[]] {
+        for knows_more in [0, 1] {
+            let mut devices = [OWNER, PEER].map(|seed| Device::new(seed, &history));
+            let ways = [&[by_lost.clone(), way_on.clone(), further.clone()], split].concat();
+            devices[knows_more].store().append(&ways).unwrap();
+            assert_eq!(devices[knows_more].stored_head(), id(base));
+            devices[1 - knows_more].learns(&[&elsewhere]);
+            let [a, b] = &mut devices;
+            for _ in 0..2 {
+                assert!(meet_all(a, b));
+                for device in [&mut *a, &mut *b] {
+                    assert_eq!(device.stored_head(), id(&further));
+                    assert!(!device.trusts(LOST) && device.trusts(FRIEND));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -358,4 +398,56 @@ fn what_a_removed_device_signs_moves_nobody_who_knows_of_the_removal() {
     assert_eq!(c.stored_head(), id(&ours));
     assert!(!c.trusts(LOST));
     assert_eq!(c.store().revisions().unwrap().len(), history.len() + 2);
+}
+
+/// Removes a device as `group remove` does. Whether this device follows its change then.
+fn removes(by: &mut Device, target: u8) -> bool {
+    let (own, identity) = (key(by.seed), device(by.seed));
+    let store = by.store();
+    let body = change::removal(store, own, key(target)).unwrap();
+    let removal = change::sign_alone(body, &identity).unwrap();
+    store.append(std::slice::from_ref(&removal)).unwrap();
+    store.head().unwrap() == id(&removal)
+}
+
+/// A device shows several changes at once, so that nobody chooses between them. That must not keep it in the
+/// group, whether it has signed them all, or some with another key, or has only found two honest ones.
+#[test]
+fn a_device_is_removed_although_the_history_splits_after_the_common_list() {
+    const SPARE: u8 = 9;
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, LOST, SPARE, true));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let base = history.last().unwrap();
+    // Who has signed the changes, whom to remove for that, and whether the members go on after each removal.
+    for (signers, removed) in [
+        (&[LOST, LOST][..], &[(LOST, true)][..]),
+        (&[LOST; 7], &[(LOST, true)]),
+        (&[LOST, SPARE], &[(LOST, false), (SPARE, true)]),
+        (
+            &[SPARE, LOST, SPARE, LOST, SPARE],
+            &[(LOST, false), (SPARE, true)],
+        ),
+        (&[FRIEND, PEER], &[(LOST, false), (SPARE, false)]),
+    ] {
+        let ways: Vec<_> = (20..)
+            .zip(signers)
+            .map(|(new, by)| join(base, *by, new, false))
+            .collect();
+        let [mut a, mut b] = [OWNER, PEER].map(|seed| Device::new(seed, &history));
+        for device in [&mut a, &mut b] {
+            device.store().append(&ways).unwrap();
+            assert_eq!(device.stored_head(), id(base));
+        }
+        assert!(meet_all(&mut a, &mut b));
+        for (target, follows) in removed {
+            assert_eq!(removes(&mut a, *target), *follows, "{signers:?}");
+            assert!(!a.trusts(*target) && b.trusts(*target));
+            assert!(meet_all(&mut a, &mut b), "{signers:?}");
+            assert!(!b.trusts(*target));
+            assert_eq!(a.stored_head() != id(base), *follows);
+        }
+        assert!(a.trusts(FRIEND) && b.trusts(FRIEND));
+    }
 }

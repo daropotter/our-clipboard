@@ -61,7 +61,9 @@ pub(crate) mod tests;
 pub(crate) const POLICY: ChainPolicy = ChainPolicy {
     join_grants: JoinGrants::HeldByApprover,
 };
-/// Most competing heads kept.
+/// Most competing heads kept. One of them is the place of this device, also while that is not a head,
+/// because something follows it which this device does not follow. Otherwise its own next change would find
+/// no room.
 pub const MAX_STORED_HEADS: usize = 8;
 /// Most revisions kept outside the history of this device's head.
 pub const MAX_BRANCH_REVISIONS: usize = 64;
@@ -316,8 +318,9 @@ fn id_of(revision: &Revision) -> RevisionId {
 }
 
 /// The revisions which follow each revision directly.
-fn successors(revisions: &[Revision]) -> BTreeMap<RevisionId, Vec<RevisionId>> {
-    let mut successors: BTreeMap<RevisionId, Vec<RevisionId>> = BTreeMap::new();
+type Successors = BTreeMap<RevisionId, Vec<RevisionId>>;
+fn successors(revisions: &[Revision]) -> Successors {
+    let mut successors = Successors::new();
     for revision in revisions {
         for parent in &revision.body().parents {
             successors.entry(*parent).or_default().push(id_of(revision));
@@ -394,20 +397,32 @@ pub(super) fn check_change(body: &RevisionBody, parent: &RevisionBody) -> Result
     super::chain::judge(body, parent, POLICY).map(|_| ())
 }
 
-/// Why these cannot all be kept by a device at `head`, if they are too many.
-fn no_room(chain: &Chain<'_>, kept: &[Revision], head: RevisionId) -> Option<StoreError> {
+/// How many other versions end in `kept`, for a device at `head`.
+fn other_heads(kept: &[Revision], head: RevisionId) -> usize {
+    let followed = successors(kept);
+    let ids = kept.iter().map(id_of);
+    ids.filter(|id| *id != head && !followed.contains_key(id))
+        .count()
+}
+
+/// Why these cannot all be kept by a device at `head`, if they are too many. `most_others` is for
+/// [`other_heads`].
+fn no_room(
+    chain: &Chain<'_>,
+    kept: &[Revision],
+    head: RevisionId,
+    most_others: usize,
+) -> Option<StoreError> {
     let size: usize = kept.iter().map(|revision| revision.to_wire().len()).sum();
     if kept.len() > MAX_REVISIONS || size > MAX_CHAIN_BYTES {
         return Some(StoreError::Full);
     }
-    let followed = successors(kept);
-    let heads = (kept.iter()).filter(|revision| !followed.contains_key(&id_of(revision)));
     let own = chain
         .revision(head)
         .and_then(|body| usize::try_from(body.height).ok())
         .map_or(0, |height| height + 1);
-    let fits =
-        heads.count() <= MAX_STORED_HEADS && kept.len().saturating_sub(own) <= MAX_BRANCH_REVISIONS;
+    let fits = other_heads(kept, head) <= most_others
+        && kept.len().saturating_sub(own) <= MAX_BRANCH_REVISIONS;
     (!fits).then_some(StoreError::TooManyBranches)
 }
 
@@ -529,7 +544,8 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
     let chain = judge(group, &revisions).map_err(|_| StoreError::InvalidState)?;
     if ids.iter().any(|id| chain.revision(*id).is_none())
         || !ids.contains(&head)
-        || no_room(&chain, &revisions, head).is_some()
+        // An earlier version has kept no place for the own next change.
+        || no_room(&chain, &revisions, head, MAX_STORED_HEADS).is_some()
     {
         return Err(StoreError::InvalidState);
     }
@@ -837,7 +853,9 @@ impl MembershipStore {
             let kept = (&all[..kept], kept.min(in_history));
             settle(&chain, kept, self.head, &self.revoked)
         };
-        let too_many = |kept: usize| no_room(&chain, &all[..kept], settled(kept).0);
+        // So a store which already has one too many goes on as long as they do not become more.
+        let most_others = other_heads(&self.revisions, self.head).max(MAX_STORED_HEADS - 1);
+        let too_many = |kept: usize| no_room(&chain, &all[..kept], settled(kept).0, most_others);
         // Everything, or the history alone, or nothing but whom the removals take out.
         let (kept, refused) = if too_many(all.len()).is_none() {
             (all.len(), None)
@@ -955,32 +973,68 @@ impl MembershipStore {
             .collect())
     }
 
-    /// The revisions which follow the own head directly. Not what a device has signed which is out here: that
-    /// is no way on for anybody who knows it.
-    fn ways_on<'b>(&'b self, chain: &'b Chain<'_>) -> impl Iterator<Item = RevisionId> + 'b {
-        (self.revisions.iter())
-            .filter(|revision| revision.body().parents.contains(&self.head))
-            .map(id_of)
-            .filter(|next| !chain.is_by_revoked(*next, &self.revoked))
+    /// The revisions which follow this one directly. Not what a device has signed which is out here: that is no
+    /// way on for anybody who knows it.
+    fn ways_on(
+        &self,
+        chain: &Chain<'_>,
+        successors: &Successors,
+        from: RevisionId,
+    ) -> Vec<RevisionId> {
+        let next = successors.get(&from).into_iter().flatten().copied();
+        next.filter(|next| !chain.is_by_revoked(*next, &self.revoked))
+            .collect()
     }
-    /// Whether this device stands where the history splits, before more than one way on.
+
+    /// Whoever has signed the changes among which this device does not choose, so that it stays before them.
     #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
-    pub(crate) fn is_undecided(&self) -> Result<bool, StoreError> {
+    pub(crate) fn undecided_by(&self) -> Result<BTreeSet<[u8; 32]>, StoreError> {
         let chain = self.chain()?;
-        Ok(self.ways_on(&chain).next().is_some())
+        let ways = self.ways_on(&chain, &successors(&self.revisions), self.head);
+        let signers = ways.into_iter().filter_map(|way| chain.approver(way));
+        Ok(signers.map(|(key, _)| key).collect())
+    }
+
+    /// The version of the list which the next change of `own`, this device, has to follow. That is the own head,
+    /// unless this device stands before several ways on and one of them is a change of its own. A second
+    /// one beside that would only be one more way, and the device could never go on.
+    pub(crate) fn own_tip(&self, own: &[u8; 32]) -> Result<RevisionId, StoreError> {
+        let (chain, successors) = (self.chain()?, successors(&self.revisions));
+        let is_own =
+            |change: &RevisionId| chain.approver(*change).is_some_and(|(by, _)| by == *own);
+        let mut tip = self.head;
+        loop {
+            let ways = self.ways_on(&chain, &successors, tip);
+            let mut ours = ways.into_iter().filter(is_own);
+            let (Some(next), None) = (ours.next(), ours.next()) else {
+                return Ok(tip);
+            };
+            tip = advance(&chain, &self.revisions, next, &self.revoked);
+        }
     }
 
     /// What another device at this head needs to apply the removals from other branches which are in
     /// force here: them and the revisions which lead to them. If this device stands where the history
-    /// splits, also the ways on, so that the other one stays there as well.
+    /// splits, also everything which follows there, so that both judge the same ways on: one of them can turn
+    /// out to be none, and then the next split decides how far they go. These are at most
+    /// [`MAX_BRANCH_REVISIONS`]. Not what a device has signed which is out here, nor what follows that: it is no
+    /// way on for anybody who knows it.
     pub fn beside(&self) -> Result<Vec<&Revision>, StoreError> {
         let chain = self.chain()?;
         let history: BTreeSet<RevisionId> = chain.lineage(self.head).collect();
+        let successors = successors(&self.revisions);
+        let ways_on = |from| self.ways_on(&chain, &successors, from);
+        let mut follows = ways_on(self.head);
+        let mut at = 0;
+        while let Some(from) = follows.get(at) {
+            follows.extend(ways_on(*from));
+            at += 1;
+        }
         let removals = self.revoked.removals.iter().copied();
         let wanted: BTreeSet<RevisionId> = removals
             .filter(|id| chain.ends_at(self.head, *id))
-            .chain(self.ways_on(&chain))
             .flat_map(|id| chain.lineage(id).take_while(|id| !history.contains(id)))
+            .chain(follows)
             .collect();
         let of_them = |revision: &&Revision| wanted.contains(&id_of(revision));
         Ok(self.revisions.iter().filter(of_them).collect())

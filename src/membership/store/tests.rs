@@ -33,16 +33,13 @@ pub(crate) fn key(seed: u8) -> [u8; 32] {
 pub(crate) const OWNER: u8 = 1;
 
 pub(crate) fn sign(body: RevisionBody) -> Revision {
+    // Deriving a key takes longer than signing with it.
+    static SEEDS: std::sync::LazyLock<BTreeMap<[u8; 32], u8>> =
+        std::sync::LazyLock::new(|| (1..=100).map(|seed| (key(seed), seed)).collect());
     let signatures = body
         .signers
         .iter()
-        .map(|wanted| {
-            let identity = (1..=100)
-                .map(device)
-                .find(|identity| identity.public_key() == *wanted)
-                .unwrap();
-            body.sign(&identity).unwrap()
-        })
+        .map(|wanted| body.sign(&device(SEEDS[wanted])).unwrap())
         .collect();
     Revision::assemble(body, signatures).unwrap()
 }
@@ -83,6 +80,7 @@ fn child(parent: &Revision, kind: RevisionKind) -> RevisionBody {
         height: body.height + 1,
         parents: vec![id_of(parent)],
         entropy: None,
+        leave_notices: vec![],
         signers: vec![],
         ..body.clone()
     }
@@ -336,13 +334,24 @@ fn branch_limits_and_the_chain_limit_are_enforced() {
     assert_eq!(store.append(&many), Err(E::Full));
 }
 
+/// Stands in for a full history; building a real one is the chain's test, and slow. The real history stays
+/// as it is, with every parent of what is offered next. Only copies of its first revision follow. So nothing
+/// is missing, and the number alone is the reason to refuse. Returns the real history.
+fn fill(store: &mut MembershipStore) -> Vec<Revision> {
+    let real = store.revisions.clone();
+    let copies = std::iter::repeat_n(real[0].clone(), MAX_REVISIONS - real.len());
+    store.revisions.extend(copies);
+    assert!(store.revisions.starts_with(&real) && store.revisions.len() == MAX_REVISIONS);
+    assert!(store.chain().unwrap().missing().is_empty());
+    real
+}
+
 #[test]
 fn a_full_history_takes_nothing_more() {
     let _serial = serial();
     let (directory, history) = populated();
     let mut store = open(directory.path()).unwrap();
-    // Stand in for a full history; building a real one is the chain's test, and slow.
-    store.revisions.resize(MAX_REVISIONS, history[0].clone());
+    fill(&mut store);
     assert_eq!(store.append(&[remove(&history[2], OWNER, 3)]), Err(E::Full));
     drop(store);
     assert_eq!(

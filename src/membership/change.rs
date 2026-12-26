@@ -4,14 +4,12 @@
 //! parent revision, the new device and the values of the pairing. The body received from the other
 //! device only has to be equal, so there is no field which one side chose and the other missed.
 use super::{
-    chain::{Rejection, Status},
+    chain::{MAX_JOIN_HEIGHT, Rejection, Status},
     store::{MembershipStore, StoreError, check_change},
     *,
 };
 use std::collections::BTreeSet;
 
-/// The last revisions of a history take no new device, so that each member can still be removed.
-const KEPT_FOR_REMOVALS: usize = MAX_MEMBERS;
 const CHANGE_DOMAIN: &[u8] = b"our-clipboard/pairing-change/v1\0";
 
 /// The product has one right, managing members: adding and removing together.
@@ -31,8 +29,6 @@ pub enum ChangeError {
     RandomUnavailable,
     /// The membership history has forked; a person has to resolve that first.
     Conflict,
-    /// There are several versions of what follows, and this device follows none of them.
-    Undecided,
     /// A device cannot remove itself.
     OwnDevice,
     /// This device may not make the change at its own head.
@@ -47,9 +43,6 @@ impl ChangeError {
             }
             Self::RandomUnavailable => "Secure random numbers are unavailable.",
             Self::Conflict => "The group has conflicting membership changes; nobody can be added.",
-            Self::Undecided => {
-                "The group has conflicting membership changes, and this device stands before them; it cannot change the list."
-            }
             Self::OwnDevice => "This is this device itself, which only another member can remove.",
             Self::Refused(Rejection::SignerLacksRight) => {
                 "This device may not manage members of its group."
@@ -153,8 +146,7 @@ impl JoinOffer {
             head,
             rights,
             members: body.members.iter().map(|member| member.key).collect(),
-            full: body.members.len() >= MAX_MEMBERS
-                || store.revisions()?.len() >= chain::MAX_CHAIN_REVISIONS - KEPT_FOR_REMOVALS,
+            full: body.members.len() >= MAX_MEMBERS || body.height >= MAX_JOIN_HEIGHT,
         })
     }
     /// Refuses new devices from `limit` members on. An interrupted join can still be finished.
@@ -222,19 +214,19 @@ pub(crate) fn join_body(
     Ok(body)
 }
 
-/// The body which takes `target` out of the list at the own head. Other versions of the list are no
-/// reason to refuse it, as long as this device follows one: it is the common way to make all members
-/// agree on who is out. So `target` may also be one which another version has already put out here.
+/// The body which takes `target` out of the list at [`MembershipStore::own_tip`]. Other versions of the list
+/// are no reason to refuse it: it is the common way to make all members agree on who is out. So `target` may
+/// also be one which another version has already put out here.
+///
+/// Nor is it one that this device stands before several of them. Otherwise a member could show two changes at
+/// once and nobody could remove it any more. The removal counts from the moment when it is stored, also if
+/// the device still cannot follow any of them after that.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 pub(crate) fn removal(
     store: &MembershipStore,
     own: [u8; 32],
     target: [u8; 32],
 ) -> Result<RevisionBody, ChangeError> {
-    let head = store.head()?;
-    if store.is_undecided()? {
-        return Err(ChangeError::Undecided);
-    }
     if target == own {
         return Err(ChangeError::OwnDevice);
     }
@@ -242,14 +234,15 @@ pub(crate) fn removal(
         return Err(ChangeError::Refused(Rejection::SignerNotAMember));
     }
     let chain = store.chain()?;
-    let parent = chain.revision(head).ok_or(StoreError::InvalidState)?;
+    let tip = store.own_tip(&own)?;
+    let parent = chain.revision(tip).ok_or(StoreError::InvalidState)?;
     let mut members = parent.members.clone();
     members.retain(|member| member.key != target);
     let body = RevisionBody {
         kind: RevisionKind::Remove,
         group: Some(store.group()),
         height: parent.height.saturating_add(1),
-        parents: vec![head],
+        parents: vec![tip],
         entropy: None,
         pairing_request: [0; 16],
         pairing_binding: [0; 32],
