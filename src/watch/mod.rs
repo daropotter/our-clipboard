@@ -69,7 +69,10 @@ impl Watcher {
                         Err(error) => Backend::Gnome(
                             crate::gnome::Adapter::new()
                                 .and_then(gnome::Watcher::new)
-                                .map_err(|_| error)?,
+                                .map_err(|gnome| match gnome {
+                                    crate::gnome::OTHER_VERSION => gnome,
+                                    _ => error,
+                                })?,
                         ),
                     },
                     _thread_bound: PhantomData,
