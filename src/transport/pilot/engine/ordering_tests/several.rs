@@ -271,13 +271,13 @@ fn a_new_member_becomes_usable_everywhere_through_the_device_which_added_it() {
 }
 
 /// Device 2 returns with the removal of device 3. Device 1 learns it from device 2 and closes its
-/// link to device 3, which still believes to be a member.
+/// link to device 3. That one is told why, and like every client it goes on, but shares nothing.
 #[test]
 fn a_removed_member_loses_its_links_while_the_others_go_on() {
     let _alone = alone();
     let relay = Harness::new();
     let mode = members_up_to(3);
-    let mut devices = start_all(3, &relay);
+    let mut devices = start_all_with(3, &relay, PATIENT);
     let (removed, b) = (devices.pop().unwrap(), devices.pop().unwrap());
     let a = devices.pop().unwrap();
     b.stop().unwrap();
@@ -288,6 +288,7 @@ fn a_removed_member_loses_its_links_while_the_others_go_on() {
     b.wait_ready_links(1);
     assert_eq!(a.links().len(), 1);
     removed.wait_ready_links(0);
+    removed.wait_link("membership_refused");
     removed.copy("from the removed member");
     a.copy("among members");
     b.holds("among members");
@@ -297,8 +298,7 @@ fn a_removed_member_loses_its_links_while_the_others_go_on() {
     assert_eq!(removed.content(), "from the removed member");
     b.copy("still among members");
     a.holds("still among members");
-    stop_all([a, b]);
-    let _ = removed.stop();
+    stop_all([a, b, removed]);
 }
 
 /// Device 3 stands on another branch. Only the links to it show the conflict.
