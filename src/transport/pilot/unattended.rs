@@ -9,6 +9,7 @@ const NEEDS_GATE: &str = if cfg!(target_os = "macos") {
 } else {
     "A client which starts by itself has to stay Idle while the screen is locked; add \"logind_idle\": true to the launch file."
 };
+const NEEDS_MARKER: &str = "On Windows a client which starts by itself has no window and no `client stop`; add a \"pause_file\" to the launch file, so that you can end it.";
 #[cfg(feature = "os-keyring")]
 const NO_TOKEN: &str = "No relay token is stored for this profile, and at login nobody provides OUR_CLIPBOARD_RELAY_TOKEN. Run `client relay set` first.";
 
@@ -21,6 +22,9 @@ pub(crate) fn settings(args: &[String]) -> std::result::Result<bool, &'static st
     let gate = o.logind_idle || o.macos_session_idle || o.windows_session_idle;
     if !o.no_clipboard && !gate {
         return Err(NEEDS_GATE);
+    }
+    if cfg!(windows) && o.pause_file.is_none() {
+        return Err(NEEDS_MARKER);
     }
     outbound::relay_roots(o.relay_ca.as_deref().map(Path::new)).map_err(|e| e.message())?;
     host::pause_marker(o.pause_file.as_deref())
@@ -107,6 +111,12 @@ mod tests {
         common
             .split(' ')
             .chain(extra.iter().copied())
+            // Windows needs one.
+            .chain(
+                ["--pause-file", "nonexistent-pause-marker"]
+                    .into_iter()
+                    .filter(|_| !extra.contains(&"--pause-file")),
+            )
             .map(str::to_owned)
             .collect()
     }
@@ -139,6 +149,18 @@ mod tests {
         std::fs::write(&marker, b"").unwrap();
         assert_eq!(paused(), Ok(true));
         assert!(settings(&args(&["--no-clipboard", "--relay-ca", file])).is_err());
+    }
+    /// Nothing else could end a client there which has no window.
+    #[test]
+    fn windows_needs_a_pause_marker() {
+        let mut args = args(&["--no-clipboard"]);
+        args.truncate(args.len() - 2);
+        let expected = if cfg!(windows) {
+            Err(NEEDS_MARKER)
+        } else {
+            Ok(false)
+        };
+        assert_eq!(settings(&args), expected);
     }
     #[test]
     fn the_state_of_a_pair_may_be_missing_or_in_use_but_not_damaged() {

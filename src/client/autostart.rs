@@ -1,12 +1,15 @@
 //! `client autostart`: let the system start `client run` when this user logs in. Only explicit
 //! commands write or remove anything, only for this user and never with more rights.
 // Each system uses its own part; the tests check the content for all of them everywhere.
-#[cfg(any(target_os = "macos", test))]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", windows, test))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod background;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod launchd;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod run_key;
 #[cfg(any(unix, test))]
 #[cfg_attr(not(unix), allow(dead_code))]
 mod sealed;
@@ -21,16 +24,20 @@ use super::{Saved, session_options, stored, value, without_clipboard};
 use crate::transport::pilot::{host::launch_options, unattended};
 #[cfg(target_os = "macos")]
 use launchd as platform;
+#[cfg(windows)]
+use run_key as platform;
 use std::path::{Path, PathBuf};
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use unavailable as platform;
 #[cfg(target_os = "linux")]
 use units as platform;
 
-const HELP: &str = "Usage: our-clipboard client autostart enable --config FILE\n       our-clipboard client autostart status [--profile PROFILE]\n       our-clipboard client autostart disable [--profile PROFILE]\n\nenable lets the system start `client run --config FILE` whenever this user logs in. It first checks that the client could run with nobody there: a stored relay token (client relay set), a remembered clipboard consent (client consent grant) and the session idle option of this system in the launch file. It prints what it writes, and starts nothing now. disable removes that again and leaves a running client alone; client stop ends it. Neither touches anything which this program did not write itself. Not on Windows yet. See docs/CLIENT.md.";
+const HELP: &str = "Usage: our-clipboard client autostart enable --config FILE\n       our-clipboard client autostart status [--profile PROFILE]\n       our-clipboard client autostart disable [--profile PROFILE]\n\nenable lets the system start `client run --config FILE` whenever this user logs in. It first checks that the client could run with nobody there: a stored relay token (client relay set), a remembered clipboard consent (client consent grant) and the session idle option of this system in the launch file. It prints what it writes, and starts nothing now. disable removes that again and leaves a running client alone; client stop ends it, and on Windows its Pause marker, which the launch file has to name there. Neither touches anything which this program did not write itself. See docs/CLIENT.md.";
 const NO_CONSENT: &str = "No clipboard consent is remembered for this profile, and at login nobody gives it. Run `client consent grant` first.";
 const OTHER_DIRECTORY: &str = "OUR_CLIPBOARD_CONFIG_DIR is set here, but would not be at login, so the client would look for its profile elsewhere. Unset it first.";
 const PROGRAM: &str = "The path of this program could not be determined.";
+const NOT_LOCAL: &str =
+    "On Windows the program and the launch file have to be on a drive of this computer.";
 const TEMPORARY: &str = "is in a temporary directory and may be gone at the next login. Move it to a permanent place first.";
 
 /// What is started at login, with absolute paths.
@@ -71,7 +78,7 @@ pub(super) fn run(args: &[&str]) -> Result<String, &'static str> {
             Ok(describe(&profile, &platform::state(&profile)?))
         }
         // Not for people: the command of an entry.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         ["run", "--profile", profile, "--config", file] => {
             let profile = checked(profile)?;
             background::run(&profile, file, || {
@@ -153,9 +160,21 @@ fn permanent(path: &Path) -> Result<String, &'static str> {
         eprintln!("{}", path.display());
         return Err(TEMPORARY);
     }
-    path.into_os_string()
+    let path = path
+        .into_os_string()
         .into_string()
-        .map_err(|_| "Paths which are not UTF-8 cannot be written to a start entry.")
+        .map_err(|_| "Paths which are not UTF-8 cannot be written to a start entry.")?;
+    if cfg!(windows) {
+        return plain(&path).ok_or(NOT_LOCAL);
+    }
+    Ok(path)
+}
+/// The usual form of a resolved Windows path, which begins with `\\?\`. Only for a path on a drive: another
+/// computer may not be there at login.
+fn plain(resolved: &str) -> Option<String> {
+    let path = resolved.strip_prefix(r"\\?\")?;
+    let drive = path.split_once(r":\")?.0;
+    (drive.len() == 1 && drive.starts_with(|c: char| c.is_ascii_alphabetic())).then(|| path.into())
 }
 fn within(path: &Path, mut directories: impl Iterator<Item = PathBuf>) -> bool {
     directories.any(|directory| {
@@ -201,10 +220,10 @@ fn describe(profile: &str, state: &State) -> String {
 }
 
 /// Systems for which nothing has been built yet.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod unavailable {
     use super::{Entry, State};
-    const REFUSED: &str = "Starting at login is not available on Windows yet.";
+    const REFUSED: &str = "Starting at login is available on Linux, macOS and Windows.";
     pub fn ready(_: &Entry) -> Result<(), &'static str> {
         Err(REFUSED)
     }

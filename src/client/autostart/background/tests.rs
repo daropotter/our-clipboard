@@ -165,3 +165,16 @@ fn times_are_utc_dates() {
         assert_eq!(timestamp(UNIX_EPOCH + Duration::from_secs(seconds)), text);
     }
 }
+#[test]
+fn exceptions_of_windows_are_crashes_and_ends_by_others_are_not() {
+    // Access violation, abort; Ctrl+C and logout, Task Manager, an error of the client.
+    for (code, crash) in [
+        (0xC000_0005_u32, true),
+        (0xC000_0409, true),
+        (0xC000_013A, false),
+        (1, false),
+        (2, false),
+    ] {
+        assert_eq!(exception(code as i32), crash, "{code:#x}");
+    }
+}

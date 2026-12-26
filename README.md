@@ -53,7 +53,7 @@ system credential store, and `client consent grant` remembers clipboard consent;
 [what is stored where](docs/CLIENT.md#saved-relay-and-consent).
 `client status`, `pause`, `resume` and `stop` [control a running
 client](docs/CLIENT.md#status-and-control) of the same user on Linux and macOS.
-`client autostart enable` lets it [start at login](docs/CLIENT.md#start-at-login) on Linux and macOS.
+`client autostart enable` lets it [start at login](docs/CLIENT.md#start-at-login).
 
 ## Direction
 

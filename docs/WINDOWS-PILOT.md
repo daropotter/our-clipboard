@@ -51,6 +51,7 @@ behaviour of desktop Windows are untested.
 
 [`client run`, `client relay` and `client consent`](CLIENT.md#windows) work too,
 `client run` only with the session gate, or [without a clipboard](CLIENT.md#a-member-without-a-clipboard).
+`client autostart` starts it [at login](CLIENT.md#windows-1).
 
 `our-clipboard pilot --replace-clipboard --relay ...` as in [the outbound
 pilot](OUTBOUND-PILOT.md): fresh unsigned or device-signed offers, saved peers,
