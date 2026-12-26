@@ -948,20 +948,29 @@ impl MembershipStore {
 
     /// What another device at this head needs to apply the removals from other branches which are in
     /// force here: them and the revisions which lead to them. If this device stands where the history
-    /// splits, also those which follow directly, so that the other one stays there as well. Not what a device
-    /// has signed which is out here: that is no way on for anybody who knows it.
+    /// splits, also everything which follows there, so that both judge the same ways on: one of them can turn
+    /// out to be none, and then the next split decides how far they go. These are at most
+    /// [`MAX_BRANCH_REVISIONS`]. Not what a device has signed which is out here, nor what follows that: it is no
+    /// way on for anybody who knows it.
     pub fn beside(&self) -> Result<Vec<&Revision>, StoreError> {
         let chain = self.chain()?;
         let history: BTreeSet<RevisionId> = chain.lineage(self.head).collect();
-        let next = (self.revisions.iter())
-            .filter(|revision| revision.body().parents.contains(&self.head))
-            .map(id_of)
-            .filter(|next| !chain.is_by_revoked(*next, &self.revoked));
+        let successors = successors(&self.revisions);
+        let ways_on = |from: RevisionId| {
+            let next = successors.get(&from).into_iter().flatten().copied();
+            next.filter(|next| !chain.is_by_revoked(*next, &self.revoked))
+        };
+        let mut follows: Vec<RevisionId> = ways_on(self.head).collect();
+        let mut at = 0;
+        while let Some(from) = follows.get(at) {
+            follows.extend(ways_on(*from));
+            at += 1;
+        }
         let removals = self.revoked.removals.iter().copied();
         let wanted: BTreeSet<RevisionId> = removals
             .filter(|id| chain.ends_at(self.head, *id))
-            .chain(next)
             .flat_map(|id| chain.lineage(id).take_while(|id| !history.contains(id)))
+            .chain(follows)
             .collect();
         let of_them = |revision: &&Revision| wanted.contains(&id_of(revision));
         Ok(self.revisions.iter().filter(of_them).collect())
