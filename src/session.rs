@@ -21,6 +21,13 @@ pub(crate) trait NativeSession {
     fn apply_received_text(&mut self, text: &str) -> Result<(), &'static str>;
     fn next_local_text(&mut self, timeout: Duration) -> Result<Option<String>, &'static str>;
 }
+/// What GNOME's extension looks like from outside: `gnome::Follower`, or a test.
+pub(crate) trait Presence {
+    /// False at least once after each time the extension went away. An error is final.
+    fn usable(&mut self) -> std::result::Result<bool, &'static str>;
+    /// A call to the extension has failed.
+    fn lost(&mut self) -> std::result::Result<(), &'static str>;
+}
 impl NativeSession for ClipboardSession {
     fn rebaseline_observer(&mut self) -> Result<(), &'static str> {
         ClipboardSession::rebaseline_observer(self)
@@ -95,6 +102,20 @@ impl Retry {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Adapters {
+    /// All of them for one run of GNOME's extension, which none of them outlives.
+    fn gnome(marker: [u8; 32]) -> Result<Self, &'static str> {
+        let adapter = crate::gnome::Adapter::new()?;
+        Ok(Self {
+            clipboard: TextClipboard::new_gnome(adapter.clone()),
+            tagged: TaggedClipboard::Gnome(adapter.clone()),
+            watcher: Watcher::new_gnome(adapter)?,
+            marker,
+        })
+    }
+}
+
 impl Native for Adapters {
     fn now(&mut self) -> Instant {
         Instant::now()
@@ -130,6 +151,13 @@ impl Native for Adapters {
     }
     #[cfg(not(windows))]
     fn write(&mut self, text: &str) -> Result<(), WriteError> {
+        #[cfg(target_os = "linux")]
+        if let Some(outcome) = self.watcher.apply(text, &self.marker) {
+            return outcome.map_err(|error| match error {
+                UNREAD => WriteError::Unread,
+                other => WriteError::Refused(other),
+            });
+        }
         self.tagged
             .apply(text, &self.marker)
             .map_err(WriteError::Refused)
@@ -165,6 +193,7 @@ fn current(native: &mut impl Native) -> Result<Option<String>, &'static str> {
                 crate::text::TextError::TooLarge,
                 crate::text::TextError::InvalidUtf8,
                 crate::text::TextError::ReadTimedOut,
+                crate::text::TextError::NotProvided,
             ]
             .iter()
             .any(|error| error.message() == message) =>
@@ -279,18 +308,31 @@ fn observer(data_control_only: bool) -> Result<Watcher, &'static str> {
     Watcher::new()
 }
 
+fn new_marker() -> Result<[u8; 32], &'static str> {
+    let mut marker = [0; 32];
+    getrandom::fill(&mut marker).map_err(|_| "Could not create a clipboard session marker.")?;
+    Ok(marker)
+}
+
 impl ClipboardSession {
     pub fn new() -> Result<Self, &'static str> {
         Self::with_clipboard(TextClipboard::new()?, false)
     }
 
     /// The clipboard of this session for a pilot or client. A Wayland session needs
-    /// data-control; neither the GNOME adapter nor XWayland replaces it.
-    pub(crate) fn for_pilot() -> Result<Self, &'static str> {
+    /// data-control, or the extension of GNOME where that was selected; XWayland replaces neither.
+    pub(crate) fn for_pilot(gnome: bool) -> Result<Self, &'static str> {
         #[cfg(target_os = "linux")]
-        if crate::clipboard::wayland_selected() {
+        if gnome {
+            return Ok(Self {
+                native: Adapters::gnome(new_marker()?)?,
+                retry: Retry::default(),
+                data_control_only: false,
+            });
+        } else if crate::clipboard::wayland_selected() {
             return Self::with_clipboard(TextClipboard::new_data_control()?, true);
         }
+        let _ = gnome;
         Self::new()
     }
 
@@ -305,8 +347,7 @@ impl ClipboardSession {
     ) -> Result<Self, &'static str> {
         let tagged = TaggedClipboard::new(clipboard.backend_name())?;
         let watcher = observer(data_control_only)?;
-        let mut marker = [0; 32];
-        getrandom::fill(&mut marker).map_err(|_| "Could not create a clipboard session marker.")?;
+        let marker = new_marker()?;
         Ok(Self {
             native: Adapters {
                 clipboard,
@@ -321,7 +362,14 @@ impl ClipboardSession {
 
     /// Rebaseline notifications after Idle without reading text or releasing ownership.
     /// Changes made while paused become the baseline, never new local publications.
+    /// GNOME's extension may have been away meanwhile, so everything is opened again there.
     pub fn rebaseline_observer(&mut self) -> Result<(), &'static str> {
+        #[cfg(target_os = "linux")]
+        if matches!(self.native.tagged, TaggedClipboard::Gnome(_)) {
+            self.native = Adapters::gnome(self.native.marker)?;
+            self.retry.rebaseline();
+            return Ok(());
+        }
         self.native.watcher = observer(self.data_control_only)?;
         self.retry.rebaseline();
         Ok(())

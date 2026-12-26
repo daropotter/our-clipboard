@@ -7,8 +7,7 @@ pub struct Watcher {
     next_sample: Instant,
 }
 impl Watcher {
-    pub fn new() -> Result<Self, &'static str> {
-        let adapter = Adapter::new()?;
+    pub fn new(adapter: Adapter) -> Result<Self, &'static str> {
         let revision = adapter.state()?.0;
         Ok(Self {
             adapter,
@@ -25,5 +24,18 @@ impl Watcher {
         let changed = revision != self.revision;
         self.revision = revision;
         Ok(changed)
+    }
+
+    /// Whether there is a newer copy than the last one which was reported.
+    pub fn superseded(&mut self) -> Result<bool, &'static str> {
+        self.next_sample = Instant::now();
+        Ok(self.adapter.state()?.0 != self.revision)
+    }
+
+    /// Replaces only the last copy which was reported. The new one is not reported.
+    pub fn apply(&mut self, text: &str, marker: &[u8; 32]) -> Result<(), &'static str> {
+        self.next_sample = Instant::now();
+        self.revision = self.adapter.apply(text, marker, self.revision)?;
+        Ok(())
     }
 }

@@ -70,8 +70,8 @@ fingerprint and one device label.
 - **A removal counts on the other side of such a split as well**, if the device which has signed it is
   trusted there when the removal arrives. It then stays in force, also when that device is removed
   later: whoever was removed comes back only by a new pairing. What a device signs after it was
-  removed has no effect where that is known. `group show` names the members which are out for this
-  reason. See [who trusts whom after a split](#who-trusts-whom-after-a-split).
+  removed has no effect where that is known: nobody follows a change of the list which it has approved.
+  `group show` names the members which are out for this reason. See [who trusts whom after a split](#who-trusts-whom-after-a-split).
 - `group show` prints what **this** computer has stored. It does not ask the other one.
 - Unless a device was added with `--manage-members no`, it will be able to add and remove members
   itself, and the others will accept that without being asked.
@@ -166,9 +166,21 @@ It stores each removal together with whether it has applied it, because the orde
 | of both in one step | is out |
 | of the removal after it knew that the one who signed it was removed | stays a member here |
 | of the removal after the removed device was removed here as well and paired again | stays a member; the removal meant its earlier membership |
+| of the removal after the removed device has let itself in again, with another key of its own | is out |
+| of a removal which was signed by a device before that one was removed and paired again | stays a member here; the removal ended with the membership of its signer |
 
 - A removal which finds no room, because there are too many versions of the list already, is not
   kept, but still applied. What else the other device has to say counts as usual.
+- **A new pairing counts only if it is approved by somebody independent of the removed device**: a member which
+  the one who removed it knew as well, or one which such a member has added.
+- **A change by a removed device is not followed** where its removal is known. It is kept as another version
+  and reported as a conflict, because nobody can tell whether it was made before the removal. If another
+  way on is left, the device takes that one. An honest change which the removed device had made just
+  before stays behind in the same way, with everything that builds on it: whoever had followed it before
+  hearing of the removal is on the other side of a split then.
+- **A device which the removed one had added in time stays a member**, also if it is only another key of the
+  same owner. It cannot bring the removed device back. Look at the list after a removal, and remove
+  such a device as well.
 - **Two devices with the same member list can therefore trust different devices**, if one had heard of a
   removal in time and the other one had not. Nobody can tell afterwards which of the two is right. They
   then share nothing with each other (`membership_conflict`), because the one would pass on the text of the

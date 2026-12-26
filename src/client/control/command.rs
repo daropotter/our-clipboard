@@ -1,4 +1,8 @@
 //! `client status`, `pause`, `resume` and `stop`: ask or control the running client of a profile.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::endpoint::{CallError, call};
+#[cfg(windows)]
+use super::windows::{CallError, call};
 use super::{
     Notice,
     wire::{Request, Status, VERSION, Wanted},
@@ -11,7 +15,7 @@ const NOT_RUNNING: u8 = 3;
 /// How long a command waits until the client has done what it accepted. Longer than one TCP
 /// connect, during which a session does not notice it.
 const CONFIRMED_WITHIN: Duration = Duration::from_secs(15);
-const HELP: &str = "Usage: our-clipboard client status|pause|resume|stop [--profile PROFILE] [--json]\n\nAsks or controls the client which runs with this identity profile (default: default) through its local control socket. Nothing is sent over the network, and no answer holds clipboard contents.\n\npause ends the session: connections close and text which was not delivered is dropped. The client keeps running without a session until resume, which starts a new one with a new quiet period; nothing copied in between is sent or received. A Pause marker still ends the client itself. stop ends the client. Each waits up to 15 seconds until it is done, and repeating one is harmless.\n\nExit codes: 0 done, 3 no client is running, 2 any other failure. Not available on Windows yet. See docs/CLIENT.md.";
+const HELP: &str = "Usage: our-clipboard client status|pause|resume|stop [--profile PROFILE] [--json]\n\nAsks or controls the client which runs with this identity profile (default: default) through its local control endpoint: a Unix socket on Linux and macOS, a named pipe on Windows. Nothing is sent over the network, and no answer holds clipboard contents.\n\npause ends the session: connections close and text which was not delivered is dropped. The client keeps running without a session until resume, which starts a new one with a new quiet period; nothing copied in between is sent or received. A Pause marker still ends the client itself. stop ends the client. Each waits up to 15 seconds until it is done, and repeating one is harmless.\n\nExit codes: 0 done, 3 no client is running, 2 any other failure. See docs/CLIENT.md.";
 
 #[derive(Debug)]
 enum Outcome {
@@ -70,27 +74,18 @@ fn parse<'a>(mut options: &[&'a str]) -> Result<(&'a str, bool), &'static str> {
     }
 }
 
-#[cfg(windows)]
-fn directory(_: &str) -> Result<PathBuf, &'static str> {
-    Err(
-        "Controlling a running client is not available on Windows yet. Use its status records, a Pause marker or Ctrl+C.",
-    )
-}
-#[cfg(all(not(windows), feature = "os-keyring"))]
+#[cfg(feature = "os-keyring")]
 fn directory(profile: &str) -> Result<PathBuf, &'static str> {
     crate::identity::profile_directory(profile).map_err(|e| e.message())
 }
-#[cfg(all(not(windows), not(feature = "os-keyring")))]
+#[cfg(not(feature = "os-keyring"))]
 fn directory(_: &str) -> Result<PathBuf, &'static str> {
     Err("Identity profiles require the os-keyring feature, which this build does not have.")
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn execute(directory: &std::path::Path, request: Request) -> Result<Outcome, &'static str> {
-    use super::{
-        endpoint::{CallError, call},
-        wire::{Answer, Reason},
-    };
+    use super::wire::{Answer, Reason};
     use std::time::Instant;
     let mut status = match call(directory, request) {
         Ok(Answer::Ok { status }) => status,
@@ -150,7 +145,7 @@ fn done(request: Request, status: &Status) -> Result<bool, &'static str> {
         Err("Another command has changed what the client does; ask it with client status.")
     }
 }
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn execute(_: &std::path::Path, _: Request) -> Result<Outcome, &'static str> {
     Err("Controlling a running client is not available on this system.")
 }

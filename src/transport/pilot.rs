@@ -71,6 +71,8 @@ struct Options {
     group: bool,
     /// Never open the clipboard, and only pass on what other members copy. Groups only.
     no_clipboard: bool,
+    /// Not an option: see `backend_options`.
+    gnome: bool,
     seconds: u64,
     ttl: u32,
     drift: u32,
@@ -100,6 +102,7 @@ fn options(args: &[String]) -> std::result::Result<Options, &'static str> {
         approved_pair: false,
         group: false,
         no_clipboard: false,
+        gnome: false,
         seconds: 300,
         ttl: 30_000,
         drift: 0,
@@ -364,6 +367,7 @@ fn session_config(o: &Options) -> engine::Config {
         // `platform_options` has refused the gates of the other systems.
         session_idle: o.logind_idle || o.macos_session_idle || o.windows_session_idle,
         no_clipboard: o.no_clipboard,
+        gnome: o.gnome,
         wall: WallClock::default(),
     }
 }
@@ -867,8 +871,9 @@ fn platform_options(o: &Options) -> std::result::Result<(), &'static str> {
     let _ = o;
     Ok(())
 }
-// Which clipboard this session has and whether it can be used; never its contents.
-fn backend_options(o: &Options) -> std::result::Result<(), &'static str> {
+// Which clipboard this session has and whether it can be used; never its contents. True if it is
+// that of GNOME, through the extension which the user has installed and enabled for this.
+fn backend_options(o: &Options) -> std::result::Result<bool, &'static str> {
     #[cfg(target_os = "linux")]
     {
         if o.experimental_wayland {
@@ -880,15 +885,15 @@ fn backend_options(o: &Options) -> std::result::Result<(), &'static str> {
             if o.relay.is_none() {
                 return Err("SSH/stdio pilot modes do not support Wayland; use --relay.");
             }
-            crate::watch::data_control_protocol()?;
+            return crate::watch::needs_gnome();
         }
     }
     let _ = o;
-    Ok(())
+    Ok(false)
 }
 pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
     if matches!(args,[arg] if arg=="--help"||arg=="-h") {
-        return Ok("Usage: our-clipboard pilot --config FILE --replace-clipboard\n       our-clipboard pilot config-check --file FILE\n       our-clipboard pilot preflight --file FILE\n       our-clipboard pilot pause --file FILE\n       our-clipboard pilot controls --file FILE\nOr: our-clipboard pilot --replace-clipboard --relay wss://HOST/our-clipboard/v1 --room HEX --side a|b --offer FILE --peer-offer FILE --max-drift-ppm N --clock-granularity-ms N\nOr: our-clipboard pilot --replace-clipboard --approved-pair --relay wss://HOST/our-clipboard/v1 --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N\nOr: our-clipboard pilot --replace-clipboard --ssh USER@HOST --remote-program /absolute/binary --max-drift-ppm N --clock-granularity-ms N [--seconds 300] [--ttl-ms 30000]\n\nIn a Linux Wayland session, relay mode uses the compositor's data-control protocol (not on GNOME, no XWayland fallback); see docs/WAYLAND-PILOT.md. Optional --status-json emits versioned content-free JSON Lines on stdout in relay mode; human diagnostics remain on stderr. See docs/PILOT-STATUS.md. Optional --identity-profile PROFILE uses an explicitly initialized system-store identity to sign fresh offers; BOTH sides must use signed mode and confirm device fingerprints. Optional --peer-name NAME selects an existing local peer approval and verifies the signed offer without a prompt; requires --identity-profile. Missing/corrupt/changed trust stops, never enrolls or replaces. Optional --approved-pair, with both of these and instead of --room/--side/--offer/--peer-offer, authenticates the inner TLS session directly with the two approved device keys, without any offer exchange or fallback; BOTH sides must select it. Optional --reconnect retries transport loss within the same live authenticated session, without renewing TTL. Relay mode requires OUR_CLIPBOARD_RELAY_TOKEN and independent public-offer fingerprint confirmation, with no SSH or listener on either client. Optional --macos-session-idle observes the macOS caller/console state (experimental registry schema; unknown/stale means Idle). Optional --logind-idle observes the Linux logind session, X11 or Wayland (unknown/stale means Idle). Optional --windows-session-idle observes the lock state of the own Windows session (experimental; unknown/stale means Idle). Optional --idle-file FILE pauses while the marker exists; metadata errors stop the pilot. This injects Idle state, not automatic screen-lock detection. Optional --pause-file FILE ends the session and discards pending text when present; resuming requires fresh pilots (and offers, if used). SSH mode requires an existing trusted SSH connection. Wait for both READY statuses. Linux/macOS supervised testing; see docs/OUTBOUND-PILOT.md (relay) or docs/PILOT.md (SSH). Windows supports only the relay pilot and detects a lock only with --windows-session-idle; see docs/WINDOWS-PILOT.md.".into());
+        return Ok("Usage: our-clipboard pilot --config FILE --replace-clipboard\n       our-clipboard pilot config-check --file FILE\n       our-clipboard pilot preflight --file FILE\n       our-clipboard pilot pause --file FILE\n       our-clipboard pilot controls --file FILE\nOr: our-clipboard pilot --replace-clipboard --relay wss://HOST/our-clipboard/v1 --room HEX --side a|b --offer FILE --peer-offer FILE --max-drift-ppm N --clock-granularity-ms N\nOr: our-clipboard pilot --replace-clipboard --approved-pair --relay wss://HOST/our-clipboard/v1 --identity-profile PROFILE --peer-name NAME --max-drift-ppm N --clock-granularity-ms N\nOr: our-clipboard pilot --replace-clipboard --ssh USER@HOST --remote-program /absolute/binary --max-drift-ppm N --clock-granularity-ms N [--seconds 300] [--ttl-ms 30000]\n\nIn a Linux Wayland session, relay mode uses the compositor's data-control protocol, or on GNOME this project's Shell extension if you have enabled it (no XWayland fallback); see docs/WAYLAND-PILOT.md. Optional --status-json emits versioned content-free JSON Lines on stdout in relay mode; human diagnostics remain on stderr. See docs/PILOT-STATUS.md. Optional --identity-profile PROFILE uses an explicitly initialized system-store identity to sign fresh offers; BOTH sides must use signed mode and confirm device fingerprints. Optional --peer-name NAME selects an existing local peer approval and verifies the signed offer without a prompt; requires --identity-profile. Missing/corrupt/changed trust stops, never enrolls or replaces. Optional --approved-pair, with both of these and instead of --room/--side/--offer/--peer-offer, authenticates the inner TLS session directly with the two approved device keys, without any offer exchange or fallback; BOTH sides must select it. Optional --reconnect retries transport loss within the same live authenticated session, without renewing TTL. Relay mode requires OUR_CLIPBOARD_RELAY_TOKEN and independent public-offer fingerprint confirmation, with no SSH or listener on either client. Optional --macos-session-idle observes the macOS caller/console state (experimental registry schema; unknown/stale means Idle). Optional --logind-idle observes the Linux logind session, X11 or Wayland (unknown/stale means Idle). Optional --windows-session-idle observes the lock state of the own Windows session (experimental; unknown/stale means Idle). Optional --idle-file FILE pauses while the marker exists; metadata errors stop the pilot. This injects Idle state, not automatic screen-lock detection. Optional --pause-file FILE ends the session and discards pending text when present; resuming requires fresh pilots (and offers, if used). SSH mode requires an existing trusted SSH connection. Wait for both READY statuses. Linux/macOS supervised testing; see docs/OUTBOUND-PILOT.md (relay) or docs/PILOT.md (SSH). Windows supports only the relay pilot and detects a lock only with --windows-session-idle; see docs/WINDOWS-PILOT.md.".into());
     }
     if let Some(result) = controls::command(args) {
         return result;
@@ -919,7 +924,7 @@ pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
             "PAUSED: pilot not started; remove the marker before creating a fresh session.".into(),
         );
     }
-    backend_options(&o)?;
+    o.gnome = backend_options(&o)?;
 
     if o.stdio && (std::io::stdin().is_terminal() || std::io::stdout().is_terminal()) {
         return Err("Internal pilot --stdio requires a pipe, never a terminal.");
@@ -1026,6 +1031,41 @@ mod relay_tests {
             std::os::unix::fs::symlink(dir.path().join("missing"), &link).unwrap();
             assert_eq!(idle_requested(link.to_str()), Ok(true));
         }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn idle_marker_removed_while_polled_is_no_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paused");
+        let name = path.to_str().unwrap();
+        let done = AtomicBool::new(false);
+        let (mut present, mut absent, mut errors) = (0u64, 0u64, 0u64);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let end = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < end {
+                    // Either may fail while the previous entry is going away.
+                    let _ = std::fs::write(&path, []);
+                    let _ = std::fs::remove_file(&path);
+                }
+                done.store(true, Ordering::Relaxed);
+            });
+            while !done.load(Ordering::Relaxed) {
+                match idle_requested(Some(name)) {
+                    Ok(true) => present += 1,
+                    Ok(false) => absent += 1,
+                    Err(_) => errors += 1,
+                }
+            }
+        });
+        assert_eq!(errors, 0, "present {present}, absent {absent}");
+        // The entry did come and go under the polls.
+        assert!(
+            present > 0 && absent > 0,
+            "present {present}, absent {absent}"
+        );
     }
     #[test]
     fn relay_requires_complete_role_and_never_mixes_with_ssh() {
