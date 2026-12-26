@@ -805,6 +805,10 @@ fn judge(
     own: (RevisionId, &[u8; 32]),
     peer: (RevisionId, &[u8; 32]),
 ) -> Result<()> {
+    // Whatever else is wrong, this is the reason which its user has to know.
+    if !chain.trusted_members(own.0, revoked).contains(own.1) {
+        return Err(ExchangeError::NotAMember);
+    }
     match chain.relation(own.0, peer.0) {
         HeadRelation::Same => {}
         HeadRelation::Unknown => return Err(ExchangeError::UnknownHead),
@@ -815,9 +819,7 @@ fn judge(
     }
     if chain.may_exchange(own, peer, revoked) {
         Ok(())
-    } else if chain.trusted_members(own.0, revoked).contains(own.1) {
-        Err(ExchangeError::PeerNotAMember)
     } else {
-        Err(ExchangeError::NotAMember)
+        Err(ExchangeError::PeerNotAMember)
     }
 }
