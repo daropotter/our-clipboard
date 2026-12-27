@@ -126,7 +126,9 @@ So it also works for a computer which is lost or switched off.
   links to it at once, also while a long text is on its way.
 - **What was sent before cannot be recalled.** That includes a text which was already handed to a connection, and
   everything the device has stored: its key, the member list and its history.
-- The device returns only by a new pairing.
+- The device returns only by a new pairing. Any member which is still trusted and may add devices can do that. **So
+  look through `group show` after removing a lost or hostile device, and also remove every other device of
+  the same owner.** Otherwise that one can bring it back.
 - If two members change the list without knowing of each other's change, the group splits, as when two members
   [add devices](#what-joining-means). A removal still counts on both sides.
 - No device can remove itself, and one which may not manage members can remove nobody.
