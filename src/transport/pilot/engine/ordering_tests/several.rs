@@ -684,6 +684,7 @@ impl Steps<'_, '_> {
             unreported: false,
             follows_baseline: false,
             opened: Default::default(),
+            too_large: Default::default(),
         }));
         let until = Instant::now() + WAIT;
         let met = [2, 3].map(|seed| session.peers.at(&members::key(seed)).unwrap());
