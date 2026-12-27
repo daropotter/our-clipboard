@@ -52,7 +52,7 @@ impl BootClock for SystemBootClock {
 pub struct SessionClock;
 impl BootClock for SessionClock {
     fn now_ms(&self) -> Result<u64, ClockError> {
-        #[cfg(all(test, feature = "clipboard"))]
+        #[cfg(test)]
         if let Some(now) = scenario::now_ms() {
             return Ok(now);
         }
@@ -66,7 +66,7 @@ impl BootClock for SessionClock {
 /// seconds, which would otherwise use up the TTL of a text or make a repetition due between any
 /// two steps. All devices see the same clock, so what they measure of each other stays true.
 /// A test without other threads can also decide alone how much time passes: see [`by_hand`].
-#[cfg(all(test, feature = "clipboard"))]
+#[cfg(test)]
 pub(crate) mod scenario {
     use super::{BootClock, SystemBootClock};
     use std::{
@@ -144,6 +144,7 @@ pub(crate) mod scenario {
         CLOCK.with_borrow(Option::clone).map(Clock::hold)
     }
     /// How often this thread has written state. Goes on counting.
+    #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
     pub(crate) fn count_writes() -> Arc<AtomicU64> {
         WRITES.with(Arc::clone)
     }
