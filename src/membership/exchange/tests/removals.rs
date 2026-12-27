@@ -512,3 +512,91 @@ fn the_second_key_has_to_be_removed_on_the_same_device() {
         }
     }
 }
+
+/// Another key of the same owner joins on the own change of the remover, and takes the target or the remover out
+/// there. The target is still a member of the common list, so it has to be removed all the same.
+#[test]
+fn a_device_which_is_out_of_the_own_list_only_can_be_removed() {
+    const SPARE: u8 = 9;
+    const HELPER: u8 = 12;
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, LOST, SPARE, true));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let history = with(history, |head| join(head, OWNER, 5, false));
+    let base = history.last().unwrap();
+    for signers in [[LOST, LOST], [LOST, SPARE]] {
+        for victims in [&[LOST][..], &[OWNER], &[LOST, SPARE], &[OWNER, LOST]] {
+            let case = format!("{signers:?} {victims:?}");
+            let ways = [(signers[0], 20), (signers[1], 21)];
+            let mut hostile = Device::new(LOST, &history);
+            let ways = ways.map(|(by, new)| join(base, by, new, false));
+            hostile.store().append(&ways).unwrap();
+            let mut devices = [OWNER, PEER, FRIEND].map(|seed| Device::new(seed, &history));
+            assert!(meet_all(&mut devices[0], &mut hostile));
+            // Any removal will do, before the hostile device is suspected.
+            assert!(!removes(&mut devices[0], 5));
+            assert!(meet_all(&mut devices[0], &mut hostile));
+            let own = devices[0].store().own_tip(&key(OWNER)).unwrap();
+            let known = hostile.store().revisions().unwrap();
+            let own = known.iter().find(|r| id(r) == own).unwrap();
+            let mut more = vec![join(own, LOST, HELPER, true)];
+            for victim in victims {
+                more.push(remove(more.last().unwrap(), HELPER, *victim));
+            }
+            hostile.store().append(&more).unwrap();
+            assert!(meet_all(&mut devices[0], &mut hostile));
+            let tip = devices[0].store().own_tip(&key(OWNER)).unwrap();
+            assert_eq!(tip, id(more.last().unwrap()), "{case}");
+            assert!(devices[0].trusts(LOST) && devices[0].trusts(SPARE));
+
+            for target in [LOST, SPARE] {
+                removes(&mut devices[0], target);
+                assert!(!devices[0].trusts(target), "{case}");
+            }
+            for (one, other) in [(0, 1), (1, 2), (0, 2)] {
+                let [a, b] = devices.get_disjoint_mut([one, other]).unwrap();
+                assert!(meet_all(a, b), "{case}");
+            }
+            let head = devices[0].stored_head();
+            assert_ne!(head, id(base), "{case}");
+            for device in &mut devices {
+                assert_eq!(device.stored_head(), head, "{case}");
+                let trusted = device.store().trusted_members().unwrap();
+                assert_eq!(trusted, [OWNER, PEER, FRIEND].map(key).into(), "{case}");
+            }
+        }
+    }
+}
+
+/// Only what takes the target or this device out is left behind. A change by an honest member is built on, or the
+/// two would never agree again.
+#[test]
+fn a_second_removal_follows_what_an_honest_member_has_added_to_the_first_one() {
+    const SPARE: u8 = 9;
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, LOST, SPARE, true));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let base = history.last().unwrap();
+    let ways = [(LOST, 20), (SPARE, 21)].map(|(by, new)| join(base, by, new, false));
+    let [mut owner, mut friend] = [OWNER, FRIEND].map(|seed| Device::new(seed, &history));
+    owner.store().append(&ways).unwrap();
+    assert!(!removes(&mut owner, LOST));
+    // The friend hears of the removal only, and adds a device.
+    let own = owner.store().own_tip(&key(OWNER)).unwrap();
+    let known = owner.store().revisions().unwrap();
+    let removal = known.iter().find(|r| id(r) == own).unwrap().clone();
+    let added = join(&removal, FRIEND, 30, false);
+    friend.learns(&[&removal, &added]);
+    // They stand at different heads until the second key is out.
+    let _ = run_with(Contents::WithRemovals, &mut owner, &mut friend);
+    assert_eq!(owner.store().own_tip(&key(OWNER)), Ok(id(&added)));
+    assert!(removes(&mut owner, SPARE));
+    assert!(meet_all(&mut owner, &mut friend));
+    assert_eq!(owner.stored_head(), friend.stored_head());
+    for device in [&mut owner, &mut friend] {
+        let trusted = device.store().trusted_members().unwrap();
+        assert_eq!(trusted, [OWNER, PEER, FRIEND, 30].map(key).into());
+    }
+}

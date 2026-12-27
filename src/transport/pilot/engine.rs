@@ -256,8 +256,10 @@ fn open_clipboard(o: &Config) -> Result<Box<dyn NativeSession>> {
     if let Some(fake) = ordering_tests::fake_clipboard() {
         return Ok(fake);
     }
-    // Not even a test which fails halfway touches the clipboard of the computer it runs on.
-    if cfg!(test) {
+    // Not even a test which fails halfway touches the clipboard of the computer it runs on. Only
+    // one for a disposable Windows runner does, which has to ask for it.
+    #[cfg(test)]
+    if !ordering_tests::uses_system_clipboard() {
         eprintln!("[{}] This test has no clipboard.", o.role);
         return Err(Error::Worker);
     }

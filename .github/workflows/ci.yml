@@ -10,6 +10,11 @@ permissions:
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+# Also on Windows. PowerShell, the default there, goes on after a command which
+# failed, and only the last one decides whether the step passes.
+defaults:
+  run:
+    shell: bash
 jobs:
   test:
     strategy:

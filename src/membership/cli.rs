@@ -260,21 +260,35 @@ fn remove(
             let body = at.map(|at| chain.revision(at)).map_err(|e| e.message())?;
             body.ok_or(StoreError::InvalidState.message())
         };
-        let tip = store.own_tip(&own).map_err(|e| e.message())?;
-        let parent = list(Ok(tip))?;
+        let latest = list(store.own_tip(&own))?;
         let followed = list(store.head())?;
         let trusted = store.trusted_members().map_err(|e| e.message())?;
-        // Of the list which is about to change. It can have members which the other one does not have yet.
-        let revoked = store.revoked().map_err(|e| e.message())?;
-        let remaining = chain.trusted_members(tip, revoked);
-        // The own change can have other members than the list which is followed, also two with one label.
-        let repeated = parent.members.iter().any(|member| member.label == device);
-        let target = find_member(&parent.members, device).map_err(|error| {
+        // The latest own version can have other members than the list which is followed, or have lost some which
+        // are still trusted, or this device. All count, so that a label names nobody if two of them have it.
+        let mut members = latest.members.clone();
+        if !members.iter().any(|member| member.key == own) {
+            members.clear();
+        }
+        for member in &followed.members {
+            let is_new = members.iter().all(|known| known.key != member.key);
+            if is_new && trusted.contains(&member.key) {
+                members.push(member.clone());
+            }
+        }
+        let target = find_member(&members, device).map_err(|error| {
+            let repeated = members.iter().any(|member| member.label == device);
             match find_member(&followed.members, device) {
-                Ok(key) if !trusted.contains(&key) && !repeated => REMOVED_ALREADY,
+                Ok(_) if !repeated => REMOVED_ALREADY,
                 _ => error,
             }
         })?;
+        // The list which is about to change. It can have members which the followed one does not have yet.
+        let tip = store
+            .tip_to_remove(&own, &target)
+            .map_err(|e| e.message())?;
+        let parent = list(Ok(tip))?;
+        let revoked = store.revoked().map_err(|e| e.message())?;
+        let remaining = chain.trusted_members(tip, revoked);
         let body = change::removal(&store, own, target).map_err(|e| e.message())?;
         let gone: Vec<Member> = (parent.members.iter())
             .filter(|member| member.key == target)
@@ -297,12 +311,15 @@ fn remove(
     }
     let revision = change::sign_alone(body, identity).map_err(|e| e.message())?;
     let new = revision.body().id().map_err(|e| e.message())?;
-    let is_last = revision.body().members.len() == 1;
+    let is_empty = revision.body().members.len() == 1;
     store.append(&[revision]).map_err(|error| match error {
         StoreError::TooManyBranches => NOT_KEPT,
         error => error.message(),
     })?;
     let followed = store.head().map_err(|e| e.message())? == new;
+    // The list which is followed can have members which the new one does not have.
+    let trusted = store.trusted_members().map_err(|e| e.message())?;
+    let is_last = is_empty && trusted.iter().all(|key| *key == own);
     let text = describe(&LocalGroup::Member(store), &own).map_err(|e| e.message())?;
     let mut done = format!("Device removed.\n{text}\n");
     if !followed {
