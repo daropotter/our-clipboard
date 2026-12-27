@@ -389,6 +389,144 @@ fn a_label_which_is_repeated_in_the_own_list_is_not_said_to_be_out() {
     );
 }
 
+/// Device 2 has shown two changes at once, and this device has removed another one after that. Then a new key of
+/// the owner of device 2 takes `victims` out of the own version of the list. `label` is that of one more device
+/// which it adds. Returns the profile.
+fn taken_out_of_the_own_list(
+    history: &[Revision],
+    removed: &str,
+    victims: &[u8],
+    label: Option<&str>,
+) -> tempfile::TempDir {
+    let own = members::key(1);
+    let directory = group_of(history);
+    let path = directory.path();
+    let mut store = MembershipStore::open(path, own).unwrap();
+    let base = history.last().unwrap();
+    let ways = [10, 11].map(|new| members::join(base, 2, new, false));
+    store.append(&ways).unwrap();
+    drop(store);
+    let done = remove(path, &device(1), removed, |_, _| true).unwrap();
+    assert!(done.contains(STOPPED));
+    let mut store = MembershipStore::open(path, own).unwrap();
+    let tip = store.own_tip(&own).unwrap();
+    let ours = store.revisions().unwrap().iter();
+    let ours = ours.into_iter().find(|r| r.body().id() == Ok(tip)).unwrap();
+    let mut more = vec![members::join(ours, 2, 12, true)];
+    if let Some(label) = label {
+        let mut body = members::join(&more[0], 12, 13, false).body().clone();
+        let new = body.members.iter_mut().find(|m| m.key == members::key(13));
+        new.unwrap().label = label.into();
+        more.push(members::sign(body));
+    }
+    for victim in victims {
+        more.push(members::remove(more.last().unwrap(), 12, *victim));
+    }
+    store.append(&more).unwrap();
+    let tip = store.own_tip(&own).unwrap();
+    assert_eq!(tip, more.last().unwrap().body().id().unwrap());
+    assert!(store.trusted_members().unwrap().contains(&members::key(2)));
+    directory
+}
+
+/// The command removes device 2 from the list where it still is, whether the user names it by label or fingerprint.
+#[test]
+fn a_device_which_is_out_of_the_own_list_only_can_be_removed() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let base = members::join(&second, 1, 4, false);
+    let history = [first, second, base];
+    let of = |seed| DeviceId::from_public_key(&members::key(seed)).fingerprint();
+    for victims in [&[1][..], &[2], &[1, 2]] {
+        for name in ["device 2".to_owned(), of(2)] {
+            let directory = taken_out_of_the_own_list(&history, "device 4", victims, None);
+            let path = directory.path();
+            let done = remove(path, &device(1), &name, |text, _| {
+                assert!(text.contains("it had 2 members before"), "{text}");
+                assert!(
+                    text.contains("Members: 1") && text.contains(&of(1)),
+                    "{text}"
+                );
+                assert!(
+                    !text.contains(&of(12)) && !text.contains("REMOVED"),
+                    "{text}"
+                );
+                true
+            })
+            .unwrap();
+            assert!(
+                !done.contains(STOPPED) && done.contains("only member now"),
+                "{done}"
+            );
+            let store = MembershipStore::open(path, members::key(1)).unwrap();
+            assert_eq!(store.trusted_members().unwrap(), [members::key(1)].into());
+        }
+    }
+}
+
+/// The new key gives a device of its own the label of device 2, which it takes out. A removal by that label would
+/// take the wrong one, and the user would think that device 2 is out.
+#[test]
+fn a_label_which_another_version_gives_to_another_device_is_refused() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let base = members::join(&second, 1, 4, false);
+    let history = [first, second, base];
+    let own = members::key(1);
+    let of = |seed| DeviceId::from_public_key(&members::key(seed)).fingerprint();
+    for victims in [&[1][..], &[2], &[1, 2]] {
+        let directory = taken_out_of_the_own_list(&history, "device 4", victims, Some("device 2"));
+        let path = directory.path();
+        let refused = remove(path, &device(1), "device 2", |text, _| {
+            // This device is not in the list with the wrong one, so nothing is removed from there.
+            assert!(victims.contains(&1) && !text.contains(&of(13)), "{text}");
+            false
+        });
+        let refused = refused.unwrap_err();
+        let several = refused.contains("Several members have this label");
+        assert_eq!(several, !victims.contains(&1), "{refused}");
+        // Neither is that one offered here, where this device is no member.
+        if victims.contains(&1) {
+            let refused = remove(path, &device(1), &of(13), |_, _| panic!("asked"));
+            assert!(
+                refused
+                    .unwrap_err()
+                    .contains("No member has this fingerprint")
+            );
+        }
+        remove(path, &device(1), &of(2), |_, _| true).unwrap();
+        let store = MembershipStore::open(path, own).unwrap();
+        assert_eq!(store.trusted_members().unwrap(), [own].into());
+    }
+}
+
+/// The own list has nobody else any more, but the common one still has device 2.
+#[test]
+fn a_device_is_not_alone_while_another_one_is_trusted() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let third = members::join(&second, 1, 3, false);
+    let base = members::join(&third, 1, 4, false);
+    let directory =
+        taken_out_of_the_own_list(&[first, second, third, base], "device 4", &[2], None);
+    let path = directory.path();
+    let run = |device_: &str| remove(path, &device(1), device_, |_, _| true).unwrap();
+    let not_yet = [run("device 12"), run("device 3")];
+    assert!(not_yet.iter().all(|done| !done.contains("only member now")));
+    let trusted = || {
+        let store = MembershipStore::open(path, members::key(1)).unwrap();
+        store.trusted_members().unwrap()
+    };
+    assert_eq!(trusted(), [1, 2].map(members::key).into());
+    // Its removal goes back to the list which still had device 3. That one stays out, and can be taken off the list.
+    assert!(run("device 2").contains("REMOVED in another version"));
+    assert_eq!(trusted(), [members::key(1)].into());
+    assert!(run("device 3").contains("only member now"));
+}
+
 /// There is no room left for the removal. It works once the other key is out as well.
 #[test]
 fn a_removal_which_was_not_kept_can_be_repeated() {
