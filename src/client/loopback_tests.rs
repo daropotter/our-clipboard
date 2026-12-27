@@ -579,7 +579,7 @@ fn a_device_which_has_left_hears_from_each_running_member_that_it_knows() {
     b.pause("stop b");
     // It is no news to anybody now. A member says so once in each run, and may have done that already in the first
     // one, if the other member was faster.
-    let [a, b] = [(1, "a"), (2, "b")]
+    let [a, b] = [(1, "a again"), (2, "b again")]
         .map(|(seed, name)| Client::member(&relay, name, seed, &profiles[usize::from(seed) - 1]));
     tell();
     a.pause("stop a again");
