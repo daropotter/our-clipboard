@@ -432,6 +432,39 @@ fn a_removal_which_is_kept_later_does_not_speak_against_what_it_builds_on() {
     }
 }
 
+/// There is still no room for the removal itself, but by now for the change on which it builds.
+#[test]
+fn a_removal_without_room_is_judged_by_all_that_is_kept_of_its_history() {
+    let _serial = serial();
+    let history = start();
+    let base = history.last().unwrap();
+    let theirs = join(base, THIEF, SPARE, true);
+    let removal = remove(&theirs, OTHER, THIEF);
+    let elsewhere: Vec<_> = (10..18)
+        .map(|new| join(&genesis(), OWNER, new, false))
+        .collect();
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    let all = [&[theirs.clone(), removal.clone()], &elsewhere[..]].concat();
+    assert_eq!(store.append(&all), Err(E::TooManyBranches));
+    store.append(std::slice::from_ref(&theirs)).unwrap();
+    assert_eq!(
+        store.head(),
+        Ok(id_of(base)),
+        "nobody knows yet what it builds on"
+    );
+    store.append(&elsewhere[..6]).unwrap();
+    let too_many = [&[removal], &elsewhere[6..]].concat();
+    assert_eq!(store.append(&too_many), Err(E::TooManyBranches));
+    for _ in 0..2 {
+        assert_eq!(store.head(), Ok(id_of(&theirs)));
+        assert!(!trusts(&store, THIEF) && trusts(&store, SPARE));
+        assert_eq!(store.revoked().unwrap().unkept.len(), 1);
+        drop(store);
+        store = open(directory.path()).unwrap();
+    }
+}
+
 /// Another removal says nothing about the one for which there was no room. Here the thief has let in the
 /// device which signs it.
 #[test]

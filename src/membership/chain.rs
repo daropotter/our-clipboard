@@ -621,10 +621,7 @@ impl<'a> Chain<'a> {
 
     /// The same removals for a device which keeps only `kept`, so that it can write them down.
     pub(super) fn as_kept(&self, mut revoked: Revoked, kept: &BTreeSet<RevisionId>) -> Revoked {
-        // Of one which was offered again more can be kept now of what it builds on.
-        let offered = revoked.unkept.iter().map(|unkept| unkept.removal);
-        let removals = revoked.removals.iter().copied().chain(offered);
-        let missing: BTreeSet<RevisionId> = removals.filter(|id| !kept.contains(id)).collect();
+        let missing: BTreeSet<RevisionId> = revoked.removals.difference(kept).copied().collect();
         revoked.removals.retain(|id| kept.contains(id));
         for removal in missing {
             let Some(gone) = self.accepted.get(&removal).and_then(|node| node.removed) else {
@@ -633,6 +630,7 @@ impl<'a> Chain<'a> {
             let Some(known) = self.lineage(removal).find(|id| kept.contains(id)) else {
                 continue;
             };
+            // By now more can be kept of what it builds on.
             revoked.unkept.retain(|unkept| unkept.removal != removal);
             let theirs = revoked.unkept.iter().filter(|unkept| unkept.gone == gone);
             let named = theirs.filter(|unkept| unkept.removal != unkept.known);
