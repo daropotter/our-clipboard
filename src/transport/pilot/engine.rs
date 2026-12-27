@@ -414,7 +414,7 @@ impl Peers {
             self.follow(now, status)?;
             for at in 0..self.channels.len() {
                 let link = match self.channels[at].dial(own, now, supervision)? {
-                    Outcome::Met(link) => link,
+                    Outcome::Met(link) => *link,
                     Outcome::Failed(Failure::ClockBeyondDate) => {
                         self.beyond_date(at, status)?;
                         continue;
@@ -844,7 +844,7 @@ impl<'a> Session<'a> {
             };
             match self.peers.channels[at].dial(&self.own, now, &mut *self.supervision)? {
                 Outcome::Pending => {}
-                Outcome::Met(link) => self.adopt(key, link, now)?,
+                Outcome::Met(link) => self.adopt(key, *link, now)?,
                 Outcome::Failed(failure) if failure.of_membership() => {
                     // The peer may be removed or on another branch.
                     self.forget(at, now)?;
