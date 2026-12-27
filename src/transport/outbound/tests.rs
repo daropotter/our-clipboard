@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::mpsc;
+mod wake;
 fn dial(
     url: &str,
     room: Room,
