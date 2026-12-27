@@ -1,0 +1,216 @@
+//! What a device keeps beside the history of its head, so that there is always room for the next removal.
+//!
+//! Whoever may change the list can sign as many changes of one list as it likes, and a device keeps only so
+//! many. So **every member has a room of its own**, and nobody can use up that of another one. A change belongs
+//! to the member of the followed list which has signed it. One which was signed by a device that is no member there
+//! belongs to the member which has let that one in, directly or through others.
+//!
+//! In the room of a member are, in this order:
+//!
+//! 1. for each listed device which it has taken out, the removal which needs the fewest other changes, and then its
+//!    other removals, each with all changes on which it builds: [`most_for_removals`],
+//! 2. its other changes, the nearest first, and then those of the devices which it has let in, up to
+//!    [`MAX_BRANCH_REVISIONS`].
+//!
+//! Beside that, for each listed device which is out, one removal which says so stays in any case. So nobody comes back
+//! because somebody has filled a room.
+//!
+//! **What is dropped was only the word of a member which has said too much.** That is as if it had never shown
+//! it, which nobody can prevent. The order depends on nothing but the changes and the followed list, and leaving
+//! out what is dropped changes nothing about the rest. So two devices which have shown each other what they
+//! keep, keep the same.
+//!
+//! **There is always room for the own removal**, since it can follow the followed list directly. With as many members
+//! as this version lets in, [`MAX_GROUP_DEVICES`], there is also room for every removal by another member, wherever
+//! that one stands: a whole history fits in. Only a modified program can make a longer list. Then the rooms are
+//! smaller, and a removal which lies further away from the followed list than that is not accepted.
+use super::{
+    chain::{Chain, MAX_CHAIN_REVISIONS, Revoked},
+    *,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Most other changes which are kept for one member.
+pub const MAX_BRANCH_REVISIONS: usize = 64;
+/// How many histories the rooms for removals have altogether, one for each member of a usual group.
+const HISTORIES: usize = MAX_GROUP_DEVICES;
+/// More than a store can ever hold, in histories. The own one and that of all former members need one each. The
+/// rooms of `n` members need [`HISTORIES`] and `(n + 1) * MAX_BRANCH_REVISIONS` changes. The removals which stay in
+/// any case were accepted into rooms: the one which came as number k of them had at least k members beside
+/// it, so they need at most `HISTORIES * (1 + 1/6 + 1/7 + .. + 1/32)` histories.
+pub(super) const MAX_STORED_HISTORIES: usize = 24;
+
+/// Most changes which a member can have kept for the devices which it has removed, if the followed list has so
+/// many members.
+fn most_for_removals(members: usize) -> usize {
+    HISTORIES * MAX_CHAIN_REVISIONS / members.max(MAX_GROUP_DEVICES)
+}
+
+/// The member to which a change belongs. None stands for all those together who were members once.
+type Owner = Option<[u8; 32]>;
+
+struct Beside {
+    owner: Owner,
+    /// It has signed this itself.
+    is_own_word: bool,
+    /// How many changes are needed to reach it from the own history, itself included.
+    steps: usize,
+}
+
+/// Some changes with all those on which they build.
+#[derive(Default)]
+struct Room(BTreeSet<RevisionId>);
+impl Room {
+    /// Adds `change` if at most `most` new ones are needed for that. Returns how many were.
+    fn add(
+        &mut self,
+        chain: &Chain<'_>,
+        history: &BTreeSet<RevisionId>,
+        change: RevisionId,
+        most: usize,
+    ) -> Option<usize> {
+        let path = chain.lineage(change);
+        let path = path.take_while(|id| !history.contains(id) && !self.0.contains(id));
+        let path: Vec<RevisionId> = path.take(most.saturating_add(1)).collect();
+        if path.len() > most {
+            return None;
+        }
+        self.0.extend(&path);
+        Some(path.len())
+    }
+}
+
+/// Everything beside the history of `head`, by height.
+fn beside(
+    chain: &Chain<'_>,
+    head: RevisionId,
+    history: &BTreeSet<RevisionId>,
+) -> BTreeMap<RevisionId, Beside> {
+    let mut others: Vec<(u64, RevisionId)> = (chain.ids())
+        .filter(|id| !history.contains(id))
+        .filter_map(|id| Some((chain.revision(id)?.height, id)))
+        .collect();
+    others.sort();
+    let mut all: BTreeMap<RevisionId, Beside> = BTreeMap::new();
+    for (_, id) in others {
+        let Some((by, parent)) = chain.approver(id) else {
+            continue;
+        };
+        let steps = 1 + all.get(&parent).map_or(0, |before| before.steps);
+        let admission = chain.admission(parent, &by);
+        let sponsor = admission.and_then(|admission| all.get(&admission));
+        let (owner, is_own_word) = match sponsor {
+            Some(sponsor) => (sponsor.owner, false),
+            // Its membership is in the own history. It can have ended there.
+            None => (
+                Some(by).filter(|by| chain.admission(head, by) == admission),
+                true,
+            ),
+        };
+        let change = Beside {
+            owner,
+            is_own_word,
+            steps,
+        };
+        all.insert(id, change);
+    }
+    all
+}
+
+/// What a device at `head` keeps of `chain`. `revoked` are the removals in force, and `before` those of them which
+/// were accepted earlier. If there is no room for a new removal, the error names it: it is not accepted
+/// then.
+pub(super) fn keep(
+    chain: &Chain<'_>,
+    head: RevisionId,
+    revoked: &Revoked,
+    before: &BTreeSet<RevisionId>,
+) -> Result<BTreeSet<RevisionId>, BTreeSet<RevisionId>> {
+    let history: BTreeSet<RevisionId> = chain.lineage(head).collect();
+    let all = beside(chain, head, &history);
+    let mut kept = history.clone();
+    if all.is_empty() {
+        return Ok(kept);
+    }
+    let members = chain.revision(head).map_or(0, |body| body.members.len());
+    // Those which still matter here, with whom they take out, the nearest first.
+    let mut removals: Vec<(usize, RevisionId, [u8; 32])> = (revoked.removals.iter())
+        .filter(|id| chain.ends_at(head, **id))
+        .filter_map(|id| Some((all.get(id)?.steps, *id, chain.removed(*id)?)))
+        .collect();
+    removals.sort();
+
+    // A change by the device which is out, on which its removal builds, counts as older than that one. It can be
+    // without effect here because of another removal, so that one has to stay.
+    let speaks_for_it = |removal: RevisionId, gone: &[u8; 32]| {
+        let path = chain.lineage(removal);
+        let mut path = path.take_while(|id| all.contains_key(id));
+        path.any(|id| {
+            chain.approver(id).is_some_and(|(by, _)| by == *gone)
+                && !revoked.removals.contains(&id)
+                && chain.is_by_revoked(id, revoked)
+        })
+    };
+    let mut accepted: Vec<_> = (removals.iter())
+        .filter(|(_, removal, _)| before.contains(removal))
+        .map(|(steps, removal, gone)| (speaks_for_it(*removal, gone), *steps, removal, gone))
+        .collect();
+    accepted.sort();
+    let mut settled = BTreeSet::new();
+    for (_, _, removal, gone) in accepted {
+        if settled.insert(*gone) {
+            kept.extend(
+                chain
+                    .lineage(*removal)
+                    .take_while(|id| all.contains_key(id)),
+            );
+        }
+    }
+    let mut owners: BTreeMap<Owner, Vec<RevisionId>> = BTreeMap::new();
+    for (id, change) in &all {
+        owners.entry(change.owner).or_default().push(*id);
+    }
+    for (owner, mut changes) in owners {
+        let mut room = Room::default();
+        let mut most = most_for_removals(members);
+        let mut gone_by_it = BTreeSet::new();
+        for (_, removal, gone) in &removals {
+            if all[removal].owner == owner
+                && !gone_by_it.contains(gone)
+                && let Some(needed) = room.add(chain, &history, *removal, most)
+            {
+                most -= needed;
+                gone_by_it.insert(*gone);
+            }
+        }
+        settled.extend(gone_by_it);
+        // Those of devices which are only in another version of the list. The own one has to stay, or the device would
+        // come in when this one goes on to that version.
+        let mut others: Vec<(usize, RevisionId)> = (changes.iter())
+            .filter(|id| all[id].is_own_word && chain.removed(**id).is_some())
+            .map(|id| (all[id].steps, *id))
+            .collect();
+        others.sort();
+        for (_, removal) in others {
+            most -= room.add(chain, &history, removal, most).unwrap_or(0);
+        }
+        changes.sort_by_key(|id| {
+            let follows_head = chain.parent(*id) == Some(head);
+            let change = &all[id];
+            (!change.is_own_word, !follows_head, change.steps, *id)
+        });
+        let mut most = MAX_BRANCH_REVISIONS;
+        for change in changes {
+            most -= room.add(chain, &history, change, most).unwrap_or(0);
+        }
+        kept.extend(room.0);
+    }
+    let without_room = |(_, removal, gone): &(usize, RevisionId, [u8; 32])| {
+        (!settled.contains(gone)).then_some(*removal)
+    };
+    let refused: BTreeSet<RevisionId> = removals.iter().filter_map(without_room).collect();
+    match refused.is_empty() {
+        true => Ok(kept),
+        false => Err(refused),
+    }
+}

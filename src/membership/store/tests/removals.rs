@@ -246,6 +246,32 @@ fn a_removal_of_somebody_else_is_kept_only_as_a_revision() {
     open(directory.path()).unwrap();
 }
 
+/// Turns the store into one of the second version, with these removals which it has not kept: whom each takes out,
+/// the last kept revision which its signer knew, and which one it is.
+fn second_version(directory: &Path, unkept: &[([u8; 32], RevisionId, RevisionId)]) {
+    let store = open(directory).unwrap();
+    let digest = second_digest_of(store.head, &store.ids, &store.revoked);
+    drop(store);
+    let connection = Connection::open(database(directory)).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE unkept (
+                gone BLOB NOT NULL, known BLOB NOT NULL, removal BLOB NOT NULL,
+                PRIMARY KEY (gone, known, removal)
+            );
+            PRAGMA user_version=2;",
+        )
+        .unwrap();
+    for (gone, known, removal) in unkept {
+        let row = params![gone, known.0, removal.0];
+        let sql = "INSERT INTO unkept VALUES (?1,?2,?3)";
+        connection.execute(sql, row).unwrap();
+    }
+    connection
+        .execute("UPDATE local SET digest=?1", params![digest])
+        .unwrap();
+}
+
 /// Turns the store into one of the first version, whose application kept only the revisions.
 pub(super) fn first_version(directory: &Path) {
     let connection = Connection::open(database(directory)).unwrap();
@@ -260,7 +286,7 @@ pub(super) fn first_version(directory: &Path) {
         )
         .unwrap();
     connection
-        .execute_batch("DROP TABLE removals; DROP TABLE unkept; PRAGMA user_version=1;")
+        .execute_batch("DROP TABLE removals; PRAGMA user_version=1;")
         .unwrap();
 }
 fn version(directory: &Path) -> i64 {
@@ -305,7 +331,7 @@ fn a_store_of_the_first_version_keeps_the_removals_in_force() {
         .unwrap();
     assert!(!trusts(&store, LOST));
     drop(store);
-    assert_eq!(version(directory.path()), 2);
+    assert_eq!(version(directory.path()), SCHEMA_VERSION);
     assert!(!trusts(&open(directory.path()).unwrap(), LOST));
 
     // One which had no effect in the first version gets none now.
@@ -318,6 +344,79 @@ fn a_store_of_the_first_version_keeps_the_removals_in_force() {
     drop(store);
     first_version(directory.path());
     assert!(trusts(&open(directory.path()).unwrap(), LOST));
+}
+
+/// The store has the format which was in use before this one.
+#[test]
+fn a_store_of_the_second_version_keeps_the_removals_in_force() {
+    let _serial = serial();
+    let fork = fork();
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    // The signer of the removal in force is out by now, so the revisions alone would not tell it.
+    for change in [&fork.ours, &fork.removal, &fork.without_other] {
+        store.append(std::slice::from_ref(change)).unwrap();
+    }
+    let saved = (state(&store), store.revoked().unwrap().clone());
+    assert!(!trusts(&store, LOST) && !trusts(&store, OTHER));
+    drop(store);
+    second_version(directory.path(), &[]);
+    assert_eq!(version(directory.path()), 2);
+    // A crash before the new version is committed leaves the old one, which can still be opened.
+    helper(directory.path(), "change 0", false);
+    assert_eq!(version(directory.path()), 2);
+    for _ in 0..2 {
+        let store = open(directory.path()).unwrap();
+        assert_eq!((state(&store), store.revoked().unwrap().clone()), saved);
+        assert!(!trusts(&store, LOST));
+        drop(store);
+        assert_eq!(version(directory.path()), SCHEMA_VERSION);
+    }
+}
+
+/// Without that removal the device would be trusted again, so the store is refused, and stays as it is.
+#[test]
+fn a_store_with_a_removal_which_was_not_kept_is_refused() {
+    let _serial = serial();
+    let fork = fork();
+    let last = id_of(fork.history.last().unwrap());
+    // Which one it is, or only that there was one.
+    for removal in [id_of(&fork.removal), last] {
+        let directory = profile();
+        let mut store = create(directory.path(), &fork.history).unwrap();
+        store.append(std::slice::from_ref(&fork.ours)).unwrap();
+        assert!(trusts(&store, LOST));
+        drop(store);
+        second_version(directory.path(), &[(key(LOST), last, removal)]);
+        let before = fs::read(database(directory.path())).unwrap();
+        for _ in 0..2 {
+            assert_eq!(open_error(directory.path()), E::RemovalNotKept);
+        }
+        assert_eq!(fs::read(database(directory.path())).unwrap(), before);
+        assert_eq!(version(directory.path()), 2);
+    }
+}
+
+#[test]
+fn a_damaged_store_of_the_second_version_is_not_migrated() {
+    let _serial = serial();
+    let fork = fork();
+    for statement in [
+        "UPDATE local SET digest=zeroblob(32)",
+        "DELETE FROM removals",
+        "DROP TABLE removals",
+        "DROP TABLE unkept",
+    ] {
+        let directory = profile();
+        let mut store = create(directory.path(), &fork.history).unwrap();
+        store.append(std::slice::from_ref(&fork.ours)).unwrap();
+        store.append(std::slice::from_ref(&fork.removal)).unwrap();
+        drop(store);
+        second_version(directory.path(), &[]);
+        sql(directory.path(), statement);
+        assert_eq!(open_error(directory.path()), E::InvalidState, "{statement}");
+        assert_eq!(version(directory.path()), 2);
+    }
 }
 
 #[test]
@@ -349,8 +448,7 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
     for statement in [
         "DELETE FROM removals",
         "DROP TABLE removals",
-        "DROP TABLE unkept",
-        "INSERT INTO unkept VALUES (zeroblob(32),zeroblob(32),zeroblob(32))",
+        "INSERT INTO removals VALUES (zeroblob(32))",
         "UPDATE removals SET id=x'00'",
     ] {
         let directory = profile();
@@ -371,36 +469,19 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
     let nobody = join(&fork.ours, OWNER, 9, false);
     let more = |id: &Revision| Revoked {
         removals: [applied, id_of(id)].into(),
-        ..Revoked::default()
     };
     let own_removal = remove(fork.history.last().unwrap(), OWNER, 9);
-    let named = |gone, known: &Revision, removal| Revoked {
-        removals: [applied].into(),
-        unkept: [Unkept {
-            gone: key(gone),
-            known: id_of(known),
-            removal,
-        }]
-        .into(),
-    };
-    let unkept = |gone, known| named(gone, known, RevisionId([7; 32]));
     let last = fork.history.last().unwrap();
-    let beside = join(last, OWNER, 8, false);
+    let none = Revoked {
+        removals: [applied].into(),
+    };
     for (revoked, fits) in [
         (more(last), false),
         (more(&fork.history[0]), false),
         (more(&fork.ours), false),
         (more(&nobody), false),
         (more(&own_removal), false),
-        (unkept(9, last), false),
-        (unkept(LOST, &fork.history[1]), false),
-        (unkept(LOST, &fork.removal), true),
-        // Not among the revisions.
-        (unkept(LOST, &beside), false),
-        (unkept(LOST, last), true),
-        (named(LOST, last, id_of(last)), true),
-        // This one is kept.
-        (named(LOST, last, applied), false),
+        (none, true),
     ] {
         let directory = profile();
         let mut store = create(directory.path(), &fork.history).unwrap();
@@ -411,11 +492,6 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
         for id in &revoked.removals {
             let sql = "INSERT OR IGNORE INTO removals VALUES (?1)";
             connection.execute(sql, params![id.0]).unwrap();
-        }
-        for unkept in &revoked.unkept {
-            let sql = "INSERT INTO unkept VALUES (?1,?2,?3)";
-            let row = params![unkept.gone, unkept.known.0, unkept.removal.0];
-            connection.execute(sql, row).unwrap();
         }
         drop(connection);
         redone(directory.path(), &revoked);
@@ -453,45 +529,43 @@ fn a_crash_leaves_a_removal_with_its_effect_or_not_at_all() {
     }
 }
 
-/// No room for a branch is no reason to go on trusting whom it removes.
+/// Another member has used up its room. That is not the room of the one which has signed the removal.
 #[test]
-fn a_removal_takes_effect_although_there_is_no_room_for_it() {
+fn a_removal_is_kept_although_another_member_has_shown_too_much() {
     let _serial = serial();
     let fork = fork();
-    // Seven branches beside the own one, or one with as many revisions as may be kept.
-    let short: Vec<_> = (10..17)
+    // As many as may be kept, beside each other or one after the other.
+    let short: Vec<_> = (10..10 + room::MAX_BRANCH_REVISIONS as u8)
         .map(|new| join(&fork.history[0], OWNER, new, false))
         .collect();
     let mut long = vec![join(&fork.history[0], OWNER, 10, false)];
-    while long.len() < MAX_BRANCH_REVISIONS {
-        let tip = long.last().unwrap();
-        long.push(match long.len() % 2 {
-            1 => join(tip, OWNER, 11, false),
-            _ => remove(tip, OWNER, 11),
-        });
+    while long.len() < room::MAX_BRANCH_REVISIONS {
+        let new = 10 + long.len() as u8;
+        long.push(join(long.last().unwrap(), OWNER, new, false));
+        if long.last().unwrap().body().members.len() == MAX_MEMBERS {
+            break;
+        }
     }
+    let rest = room::MAX_BRANCH_REVISIONS - long.len();
+    long.extend((0..rest as u8).map(|new| join(&fork.history[0], OWNER, 150 + new, false)));
     for others in [short, long] {
         let directory = profile();
         let mut store = create(directory.path(), &fork.history).unwrap();
         store.append(std::slice::from_ref(&fork.ours)).unwrap();
         store.append(&others).unwrap();
-        let saved = state(&store);
+        let before = store.revisions().unwrap().len();
+        // Neither a further one nor what somebody without the right has signed.
+        let more = join(&others[0], OWNER, 100, false);
+        store.append(&[more]).unwrap();
+        assert_eq!(store.revisions().unwrap().len(), before);
         let entries = store.entries().unwrap();
-        // Neither a join nor the removal by somebody without the right changes anything.
-        let base = fork.history.last().unwrap();
-        for refused in [join(base, OWNER, 30, false), join(base, OTHER, 30, false)] {
-            assert_eq!(store.append(&[refused]), Err(E::TooManyBranches));
-            assert_eq!(store.entries(), Ok(entries));
-        }
         for _ in 0..2 {
-            assert_eq!(
-                store.append(std::slice::from_ref(&fork.removal)),
-                Err(E::TooManyBranches)
-            );
-            assert_eq!(state(&store), saved);
+            store.append(std::slice::from_ref(&fork.removal)).unwrap();
+            assert!(store.revisions().unwrap().contains(&fork.removal));
+            assert_eq!(store.revisions().unwrap().len(), before + 1);
             assert!(!trusts(&store, LOST));
-            // The session notices it once.
-            assert_eq!(store.entries(), Ok(entries + 1));
+            // The session notices it once: the change, and that it is in force.
+            assert_eq!(store.entries(), Ok(entries + 2));
         }
         store
             .append(std::slice::from_ref(&fork.without_other))
@@ -508,35 +582,9 @@ fn a_removal_takes_effect_although_there_is_no_room_for_it() {
     }
 }
 
-/// A full history does not take the removal either, whichever branch it is on.
+/// A removal in force counts against its target also when that one's revenge arrives beside many others.
 #[test]
-fn a_removal_takes_effect_although_the_history_is_full() {
-    let _serial = serial();
-    let fork = fork();
-    let mut history = fork.history.clone();
-    history.push(fork.ours.clone());
-    while history.len() < MAX_REVISIONS {
-        let tip = history.last().unwrap();
-        history.push(match history.len() % 2 {
-            1 => join(tip, OWNER, 11, false),
-            _ => remove(tip, OWNER, 11),
-        });
-    }
-    let directory = profile();
-    let mut store = create(directory.path(), &history).unwrap();
-    assert_eq!(store.revisions().unwrap().len(), MAX_REVISIONS);
-    assert_eq!(
-        store.append(std::slice::from_ref(&fork.removal)),
-        Err(E::Full)
-    );
-    assert!(!trusts(&store, LOST));
-    drop(store);
-    assert!(!trusts(&open(directory.path()).unwrap(), LOST));
-}
-
-/// A removal in force counts against its target also when there is no room for that one's revenge.
-#[test]
-fn the_revenge_of_a_removed_device_has_no_effect_without_room_either() {
+fn the_revenge_of_a_removed_device_has_no_effect_beside_many_others_either() {
     let _serial = serial();
     let fork = fork();
     let base = fork.history.last().unwrap();
@@ -551,34 +599,25 @@ fn the_revenge_of_a_removed_device_has_no_effect_without_room_either() {
     store.append(&others).unwrap();
     let entries = store.entries();
     // The removal is signed by OTHER.
-    assert_eq!(
-        store.append(std::slice::from_ref(&fork.removal)),
-        Err(E::TooManyBranches)
-    );
+    store.append(std::slice::from_ref(&fork.removal)).unwrap();
     assert!(trusts(&store, LOST));
-    assert_eq!(store.entries(), entries);
+    assert_eq!(store.entries(), entries.map(|entries| entries + 1));
 }
 
-/// The new device would trust whom this one does not. Once the list says it as well, nothing is left of it.
+/// Also if everybody is trusted everywhere: the other side could not learn of the new device.
 #[test]
-fn a_removal_without_room_stops_pairing_only_until_the_list_agrees() {
+fn nobody_can_be_added_while_the_history_is_split() {
     let _serial = serial();
     let fork = fork();
     let directory = profile();
     let mut store = create(directory.path(), &fork.history).unwrap();
     let offer = |store: &_| JoinOffer::new(store, key(OWNER), NO_RIGHTS).map(|_| ());
-    // There is no room for the branch, so that one is not kept.
-    let real = fill(&mut store);
-    let removal = std::slice::from_ref(&fork.removal);
-    assert_eq!(store.append(removal), Err(E::Full));
-    store.revisions = real;
-    assert!(!trusts(&store, LOST));
-    assert_eq!(offer(&store), Err(ChangeError::Conflict));
-    store
-        .append(&[remove(fork.history.last().unwrap(), OWNER, LOST)])
-        .unwrap();
-    assert!(!store.revoked().unwrap().is_empty());
+    store.append(std::slice::from_ref(&fork.ours)).unwrap();
     assert_eq!(offer(&store), Ok(()));
+    let base = fork.history.last().unwrap();
+    store.append(&[join(base, OWNER, 9, false)]).unwrap();
+    assert!(store.revoked().unwrap().is_empty());
+    assert_eq!(offer(&store), Err(ChangeError::Conflict));
 }
 
 /// What a device knows, without a disk.
@@ -603,14 +642,26 @@ impl InMemory {
         device
     }
     pub fn take(&mut self, new: &[Revision]) {
-        self.revisions.extend_from_slice(new);
+        let all = self.revisions.len() + new.len();
+        self.hear(new);
+        assert_eq!(self.revisions.len(), all, "nobody says too much here");
+    }
+    /// Any revisions, also known ones and more than can be kept.
+    pub fn hear(&mut self, new: &[Revision]) {
+        for revision in new {
+            if !self.revisions.contains(revision) {
+                self.revisions.push(revision.clone());
+            }
+        }
         let chain = judge(group(), &self.revisions).unwrap();
-        (self.head, self.revoked) = settle(
-            &chain,
-            (&self.revisions, self.revisions.len()),
+        let place = settle_down(
+            chain.clone(),
+            &chain.ids().collect(),
             self.head,
-            &self.revoked,
+            &self.revoked.removals,
+            None,
         );
+        (self.head, self.revoked) = (place.head, place.revoked);
         assert!(is_consistent(&chain, self.head, &self.revoked));
         self.trusted = chain.trusted_members(self.head, &self.revoked);
         let members = &chain.revision(self.head).unwrap().members;
@@ -620,6 +671,8 @@ impl InMemory {
                 (admission, self.trusted.contains(&member.key))
             })
             .collect();
+        drop(chain);
+        (self.revisions).retain(|revision| place.kept.contains(&id_of(revision)));
     }
 }
 

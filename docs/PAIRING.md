@@ -106,6 +106,19 @@ Both show the exact member list, and both users approve it, as in step 3 above. 
 - The signed member list says that no code was involved. Whoever joins this way is as trustworthy as
   the fingerprint comparison was when the pair was approved.
 
+## If a group cannot go on
+
+An earlier version could put a removal in force without keeping it, if it knew too many versions of the
+list. This version keeps every removal which is in force. If the stored list of a computer has one which
+was not kept, every command says that an earlier version has removed a device without room to keep the
+removal, and changes nothing: without that removal the device would be trusted again. The group needs to
+be founded again:
+
+1. Stop the client. Delete two things in the [profile directory](CLIENT.md): the directory
+   `membership` and the file `membership.state`. **Keep everything else**, above all the identity.
+2. Do the same on the other computers of the group. None of them is told.
+3. Create a new group, and pair the devices again, without the one which was removed.
+
 ## If a join is interrupted
 
 The computer with the group decides: the new device is a member from the moment that computer
@@ -138,35 +151,41 @@ It stores each removal together with whether it has applied it, because the orde
 | --- | --- |
 | of the removal, and later that the one who signed it was removed | stays out, also if that one is paired again |
 | of both in one step | is out |
+| of both in one step, from a member which had heard of the removal too late | stays a member here as well |
 | of the removal after it knew that the one who signed it was removed | stays a member here |
 | of the removal after the removed device was removed here as well and paired again | stays a member; the removal meant its earlier membership |
 | of the removal after the removed device has let itself in again, with another key of its own | is out |
 | of the removal only after the one who signed it was removed and paired again | stays a member here; the removal was signed in a membership which had ended |
 
-- A removal which finds no room, because there are too many versions of the list already, is not
-  kept, but still applied. What else the other device has to say counts as usual.
-  Such a removal can lose its effect again: when the device later takes over a pairing of the removed one from a
-  member which has not heard of the removal. It counts again after the next meeting with a member which has. So
-  after a removal, let the other members meet the computer on which it was made.
-- **A new pairing counts only if it is approved by somebody independent of the removed device**: a member which
-  the one who removed it knew as well, or one which such a member has added.
+- **Nobody can use up the room for a removal.** Any member which may manage members can sign as many
+  versions of the list as it likes. A computer keeps up to 64 such changes for each member, and beside
+  them the removals which that member has made, with all changes on which they build. Changes by a
+  device which is not in the followed list count for the member which has let it in. What does not fit
+  is dropped, as if it had never been shown. It takes nothing from the other members, and a device which
+  is out does not come back by it. Only a modified program can make a list of more than five devices.
+  Then a removal which another member has made very many changes away from the common list (over 850 with
+  6 devices, over 160 with 32) is not accepted.
+- **While the removal is on another branch, a new pairing needs an independent approver**: a member
+  which does not owe its membership, directly or through other pairings, to the membership that was
+  removed. Where the removal is in the device's own history, that history already decides who is a member.
 - **A change by a removed device is not followed** where its removal is known. It is kept as another version
   and reported as a conflict, because nobody can tell whether it was made before the removal. If another
   way on is left, the device takes that one. An honest change which the removed device had made just
   before stays behind in the same way, with everything that builds on it: whoever had followed it before
   hearing of the removal is on the other side of a split then.
 - **A device which the removed one had added in time stays a member**, also if it is only another key of the
-  same owner. If the one who removed the other one had it in the list already, it is a member like any other, and
-  with the right to add devices it can pair the removed one again. **Whoever removes a lost or hostile device has
-  to look through `group show` and also remove every other device of the same owner. Otherwise that one can
-  bring it back.**
+  same owner. It cannot override the removal while that is on another branch, but it is a member like any other: once the
+  removal is in the list, it can pair the removed one again if it has the right to add devices. **Whoever removes
+  a lost or hostile device has to look through `group show` and also remove every other device of the same
+  owner. Otherwise that one can bring it back.**
 - **Two devices with the same member list can therefore trust different devices**, if one had heard of a
   removal in time and the other one had not. Nobody can tell afterwards which of the two is right. They
   then share nothing with each other (`membership_conflict`), because the one would pass on the text of the
   other to the device in question. Each goes on with the members which agree with it.
 - A member list which was stored by an earlier version of this application is converted when it is first
   opened. The removals which are in force at that moment stay so. The earlier version then
-  refuses to open it.
+  refuses to open it. There is one
+  exception: see [If a group cannot go on](#if-a-group-cannot-go-on).
 
 ## Limits
 

@@ -14,6 +14,7 @@ mod macos_session;
 pub mod membership;
 #[cfg(feature = "clipboard")]
 mod native_read;
+mod native_session;
 #[cfg(feature = "clipboard")]
 mod origin;
 pub mod pairing;
