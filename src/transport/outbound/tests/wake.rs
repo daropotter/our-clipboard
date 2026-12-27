@@ -70,6 +70,14 @@ impl Tally {
         }
         *self.seen.entry(seen).or_default() += 1;
     }
+    fn merge(&mut self, other: Self) {
+        self.rounds += other.rounds;
+        self.missed += other.missed;
+        self.took.extend(other.took);
+        for (seen, n) in other.seen {
+            *self.seen.entry(seen).or_default() += n;
+        }
+    }
     fn report(mut self, name: &str) -> String {
         use std::fmt::Write;
         self.took.sort();
@@ -102,8 +110,10 @@ enum Peer {
     Holds,
     /// Reads until the end of the stream, waits this long and closes.
     ClosesAfterEof(u64),
-    /// Closes by itself at the moment of the event.
-    Closes,
+    /// Reads until the end of the stream, sends a byte, waits this long and closes.
+    SendsAfterEof(u64),
+    /// The same, but it keeps its end open until the round is over.
+    SendsAndHolds,
     /// Closes with bytes which it has not read.
     Resets,
 }
@@ -174,6 +184,19 @@ fn plain(name: &str, own: Option<Shutdown>, peer: Peer, start: Start, budget: Du
         let mut held = None;
         match peer {
             Peer::Holds => held = Some(server),
+            Peer::SendsAndHolds => {
+                let _ = server.read(&mut [0]);
+                let _ = server.write(b"x");
+                held = Some(server);
+            }
+            Peer::SendsAfterEof(ms) => {
+                let _ = server.read(&mut [0]);
+                let _ = server.write(b"x");
+                if ms > 0 {
+                    thread::sleep(Duration::from_millis(ms));
+                }
+                drop(server);
+            }
             Peer::ClosesAfterEof(ms) => {
                 let _ = server.read(&mut [0]);
                 if ms > 0 {
@@ -181,7 +204,7 @@ fn plain(name: &str, own: Option<Shutdown>, peer: Peer, start: Start, budget: Du
                 }
                 drop(server);
             }
-            Peer::Closes | Peer::Resets => drop(server),
+            Peer::Resets => drop(server),
         }
         let (missed, took, mut seen, waits) = waiting.join().unwrap();
         if missed {
@@ -220,142 +243,154 @@ fn read_and_tell(reader: RelayReader, waits: mpsc::SyncSender<()>) -> (Instant, 
         }
     }
 }
-/// Both halves of the real thing in each round: one end is shut down, both ends have a reader.
-fn through_the_relay(name: &str, lead: u64, budget: Duration) -> String {
-    let h = Harness::new();
-    let (mut own, mut other) = (Tally::default(), Tally::default());
+/// A connection to `localhost` takes 2 s on Windows, so many rounds go on side by side.
+fn side_by_side(run: impl Fn(&Harness) -> [Tally; 2] + Sync, budget: Duration) -> [Tally; 2] {
     let until = Instant::now() + budget;
-    while own.rounds < 600 && Instant::now() < until {
-        let (a, b) = h.pair(false);
-        let ((ar, _aw, ag), (br, _bw, bg)) = (a.unwrap(), b.unwrap());
-        let (aw, a_waits) = mpsc::sync_channel(1);
-        let (bw, b_waits) = mpsc::sync_channel(1);
-        let a = thread::spawn(move || read_and_tell(ar, aw));
-        let b = thread::spawn(move || read_and_tell(br, bw));
-        let _ = (a_waits.recv(), b_waits.recv());
-        thread::sleep(Duration::from_millis(lead));
-        let at = Instant::now();
-        let (kept, a, b) = if own.rounds % 2 == 0 {
-            drop(ag);
-            (bg, a, b)
-        } else {
-            drop(bg);
-            (ag, b, a)
-        };
-        for (tally, reader) in [(&mut own, a), (&mut other, b)] {
-            let (ended, missed, seen) = reader.join().unwrap();
-            tally.add(missed, ended.saturating_duration_since(at), seen);
+    let mut all = [Tally::default(), Tally::default()];
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..12)
+            .map(|_| {
+                scope.spawn(|| {
+                    let h = Harness::new();
+                    let mut mine = [Tally::default(), Tally::default()];
+                    while mine[0].rounds < 100 && Instant::now() < until {
+                        for (mine, one) in mine.iter_mut().zip(run(&h)) {
+                            mine.merge(one);
+                        }
+                    }
+                    mine
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (all, one) in all.iter_mut().zip(worker.join().unwrap()) {
+                all.merge(one);
+            }
         }
-        drop(kept);
-    }
+    });
+    all
+}
+/// Both halves of the real thing in each round: one end is shut down, both ends have a reader.
+/// With `talk` the peer sends a message at the same moment.
+fn through_the_relay(name: &str, lead: u64, talk: bool, budget: Duration) -> String {
+    let [own, other] = side_by_side(
+        |h| {
+            let (a, b) = h.pair(false);
+            let ((ar, _aw, ag), (br, mut bw, _bg)) = (a.unwrap(), b.unwrap());
+            let (a_begins, a_waits) = mpsc::sync_channel(1);
+            let (b_begins, b_waits) = mpsc::sync_channel(1);
+            let a = thread::spawn(move || read_and_tell(ar, a_begins));
+            let b = thread::spawn(move || read_and_tell(br, b_begins));
+            let _ = (a_waits.recv(), b_waits.recv());
+            thread::sleep(Duration::from_millis(lead));
+            if talk {
+                let _ = bw.write_all(b"x").and_then(|()| bw.flush());
+            }
+            let at = Instant::now();
+            drop(ag);
+            [a, b].map(|reader| {
+                let (ended, missed, seen) = reader.join().unwrap();
+                let mut tally = Tally::default();
+                tally.add(missed, ended.saturating_duration_since(at), seen);
+                tally
+            })
+        },
+        budget,
+    );
     own.report(&format!("{name}, own end")) + &other.report(&format!("{name}, end of the peer"))
 }
-/// The product as it is, with its `READ_REST`: until `read` has returned at the end shut down.
-fn product(budget: Duration) -> String {
-    let h = Harness::new();
-    let mut tally = Tally::default();
-    let until = Instant::now() + budget;
-    while tally.rounds < 300 && Instant::now() < until {
-        let (a, b) = h.pair(false);
-        let ((mut ar, _aw, ag), _b) = (a.unwrap(), b.unwrap());
-        let reader = thread::spawn(move || {
-            let read = outcome(ar.read(&mut [0]));
-            (Instant::now(), read)
-        });
-        thread::sleep(Duration::from_millis(20));
-        let at = Instant::now();
-        drop(ag);
-        let (ended, read) = reader.join().unwrap();
-        let took = ended.saturating_duration_since(at);
-        tally.add(false, took, read);
-    }
-    tally.report("product, own end, until read returns")
+/// `RelayReader::read` itself, as in the test which failed: until it has returned.
+fn product(name: &str, own: bool, lead: u64, rest: Duration, budget: Duration) -> String {
+    let [tally, _] = side_by_side(
+        |h| {
+            let (a, b) = h.pair(false);
+            let ((ar, aw, ag), (_br, _bw, bg)) = (a.unwrap(), b.unwrap());
+            drop(aw);
+            let mut shared = Arc::into_inner(ar.0).unwrap();
+            shared.rest = rest;
+            let mut ar = RelayReader(Arc::new(shared));
+            let reader = thread::spawn(move || {
+                let read = outcome(ar.read(&mut [0]));
+                (Instant::now(), read)
+            });
+            thread::sleep(Duration::from_millis(lead));
+            let at = Instant::now();
+            let kept = if own {
+                drop(ag);
+                bg
+            } else {
+                drop(bg);
+                ag
+            };
+            let (ended, read) = reader.join().unwrap();
+            drop(kept);
+            let took = ended.saturating_duration_since(at);
+            let slow = took > Duration::from_millis(500);
+            let text = format!(
+                "{read}{}",
+                if slow { " after more than 500 ms" } else { "" }
+            );
+            let mut tally = Tally::default();
+            tally.add(slow, took, text);
+            [tally, Tally::default()]
+        },
+        budget,
+    );
+    tally.report(name)
 }
 fn everything(load: &str) -> String {
     use Peer::*;
     use Start::*;
     let both = Some(Shutdown::Both);
-    let write = Some(Shutdown::Write);
-    let read = Some(Shutdown::Read);
-    let (short, long) = (Duration::from_secs(5), Duration::from_secs(10));
+    let short = Duration::from_secs(5);
     let mut all = String::new();
-    for (name, own, peer, start, budget) in [
-        ("own Both, peer holds", both, Holds, Before(20), short),
+    for (name, own, peer, start) in [
+        ("own Both, peer holds", both, Holds, Before(20)),
+        (
+            "own Both, peer sends on EOF and holds",
+            both,
+            SendsAndHolds,
+            Before(20),
+        ),
+        (
+            "own Both, peer sends on EOF and closes",
+            both,
+            SendsAfterEof(0),
+            Before(20),
+        ),
+        (
+            "own Both, peer sends on EOF, closes 5 ms later",
+            both,
+            SendsAfterEof(5),
+            Before(20),
+        ),
+        (
+            "own Both, peer sends on EOF and closes, wait begins after",
+            both,
+            SendsAfterEof(0),
+            After(5),
+        ),
         (
             "own Both, peer closes on EOF",
             both,
             ClosesAfterEof(0),
             Before(20),
-            long,
         ),
-        (
-            "own Both, peer closes on EOF, no lead",
-            both,
-            ClosesAfterEof(0),
-            Before(0),
-            long,
-        ),
-        (
-            "own Both, peer closes 2 ms after EOF",
-            both,
-            ClosesAfterEof(2),
-            Before(20),
-            long,
-        ),
-        (
-            "own Both, peer closes 30 ms after EOF",
-            both,
-            ClosesAfterEof(30),
-            Before(20),
-            short,
-        ),
-        ("own Read, peer holds", read, Holds, Before(20), short),
-        ("own Write, peer holds", write, Holds, Before(20), short),
-        (
-            "own Write, peer closes on EOF",
-            write,
-            ClosesAfterEof(0),
-            Before(20),
-            long,
-        ),
-        (
-            "own Both, peer holds, wait begins after",
-            both,
-            Holds,
-            After(5),
-            short,
-        ),
-        (
-            "own Both, peer closes on EOF, wait begins after",
-            both,
-            ClosesAfterEof(0),
-            After(5),
-            short,
-        ),
-        (
-            "own Both, peer closes on EOF, wait begins at once",
-            both,
-            ClosesAfterEof(0),
-            After(0),
-            long,
-        ),
-        ("peer closes", None, Closes, Before(20), long),
-        ("peer closes, no lead", None, Closes, Before(0), long),
-        (
-            "peer closes, wait begins after",
-            None,
-            Closes,
-            After(5),
-            short,
-        ),
-        ("peer resets", None, Resets, Before(20), short),
     ] {
-        all += &plain(&format!("[{load}] tcp: {name}"), own, peer, start, budget);
+        all += &plain(&format!("[{load}] tcp: {name}"), own, peer, start, short);
     }
-    let relay = Duration::from_secs(30);
-    all += &through_the_relay(&format!("[{load}] relay"), 20, relay);
-    all += &through_the_relay(&format!("[{load}] relay, no lead"), 0, relay / 2);
-    all += &product(relay / 2);
+    let (some, long) = (Duration::from_secs(18), Duration::from_secs(4));
+    all += &through_the_relay(&format!("[{load}] relay"), 20, false, some);
+    all += &through_the_relay(&format!("[{load}] relay, peer talks"), 20, true, some);
+    for (name, own, lead, rest) in [
+        ("own end, rest 4 s, lead 0", true, 0, long),
+        ("own end, rest 4 s, lead 20", true, 20, long),
+        ("own end, rest READ_REST, lead 0", true, 0, READ_REST),
+        ("end of the peer, rest 4 s, lead 0", false, 0, long),
+        ("end of the peer, rest 4 s, lead 20", false, 20, long),
+    ] {
+        all += &product(&format!("[{load}] read: {name}"), own, lead, rest, some);
+    }
     all
 }
 /// Next to all the other tests. Fails, as only then its output is shown.
