@@ -268,9 +268,10 @@ fn remove(
         let revoked = store.revoked().map_err(|e| e.message())?;
         let remaining = chain.trusted_members(tip, revoked);
         // The own change can have other members than the list which is followed, also two with one label.
+        let repeated = parent.members.iter().any(|member| member.label == device);
         let target = find_member(&parent.members, device).map_err(|error| {
             match find_member(&followed.members, device) {
-                Ok(key) if !trusted.contains(&key) => REMOVED_ALREADY,
+                Ok(key) if !trusted.contains(&key) && !repeated => REMOVED_ALREADY,
                 _ => error,
             }
         })?;
