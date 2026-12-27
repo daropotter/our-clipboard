@@ -248,10 +248,7 @@ fn refused(error: ExchangeError) -> Failure {
         | ExchangeError::NotAMember
         | ExchangeError::PeerNotAMember
         | ExchangeError::RefusedByPeer
-        // The peer's revisions do not fit beside the stored ones.
-        | ExchangeError::Store(StoreError::Full | StoreError::TooManyBranches) => {
-            Failure::MembershipRefused
-        }
+        | ExchangeError::Store(StoreError::Full) => Failure::MembershipRefused,
         ExchangeError::Store(_) => Failure::Local,
     };
     eprintln!("GROUP MEMBERSHIP: {}", error.message());

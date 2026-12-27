@@ -335,6 +335,8 @@ fn agree(
     }
     // Where this device stands as far as this peer knows.
     let mut head = own.head;
+    // The height of the peer's head, if it has shown that one.
+    let mut shown = None;
     if peer.head != own.head {
         let order = |hello: &GroupHello| (std::cmp::Reverse(hello.height), hello.from.key);
         let first = order(own) < order(&peer);
@@ -346,6 +348,9 @@ fn agree(
         let history = {
             let mut store = lock_at(store, head)?;
             store.append(&received)?;
+            shown = (received.iter().map(Revision::body))
+                .find(|body| body.id() == Ok(peer.head))
+                .map(|body| body.height);
             head = store.head()?;
             if first {
                 None
@@ -360,10 +365,8 @@ fn agree(
     {
         let store = lock_at(store, head)?;
         let chain = store.chain()?;
-        let claimed = chain
-            .revision(peer.head)
-            .ok_or(ExchangeError::UnknownHead)?;
-        if claimed.height != peer.height {
+        let known = chain.revision(peer.head).map(|body| body.height);
+        if shown.or(known).ok_or(ExchangeError::UnknownHead)? != peer.height {
             return Err(ExchangeError::InvalidMessage);
         }
     }
@@ -373,6 +376,10 @@ fn agree(
     expect(input, HEAD)?;
     let peer_head = RevisionId(take(input)?);
     let store = lock_at(store, head)?;
+    // It has shown how it got there, but on another way than this device, which does not keep all of that.
+    if peer_head == peer.head && store.chain()?.revision(peer_head).is_none() {
+        return Err(ExchangeError::Conflict);
+    }
     judge(
         &store.chain()?,
         store.revoked()?,

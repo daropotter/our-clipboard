@@ -114,33 +114,17 @@ impl Rejection {
     }
 }
 
-/// A removal which is in force, although there was no room for its branch. This is all that is needed to judge
-/// whom it takes out here, and on which changes it builds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Unkept {
-    pub gone: [u8; 32],
-    /// The last kept revision which the remover knew.
-    pub known: RevisionId,
-    /// To find it again once it is kept. The same as `known` stands for any further ones: see
-    /// [`MAX_UNKEPT`].
-    pub removal: RevisionId,
-}
-/// For how many of them it is written down which they are. Anybody who may remove can sign as many as it likes, but
-/// a store can never keep more than these.
-pub(super) const MAX_UNKEPT: usize = MAX_CHAIN_REVISIONS;
-
-/// Which removals outside its own history a device has applied. It only grows, so whoever was put out
-/// stays out, also when the device which has signed that is removed later, or is paired again after that.
+/// Which removals outside its own history a device has applied. Whoever was put out stays out, also when the device
+/// which has signed that is removed later, or is paired again after that. A removal is only dropped from here if
+/// another one says the same: see [`super::room`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Revoked {
-    /// Applied removals which are among the revisions.
+    /// Applied removals. All of them are among the revisions.
     pub removals: BTreeSet<RevisionId>,
-    /// Those which could not be kept. One which is kept later becomes one of the others.
-    pub unkept: BTreeSet<Unkept>,
 }
 impl Revoked {
     pub fn len(&self) -> usize {
-        self.removals.len() + self.unkept.len()
+        self.removals.len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -177,6 +161,7 @@ pub enum HeadRelation {
     Unknown,
 }
 
+#[derive(Clone, Copy)]
 struct Node<'a> {
     body: &'a RevisionBody,
     /// The device a removal takes out.
@@ -184,6 +169,7 @@ struct Node<'a> {
 }
 
 /// The verdict on one set of revisions of one group.
+#[derive(Clone)]
 pub struct Chain<'a> {
     accepted: BTreeMap<RevisionId, Node<'a>>,
     rejected: BTreeMap<RevisionId, Rejection>,
@@ -394,19 +380,37 @@ impl<'a> Chain<'a> {
             chain.pending.extend(waiting);
         }
 
-        let parents: BTreeSet<RevisionId> = chain
-            .accepted
-            .values()
+        chain.find_heads();
+        Ok(chain)
+    }
+
+    fn find_heads(&mut self) {
+        let accepted = self.accepted.values();
+        let parents: BTreeSet<RevisionId> = accepted
             .filter_map(|node| node.body.parents.first().copied())
             .collect();
-        chain.heads = chain
-            .accepted
-            .keys()
-            .filter(|id| !parents.contains(id))
-            .copied()
-            .collect();
-        chain.common_ancestor = chain.shared_by_heads();
-        Ok(chain)
+        let ids = self.accepted.keys().copied();
+        self.heads = ids.filter(|id| !parents.contains(id)).collect();
+        self.common_ancestor = self.shared_by_heads();
+    }
+
+    /// The same history with only these of its accepted revisions, which have to include all on which they build.
+    /// Nothing has to be verified again for that.
+    pub(super) fn only(mut self, kept: impl Fn(RevisionId) -> bool) -> Self {
+        self.accepted.retain(|id, _| kept(*id));
+        self.find_heads();
+        self
+    }
+    /// The accepted revisions.
+    pub(super) fn ids(&self) -> impl Iterator<Item = RevisionId> + '_ {
+        self.accepted.keys().copied()
+    }
+    pub(super) fn parent(&self, id: RevisionId) -> Option<RevisionId> {
+        self.revision(id)?.parents.first().copied()
+    }
+    /// The device which a removal takes out.
+    pub(super) fn removed(&self, id: RevisionId) -> Option<[u8; 32]> {
+        self.accepted.get(&id)?.removed
     }
 
     /// `from` and its ancestors, newest first; nothing if `from` is not accepted.
@@ -489,7 +493,7 @@ impl<'a> Chain<'a> {
 
     /// The member which has approved this join or removal. The new device signs a join as well, but is no
     /// member before it.
-    fn approver(&self, change: RevisionId) -> Option<([u8; 32], RevisionId)> {
+    pub(super) fn approver(&self, change: RevisionId) -> Option<([u8; 32], RevisionId)> {
         let body = self.revision(change)?;
         let parent = *body.parents.first()?;
         let before = self.revision(parent)?;
@@ -498,14 +502,13 @@ impl<'a> Chain<'a> {
         Some((*approver, parent))
     }
 
-    /// Whether a removal of `gone` ends the membership which that device has at `at`. `known` is the removal, or
-    /// the last revision here which its signer knew.
+    /// Whether this removal of `gone` ends the membership which that device has at `at`.
     ///
     /// It ends the membership which its signer knew. A later pairing counts only if it does not depend on
     /// that membership. Follow the approvals back even through known admissions: the removed device may
     /// already have approved one of them.
-    fn puts_out(&self, known: RevisionId, gone: &[u8; 32], at: RevisionId) -> bool {
-        let theirs: BTreeSet<RevisionId> = self.lineage(known).collect();
+    fn puts_out(&self, removal: RevisionId, gone: &[u8; 32], at: RevisionId) -> bool {
+        let theirs: BTreeSet<RevisionId> = self.lineage(removal).collect();
         let (mut key, mut at) = (*gone, at);
         loop {
             let Some(admission) = self.admission(at, &key) else {
@@ -531,16 +534,10 @@ impl<'a> Chain<'a> {
         but_for: Option<RevisionId>,
     ) -> bool {
         let counts = |removal| but_for.is_none_or(|change| !self.is_ancestor(change, removal));
-        // A removal in the own history already acts through its member list.
-        let kept = (revoked.removals.iter()).filter(|removal| {
-            (self.accepted.get(removal)).is_some_and(|node| node.removed == Some(*key))
-                && !self.is_ancestor(**removal, at)
-        });
-        let unkept = revoked.unkept.iter().filter(|unkept| unkept.gone == *key);
-        kept.copied()
-            .chain(unkept.map(|unkept| unkept.known))
-            .filter(|known| counts(*known))
-            .any(|known| self.puts_out(known, key, at))
+        (revoked.removals.iter().copied())
+            .filter(|removal| self.removed(*removal) == Some(*key))
+            .filter(|removal| counts(*removal))
+            .any(|removal| self.ends_at(at, removal))
     }
     fn is_revoked(&self, at: RevisionId, key: &[u8; 32], revoked: &Revoked) -> bool {
         self.is_out(at, key, revoked, None)
@@ -552,11 +549,11 @@ impl<'a> Chain<'a> {
         self.approver(change)
             .is_some_and(|(by, parent)| self.is_out(parent, &by, revoked, Some(change)))
     }
-    /// Whether this removal ends the membership which its device has at `at`.
+    /// Whether this removal ends the membership which its device has at `at`. One in the history of `at` already acts
+    /// through the member list there.
     pub(super) fn ends_at(&self, at: RevisionId, removal: RevisionId) -> bool {
-        (self.accepted.get(&removal))
-            .and_then(|node| node.removed)
-            .is_some_and(|gone| self.puts_out(removal, &gone, at))
+        self.removed(removal)
+            .is_some_and(|gone| !self.is_ancestor(removal, at) && self.puts_out(removal, &gone, at))
     }
 
     /// What is revoked after this device has moved from `from` to `to`, a descendant or the same
@@ -605,42 +602,6 @@ impl<'a> Chain<'a> {
             {
                 revoked.removals.insert(*id);
             }
-        }
-        revoked
-    }
-
-    /// The same for a device which keeps only `kept`, so that it can write it down.
-    ///
-    /// A removal which is kept by now becomes one of the others. It was accepted, so it stays in force, whoever
-    /// its signer is by now, but it no longer speaks against a change on which it builds. The same holds for
-    /// what is kept by now of the history of one which is offered again.
-    pub(super) fn as_kept(&self, revoked: &Revoked, kept: &BTreeSet<RevisionId>) -> Revoked {
-        let named = |unkept: &&Unkept| unkept.removal != unkept.known;
-        let ever = revoked.unkept.iter().filter(named);
-        let ever = ever.map(|unkept| unkept.removal);
-        let (stored, missing): (BTreeSet<_>, BTreeSet<_>) =
-            (revoked.removals.iter().copied().chain(ever)).partition(|id| kept.contains(id));
-        let mut revoked = revoked.clone();
-        (revoked.unkept).retain(|unkept| !named(&unkept) || !stored.contains(&unkept.removal));
-        revoked.removals = stored;
-        for removal in missing {
-            let Some(gone) = self.accepted.get(&removal).and_then(|node| node.removed) else {
-                continue;
-            };
-            let Some(known) = self.lineage(removal).find(|id| kept.contains(id)) else {
-                continue;
-            };
-            revoked.unkept.retain(|unkept| unkept.removal != removal);
-            let removal = if revoked.unkept.iter().filter(named).count() < MAX_UNKEPT {
-                removal
-            } else {
-                known
-            };
-            revoked.unkept.insert(Unkept {
-                gone,
-                known,
-                removal,
-            });
         }
         revoked
     }

@@ -193,9 +193,9 @@ fn a_device_which_the_removed_one_has_added_cannot_bring_it_back() {
     assert!(trusts(&open(directory.path()).unwrap(), THIEF));
 }
 
-/// A removal which could not be kept judges the same.
+/// The same beside many other versions of the list.
 #[test]
-fn a_removed_device_does_not_come_back_without_room_for_its_removal() {
+fn a_removed_device_does_not_come_back_beside_many_other_versions() {
     let _serial = serial();
     let Fork {
         directory,
@@ -209,11 +209,11 @@ fn a_removed_device_does_not_come_back_without_room_for_its_removal() {
         .map(|new| join(&genesis(), OWNER, new, false))
         .collect();
     store.append(&others).unwrap();
-    // There is room for one more branch, but not for two.
-    let kept = store.append(&[removal.clone(), join(&genesis(), OWNER, 16, false)]);
-    assert_eq!(kept, Err(E::TooManyBranches));
-    assert!(!store.revisions().unwrap().contains(&removal));
-    // There is room for this one, but it is not followed.
+    store
+        .append(&[removal.clone(), join(&genesis(), OWNER, 16, false)])
+        .unwrap();
+    assert!(store.revisions().unwrap().contains(&removal));
+    // It is not followed.
     let saved = fs::read(database(directory.path())).unwrap();
     let theirs = remove(&spare, THIEF, OTHER);
     store.append(&[theirs]).unwrap();
@@ -246,7 +246,7 @@ fn a_removed_device_does_not_come_back_without_room_for_its_removal() {
     assert!(trusts(&store, THIEF));
 }
 
-/// The thief shows as many changes after the common head as it can. The members which have not seen them go
+/// The thief shows many more changes after the common head than anybody keeps. The members which have not seen them go
 /// on, and this device has to follow them.
 #[test]
 fn changes_which_nobody_follows_leave_room_for_the_next_one_of_the_members() {
@@ -255,62 +255,42 @@ fn changes_which_nobody_follows_leave_room_for_the_next_one_of_the_members() {
     let base = history.last().unwrap();
     let removal = remove(base, OTHER, THIEF);
     let next = join(&removal, FRIEND, NEW, false);
-    let siblings: Vec<_> = (10..18).map(|new| join(base, THIEF, new, false)).collect();
-    // Also other versions from before, of which some of the room is taken.
-    let elsewhere = |new| join(&genesis(), OWNER, new, false);
-    let mixed: Vec<_> = (20..25)
-        .map(elsewhere)
-        .chain(siblings[..2].to_vec())
+    let siblings: Vec<_> = (10..180).map(|new| join(base, THIEF, new, false)).collect();
+    // Also other versions from before.
+    let mixed: Vec<_> = (200..220)
+        .map(|new| join(&history[2], THIEF, new, false))
+        .chain(siblings.iter().cloned())
         .collect();
-    for theirs in [&siblings[..7], &mixed] {
-        let directory = profile();
-        let mut store = create(directory.path(), &history).unwrap();
-        store.append(theirs).unwrap();
-        let entries = store.entries();
-        assert_eq!(store.append(&[elsewhere(30)]), Err(E::TooManyBranches));
-        assert_eq!(store.entries(), entries);
-        for change in [&removal, &next] {
-            store.append(std::slice::from_ref(change)).unwrap();
-            assert_eq!(store.head(), Ok(id_of(change)));
-            assert!(!trusts(&store, THIEF));
-            drop(store);
-            store = open(directory.path()).unwrap();
+    // With an own change before, so that there is one more way on.
+    let own = remove(base, OWNER, FRIEND);
+    for theirs in [&siblings, &mixed] {
+        for beside in [false, true] {
+            let directory = profile();
+            let mut store = create(directory.path(), &history).unwrap();
+            store.append(theirs).unwrap();
+            let most = history.len() + room::MAX_BRANCH_REVISIONS;
+            assert_eq!(store.revisions().unwrap().len(), most);
+            assert_eq!(store.head(), Ok(id_of(base)));
+            if beside {
+                store.append(std::slice::from_ref(&own)).unwrap();
+            }
+            for change in [&removal, &next] {
+                store.append(std::slice::from_ref(change)).unwrap();
+                let at = if beside { base } else { change };
+                assert_eq!(store.head(), Ok(id_of(at)));
+                assert!(store.revisions().unwrap().contains(change));
+                assert!(!trusts(&store, THIEF));
+                drop(store);
+                store = open(directory.path()).unwrap();
+            }
         }
-    }
-    // The last one finds no room.
-    let directory = profile();
-    let mut store = create(directory.path(), &history).unwrap();
-    assert_eq!(store.append(&siblings), Err(E::TooManyBranches));
-    store.append(&siblings[..7]).unwrap();
-    let entries = store.entries();
-    assert_eq!(store.append(&siblings[7..]), Err(E::TooManyBranches));
-    assert_eq!(store.entries(), entries);
-
-    // An earlier version has kept it.
-    let head = store.head;
-    store
-        .commit(&siblings[7..], head, Revoked::default())
-        .unwrap();
-    drop(store);
-    let mut store = open(directory.path()).unwrap();
-    assert_eq!(
-        store.append(&[elsewhere(30)]),
-        Err(E::TooManyBranches),
-        "not even more"
-    );
-    for change in [removal, next] {
-        store.append(std::slice::from_ref(&change)).unwrap();
-        assert_eq!(store.head(), Ok(id_of(&change)));
-        assert!(!trusts(&store, THIEF));
-        drop(store);
-        store = open(directory.path()).unwrap();
     }
 }
 
-/// The device stands before two changes. The removal says which of them is by a removed device, and is not
-/// kept. The store has to agree with that when it is opened.
+/// The device stands before two changes. The removal says which of them is by a removed device. The store has to
+/// agree with that when it is opened.
 #[test]
-fn a_removal_without_room_can_leave_only_one_way_on() {
+fn a_removal_on_another_version_can_leave_only_one_way_on() {
     let _serial = serial();
     let Fork {
         directory,
@@ -327,10 +307,9 @@ fn a_removal_without_room_can_leave_only_one_way_on() {
         .collect();
     store.append(&others).unwrap();
     assert_eq!(store.head(), Ok(id_of(&ours)));
-    // Once the good one is followed there is room for one more branch, but not for two.
     let two = [removal.clone(), join(&genesis(), OWNER, 15, false)];
-    assert_eq!(store.append(&two), Err(E::TooManyBranches));
-    assert!(!store.revisions().unwrap().contains(&removal));
+    store.append(&two).unwrap();
+    assert!(store.revisions().unwrap().contains(&removal));
     for _ in 0..2 {
         assert_eq!(store.head(), Ok(id_of(&good)));
         assert!(!trusts(&store, THIEF) && trusts(&store, NEW));
@@ -339,10 +318,10 @@ fn a_removal_without_room_can_leave_only_one_way_on() {
     }
 }
 
-/// The way which is left ends that membership in the list itself. So nothing remains to be written down but the
-/// new head, and without that the device would be trusted as before.
+/// The thief has shown many changes. One more is by a friend, and the new device which that one has added has taken out
+/// the thief there. The removal by another member stands beside that: it is no reason to follow the friend.
 #[test]
-fn a_removal_without_room_can_only_move_the_head() {
+fn a_removal_beside_many_versions_leads_nowhere_else() {
     let _serial = serial();
     let history = start();
     let base = history.last().unwrap();
@@ -353,14 +332,13 @@ fn a_removal_without_room_can_only_move_the_head() {
     // A removal by a device which is no member here yet, so it has no effect before this way is followed.
     let good = join(base, FRIEND, NEW, true);
     let without = remove(&good, NEW, THIEF);
-    store.append(&[good, without.clone()]).unwrap();
+    store.append(&[good, without]).unwrap();
     assert_eq!(store.head(), Ok(id_of(base)));
     assert!(trusts(&store, THIEF));
-    let removal = remove(base, OTHER, THIEF);
-    assert_eq!(store.append(&[removal]), Err(E::TooManyBranches));
+    store.append(&[remove(base, OTHER, THIEF)]).unwrap();
     for _ in 0..2 {
-        assert_eq!(store.head(), Ok(id_of(&without)));
-        assert!(!trusts(&store, THIEF) && trusts(&store, NEW));
+        assert_eq!(store.head(), Ok(id_of(base)));
+        assert!(!trusts(&store, THIEF) && !trusts(&store, NEW));
         drop(store);
         store = open(directory.path()).unwrap();
     }
@@ -391,108 +369,62 @@ fn a_change_on_which_the_removal_builds_is_no_reason_to_stay_behind() {
     assert!(!trusts(&store, THIEF));
 }
 
-/// The thief has let another device in, and the removal builds on that. First there is no room for them. Once
-/// they are kept, the removal is judged by what it says, and not any more by what was written down for it.
+/// The removed device has added another one, and all know that. On its own branch that one cannot pair it again
+/// against a removal on another branch, whether the remover had it in the list or not. Once the removal is in the
+/// own history, the member list alone decides, and nobody is removed a second time.
 #[test]
-fn a_removal_which_is_kept_later_does_not_speak_against_what_it_builds_on() {
+fn who_can_pair_a_removed_device_again_depends_on_where_the_removal_is() {
     let _serial = serial();
-    let history = start();
-    let base = history.last().unwrap();
-    let theirs = join(base, THIEF, SPARE, true);
-    let removal = remove(&theirs, OTHER, THIEF);
-    let siblings: Vec<_> = (10..17).map(|new| join(base, OWNER, new, false)).collect();
-    let change = [theirs.clone(), removal.clone()];
-    // All at once, or each time as much as there is of it.
-    for steps in [vec![&change[..]], vec![&change[..1], &change[1..]]] {
-        let directory = profile();
-        let mut store = create(directory.path(), &history).unwrap();
-        let all = [&change[..], &siblings[..]].concat();
-        assert_eq!(store.append(&all), Err(E::TooManyBranches));
-        assert_eq!(store.head(), Ok(id_of(base)));
-        assert!(!trusts(&store, THIEF));
-        let mut entries = store.entries().unwrap();
-        for step in steps {
-            store.append(step).unwrap();
-            assert!(!trusts(&store, THIEF));
-            assert!(
-                store.entries().unwrap() > entries,
-                "a session has to notice it"
+    let start = start();
+    let known = join(start.last().unwrap(), THIEF, SPARE, true);
+    for remover_knew in [true, false] {
+        for approver in [SPARE, OWNER] {
+            let base = if remover_knew {
+                &known
+            } else {
+                start.last().unwrap()
+            };
+            let removal = remove(base, OTHER, THIEF);
+            let ours = line(
+                &known,
+                &[&|tip| remove(tip, OWNER, THIEF), &|tip| {
+                    join(tip, approver, THIEF, false)
+                }],
             );
-            entries = store.entries().unwrap();
+            let directory = profile();
+            let mut store = create(directory.path(), &start).unwrap();
+            store.append(std::slice::from_ref(&known)).unwrap();
+            store.append(&ours).unwrap();
+            store.append(&[removal]).unwrap();
+            assert_eq!(store.head(), Ok(id_of(&ours[1])));
+            assert_eq!(trusts(&store, THIEF), approver == OWNER);
+            assert!(trusts(&store, SPARE));
         }
-        assert_eq!(store.head(), Ok(id_of(&removal)));
-        assert!(store.revoked().unwrap().unkept.is_empty());
-        // The removal is in the own history now, so it already acts through the member list.
-        let back = join(&removal, SPARE, THIEF, false);
-        store.append(std::slice::from_ref(&back)).unwrap();
-        drop(store);
-        let store = open(directory.path()).unwrap();
-        assert_eq!(store.head(), Ok(id_of(&back)));
-        assert!(trusts(&store, THIEF));
     }
-    // With another way on beside it nobody chooses, as if this device had never heard of the removal before.
-    let three = [&change[..], &siblings[..1]].concat();
-    for heard in [false, true] {
-        let directory = profile();
-        let mut store = create(directory.path(), &history).unwrap();
-        if heard {
-            let all = [&change[..], &siblings[..]].concat();
-            assert_eq!(store.append(&all), Err(E::TooManyBranches));
-        }
-        store.append(&three).unwrap();
-        assert_eq!(store.head(), Ok(id_of(base)), "{heard}");
-        assert!(!trusts(&store, THIEF));
-    }
+
+    // The removal is applied before the head can go on to it.
+    let directory = profile();
+    let mut store = create(directory.path(), &start).unwrap();
+    store.append(std::slice::from_ref(&known)).unwrap();
+    let removal = remove(&known, OWNER, THIEF);
+    let beside = join(&known, FRIEND, NEW, false);
+    store.append(&[beside, removal.clone()]).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&known)));
+    assert!(!trusts(&store, THIEF));
+    let without_friend = remove(&removal, OTHER, FRIEND);
+    let back = join(&without_friend, SPARE, THIEF, false);
+    store.append(&[without_friend, back.clone()]).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&back)));
+    assert!(trusts(&store, THIEF) && !trusts(&store, FRIEND));
+    let in_force = &store.revoked().unwrap().removals;
+    assert!(in_force.contains(&id_of(&removal)));
+    drop(store);
+    assert!(trusts(&open(directory.path()).unwrap(), THIEF));
 }
 
-/// There is still no room for the removal itself, but by now for the change on which it builds. It does not
-/// matter whether its signer has been removed since then.
+/// Another removal says nothing about the first one. Here the thief has let in the device which signs it.
 #[test]
-fn a_removal_without_room_is_judged_by_all_that_is_kept_of_its_history() {
-    let _serial = serial();
-    let history = start();
-    let base = history.last().unwrap();
-    let theirs = join(base, THIEF, SPARE, true);
-    let removal = remove(&theirs, OTHER, THIEF);
-    let without_signer = remove(&history[history.len() - 2], OWNER, OTHER);
-    let elsewhere: Vec<_> = (10..18)
-        .map(|new| join(&genesis(), OWNER, new, false))
-        .collect();
-    for signer_out in [false, true] {
-        let directory = profile();
-        let mut store = create(directory.path(), &history).unwrap();
-        let all = [&[theirs.clone(), removal.clone()], &elsewhere[..]].concat();
-        assert_eq!(store.append(&all), Err(E::TooManyBranches));
-        store.append(std::slice::from_ref(&theirs)).unwrap();
-        assert_eq!(
-            store.head(),
-            Ok(id_of(base)),
-            "nobody knows yet what it builds on"
-        );
-        let mut others = elsewhere[..6].to_vec();
-        if signer_out {
-            others[0] = without_signer.clone();
-        }
-        store.append(&others).unwrap();
-        assert_eq!(trusts(&store, OTHER), !signer_out);
-        assert_eq!(store.head(), Ok(id_of(base)));
-        let too_many = [std::slice::from_ref(&removal), &elsewhere[6..]].concat();
-        assert_eq!(store.append(&too_many), Err(E::TooManyBranches));
-        for _ in 0..2 {
-            assert_eq!(store.head(), Ok(id_of(&theirs)));
-            assert!(!trusts(&store, THIEF) && trusts(&store, SPARE));
-            assert_eq!(trusts(&store, OTHER), !signer_out);
-            assert_eq!(store.revoked().unwrap().unkept.len(), 1);
-            drop(store);
-            store = open(directory.path()).unwrap();
-        }
-    }
-}
-
-/// Another removal says nothing about the one for which there was no room. Here the thief has let in the
-/// device which signs it.
-#[test]
-fn a_removal_without_room_is_not_replaced_by_another_one() {
+fn a_removal_beside_many_versions_is_not_replaced_by_another_one() {
     let _serial = serial();
     let history = start();
     let base = history.last().unwrap();
@@ -503,7 +435,7 @@ fn a_removal_without_room_is_not_replaced_by_another_one() {
     let directory = profile();
     let mut store = create(directory.path(), &history).unwrap();
     let all = [std::slice::from_ref(&removal), &siblings[..]].concat();
-    assert_eq!(store.append(&all), Err(E::TooManyBranches));
+    store.append(&all).unwrap();
     store.append(&[theirs, own]).unwrap();
     for _ in 0..2 {
         assert_eq!(store.head(), Ok(id_of(base)));
@@ -513,107 +445,9 @@ fn a_removal_without_room_is_not_replaced_by_another_one() {
     }
 }
 
-/// It was accepted. So it stays in force, although its signer is removed before there is room for it.
+/// The same beside many other versions.
 #[test]
-fn a_removal_which_is_kept_later_outlasts_its_signer() {
-    let _serial = serial();
-    let history = start();
-    let base = history.last().unwrap();
-    let siblings: Vec<_> = (10..18).map(|new| join(base, OWNER, new, false)).collect();
-    let removal = remove(base, OTHER, THIEF);
-    let next = remove(base, OWNER, OTHER);
-    let directory = profile();
-    let mut store = create(directory.path(), &history).unwrap();
-    let all = [std::slice::from_ref(&removal), &siblings[..]].concat();
-    assert_eq!(store.append(&all), Err(E::TooManyBranches));
-    store.append(std::slice::from_ref(&next)).unwrap();
-    assert_eq!(store.head(), Ok(id_of(&next)));
-    // Together with something else by the thief, which would be the only way on.
-    let theirs = join(&next, THIEF, SPARE, true);
-    store.append(&[theirs, removal.clone()]).unwrap();
-    for _ in 0..2 {
-        assert_eq!(store.head(), Ok(id_of(&next)));
-        assert!(!trusts(&store, THIEF) && !trusts(&store, SPARE));
-        assert!(store.revoked().unwrap().removals.contains(&id_of(&removal)));
-        drop(store);
-        store = open(directory.path()).unwrap();
-    }
-}
-
-/// Ten removals of one device, each after another pairing, and all of them after a change by that device. Once
-/// there is room for them, none of them speaks against that change.
-#[test]
-fn each_of_many_removals_of_one_device_can_be_kept_later() {
-    let _serial = serial();
-    let history = start();
-    let base = history.last().unwrap();
-    let mut theirs = vec![join(base, THIEF, SPARE, true)];
-    for _ in 0..10 {
-        theirs.push(remove(theirs.last().unwrap(), OTHER, THIEF));
-        theirs.push(join(theirs.last().unwrap(), OTHER, THIEF, true));
-    }
-    theirs.pop();
-    let siblings: Vec<_> = (10..18).map(|new| join(base, OWNER, new, false)).collect();
-    let directory = profile();
-    let mut store = create(directory.path(), &history).unwrap();
-    let all = [&theirs[..], &siblings[..]].concat();
-    assert_eq!(store.append(&all), Err(E::TooManyBranches));
-    assert_eq!(store.revoked().unwrap().unkept.len(), 10);
-    let entries = store.entries();
-    drop(store);
-    let mut store = open(directory.path()).unwrap();
-    assert_eq!(store.append(&all), Err(E::TooManyBranches));
-    assert_eq!(store.entries(), entries);
-    store.append(&theirs).unwrap();
-    assert_eq!(store.head(), Ok(id_of(theirs.last().unwrap())));
-    assert!(store.revoked().unwrap().unkept.is_empty());
-    assert!(!trusts(&store, THIEF));
-}
-
-/// Whoever may remove can sign as many removals as it likes. More than a store can hold are not named.
-#[test]
-fn the_number_of_named_removals_is_limited() {
-    let history = start();
-    let base = history.last().unwrap();
-    let removal = remove(base, OTHER, THIEF);
-    let kept: BTreeSet<_> = history.iter().map(id_of).collect();
-    let all = [&history[..], std::slice::from_ref(&removal)].concat();
-    let chain = judge(group(), &all).unwrap();
-    for (before, named) in [(MAX_REVISIONS - 1, true), (MAX_REVISIONS, false)] {
-        let other = |number: usize| {
-            let mut id = [0; 32];
-            id[..8].copy_from_slice(&number.to_be_bytes());
-            RevisionId(id)
-        };
-        let revoked = Revoked {
-            removals: [id_of(&removal)].into(),
-            unkept: (0..before)
-                .map(|number| Unkept {
-                    gone: key(FRIEND),
-                    known: id_of(base),
-                    removal: other(number),
-                })
-                .collect(),
-        };
-        let mut after = chain.as_kept(&revoked, &kept);
-        assert_eq!(after.unkept.len(), before + 1);
-        let new = after.unkept.iter().find(|unkept| unkept.gone == key(THIEF));
-        let expected = if named { &removal } else { base };
-        assert_eq!(new.unwrap().removal, id_of(expected));
-        // It counts in both cases, and once.
-        assert!(
-            !chain
-                .trusted_members(id_of(base), &after)
-                .contains(&key(THIEF))
-        );
-        after.removals.insert(id_of(&removal));
-        assert_eq!(chain.as_kept(&after, &kept).unkept, after.unkept);
-    }
-}
-
-/// The same if there is no room for the removal. It is not known any more then, but on what it was built is.
-#[test]
-fn a_change_on_which_a_removal_without_room_builds_is_no_reason_either() {
+fn a_change_on_which_a_later_removal_builds_is_no_reason_either() {
     let _serial = serial();
     let Fork {
         directory,
@@ -628,14 +462,10 @@ fn a_change_on_which_a_removal_without_room_builds_is_no_reason_either() {
         .map(|new| join(&genesis(), OWNER, new, false))
         .collect();
     store.append(&others).unwrap();
-    // It follows a head, so there is room for one more, but not for two.
     let known = join(&theirs, OTHER, 20, false);
     let removal = remove(&known, OTHER, THIEF);
     let sibling = join(&theirs, OTHER, 21, false);
-    assert_eq!(
-        store.append(&[known, removal, sibling]),
-        Err(E::TooManyBranches)
-    );
+    store.append(&[known, removal, sibling]).unwrap();
     for _ in 0..2 {
         assert_eq!(store.head(), Ok(id_of(&ours)));
         assert!(!trusts(&store, THIEF));
@@ -644,9 +474,9 @@ fn a_change_on_which_a_removal_without_room_builds_is_no_reason_either() {
     }
 }
 
-/// It was paired again elsewhere and removed once more. All which is kept of that is its first removal.
+/// It was paired again elsewhere and removed once more.
 #[test]
-fn a_second_removal_without_room_leaves_a_store_which_opens_again() {
+fn a_second_removal_on_another_version_leaves_a_store_which_opens_again() {
     let _serial = serial();
     let Fork {
         directory,
@@ -662,11 +492,7 @@ fn a_second_removal_without_room_leaves_a_store_which_opens_again() {
     let back = join(&removal, OTHER, THIEF, true);
     let again = remove(&back, OTHER, THIEF);
     let beside = join(&removal, OTHER, NEW, false);
-    assert_eq!(
-        store.append(&[back, again, beside]),
-        Err(E::TooManyBranches)
-    );
-    assert_eq!(store.revoked().unwrap().unkept.len(), 1);
+    store.append(&[back, again, beside]).unwrap();
     drop(store);
     let store = open(directory.path()).unwrap();
     assert_eq!(store.head(), Ok(id_of(&ours)));
@@ -898,19 +724,20 @@ fn whatever_a_removed_device_signs_it_stays_out_until_an_independent_member_adds
     );
 }
 /// Adds or removes `target` after `parent`, if `by` may do that there.
-/// The store has no room, or for one branch only, and gets whatever anybody could sign. Each commit is read
+/// The rooms of some members are full, and the store gets whatever anybody could sign. Each commit is read
 /// again as at a start: see [`MembershipStore::assert_it_opens_again`].
 #[test]
-fn a_store_without_room_opens_again_whatever_it_was_offered() {
+fn a_store_with_full_rooms_opens_again_whatever_it_was_offered() {
     let _serial = serial();
-    let (mut refused, mut unkept) = (0, 0);
+    let mut dropped = 0;
     for case in 1..=12u64 {
         let mut random = Random::new(1000 + case);
         let mut all = start();
         let directory = profile();
         let mut store = create(directory.path(), &all).unwrap();
-        let others: Vec<_> = (10..16)
+        let others: Vec<_> = (10..80)
             .map(|new| join(&genesis(), OWNER, new, false))
+            .chain((80..140).map(|new| join(&all[2], OTHER, new, false)))
             .collect();
         store.append(&others).unwrap();
         for _ in 0..40 {
@@ -928,13 +755,17 @@ fn a_store_without_room_opens_again_whatever_it_was_offered() {
                 let before = all.iter().find(|known| id_of(known) == parent);
                 portion.insert(0, before.unwrap().clone());
             }
-            refused += usize::from(store.append(&portion) == Err(E::TooManyBranches));
+            store.append(&portion).unwrap();
+            dropped += usize::from(
+                portion
+                    .iter()
+                    .any(|r| !store.revisions().unwrap().contains(r)),
+            );
         }
-        unkept += store.revoked().unwrap().unkept.len();
         drop(store);
         open(directory.path()).unwrap();
     }
-    assert!(refused > 20 && unkept > 5, "{refused} {unkept}");
+    assert!(dropped > 0, "{dropped}");
 }
 fn sign_as(parent: &Revision, by: u8, target: u8) -> Option<Revision> {
     let members = &parent.body().members;

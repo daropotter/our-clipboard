@@ -106,6 +106,19 @@ Both show the exact member list, and both users approve it, as in step 3 above. 
 - The signed member list says that no code was involved. Whoever joins this way is as trustworthy as
   the fingerprint comparison was when the pair was approved.
 
+## If a group cannot go on
+
+An earlier version could put a removal in force without keeping it, if it knew too many versions of the
+list. This version keeps every removal which is in force. If the stored list of a computer has one which
+was not kept, every command says that an earlier version has removed a device without room to keep the
+removal, and changes nothing: without that removal the device would be trusted again. The group needs to
+be founded again:
+
+1. Stop the client. Delete two things in the [profile directory](CLIENT.md): the directory
+   `membership` and the file `membership.state`. **Keep everything else**, above all the identity.
+2. Do the same on the other computers of the group. None of them is told.
+3. Create a new group, and pair the devices again, without the one which was removed.
+
 ## If a join is interrupted
 
 The computer with the group decides: the new device is a member from the moment that computer
@@ -143,8 +156,14 @@ It stores each removal together with whether it has applied it, because the orde
 | of the removal after the removed device has let itself in again, with another key of its own | is out |
 | of the removal only after the one who signed it was removed and paired again | stays a member here; the removal was signed in a membership which had ended |
 
-- A removal which finds no room, because there are too many versions of the list already, is not
-  kept, but still applied. The connection is refused as before.
+- **Nobody can use up the room for a removal.** Any member which may manage members can sign as many
+  versions of the list as it likes. A computer keeps up to 64 such changes for each member, and beside
+  them the removals which that member has made, with all changes on which they build. Changes by a
+  device which is not in the followed list count for the member which has let it in. What does not fit
+  is dropped, as if it had never been shown. It takes nothing from the other members, and a device which
+  is out does not come back by it. Only a modified program can make a list of more than five devices.
+  Then a removal which another member has made very many changes away from the common list (over 850 with
+  6 devices, over 160 with 32) is not accepted.
 - **While the removal is on another branch, a new pairing needs an independent approver**: a member
   which does not owe its membership, directly or through other pairings, to the membership that was
   removed. Where the removal is in the device's own history, that history already decides who is a member.
@@ -162,7 +181,8 @@ It stores each removal together with whether it has applied it, because the orde
   second one only.
 - A member list which was stored by an earlier version of this application is converted when it is first
   opened. The removals which are in force at that moment stay so. The earlier version then
-  refuses to open it.
+  refuses to open it. There is one
+  exception: see [If a group cannot go on](#if-a-group-cannot-go-on).
 
 ## Limits
 
