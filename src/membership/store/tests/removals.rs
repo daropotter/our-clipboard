@@ -453,7 +453,7 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
         "DELETE FROM removals",
         "DROP TABLE removals",
         "DROP TABLE unkept",
-        "INSERT INTO unkept VALUES (zeroblob(32),zeroblob(32))",
+        "INSERT INTO unkept VALUES (zeroblob(32),zeroblob(32),zeroblob(32))",
         "UPDATE removals SET id=x'00'",
     ] {
         let directory = profile();
@@ -477,10 +477,16 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
         ..Revoked::default()
     };
     let own_removal = remove(fork.history.last().unwrap(), OWNER, 9);
-    let unkept = |gone, known: &Revision| Revoked {
+    let named = |gone, known: &Revision, removal| Revoked {
         removals: [applied].into(),
-        unkept: [(key(gone), id_of(known))].into(),
+        unkept: [Unkept {
+            gone: key(gone),
+            known: id_of(known),
+            removal,
+        }]
+        .into(),
     };
+    let unkept = |gone, known| named(gone, known, RevisionId([7; 32]));
     let last = fork.history.last().unwrap();
     let beside = join(last, OWNER, 8, false);
     for (revoked, fits) in [
@@ -495,6 +501,9 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
         // Not among the revisions.
         (unkept(LOST, &beside), false),
         (unkept(LOST, last), true),
+        (named(LOST, last, id_of(last)), true),
+        // This one is kept.
+        (named(LOST, last, applied), false),
     ] {
         let directory = profile();
         let mut store = create(directory.path(), &fork.history).unwrap();
@@ -506,9 +515,10 @@ fn applied_removals_cannot_be_lost_from_the_store_unnoticed() {
             let sql = "INSERT OR IGNORE INTO removals VALUES (?1)";
             connection.execute(sql, params![id.0]).unwrap();
         }
-        for (gone, known) in &revoked.unkept {
-            let sql = "INSERT INTO unkept VALUES (?1,?2)";
-            connection.execute(sql, params![gone, known.0]).unwrap();
+        for unkept in &revoked.unkept {
+            let sql = "INSERT INTO unkept VALUES (?1,?2,?3)";
+            let row = params![unkept.gone, unkept.known.0, unkept.removal.0];
+            connection.execute(sql, row).unwrap();
         }
         drop(connection);
         redone(directory.path(), &revoked);

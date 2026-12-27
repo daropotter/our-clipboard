@@ -131,18 +131,42 @@ impl Rejection {
     }
 }
 
+/// A removal which is in force, although there was no room for its branch. This is all that is needed to judge
+/// whom it takes out here, and on which changes it builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Unkept {
+    pub gone: [u8; 32],
+    /// The last kept revision which the remover knew.
+    pub known: RevisionId,
+    /// To find it again once it is kept. The same as `known` stands for any further ones: see
+    /// [`MAX_UNKEPT`].
+    pub removal: RevisionId,
+}
+/// For how many of them it is written down which they are, for each removed device. Anybody who may remove can
+/// sign as many as it likes.
+pub(super) const MAX_UNKEPT: usize = 8;
+
 /// Which removals outside its own history a device has applied. It only grows, so whoever was put out
 /// stays out, also when the device which has signed that is removed later, or is paired again after that.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Revoked {
     /// Applied removals which are among the revisions.
     pub removals: BTreeSet<RevisionId>,
-    /// Those which could not be kept, because there was no room for their branch: the removed device, and
-    /// the last kept revision which its remover knew. More is not needed to judge whom they take out here,
-    /// and on which changes they build.
-    pub unkept: BTreeSet<([u8; 32], RevisionId)>,
+    /// Those which could not be kept. One which is kept later becomes one of the others.
+    pub unkept: BTreeSet<Unkept>,
 }
 impl Revoked {
+    /// The same after more was kept. What was accepted stays in force, whoever its signer is by now, but a
+    /// change on which it builds is not judged any more without that.
+    pub(super) fn with_kept(&self, kept: &BTreeSet<RevisionId>) -> Self {
+        let mut revoked = self.clone();
+        let stored =
+            |unkept: &Unkept| unkept.removal != unkept.known && kept.contains(&unkept.removal);
+        let now = self.unkept.iter().filter(|unkept| stored(unkept));
+        revoked.removals.extend(now.map(|unkept| unkept.removal));
+        revoked.unkept.retain(|unkept| !stored(unkept));
+        revoked
+    }
     pub fn len(&self) -> usize {
         self.removals.len() + self.unkept.len()
     }
@@ -548,9 +572,9 @@ impl<'a> Chain<'a> {
         let kept = (revoked.removals.iter()).filter(|removal| {
             (self.accepted.get(removal)).is_some_and(|node| node.removed == Some(*key))
         });
-        let unkept = revoked.unkept.iter().filter(|(gone, _)| gone == key);
+        let unkept = revoked.unkept.iter().filter(|unkept| unkept.gone == *key);
         kept.copied()
-            .chain(unkept.map(|(_, known)| *known))
+            .chain(unkept.map(|unkept| unkept.known))
             .filter(|known| counts(*known))
             .any(|known| self.puts_out(known, key, at))
     }
@@ -621,19 +645,33 @@ impl<'a> Chain<'a> {
         revoked
     }
 
-    /// These removals in the form for [`Revoked::unkept`], for a device which keeps only `kept`.
-    pub(super) fn unkept<'b>(
-        &self,
-        kept: &BTreeSet<RevisionId>,
-        removals: impl Iterator<Item = &'b RevisionId>,
-    ) -> BTreeSet<([u8; 32], RevisionId)> {
-        removals
-            .filter_map(|removal| {
-                let gone = self.accepted.get(removal)?.removed?;
-                let known = self.lineage(*removal).find(|id| kept.contains(id))?;
-                Some((gone, known))
-            })
-            .collect()
+    /// The same removals for a device which keeps only `kept`, so that it can write them down.
+    pub(super) fn as_kept(&self, mut revoked: Revoked, kept: &BTreeSet<RevisionId>) -> Revoked {
+        let missing: BTreeSet<RevisionId> = revoked.removals.difference(kept).copied().collect();
+        revoked.removals.retain(|id| kept.contains(id));
+        for removal in missing {
+            let Some(gone) = self.accepted.get(&removal).and_then(|node| node.removed) else {
+                continue;
+            };
+            let Some(known) = self.lineage(removal).find(|id| kept.contains(id)) else {
+                continue;
+            };
+            // By now more can be kept of what it builds on.
+            revoked.unkept.retain(|unkept| unkept.removal != removal);
+            let theirs = revoked.unkept.iter().filter(|unkept| unkept.gone == gone);
+            let named = theirs.filter(|unkept| unkept.removal != unkept.known);
+            let removal = if named.count() < MAX_UNKEPT {
+                removal
+            } else {
+                known
+            };
+            revoked.unkept.insert(Unkept {
+                gone,
+                known,
+                removal,
+            });
+        }
+        revoked
     }
 
     /// The devices a member standing at `own_head` may trust: its member list, less every device
