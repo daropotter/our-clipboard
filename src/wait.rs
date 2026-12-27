@@ -3,6 +3,9 @@ use std::{net::TcpStream, time::Duration};
 
 /// Return once `socket` has something to read, has ended or has failed, and after `limit` at the
 /// latest. Nothing is read.
+///
+/// On Windows it does not return when this end is shut down, not even if that was done before. The
+/// answer of the peer, which closes its end or sends something, ends the wait there.
 pub(crate) fn readable(socket: &TcpStream, limit: Duration) {
     // After an error the caller tries to read, so it may not come back at once.
     if poll_read(socket, limit).is_err() {
@@ -41,7 +44,7 @@ fn poll_read(_: &TcpStream, _: Duration) -> Result<(), ()> {
 }
 
 /// How one who waits for a change of the clipboard can learn of it.
-#[cfg(feature = "clipboard")]
+#[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
 pub(crate) enum Changes<'a> {
     /// There is something to read here when it may have changed.
     #[cfg(unix)]
@@ -51,7 +54,7 @@ pub(crate) enum Changes<'a> {
     Sampled(Duration, std::marker::PhantomData<&'a ()>),
 }
 
-#[cfg(feature = "clipboard")]
+#[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
 impl Changes<'_> {
     pub fn every(interval: Duration) -> Self {
         Self::Sampled(interval, std::marker::PhantomData)

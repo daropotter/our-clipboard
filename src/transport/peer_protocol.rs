@@ -3,12 +3,12 @@ use super::chunks::{ABILITIES_BYTES, MAX_CHUNK_FRAME, MIN_CHUNK_FRAME, ROOM_BYTE
 use super::offer::{ANSWER_BYTES, OFFER_BYTES, Offer};
 use super::*;
 use crate::freshness::{BufferError, BufferedDelivery};
+use crate::native_session::NativeSession;
 use crate::receipts::{
     Answer, DeliveryOutcome, DeliveryTracker, ExpectedReceiver, RECEIPT_BYTES, RECEIPT_V2_BYTES,
     ReceiptContext, ReceiptDecision, SignedApplicationReceipt, SignedReceipt, SkipReason,
     VerifiedReceipt,
 };
-use crate::session::NativeSession;
 use crate::{
     events::{
         EventContext, EventError, ReplayDecision, SessionBinding, SessionId, SignedTextEvent,

@@ -145,16 +145,17 @@ It stores each removal together with whether it has applied it, because the orde
 
 - A removal which finds no room, because there are too many versions of the list already, is not
   kept, but still applied. What else the other device has to say counts as usual.
-- **A new pairing counts only if it is approved by somebody independent of the removed device**: a member which
-  the one who removed it knew as well, or one which such a member has added.
+- **While the removal is on another branch, a new pairing needs an independent approver**: a member
+  which does not owe its membership, directly or through other pairings, to the membership that was
+  removed. Where the removal is in the device's own history, that history already decides who is a member.
 - **A change by a removed device is not followed** where its removal is known. It is kept as another version
   and reported as a conflict, because nobody can tell whether it was made before the removal. If another
   way on is left, the device takes that one. An honest change which the removed device had made just
   before stays behind in the same way, with everything that builds on it: whoever had followed it before
   hearing of the removal is on the other side of a split then.
 - **A device which the removed one had added in time stays a member**, also if it is only another key of the
-  same owner. It cannot bring the removed device back. Look at the list after a removal, and remove
-  such a device as well.
+  same owner. It cannot override the removal on another branch. Look at the list after a removal, and
+  remove such a device as well.
 - **Two devices with the same member list can therefore trust different devices**, if one had heard of a
   removal in time and the other one had not. Nobody can tell afterwards which of the two is right. They
   then share nothing with each other (`membership_conflict`), because the one would pass on the text of the
