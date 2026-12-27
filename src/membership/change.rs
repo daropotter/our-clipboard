@@ -132,7 +132,8 @@ impl JoinOffer {
         if chain.status() != Status::Head(head) {
             return Err(ChangeError::Conflict);
         }
-        let (departures, body) = without_departed(store, approver, None)?;
+        let (departures, body) =
+            without_departed(store, store.own_tip(&approver)?, approver, None)?;
         // The new device would trust everybody in the list. It could not be told of a removal which had no
         // room here. An ordinary one in the list itself settles that.
         let trusted = store.trusted_members()?;
@@ -229,14 +230,14 @@ pub(crate) fn join_body(
     Ok(body)
 }
 
-/// The removals of all who have left, except `other`, and the list which then results.
+/// The removals of all who have left, except `other`, from the list at `tip`, and the list which then results.
 fn without_departed(
     store: &MembershipStore,
+    tip: RevisionId,
     own: [u8; 32],
     other: Option<[u8; 32]>,
 ) -> Result<(Vec<RevisionBody>, RevisionBody), ChangeError> {
     let chain = store.chain()?;
-    let tip = store.own_tip(&own)?;
     let mut body = chain
         .revision(tip)
         .cloned()
@@ -286,9 +287,10 @@ fn without(
     Ok(body)
 }
 
-/// The bodies which take `target` out of the list at [`MembershipStore::own_tip`]: the last one, after those
-/// for whoever has left. Other versions of the list are no reason to refuse it: it is the common way to make all members agree on who is out. So `target` may
-/// also be one which another version has already put out here.
+/// The bodies which take `target` out of the list at [`MembershipStore::tip_to_remove`]: the last one, after
+/// those for whoever has left. Other versions of the list are no reason to refuse it: it is the common way to
+/// make all members agree on who is out. So `target` may also be one which another version has already put out
+/// here.
 ///
 /// Nor is it one that this device stands before several of them. Otherwise a member could show two changes at
 /// once and nobody could remove it any more. The removal counts from the moment when it is stored, also if
@@ -305,8 +307,9 @@ pub(crate) fn removal(
     if !store.trusted_members()?.contains(&own) {
         return Err(ChangeError::Refused(Rejection::SignerNotAMember));
     }
-    let (mut bodies, parent) = without_departed(store, own, Some(target))?;
-    let departed = store.departed_at(store.own_tip(&own)?)?;
+    let tip = store.tip_to_remove(&own, &target)?;
+    let (mut bodies, parent) = without_departed(store, tip, own, Some(target))?;
+    let departed = store.departed_at(tip)?;
     let notice = departed.into_iter().find(|notice| notice.device == target);
     bodies.push(without(store.group(), &parent, own, target, notice)?);
     Ok(bodies)

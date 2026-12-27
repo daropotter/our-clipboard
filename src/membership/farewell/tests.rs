@@ -190,6 +190,33 @@ fn a_leave_can_be_finished_by_two_at_once() {
     let left = farewell(&profile, LEAVER).unwrap();
     assert!(left.goodbye.is_some());
 }
+/// While one process was held up, another one has finished the leave, and the device was paired with the same group
+/// again. The first one must not take that for the group which was left.
+#[test]
+fn an_old_leave_does_not_remove_a_store_which_came_after_it() {
+    let _serial = serial();
+    let mut history = history();
+    let profile = member(LEAVER, &history);
+    let held_up = profile.path().join("held up");
+    helper(profile.path(), "leave 2", false);
+    fs::copy(file(&profile), &held_up).unwrap();
+    let missing = MembershipStore::open(profile.path(), key(LEAVER));
+    assert_eq!(missing.as_ref().map(|_| ()), Err(&StoreError::Missing));
+    assert!(open(&profile, LEAVER).is_none());
+    history.push(members::remove(&history[2], OWNER, LEAVER));
+    history.push(members::join(&history[3], OWNER, LEAVER, false));
+    let group = members::group();
+    MembershipStore::initialize(profile.path(), key(LEAVER), group, &history).unwrap();
+    // The first one had read this file before.
+    fs::rename(&held_up, file(&profile)).unwrap();
+
+    let settled = settle(profile.path(), key(LEAVER), missing).map(|_| ());
+    assert_eq!(settled, Err(StoreError::Busy));
+    let store = open(&profile, LEAVER).unwrap();
+    assert_eq!(store.head(), Ok(history[4].body().id().unwrap()));
+    assert!(farewell(&profile, LEAVER).is_none());
+}
+
 /// The same if nobody has to be told. Then the first one removes also the file which says that this device has
 /// left, before or while the second one looks for it.
 #[test]
