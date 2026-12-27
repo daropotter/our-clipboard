@@ -870,7 +870,7 @@ impl MembershipStore {
             return Ok(false);
         }
         drop(chain);
-        if kept > stored || revoked != self.revoked {
+        if kept > stored || head != self.head || revoked != self.revoked {
             self.commit(&all[stored..kept], head, revoked)?;
         }
         refused.map_or(Ok(true), Err)
