@@ -25,7 +25,8 @@ const PAIR_TIMEOUT: Duration = Duration::from_secs(120);
 const SESSION_LIMIT: Duration = Duration::from_secs(3600);
 /// Longest a reader waits for its socket before it looks at it again anyway. It normally wakes as
 /// soon as there is something to read. This bounds the delay where it would not: a failure which
-/// only the writer has seen, or a system which does not report that the socket was shut down.
+/// only the writer has seen, or Windows, which does not report that this end was shut down. There
+/// the reader wakes when the relay closes its end in reply, or after this time.
 const READ_REST: Duration = Duration::from_millis(250);
 /// The same before the peers are connected, where the deadline and cancellation are looked at.
 const SETUP_REST: Duration = Duration::from_millis(100);
@@ -169,7 +170,7 @@ impl RelayIdentity {
 }
 #[derive(Debug)]
 struct Network {
-    socket: TcpStream,
+    socket: Arc<TcpStream>,
     deadline: Option<Instant>,
     poll: bool,
     cancel: Option<Arc<AtomicBool>>,
@@ -178,7 +179,8 @@ struct Network {
     joined: Option<Arc<AtomicBool>>,
 }
 impl Network {
-    fn new(socket: TcpStream) -> io::Result<Self> {
+    fn new(socket: impl Into<Arc<TcpStream>>) -> io::Result<Self> {
+        let socket = socket.into();
         socket.set_nodelay(true)?;
         socket.set_nonblocking(true)?;
         Ok(Self {
@@ -240,7 +242,7 @@ impl Read for Network {
             if let Some(d) = self.effective_deadline() {
                 Self::check(d)?;
             }
-            match self.socket.read(b) {
+            match (&*self.socket).read(b) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && !self.poll => {
                     crate::wait::readable(&self.socket, SETUP_REST)
                 }
@@ -257,7 +259,7 @@ impl Write for Network {
         loop {
             self.check_cancel()?;
             Self::check(until)?;
-            match self.socket.write(b) {
+            match (&*self.socket).write(b) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(1))
                 }
@@ -266,7 +268,7 @@ impl Write for Network {
         }
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.socket.flush()
+        (&*self.socket).flush()
     }
 }
 fn ws_config() -> WebSocketConfig {
@@ -420,7 +422,7 @@ impl Write for Secure {
 struct Shared {
     stream: Mutex<Secure>,
     /// The socket under `stream`, to wait for it without the lock.
-    socket: TcpStream,
+    socket: Arc<TcpStream>,
     /// [`READ_REST`], or longer in a test which must not depend on it.
     rest: Duration,
     failed: AtomicBool,
@@ -429,7 +431,10 @@ pub struct RelayReader(Arc<Shared>);
 pub struct RelayWriter(Arc<Shared>);
 /// Retain for the whole application session; drop cancels even blocked I/O workers.
 pub type RelayParts = (RelayReader, RelayWriter, RelayLifetime);
-pub struct RelayLifetime(TcpStream);
+/// All parts of a connection share one handle of the socket. On Windows a duplicate, made right
+/// after the connect, sometimes counts as not connected for good: it reads and writes, but its
+/// `shutdown` fails with `WSAENOTCONN`, and the connection would outlive this.
+pub struct RelayLifetime(Arc<TcpStream>);
 impl Drop for RelayLifetime {
     fn drop(&mut self) {
         let _ = self.0.shutdown(Shutdown::Both);
@@ -622,12 +627,12 @@ fn open_wss_within(
             .checked_duration_since(Instant::now())
             .ok_or(RelayError::Timeout)?;
         if let Ok(s) = TcpStream::connect_timeout(&addr, remaining.min(tcp_wait)) {
-            socket = Some(s);
+            socket = Some(Arc::new(s));
             break;
         }
     }
     let socket = socket.ok_or(RelayError::Transport)?;
-    let guard = RelayLifetime(socket.try_clone().map_err(|_| RelayError::Transport)?);
+    let guard = RelayLifetime(socket.clone());
     request.headers_mut().insert(
         "authorization",
         tungstenite::http::HeaderValue::from_bytes(&token.header())
@@ -775,7 +780,7 @@ fn connect_patiently(
         network.setup_finished = Some(c.finished.clone());
         network.deadline = Some(c.until);
     }
-    let socket = guard.0.try_clone().map_err(|_| RelayError::Transport)?;
+    let socket = guard.0.clone();
     let shared = Arc::new(Shared {
         stream: Mutex::new(secure),
         socket,
