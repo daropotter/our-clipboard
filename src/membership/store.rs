@@ -1341,6 +1341,24 @@ impl MembershipStore {
         Ok(later.chain([self.head]).filter(has_both).collect())
     }
 
+    /// Whoever is out here, but still a member of this earlier version of the list. Of the latest own version
+    /// nobody is named: another member can have taken them out in a version which is as good.
+    #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+    pub(crate) fn taken_out_since(
+        &self,
+        at: RevisionId,
+        own: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StoreError> {
+        if at == self.own_tip(own)? {
+            return Ok(vec![]);
+        }
+        let chain = self.chain()?;
+        let trusted = chain.trusted_members(at, &self.revoked);
+        let members = chain.revision(at).map_or(&[][..], |body| &body.members);
+        let out = members.iter().map(|member| member.key);
+        Ok(out.filter(|key| !trusted.contains(key)).collect())
+    }
+
     /// The members which have signed something after the followed list: the other ways on, and what the own
     /// change builds on.
     #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]

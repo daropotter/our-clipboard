@@ -359,10 +359,11 @@ fn remove(
             lost,
             named(NEW_HERE, &new, &body.members),
         );
-        if !before.is_empty() {
-            let left = before
-                .iter()
-                .flat_map(|revision| &revision.body().leave_notices);
+        let left = before.iter();
+        let mut left = left
+            .flat_map(|revision| &revision.body().leave_notices)
+            .peekable();
+        if left.peek().is_some() {
             shown.push_str(&format!("\n{}", departures(left)));
         }
         (removal.revisions, shown)
