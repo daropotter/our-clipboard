@@ -451,3 +451,75 @@ fn a_device_is_removed_although_the_history_splits_after_the_common_list() {
         assert!(a.trusts(FRIEND) && b.trusts(FRIEND));
     }
 }
+
+/// Two keys of one owner have each shown a change with one more device. Where the second one is removed decides
+/// whether the list goes on. The devices of that owner are out in any case, and those new ones never get in.
+#[test]
+fn the_second_key_has_to_be_removed_on_the_same_device() {
+    const SPARE: u8 = 9;
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, LOST, SPARE, true));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let base = history.last().unwrap();
+    let ways = [(LOST, 20), (SPARE, 21)].map(|(by, new)| join(base, by, new, false));
+    let nobody_new = |devices: &mut [Device; 3]| {
+        for device in devices {
+            assert!(!device.trusts(20) && !device.trusts(21));
+        }
+    };
+    let all_meet = |devices: &mut [Device; 3]| {
+        for (one, other) in [(0, 1), (1, 2), (0, 2)] {
+            let [a, b] = devices.get_disjoint_mut([one, other]).unwrap();
+            assert!(meet_all(a, b));
+        }
+        nobody_new(devices);
+        let [a, b, c] = devices;
+        assert!(a.stored_head() == b.stored_head() && b.stored_head() == c.stored_head());
+        a.head()
+    };
+    // Whether the same device removes both, and whether the others hear of the first removal before the second one.
+    for (same, heard) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut devices = [OWNER, PEER, FRIEND].map(|seed| Device::new(seed, &history));
+        for device in &mut devices {
+            device.store().append(&ways).unwrap();
+        }
+        assert_eq!(all_meet(&mut devices), id(base));
+        assert!(!removes(&mut devices[0], LOST));
+        nobody_new(&mut devices);
+        if heard {
+            assert_eq!(all_meet(&mut devices), id(base));
+        }
+        let second = usize::from(!same);
+        assert_eq!(removes(&mut devices[second], SPARE), same);
+        nobody_new(&mut devices);
+        let head = all_meet(&mut devices);
+        assert_eq!(head != id(base), same, "{same} {heard}");
+        for device in &mut devices {
+            assert!(!device.trusts(LOST) && !device.trusts(SPARE));
+            assert!(
+                [OWNER, PEER, FRIEND]
+                    .iter()
+                    .all(|seed| device.trusts(*seed))
+            );
+        }
+        if same {
+            continue;
+        }
+
+        // The way out: the first device removes the other member, and the second key once more.
+        let [a, _, c] = &mut devices;
+        removes(a, PEER);
+        assert!(removes(a, SPARE));
+        assert!(meet_all(a, c) && a.stored_head() == c.stored_head());
+        let list: Vec<_> = a.store().history().unwrap().into_iter().cloned().collect();
+        let list = with(list, |head| join(head, OWNER, PEER, true));
+        a.store().append(&list).unwrap();
+        devices[1] = Device::new(PEER, &list);
+        assert_eq!(all_meet(&mut devices), id(list.last().unwrap()));
+        for device in &mut devices {
+            let trusted = device.store().trusted_members().unwrap();
+            assert_eq!(trusted, [OWNER, PEER, FRIEND].map(key).into());
+        }
+    }
+}

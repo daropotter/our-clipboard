@@ -82,6 +82,40 @@ fn an_accepted_removal_outlasts_its_signer() {
     assert!(!trusts(&store, LOST) && trusts(&store, FRIEND));
 }
 
+/// It does not end with the membership of its signer either, and a new one of the signer does not lift it. Only
+/// a new pairing of the removed device does. If the removal arrives after all that, it has no effect.
+#[test]
+fn an_accepted_removal_outlasts_a_new_pairing_of_its_signer() {
+    let _serial = serial();
+    let fork = fork();
+    let again = join(&fork.without_other, OWNER, OTHER, true);
+    let own = [fork.ours.clone(), fork.without_other.clone(), again.clone()];
+    for known_before in [true, false] {
+        let directory = profile();
+        let mut store = create(directory.path(), &fork.history).unwrap();
+        store.append(&own[..1]).unwrap();
+        let removal = std::slice::from_ref(&fork.removal);
+        if known_before {
+            store.append(removal).unwrap();
+        }
+        store.append(&own[1..2]).unwrap();
+        store.append(&own[2..]).unwrap();
+        store.append(removal).unwrap();
+        assert_eq!(store.head(), Ok(id_of(&again)));
+        assert!(trusts(&store, OTHER));
+        assert_eq!(trusts(&store, LOST), !known_before);
+        drop(store);
+        let mut store = open(directory.path()).unwrap();
+        assert_eq!(trusts(&store, LOST), !known_before);
+        // The way back: the list says it as well, and then the device is paired again.
+        let without = remove(&again, OWNER, LOST);
+        store.append(std::slice::from_ref(&without)).unwrap();
+        assert!(!trusts(&store, LOST));
+        store.append(&[join(&without, OWNER, LOST, false)]).unwrap();
+        assert!(trusts(&store, LOST));
+    }
+}
+
 #[test]
 fn the_revenge_of_a_removed_device_has_no_effect() {
     let _serial = serial();
@@ -284,6 +318,109 @@ fn a_store_of_the_first_version_keeps_the_removals_in_force() {
     drop(store);
     first_version(directory.path());
     assert!(trusts(&open(directory.path()).unwrap(), LOST));
+}
+
+/// Stores what no store takes any more, as an earlier version did. The last one is the head then.
+fn force(directory: &Path, refused: &[Revision], in_first_version: bool) {
+    let connection = Connection::open(database(directory)).unwrap();
+    for revision in refused {
+        connection
+            .execute(
+                "INSERT INTO revisions VALUES (?1,?2)",
+                params![id_of(revision).0, revision.to_wire()],
+            )
+            .unwrap();
+    }
+    let head = id_of(refused.last().unwrap());
+    let ids = read_ids(&connection, "SELECT id FROM revisions").unwrap();
+    connection
+        .execute(
+            "UPDATE local SET head=?1,digest=?2",
+            params![head.0, digest_of(head, &ids, &Revoked::default())],
+        )
+        .unwrap();
+    if in_first_version {
+        first_version(directory);
+    }
+}
+
+/// A member with a modified program had signed it, and the version of that time had nothing against it. That is no
+/// damage. The group cannot go on, and a new one can be made after its two files were deleted.
+#[test]
+fn a_change_which_only_the_present_rules_refuse_is_not_called_damage() {
+    use crate::membership::{chain::MAX_JOIN_HEIGHT, pending::LocalGroup};
+    let _serial = serial();
+    let history = start();
+    let base = history.last().unwrap();
+    let notice = |seed: u8| LeaveNotice {
+        group: group(),
+        device: key(seed),
+        admitted_at: id_of(base),
+        last_head: id_of(base),
+        signature: [1; 64],
+    };
+    let with_notices = |revision: Revision, count: usize| {
+        let mut body = revision.body().clone();
+        body.leave_notices = [notice(LOST), notice(FRIEND)][..count].to_vec();
+        body.leave_notices.sort_by_key(|notice| notice.device);
+        sign(body)
+    };
+    let mut long = history.clone();
+    while (long.last().unwrap().body().height) < MAX_JOIN_HEIGHT {
+        let last = long.last().unwrap();
+        let next = match long.len() % 2 {
+            0 => join(last, OWNER, 9, false),
+            _ => remove(last, OWNER, 9),
+        };
+        long.push(next);
+    }
+    let late = join(long.last().unwrap(), OWNER, NEW, false);
+    for (history, refused) in [
+        (&history, with_notices(join(base, OTHER, NEW, false), 1)),
+        (&history, with_notices(remove(base, OTHER, LOST), 2)),
+        (&long, late),
+    ] {
+        // What builds on it makes no difference.
+        let next = remove(&refused, OWNER, FRIEND);
+        for refused in [&[refused.clone()][..], &[refused.clone(), next]] {
+            for in_first_version in [true, false] {
+                let directory = profile();
+                drop(create(directory.path(), history).unwrap());
+                force(directory.path(), refused, in_first_version);
+                let path = directory.path();
+                let before = std::fs::read(database(path)).unwrap();
+                assert_eq!(open_error(path), E::NotAllowedAnyMore);
+                let group = LocalGroup::open(path, key(OWNER));
+                assert!(matches!(group, Err(E::NotAllowedAnyMore)));
+                assert_eq!(std::fs::read(database(path)).unwrap(), before);
+
+                std::fs::remove_dir_all(path.join(DIRECTORY)).unwrap();
+                std::fs::remove_file(path.join(RECORD)).unwrap();
+                assert_eq!(open_error(path), E::NotInitialized);
+                drop(create(path, &history[..1]).unwrap());
+                open(path).unwrap();
+            }
+        }
+    }
+
+    // Whatever else is wrong with it is still damage.
+    let refused = with_notices(join(base, OTHER, NEW, false), 1);
+    let not_allowed = join(base, LOST, NEW, false);
+    for (stored, statement) in [
+        (vec![&refused], "UPDATE local SET digest=zeroblob(32)"),
+        (vec![&refused], "DELETE FROM revisions WHERE rowid=1"),
+        (vec![&not_allowed], ""),
+        (vec![&not_allowed, &refused], ""),
+    ] {
+        for in_first_version in [true, false] {
+            let directory = profile();
+            drop(create(directory.path(), &history).unwrap());
+            let stored: Vec<_> = stored.iter().map(|r| (*r).clone()).collect();
+            force(directory.path(), &stored, in_first_version);
+            sql(directory.path(), statement);
+            assert_eq!(open_error(directory.path()), E::InvalidState);
+        }
+    }
 }
 
 #[test]
