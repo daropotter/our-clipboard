@@ -145,6 +145,9 @@ It stores each removal together with whether it has applied it, because the orde
 
 - A removal which finds no room, because there are too many versions of the list already, is not
   kept, but still applied. What else the other device has to say counts as usual.
+  Such a removal can lose its effect again: when the device later takes over a pairing of the removed one from a
+  member which has not heard of the removal. It counts again after the next meeting with a member which has. So
+  after a removal, let the other members meet the computer on which it was made.
 - **A new pairing counts only if it is approved by somebody independent of the removed device**: a member which
   the one who removed it knew as well, or one which such a member has added.
 - **A change by a removed device is not followed** where its removal is known. It is kept as another version
