@@ -982,7 +982,8 @@ impl MembershipStore {
         connection.close().map_err(|_| StoreError::Storage)?;
         erase_files(&Paths::new(profile))
     }
-    /// The same if the database is gone already.
+    /// The same if the database is gone already. Another process may have finished it meanwhile. Then the
+    /// record is gone as well, and there is nothing left to do.
     #[cfg(feature = "os-keyring")]
     pub(super) fn erase_rest(
         profile: &Path,
@@ -991,10 +992,11 @@ impl MembershipStore {
     ) -> Result<(), StoreError> {
         let paths = Paths::new(profile);
         let _lock = freshness::lock_file(&paths.directory, LOCK)?;
-        if read_record(&paths, &owner)? != Some(group) {
-            return Err(StoreError::Missing);
+        match read_record(&paths, &owner)? {
+            None => Ok(()),
+            Some(recorded) if recorded == group => erase_files(&paths),
+            Some(_) => Err(StoreError::Missing),
         }
-        erase_files(&paths)
     }
 
     /// Stores revisions, in any order, if every one is accepted together with those already

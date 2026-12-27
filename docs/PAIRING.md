@@ -145,7 +145,7 @@ So it also works for a computer which is lost or switched off.
 - **If another member has removed the second one**, the list does not go on, since two changes by members
   follow it now. Both devices are out, and the others still share text, but nobody can be added. To go
   on, take the computer which removed the first device. Remove there the member which removed the second
-  one, and then the second one again. Pair that member again afterwards.
+  one, and then the second one again. Pair that member again afterwards; it uses `group leave` first.
 - After 928 changes a group takes no more devices. What is left of the 1,024 which a computer keeps is for
   removing every other member and for other versions of the list. All members have to follow the same
   rule, so one which runs an older build and adds a device after that is on its own.
@@ -210,7 +210,7 @@ An update can add a rule for changes of the list: no device is added after 928 c
 carries no leave notice, and a removal at most one. Normal use never broke these rules. A member with a
 modified program could, and an earlier version accepted that. Every command then says that an earlier version
 accepted a change which is not allowed any more. The data is not damaged. The change cannot be left
-out either: a device which was removed after it could be trusted again.
+out either: a device which was removed after it could be trusted again. `group leave` does not work with such a list.
 
 The group shares nothing any more on this computer, and it needs a new one:
 
