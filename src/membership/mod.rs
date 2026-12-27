@@ -18,6 +18,7 @@ pub mod cli;
 mod codec;
 pub mod exchange;
 pub mod pending;
+mod room;
 pub mod store;
 #[cfg(test)]
 mod tests;

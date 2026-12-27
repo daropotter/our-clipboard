@@ -69,6 +69,7 @@ fn shown(
         hello(by, claimed).to_wire(),
         batch(history),
         batch(beside),
+        in_force_message(&[]),
         notices_message(&[]),
     ]
     .concat();
@@ -138,6 +139,7 @@ fn nothing_is_sent_while_the_store_is_locked() {
         hello(OWNER, &story.removal).to_wire(),
         batch(&shown),
         batch(&[]),
+        in_force_message(&[]),
         notices_message(&[]),
         message(TOLD),
     ]
@@ -154,6 +156,7 @@ fn nothing_is_sent_while_the_store_is_locked() {
         hello(LOST, last).to_wire(),
         batch(&[]),
         batch(&[]),
+        in_force_message(&[]),
         notices_message(&[]),
         message(TOLD),
     ]
@@ -309,6 +312,7 @@ fn whoever_tells_shows_only_the_removal_and_the_change_before() {
         claim.to_wire(),
         batch(&known),
         batch(&[]),
+        in_force_message(&[]),
         notices_message(&[]),
         message(REFUSED),
     ]
@@ -332,10 +336,11 @@ fn whoever_tells_shows_only_the_removal_and_the_change_before() {
     );
     assert_eq!(said.from.watermark, 0);
     assert_eq!(
-        receive_revisions(&mut sent),
+        receive_revisions(&mut sent, 1),
         Ok(vec![known.last().unwrap().clone(), removal.clone()])
     );
-    assert_eq!(receive_revisions(&mut sent), Ok(vec![]));
+    assert_eq!(receive_revisions(&mut sent, 1), Ok(vec![]));
+    assert_eq!(receive_in_force(&mut sent), Ok(vec![]));
     assert_eq!(receive_notices(&mut sent), Ok(vec![]));
     assert_eq!(sent, message(TOLD));
 
@@ -351,6 +356,7 @@ fn whoever_tells_shows_only_the_removal_and_the_change_before() {
             wrong.to_wire(),
             batch(&known),
             batch(&[]),
+            in_force_message(&[]),
             notices_message(&[]),
         ]
         .concat();

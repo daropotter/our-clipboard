@@ -531,6 +531,33 @@ fn a_removed_member_adding_concurrently_does_not_return() {
 }
 
 #[test]
+fn a_known_admission_does_not_make_its_approver_independent() {
+    let start = genesis();
+    let first = join(&start, 1, 2, BOTH);
+    let second = join(&first, 2, 3, BOTH);
+    let shared = join(&second, 3, 4, BOTH);
+    let removal = remove(&shared, 1, 2);
+    let local_removal = remove(&shared, 3, 2);
+    let dependent = join(&local_removal, 4, 2, BOTH);
+    let independent = join(&local_removal, 1, 2, BOTH);
+    let (dependent_head, independent_head) = (id(&dependent), id(&independent));
+    let revisions = [
+        start,
+        first,
+        second,
+        shared,
+        removal,
+        local_removal,
+        dependent,
+        independent,
+    ];
+    let chain = evaluate(&revisions);
+
+    assert_eq!(trusted(&chain, dependent_head), keys(&[1, 3, 4]));
+    assert_eq!(trusted(&chain, independent_head), keys(&[1, 2, 3, 4]));
+}
+
+#[test]
 fn a_removal_counts_only_if_its_signer_may_remove_here() {
     let history = base();
     let head = history.last().unwrap();

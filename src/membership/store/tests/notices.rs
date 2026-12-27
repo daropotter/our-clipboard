@@ -204,7 +204,7 @@ fn a_notice_inside_a_revision_counts_only_if_it_is_good_and_never_spoils_it() {
 }
 
 #[test]
-fn a_notice_counts_although_there_is_no_room_for_its_revision() {
+fn a_notice_inside_of_a_revision_counts_beside_many_others() {
     let _serial = serial();
     let history = base();
     let directory = profile();
@@ -217,7 +217,7 @@ fn a_notice_counts_although_there_is_no_room_for_its_revision() {
     store.append(&others).unwrap();
     let notice = leaves(MANAGER, &history[1], base);
     let revision = remove_with(base, OWNER, MANAGER, notice.clone());
-    assert_eq!(store.append(&[revision]), Err(E::TooManyBranches));
+    store.append(&[revision]).unwrap();
     assert!(!trusts(&store, MANAGER));
     assert_eq!(departed(&store), [notice]);
     drop(store);
@@ -248,50 +248,33 @@ fn what_a_device_signs_after_it_has_left_has_no_effect() {
     assert!(!trusts(&store, LEAVER));
 }
 
-/// Turns the store into one of the second version. `revoked` is what it holds.
-pub(super) fn second_version(directory: &Path, revoked: &Revoked) {
-    let connection = Connection::open(database(directory)).unwrap();
-    let head: [u8; 32] = connection
-        .query_row("SELECT head FROM local", [], |row| row.get(0))
-        .unwrap();
-    let ids = read_ids(&connection, "SELECT id FROM revisions").unwrap();
-    connection
-        .execute_batch("DROP TABLE notices; PRAGMA user_version=2;")
-        .unwrap();
-    let digest = second_digest_of(RevisionId(head), &ids, revoked);
-    connection
-        .execute("UPDATE local SET digest=?1", params![digest])
-        .unwrap();
-}
-
-/// The second version has kept such a revision, and not looked at the notice in it.
+/// No earlier version has looked at the notice in such a revision.
 #[test]
-fn a_store_of_the_second_version_takes_over_the_notices_which_it_has() {
+fn a_store_of_an_earlier_version_takes_over_the_notices_which_it_has() {
     let _serial = serial();
     let history = base();
     let base = &history[2];
     let notice = leaves(MANAGER, &history[1], base);
     let carried = remove_with(base, OWNER, MANAGER, notice.clone());
     let ours = join(base, OWNER, 5, false);
-    let directory = profile();
-    let mut store = of(&directory, &history);
-    store.append(&[ours]).unwrap();
-    store.append(&[carried]).unwrap();
-    let revoked = Revoked {
-        left: BTreeMap::new(),
-        ..store.revoked().unwrap().clone()
-    };
-    drop(store);
-    second_version(directory.path(), &revoked);
-    // Once to convert it, and once more.
-    for _ in 0..2 {
-        let store = open(directory.path()).unwrap();
-        assert!(!trusts(&store, MANAGER));
-        assert_eq!(departed(&store), std::slice::from_ref(&notice));
+    for earlier in [1, 2, 4] {
+        let directory = profile();
+        let mut store = of(&directory, &history);
+        store.append(std::slice::from_ref(&ours)).unwrap();
+        store.append(std::slice::from_ref(&carried)).unwrap();
+        drop(store);
+        match earlier {
+            1 => removals::first_version(directory.path()),
+            2 => removals::second_version(directory.path(), &[]),
+            _ => removals::fourth_version(directory.path()),
+        }
+        // Once to convert it, and once more.
+        for _ in 0..2 {
+            let store = open(directory.path()).unwrap();
+            assert!(!trusts(&store, MANAGER));
+            assert_eq!(departed(&store), std::slice::from_ref(&notice));
+        }
     }
-    // A wrong digest is not carried over.
-    second_version(directory.path(), &Revoked::default());
-    assert_eq!(open_error(directory.path()), E::InvalidState);
 }
 
 #[test]
@@ -402,8 +385,8 @@ fn what_a_device_has_signed_before_it_left_counts_in_every_order() {
     }
 }
 
-/// There is no room for the pairing of a device which has left again. Then its notice means nothing here,
-/// and a store which kept it would not open any more.
+/// There is no room for the pairing of a device which has left again, because the member which has added it has
+/// signed too much. Then its notice means nothing here, and a store which kept it would not open any more.
 #[test]
 fn a_notice_is_not_kept_without_the_membership_which_it_ends() {
     let _serial = serial();
@@ -412,20 +395,18 @@ fn a_notice_is_not_kept_without_the_membership_which_it_ends() {
     let mut store = of(&directory, &history);
     let base = &history[2];
     store.append(&[join(base, OWNER, 5, false)]).unwrap();
-    let others: Vec<_> = (10..17)
+    let others: Vec<_> = (10..10 + room::MAX_BRANCH_REVISIONS as u8)
         .map(|new| join(&history[0], OWNER, new, false))
         .collect();
     store.append(&others).unwrap();
-    let added = join(base, OWNER, 8, false);
+    let far = join(&others[0], OWNER, 100, false);
+    let added = join(&far, OWNER, 8, false);
     let notice = leaves(8, &added, &added);
-    let refused = store.append_with(
-        std::slice::from_ref(&added),
-        &[],
-        std::slice::from_ref(&notice),
-    );
-    assert_eq!(refused, Err(E::TooManyBranches));
-    // Beside the history, that is no reason to refuse it.
-    store.append_with(&[], &[added], &[notice]).unwrap();
+    let entries = store.entries();
+    store
+        .append_with(&[], &[far, added], from_ref(&notice))
+        .unwrap();
+    assert_eq!(store.entries(), entries);
     drop(store);
     let store = open(directory.path()).unwrap();
     assert!(departed(&store).is_empty() && store.revoked().unwrap().left.is_empty());
