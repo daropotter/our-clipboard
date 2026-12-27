@@ -190,6 +190,53 @@ fn a_leave_can_be_finished_by_two_at_once() {
     let left = farewell(&profile, LEAVER).unwrap();
     assert!(left.goodbye.is_some());
 }
+/// The same if nobody has to be told. Then the first one removes also the file which says that this device has
+/// left, before or while the second one looks for it.
+#[test]
+fn a_leave_without_anybody_to_tell_can_be_finished_by_two_at_once() {
+    let _serial = serial();
+    let mut history = history();
+    history.push(members::remove(&history[2], OWNER, LEAVER));
+    let profile = member(LEAVER, &history[..3]);
+    let mut store = open(&profile, LEAVER).unwrap();
+    store.append(&history[3..]).unwrap();
+    drop(store);
+    helper(profile.path(), "leave 2", false);
+    let opened = [(); 2].map(|()| MembershipStore::open(profile.path(), key(LEAVER)));
+    for opened in opened {
+        assert_eq!(opened.as_ref().map(|_| ()), Err(&StoreError::Missing));
+        let settled = settle(profile.path(), key(LEAVER), opened).map(|_| ());
+        assert_eq!(settled, Err(StoreError::NotInitialized));
+    }
+    // A store which is really gone is still reported.
+    member_again(&profile);
+    let directory = profile.path().join(store::DIRECTORY);
+    fs::remove_file(directory.join("membership.sqlite3")).unwrap();
+    let gone = MembershipStore::open(profile.path(), key(LEAVER));
+    let settled = settle(profile.path(), key(LEAVER), gone).map(|_| ());
+    assert_eq!(settled, Err(StoreError::Missing));
+
+    #[cfg(unix)]
+    discarded_at_the_same_time(&member(OWNER, &history[..1]));
+}
+/// Windows can refuse access to a file while it is being removed. The next start goes on then.
+#[cfg(unix)]
+fn discarded_at_the_same_time(own: &tempfile::TempDir) {
+    let alone = Farewell::new(&open(own, OWNER).unwrap(), &device(OWNER)).unwrap();
+    for _ in 0..200 {
+        alone.save(own.path()).unwrap();
+        let together = std::sync::Barrier::new(3);
+        let run = |what: fn(&Path)| {
+            together.wait();
+            what(own.path());
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| run(|path| Farewell::discard(path).unwrap()));
+            scope.spawn(|| run(|path| Farewell::discard(path).unwrap()));
+            run(|path| while Farewell::load(path, key(OWNER)).unwrap().is_some() {});
+        });
+    }
+}
 fn opened_now(profile: &tempfile::TempDir) -> Result<(), StoreError> {
     MembershipStore::open(profile.path(), key(LEAVER)).map(|_| ())
 }

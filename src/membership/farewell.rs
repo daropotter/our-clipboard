@@ -25,7 +25,7 @@ use crate::{
 };
 use std::{
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::Path,
     sync::{
         Arc,
@@ -114,9 +114,11 @@ impl Farewell {
         }
         let limit = HEAD + FIXED + MAX_MEMBERS * 32 + DIGEST;
         let mut bytes = Vec::new();
-        crate::private::open(&path)
-            .map_err(|_| StoreError::Storage)?
-            .take(limit as u64 + 1)
+        let file = match crate::private::open(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            file => file.map_err(|_| StoreError::Storage)?,
+        };
+        file.take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| StoreError::Storage)?;
         if bytes.len() < HEAD + DIGEST || bytes.len() > limit || bytes[..4] != MAGIC[..4] {
@@ -200,10 +202,14 @@ impl Farewell {
         Ok(goodbye.map_or(Vec::new(), |goodbye| goodbye.peers))
     }
 
+    /// Another process can do the same at any moment, also between the steps here.
     pub fn discard(profile: &Path) -> Result<(), StoreError> {
         let directory = profile.join(store::DIRECTORY);
         if store::private_file(&directory.join(FILE))? {
-            fs::remove_file(directory.join(FILE)).map_err(|_| StoreError::Storage)?;
+            match fs::remove_file(directory.join(FILE)) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                removed => removed.map_err(|_| StoreError::Storage)?,
+            }
             freshness::sync(&directory)?;
         }
         Ok(())
@@ -249,6 +255,10 @@ pub(super) fn settle(
     }
     let farewell = match Farewell::load(profile, owner) {
         Ok(Some(farewell)) => farewell,
+        // Another process can have finished it since the store was opened.
+        Ok(None) if matches!(opened, Err(StoreError::Missing)) => {
+            return MembershipStore::open(profile, owner);
+        }
         Ok(None) => return opened,
         // Without a store there is nothing left to be finished, and nobody is told.
         Err(StoreError::InvalidState) if matches!(opened, Err(StoreError::NotInitialized)) => {
