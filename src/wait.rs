@@ -3,6 +3,9 @@ use std::{net::TcpStream, time::Duration};
 
 /// Return once `socket` has something to read, has ended or has failed, and after `limit` at the
 /// latest. Nothing is read.
+///
+/// On Windows it does not return when this end is shut down, not even if that was done before. The
+/// answer of the peer, which closes its end or sends something, ends the wait there.
 pub(crate) fn readable(socket: &TcpStream, limit: Duration) {
     // After an error the caller tries to read, so it may not come back at once.
     if poll_read(socket, limit).is_err() {
