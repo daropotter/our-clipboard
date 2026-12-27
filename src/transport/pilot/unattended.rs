@@ -37,7 +37,6 @@ fn gated(o: &Options) -> std::result::Result<(), &'static str> {
 /// Pause marker the answer does not matter, because it ends the client before that. Fails for
 /// options which waiting does not change, and without the gate, which `client run` alone does not ask
 /// for everywhere. The consent is left to the client, because this reads nothing.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn clipboard(
     launch: &[String],
 ) -> std::result::Result<impl Fn() -> std::result::Result<bool, &'static str> + use<>, &'static str>

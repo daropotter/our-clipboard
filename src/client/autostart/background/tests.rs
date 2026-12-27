@@ -58,19 +58,21 @@ fn profile() -> tempfile::TempDir {
 fn read(root: &tempfile::TempDir) -> String {
     std::fs::read_to_string(root.path().join(LOG)).unwrap()
 }
-/// None on Windows.
-#[cfg_attr(windows, allow(unused_variables))]
 fn signals(ended: &str) -> Vec<ExitStatus> {
     #[cfg(unix)]
-    return match ended {
+    let numbers = match ended {
         // `kill`, the end of the session or Ctrl+C.
-        "by somebody" => [libc::SIGTERM, libc::SIGHUP, libc::SIGINT],
-        _ => [libc::SIGKILL, libc::SIGSEGV, libc::SIGABRT],
-    }
-    .map(ExitStatus::from_raw)
-    .into();
+        "by somebody" => vec![libc::SIGTERM, libc::SIGHUP, libc::SIGINT],
+        _ => vec![libc::SIGKILL, libc::SIGSEGV, libc::SIGABRT],
+    };
     #[cfg(windows)]
-    Vec::new()
+    let numbers = match ended {
+        // Ctrl+C or the logout, the Task Manager, and `Stop-Process`.
+        "by somebody" => vec![0xC000_013A, 1, u32::MAX],
+        // An access violation, and an abort.
+        _ => vec![0xC000_0005, 0xC000_0409],
+    };
+    numbers.into_iter().map(ExitStatus::from_raw).collect()
 }
 fn starts(root: &tempfile::TempDir) -> usize {
     read(root).matches("--- client started").count()
@@ -212,5 +214,19 @@ fn times_are_utc_dates() {
         (4_107_542_400, "2100-03-01T00:00:00Z"),
     ] {
         assert_eq!(timestamp(UNIX_EPOCH + Duration::from_secs(seconds)), text);
+    }
+}
+#[test]
+fn exceptions_of_windows_are_crashes_and_ends_by_others_are_not() {
+    // Access violation, abort; Ctrl+C and logout, Task Manager, `Stop-Process`, an error of the client.
+    for (code, crash) in [
+        (0xC000_0005_u32, true),
+        (0xC000_0409, true),
+        (0xC000_013A, false),
+        (1, false),
+        (u32::MAX, false),
+        (2, false),
+    ] {
+        assert_eq!(exception(code as i32), crash, "{code:#x}");
     }
 }
