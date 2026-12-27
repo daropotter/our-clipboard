@@ -819,7 +819,7 @@ impl MembershipStore {
             // Whom the removals among them take out is written down nevertheless.
             let (head, revoked) = settle(&chain, &all[..stored], self.head, &self.revoked);
             drop(chain);
-            if revoked != self.revoked {
+            if head != self.head || revoked != self.revoked {
                 self.commit(&[], head, revoked)?;
             }
             return Err(error);
