@@ -102,6 +102,10 @@ Events are independent of readiness transitions. The client also keeps those whi
 something does not work, for [`client status`](CLIENT.md#reasons):
 
 - `local_copy_selected`: a new local copy was observed, not proof of sending.
+- `local_copy_too_large`: a new local copy was above the 10,000,000 byte limit and was not sent or
+  changed. It carries no text. Written at most once a minute, also when more too-large copies are
+  made, so a UI or system notification is not flooded. The session keeps running; a normal copy
+  afterwards is selected and sent as usual.
 - `local_applied`: a peer event was successfully applied to the local clipboard,
   including a still-valid pending event after Idle. Already-applied duplicates
   do not emit this event again.

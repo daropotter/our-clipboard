@@ -166,10 +166,24 @@ fn an_owner_which_does_not_provide_its_text_is_skipped() {
     fake.copy("unreadable");
     fake.read_error = Some(crate::text::TextError::NotProvided.message());
     assert_eq!(observe(&mut fake, &mut retry, CALL), Ok(None));
+    assert!(!retry.take_too_large());
     fake.read_error = None;
     fake.copy("readable");
     let outcome = observe(&mut fake, &mut retry, CALL);
     assert_eq!(outcome, Ok(Some("readable".into())));
+}
+#[test]
+fn a_too_large_local_copy_is_taken_once_without_being_emitted() {
+    let (mut fake, mut retry) = (Fake::new(), Retry::default());
+    fake.copy("too large");
+    fake.read_error = Some(crate::text::TextError::TooLarge.message());
+    assert_eq!(observe(&mut fake, &mut retry, CALL), Ok(None));
+    assert!(retry.take_too_large());
+    assert!(!retry.take_too_large());
+    fake.read_error = Some(crate::text::TextError::Empty.message());
+    fake.copy("empty");
+    assert_eq!(observe(&mut fake, &mut retry, CALL), Ok(None));
+    assert!(!retry.take_too_large());
 }
 
 #[test]
