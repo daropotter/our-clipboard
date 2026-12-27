@@ -425,10 +425,10 @@ fn settle(
     let ids: BTreeSet<RevisionId> = kept.iter().map(id_of).collect();
     let before = &Revoked {
         left: ends_of(notices, &ids),
-        ..before.with_kept(&ids)
+        ..chain.as_kept(before, &ids)
     };
     // As it can be written down, because the next start has nothing else to judge by.
-    let revoke = |at| chain.as_kept(chain.revoke(head, at, before), &ids);
+    let revoke = |at| chain.as_kept(&chain.revoke(head, at, before), &ids);
     let mut at = advance(chain, &kept[..in_history], head, before);
     let mut revoked = revoke(at);
     loop {

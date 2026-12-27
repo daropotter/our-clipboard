@@ -353,6 +353,42 @@ fn a_repeated_label_does_not_pass_for_a_removed_device() {
     }
 }
 
+/// The own list has two members with the label of the device which is out, and the followed one has that device.
+#[test]
+fn a_label_which_is_repeated_in_the_own_list_is_not_said_to_be_out() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let base = members::join(&second, 2, 3, true);
+    let directory = group_of(&[first, second, base.clone()]);
+    let (path, own) = (directory.path(), members::key(1));
+    let mut store = MembershipStore::open(path, own).unwrap();
+    let ways = [(2, 10), (3, 11)].map(|(by, new)| members::join(&base, by, new, false));
+    store.append(&ways).unwrap();
+    drop(store);
+    remove(path, &device(1), "device 3", |_, _| true).unwrap();
+    let again = remove(path, &device(1), "device 3", |_, _| panic!("asked"));
+    assert_eq!(again, Err(REMOVED_ALREADY));
+
+    let mut store = MembershipStore::open(path, own).unwrap();
+    for new in [12, 13] {
+        let tip = store.own_tip(&own).unwrap();
+        let ours = store.revisions().unwrap().iter();
+        let ours = ours.into_iter().find(|r| r.body().id() == Ok(tip)).unwrap();
+        let mut body = members::join(ours, 2, new, false).body().clone();
+        let new = body.members.iter_mut().find(|m| m.key == members::key(new));
+        new.unwrap().label = "device 3".into();
+        store.append(&[members::sign(body)]).unwrap();
+    }
+    drop(store);
+    let refused = remove(path, &device(1), "device 3", |_, _| panic!("asked"));
+    assert!(
+        refused
+            .unwrap_err()
+            .contains("Several members have this label")
+    );
+}
+
 /// There is no room left for the removal. It works once the other key is out as well.
 #[test]
 fn a_removal_which_was_not_kept_can_be_repeated() {
