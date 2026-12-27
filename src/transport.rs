@@ -474,16 +474,18 @@ mod tests {
     }
 }
 
-#[cfg(feature = "clipboard")]
+// The wire protocol and its building blocks need no native clipboard. Without that feature only
+// tests use them, until the session engine can be built without a clipboard too.
+#[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
 mod chunks;
 #[cfg(feature = "clipboard")]
 mod clipboard_fixture;
 #[cfg(feature = "clipboard")]
 pub use clipboard_fixture::run as run_synthetic_clipboard_fixture;
 
-#[cfg(feature = "clipboard")]
+#[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
 mod offer;
-#[cfg(feature = "clipboard")]
+#[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
 mod peer_protocol;
 #[cfg(feature = "clipboard")]
 pub(crate) mod pilot;
