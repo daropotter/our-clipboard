@@ -277,9 +277,9 @@ fn find_member(members: &[Member], device: &str) -> Result<[u8; 32], &'static st
 const REMOVAL: &str = "The removed device gets no more text from this device, and from every other member as soon as that one has heard of the change. What it has received already stays there. It can return only by a new pairing.";
 
 /// The removal counts here, but it is in no version of the list which all others could follow.
-const STOPPED: &str = "The device is out here, although the list above still names it: other changes of the same list are known, so this device cannot go on to the new one. If they were signed by another device of the same owner, remove that one as well. Otherwise the group has split, and only a new group ends that.";
+const STOPPED: &str = "The device is out here, although the list above still names it: other changes of the same list are known, so this device cannot go on to the new one. If they were signed by another device of the same owner, remove that one as well, on this same computer: removed on another one, the list does not go on. If that has happened already, see 'Removing a device' in docs/PAIRING.md. If none of this is the case, the group has split, and only a new group ends that.";
 const REMOVED_ALREADY: &str = "This device has removed that one already, so it is out here; see 'group show'. The list still names it, because other changes of the same list are known.";
-const NOT_KEPT: &str = "The device is out here, but nobody else learns of it: too many conflicting changes of the list are known to keep the removal. See 'group show' for who has signed those. If it was another device of the same owner, remove that one as well, and then repeat this command.";
+const NOT_KEPT: &str = "The device is out here, but nobody else learns of it: too many conflicting changes of the list are known to keep the removal. See 'group show' for who has signed those. If it was another device of the same owner, remove that one as well, on this same computer, and then repeat this command.";
 
 fn remove(
     profile: &Path,
@@ -303,10 +303,12 @@ fn remove(
         };
         let parent = list(store.own_tip(&own))?;
         let followed = list(store.head())?;
+        let trusted = store.trusted_members().map_err(|e| e.message())?;
+        // The own change can have other members than the list which is followed, also two with one label.
         let target = find_member(&parent.members, device).map_err(|error| {
             match find_member(&followed.members, device) {
-                Ok(_) => REMOVED_ALREADY,
-                Err(_) => error,
+                Ok(key) if !trusted.contains(&key) => REMOVED_ALREADY,
+                _ => error,
             }
         })?;
         let bodies = change::removal(&store, own, target).map_err(|e| e.message())?;
@@ -318,7 +320,6 @@ fn remove(
             .cloned()
             .collect();
         let fingerprint = DeviceId::from_public_key(&target).fingerprint();
-        let trusted = store.trusted_members().map_err(|e| e.message())?;
         let mut shown = format!(
             "Remove {fingerprint} {:?}\n\nGroup {:?} after this change (it had {} members before):\n{}\n{}{}\n{REMOVAL}",
             gone[0].label,

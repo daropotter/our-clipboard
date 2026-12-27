@@ -248,6 +248,22 @@ fn what_a_device_signs_after_it_has_left_has_no_effect() {
     assert!(!trusts(&store, LEAVER));
 }
 
+/// Turns the store into one of the second version. `revoked` is what it holds.
+pub(super) fn second_version(directory: &Path, revoked: &Revoked) {
+    let connection = Connection::open(database(directory)).unwrap();
+    let head: [u8; 32] = connection
+        .query_row("SELECT head FROM local", [], |row| row.get(0))
+        .unwrap();
+    let ids = read_ids(&connection, "SELECT id FROM revisions").unwrap();
+    connection
+        .execute_batch("DROP TABLE notices; PRAGMA user_version=2;")
+        .unwrap();
+    let digest = second_digest_of(RevisionId(head), &ids, revoked);
+    connection
+        .execute("UPDATE local SET digest=?1", params![digest])
+        .unwrap();
+}
+
 /// The second version has kept such a revision, and not looked at the notice in it.
 #[test]
 fn a_store_of_the_second_version_takes_over_the_notices_which_it_has() {
@@ -257,20 +273,6 @@ fn a_store_of_the_second_version_takes_over_the_notices_which_it_has() {
     let notice = leaves(MANAGER, &history[1], base);
     let carried = remove_with(base, OWNER, MANAGER, notice.clone());
     let ours = join(base, OWNER, 5, false);
-    let downgrade = |directory: &Path, revoked: &Revoked| {
-        let connection = Connection::open(database(directory)).unwrap();
-        let head: [u8; 32] = connection
-            .query_row("SELECT head FROM local", [], |row| row.get(0))
-            .unwrap();
-        let ids = read_ids(&connection, "SELECT id FROM revisions").unwrap();
-        connection
-            .execute_batch("DROP TABLE notices; PRAGMA user_version=2;")
-            .unwrap();
-        let digest = second_digest_of(RevisionId(head), &ids, revoked);
-        connection
-            .execute("UPDATE local SET digest=?1", params![digest])
-            .unwrap();
-    };
     let directory = profile();
     let mut store = of(&directory, &history);
     store.append(&[ours]).unwrap();
@@ -280,7 +282,7 @@ fn a_store_of_the_second_version_takes_over_the_notices_which_it_has() {
         ..store.revoked().unwrap().clone()
     };
     drop(store);
-    downgrade(directory.path(), &revoked);
+    second_version(directory.path(), &revoked);
     // Once to convert it, and once more.
     for _ in 0..2 {
         let store = open(directory.path()).unwrap();
@@ -288,7 +290,7 @@ fn a_store_of_the_second_version_takes_over_the_notices_which_it_has() {
         assert_eq!(departed(&store), std::slice::from_ref(&notice));
     }
     // A wrong digest is not carried over.
-    downgrade(directory.path(), &Revoked::default());
+    second_version(directory.path(), &Revoked::default());
     assert_eq!(open_error(directory.path()), E::InvalidState);
 }
 

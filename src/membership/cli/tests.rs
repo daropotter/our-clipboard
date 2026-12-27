@@ -300,6 +300,51 @@ fn a_removal_where_the_history_splits_says_what_is_left_to_do() {
     assert_eq!(store.history().unwrap().len(), 5);
 }
 
+/// After the first removal the other hostile device adds members to the own version of the list, whose labels are
+/// those of others. The command must not say of a device which is still trusted that it is out.
+#[test]
+fn a_repeated_label_does_not_pass_for_a_removed_device() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let third = members::join(&second, 2, 3, true);
+    let base = members::join(&third, 1, 4, false);
+    let history = [first, second, third, base.clone()];
+    let own = members::key(1);
+    let of = |seed| DeviceId::from_public_key(&members::key(seed)).fingerprint();
+    const SEVERAL: &str = "Several members have this label";
+    // The label of the hostile device itself, that of an honest member, and that of this device.
+    for label in ["device 2", "device 4", "device 1"] {
+        let directory = group_of(&history);
+        let path = directory.path();
+        let mut store = MembershipStore::open(path, own).unwrap();
+        let ways = [(2, 10), (3, 11)].map(|(by, new)| members::join(&base, by, new, false));
+        store.append(&ways).unwrap();
+        drop(store);
+        let done = remove(path, &device(1), &of(3), |_, _| true).unwrap();
+        assert!(done.contains(STOPPED));
+        let mut store = MembershipStore::open(path, own).unwrap();
+        let tip = store.own_tip(&own).unwrap();
+        let ours = store.revisions().unwrap().iter();
+        let ours = ours.into_iter().find(|r| r.body().id() == Ok(tip)).unwrap();
+        let mut body = members::join(ours, 2, 12, false).body().clone();
+        let new = body.members.iter_mut().find(|m| m.key == members::key(12));
+        new.unwrap().label = label.into();
+        store.append(&[members::sign(body)]).unwrap();
+        assert_ne!(store.own_tip(&own).unwrap(), tip);
+        drop(store);
+
+        let refused = remove(path, &device(1), label, |_, _| panic!("asked")).unwrap_err();
+        assert!(refused.contains(SEVERAL), "{label}: {refused}");
+        // One which is out is still said to be out.
+        let again = remove(path, &device(1), &of(3), |_, _| panic!("asked"));
+        assert_eq!(again, Err(REMOVED_ALREADY));
+        remove(path, &device(1), &of(2), |_, _| true).unwrap();
+        let store = MembershipStore::open(path, own).unwrap();
+        assert!(!store.trusted_members().unwrap().contains(&members::key(2)));
+    }
+}
+
 /// There is no room left for the removal. It works once the other key is out as well.
 #[test]
 fn a_removal_which_was_not_kept_can_be_repeated() {

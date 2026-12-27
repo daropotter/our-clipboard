@@ -140,8 +140,12 @@ So it also works for a computer which is lost or switched off.
   known, nobody chooses between them, and this device stays at that list. The removal counts nevertheless,
   here and on every member which hears of it. `group remove` then says that the list still names the device, and
   `group show` who has signed the other changes. If that was another device of the same owner, remove that
-  one as well: then the list goes on. If the changes are by members which you trust, the group has
-  split.
+  one as well, **on this same computer**: then the list goes on. If the changes are by members which you trust, the
+  group has split.
+- **If another member has removed the second one**, the list does not go on, since two changes by members
+  follow it now. Both devices are out, and the others still share text, but nobody can be added. To go
+  on, take the computer which removed the first device. Remove there the member which removed the second
+  one, and then the second one again. Pair that member again afterwards.
 - After 928 changes a group takes no more devices. What is left of the 1,024 which a computer keeps is for
   removing every other member and for other versions of the list. All members have to follow the same
   rule, so one which runs an older build and adds a device after that is on its own.
@@ -200,6 +204,22 @@ the same identity. It can also come back to this one, by a new pairing.
 
 The member list and its history are deleted. Texts were never on disk.
 
+## If a group cannot go on
+
+An update can add a rule for changes of the list: no device is added after 928 changes, a join
+carries no leave notice, and a removal at most one. Normal use never broke these rules. A member with a
+modified program could, and an earlier version accepted that. Every command then says that an earlier version
+accepted a change which is not allowed any more. The data is not damaged. The change cannot be left
+out either: a device which was removed after it could be trusted again.
+
+The group shares nothing any more on this computer, and it needs a new one:
+
+1. Stop the client. Delete two things in the [profile directory](CLIENT.md): the directory
+   `membership` and the file `membership.state`. **Keep everything else**, above all the identity.
+2. Do the same on the other computers of the group. None of them is told. One which still runs an earlier
+   version goes on trusting the others.
+3. Create a new group, and pair the devices again.
+
 ## If a join is interrupted
 
 The computer with the group decides: the new device is a member from the moment that computer
@@ -230,12 +250,12 @@ It stores each removal together with whether it has applied it, because the orde
 
 | This device learns | The removed device |
 | --- | --- |
-| of the removal, and later that the one who signed it was removed | stays out |
+| of the removal, and later that the one who signed it was removed | stays out, also if that one is paired again |
 | of both in one step | is out |
 | of the removal after it knew that the one who signed it was removed | stays a member here |
 | of the removal after the removed device was removed here as well and paired again | stays a member; the removal meant its earlier membership |
 | of the removal after the removed device has let itself in again, with another key of its own | is out |
-| of a removal which was signed by a device before that one was removed and paired again | stays a member here; the removal ended with the membership of its signer |
+| of the removal only after the one who signed it was removed and paired again | stays a member here; the removal was signed in a membership which had ended |
 
 - A removal which finds no room, because there are too many versions of the list already, is not
   kept, but still applied. What else the other device has to say counts as usual.
