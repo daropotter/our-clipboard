@@ -81,6 +81,8 @@ struct Client {
     #[cfg(unix)]
     profile: PathBuf,
     thread: Option<thread::JoinHandle<Result<(), &'static str>>>,
+    /// Whose group it has, and where.
+    group: Option<(u8, PathBuf)>,
     #[cfg(unix)]
     control: Control,
 }
@@ -122,6 +124,7 @@ impl Client {
         let (url, token) = (relay.url.clone(), token.to_owned());
         let relay_ca = relay.path("relay.pem");
         let (pause_file, status_file) = (pause.clone(), status.clone());
+        let kept = group.clone();
         let open = move |control: &Control| {
             // Like `Host::open`: a store which is still in use fails the start.
             let store = group
@@ -156,6 +159,7 @@ impl Client {
             #[cfg(unix)]
             profile,
             thread: Some(thread),
+            group: kept,
             #[cfg(unix)]
             control: shared,
         }
@@ -193,6 +197,18 @@ impl Client {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(thread.join().unwrap(), Ok(()), "{step}");
+        // The real client is a process, whose end closes the store. Here an attempt which was cancelled still
+        // holds it until its thread has seen that.
+        let Some((seed, path)) = self.group.take() else {
+            return;
+        };
+        while matches!(
+            MembershipStore::open(&path, members::key(seed)),
+            Err(crate::membership::store::StoreError::Busy)
+        ) {
+            assert!(Instant::now() < until, "{step}: the store stays open");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 #[cfg(unix)]
