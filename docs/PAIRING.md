@@ -291,8 +291,8 @@ It stores each removal together with whether it has applied it, because the orde
   is dropped, as if it had never been shown. It takes nothing from the other members, and a device which
   is out does not come back by it. Only a modified program can make a list of more than five devices.
   Then a removal which another member has made very many changes away from the common list (over 850 with
-  6 devices, over 160 with 32) is not accepted. The same removal made on this computer always is. All of it together
-  takes at most 96 MiB on disk.
+  6 devices, over 160 with 32) is not accepted. The same removal made on this computer always is. All changes
+  which are kept take at most 96 MiB.
 - **While the removal is on another branch, a new pairing needs an independent approver**: a member
   which does not owe its membership, directly or through other pairings, to the membership that was
   removed. Where the removal is in the device's own history, that history already decides who is a member.
