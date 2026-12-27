@@ -1030,6 +1030,34 @@ impl MembershipStore {
         }
     }
 
+    /// The version of the list from which `own`, this device, has to take `target` out. That is
+    /// [`Self::own_tip`], if both are members there. But others can have changed the list after the last own
+    /// change, and those who are members only there count for nothing at the head: a new key of the target's owner
+    /// could take out the target there, or this device, and nobody could remove the target any more. So if it is
+    /// still trusted, this goes back to the last own change which has both, or to the head. Not only to where
+    /// both still are: the new key would be a member there.
+    #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+    pub(crate) fn tip_to_remove(
+        &self,
+        own: &[u8; 32],
+        target: &[u8; 32],
+    ) -> Result<RevisionId, StoreError> {
+        let tip = self.own_tip(own)?;
+        let chain = self.chain()?;
+        let has_both = |at: RevisionId| {
+            let members = chain.revision(at).map_or(&[][..], |body| &body.members);
+            let has = |key: &[u8; 32]| members.iter().any(|member| member.key == *key);
+            has(own) && has(target)
+        };
+        if has_both(tip) || !self.trusted_members()?.contains(target) {
+            return Ok(tip);
+        }
+        let is_own = |change| chain.approver(change).is_some_and(|(by, _)| by == *own);
+        let mut changes = chain.lineage(tip).take_while(|at| *at != self.head);
+        let last = changes.find(|at| is_own(*at) && has_both(*at));
+        Ok(last.unwrap_or(self.head))
+    }
+
     /// What another device at this head needs to apply the removals from other branches which are in
     /// force here: them and the revisions which lead to them. If this device stands where the history
     /// splits, also everything which follows there, so that both judge the same ways on: one of them can turn

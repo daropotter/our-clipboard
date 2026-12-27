@@ -214,7 +214,7 @@ pub(crate) fn join_body(
     Ok(body)
 }
 
-/// The body which takes `target` out of the list at [`MembershipStore::own_tip`]. Other versions of the list
+/// The body which takes `target` out of the list at [`MembershipStore::tip_to_remove`]. Other versions of the list
 /// are no reason to refuse it: it is the common way to make all members agree on who is out. So `target` may
 /// also be one which another version has already put out here.
 ///
@@ -234,7 +234,7 @@ pub(crate) fn removal(
         return Err(ChangeError::Refused(Rejection::SignerNotAMember));
     }
     let chain = store.chain()?;
-    let tip = store.own_tip(&own)?;
+    let tip = store.tip_to_remove(&own, &target)?;
     let parent = chain.revision(tip).ok_or(StoreError::InvalidState)?;
     let mut members = parent.members.clone();
     members.retain(|member| member.key != target);
