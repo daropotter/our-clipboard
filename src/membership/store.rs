@@ -362,9 +362,9 @@ fn settle(
     before: &Revoked,
 ) -> (RevisionId, Revoked) {
     let ids: BTreeSet<RevisionId> = kept.iter().map(id_of).collect();
-    let before = &before.with_kept(&ids);
+    let before = &chain.as_kept(before, &ids);
     // As it can be written down, because the next start has nothing else to judge by.
-    let revoke = |at| chain.as_kept(chain.revoke(head, at, before), &ids);
+    let revoke = |at| chain.as_kept(&chain.revoke(head, at, before), &ids);
     let (mut at, mut revoked) = (head, before.clone());
     loop {
         let next = advance(chain, kept, at, &revoked);
