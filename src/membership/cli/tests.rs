@@ -339,7 +339,15 @@ fn a_repeated_label_does_not_pass_for_a_removed_device() {
         // One which is out is still said to be out.
         let again = remove(path, &device(1), &of(3), |_, _| panic!("asked"));
         assert_eq!(again, Err(REMOVED_ALREADY));
-        remove(path, &device(1), &of(2), |_, _| true).unwrap();
+        remove(path, &device(1), &of(2), |text, _| {
+            // The new member is not in the list which is followed here, but nobody has removed it.
+            assert!(
+                text.contains(&of(12)) && !text.contains("REMOVED"),
+                "{text}"
+            );
+            true
+        })
+        .unwrap();
         let store = MembershipStore::open(path, own).unwrap();
         assert!(!store.trusted_members().unwrap().contains(&members::key(2)));
     }
