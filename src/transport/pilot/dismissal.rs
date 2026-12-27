@@ -23,7 +23,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Between two attempts. The relay has room for few connections, and most of these find nobody.
+/// Between two attempts. The relay has room for few connections, and most of these find nobody. It keeps the
+/// entry of one which has given up until its two minutes are over. An attempt of a client takes 110 seconds, so
+/// that has happened before the next one, and a member never has more than one there.
 const PAUSE_MS: u64 = if cfg!(test) { 100 } else { 30_000 };
 /// A device which was found answers at once, or not at all.
 const TELL_LIMIT: Duration = Duration::from_secs(30);
