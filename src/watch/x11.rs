@@ -1,3 +1,4 @@
+use std::os::fd::{AsFd, BorrowedFd};
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -42,6 +43,11 @@ impl Watcher {
             clipboard,
             owner: x11rb::NONE,
         })
+    }
+
+    /// Readable when the server has sent something which [`Self::changed`] has not taken.
+    pub fn signal(&self) -> BorrowedFd<'_> {
+        self.connection.stream().as_fd()
     }
 
     pub fn changed(&mut self) -> Result<bool, &'static str> {
