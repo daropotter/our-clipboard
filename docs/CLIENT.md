@@ -623,6 +623,160 @@ serves another caller.
 A Unix socket path can have only about 100 bytes. With a longer one the client prints `CONTROL:`
 and runs without a socket. Windows named pipes have no such path limit.
 
+## Start at login
+
+```sh
+our-clipboard client autostart enable --config client.json
+our-clipboard client autostart status  [--profile workstation]
+our-clipboard client autostart disable [--profile workstation]
+```
+
+`enable` lets the system start `client run --config FILE` whenever you log in. It is for your user only,
+needs no administrator, starts nothing at once, and prints exactly what it writes and where. There is one
+entry for each identity profile; running it again replaces that. It works on Linux with systemd, on macOS and on Windows.
+
+Nobody can type or confirm anything at login. So `enable` first checks what the client would need, and
+refuses with the reason before it writes anything:
+
+- the relay address and token are [saved](#saved-relay-and-consent) (`client relay set`). A token in
+  `OUR_CLIPBOARD_RELAY_TOKEN` does not count;
+- the consent is remembered (`client consent grant`), and valid for this device;
+- the launch file has the session gate of the system, `"logind_idle": true` on Linux and
+  `"macos_session_idle": true` on macOS, so that the client is Idle while the screen is locked. `client run` itself does
+  not ask for that there. On Windows it is `"windows_session_idle": true`, as always;
+- the peer is approved, or the profile is in a group with another device. A client or a pairing which uses the group
+  has to end first;
+- the clipboard of this session can be used;
+- the program and the launch file are not in a temporary directory. A program in a build directory of Cargo
+  only gives a warning;
+- `OUR_CLIPBOARD_CONFIG_DIR` is not set, because it would not be at login.
+
+A [member without a clipboard](#a-member-without-a-clipboard) needs neither consent nor gate; its launch file
+has to say `"no_clipboard": true`.
+
+The paths are written as they are now. If the program or the launch file moves, the client does not start any more:
+`status` says so, and `enable` from the new place repairs it. Everything else is read at each start, so changes of
+the launch file, `relay set`, `consent revoke` and so on need no new `enable`. Only after a change of `identity_profile` or
+`no_clipboard` run `enable` again, because they decide what is started and when; for another profile `disable` the old one
+first. A launch file which has lost the session gate is refused at the next start. `status` checks the launch file and the
+consent record, but does not open the credential store.
+
+`disable` removes what `enable` has written, and leaves a running client alone; `client stop` ends that. Neither
+replaces or removes a file which this program did not write, or which was changed since: they name it and fail.
+
+The client reads the relay token from the system credential store, also when the identity is in a
+[key file](PEER-TRUST.md). So a computer without such a store cannot use the start at login.
+
+### Linux
+
+`enable` writes the unit `our-clipboard-client-PROFILE.service` for the systemd user manager, mode 0600, under
+`~/.config/systemd/user`, and the link in `graphical-session.target.wants` there which `systemctl --user enable` would
+create. The unit holds two paths and no secret.
+
+| Event | What happens |
+| --- | --- |
+| Login to the desktop | The client starts once the desktop has set up its session, so with its display. |
+| The clipboard is not there yet | The start [waits](#waiting-for-the-desktop) for it. |
+| Lock | The client becomes Idle and goes on, as with every [session gate](OUTBOUND-PILOT.md#optional-linuxx11-session-observation). |
+| Suspend | It goes on afterwards, as described [above](#while-it-runs). |
+| Logout | The client ends with the desktop session. |
+| `client stop`, a Pause marker | It ends with exit code 0 and stays off until the next login, or `systemctl --user start UNIT`. |
+| An error, like a wrong launch file or a locked credential store | It ends with exit code 2 and stays off likewise. |
+| A crash (signal or panic) | It is started again after a minute, at most three times in ten minutes. That is a new client, so a `client pause` has ended; the Pause marker file and `client stop` last. |
+
+What the client writes goes to the journal, which limits its own size: `journalctl --user -u UNIT`. It holds no clipboard
+text and no token. `client status` asks a running client.
+
+- In the minute after a crash `client stop` finds no client and does not prevent the start; `systemctl --user stop UNIT` and
+  `client autostart disable` do.
+- systemd counts every start, not only those after a crash: the fifth within ten minutes is refused, also at a login. The
+  count normally ends with your last logout.
+- While a client runs, `disable` leaves the unit file there without its link, because systemd needs it to end the client
+  with the session. The file starts nothing at login. `disable` says so; run it again later to remove the file.
+- The desktop has to use `graphical-session.target`, as GNOME and KDE Plasma do. Others, for example Xfce or a
+  plain Sway, may not. There `enable` refuses, and so it does outside a desktop session.
+- On GNOME `enable` needs the [Shell extension](WAYLAND-PILOT.md#gnome), and so does each start.
+- A unit does not belong to a login session itself, so the gate takes the session of the display server. If the X server
+  runs outside the login session, as some display managers start it, the client stays Idle. `client status` then shows
+  `idle` although the screen is not locked.
+- A client **without a clipboard** starts with the user manager (`default.target`) instead and needs no desktop. That is
+  the first login of the user, or the start of the computer if an administrator allows it with
+  `loginctl enable-linger USER`. The Secret Service has to be there and unlocked by then; otherwise the client
+  ends with an error, and stays off. This program does not provide that.
+
+#### Waiting for the desktop
+
+`client run` refuses to start without a usable clipboard. On GNOME that is also so before the Shell has turned on its
+extensions, and while the screen is locked. At login nobody tries again, so the unit runs `client autostart start`, which
+waits and then becomes `client run`. It asks every two seconds whether a clipboard can be used, reads none, and writes
+one line with the reason to the journal. Meanwhile `client status` finds no client.
+
+- After two minutes the client starts anyway and says what is wrong. That is then an error, as above.
+- **Time with a locked screen does not count.** So a client which crashes in the evening is back after the unlock.
+- GNOME has to answer three times in a row, as a precaution: the Shell can be busy early in its start. That takes four
+  seconds.
+- With data-control (Sway, KDE Plasma) it goes on as soon as the compositor answers. On X11 it does not wait: `graphical-session.target`
+  comes after the X server.
+- `systemctl --user stop UNIT`, a Pause marker and the logout end the wait.
+- If the screen is locked in the moment between the wait and the start, the client is still refused, and stays off until
+  the next login or `systemctl --user start UNIT`. The same happens after
+  `client resume` on a locked screen.
+
+CI runs `tests/linux/run-autostart.sh`: real systemd, logind, user manager and Secret Service in a container, with
+an X server in a real login session as the desktop. It checks the refusals, a start by login alone, copies both
+ways over a real relay process, Idle by the lock hint, and each row of the table except suspend. It also runs with
+real headless GNOME Shells 46 and 50, started before the Shell and behind its lock screen, but without systemd. **It was not
+tried on a real desktop**: neither GNOME nor Plasma, no real lock screen, no suspend, and no
+Secret Service which is unlocked by the login.
+
+### macOS
+
+`enable` writes the launch agent `~/Library/LaunchAgents/org.daropotter.our-clipboard.client.PROFILE.plist`, mode 0600. It
+holds two paths and the name of the profile, and no secret. launchd reads it at the next login to the desktop. `enable` and
+`disable` do not talk to launchd.
+
+launchd can neither limit how much a program writes nor how often it is started again. So the agent runs `client autostart
+run`, which stays beside `client run` and does both:
+
+- What the client writes goes to `autostart.log` in the profile directory, with the time in UTC. At 256 KiB that becomes
+  `autostart.log.old`, which replaces the one before. Both are mode 0600 and hold no clipboard text and no token.
+- After `client stop`, a Pause marker or an error the client stays off until the next login. After a crash it is started
+  again after a minute, at most three times in ten minutes, and not at all once `disable` has removed the agent.
+  In that minute `client stop` finds no client and does not prevent the start; `disable` does.
+- The client after a crash is a new one, so a `client pause` has ended. The Pause marker file and `client stop` last.
+
+Lock and suspend are as on [Linux](#linux), with the [gate of macOS](OUTBOUND-PILOT.md#optional-macos-callerconsole-observation).
+At logout launchd ends both processes, by its documentation. macOS can tell you about the new login item, and lets you
+turn it off in System Settings; `status` does not see that. If the program is replaced by another build, macOS may ask again whether it
+may use the Keychain item, and the client waits for the answer.
+
+**It has never been started by launchd.** The tests check the file with `plutil`, and what it starts with synthetic clients. The
+login itself, the logout, the clipboard and the Keychain in a program without a terminal were not tried.
+
+### Windows
+
+`enable` writes the value `our-clipboard client PROFILE` under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`,
+which Windows starts when you log in, without more rights. It holds two paths and the name of the profile, and no secret. It is
+recognised by its exact form, so `disable` also removes one of this form with other paths.
+
+As on [macOS](#macos) it starts `client autostart run`, with the same log in the profile directory, the same limits and
+the same rules for another start. An exception of Windows counts as a crash; the end by the Task Manager or by
+`Stop-Process` of PowerShell does not.
+
+- **A console window can show for a moment** at login. The program closes it at once, and `client run` gets none.
+- The client has no window, so `client status`, `pause`, `resume` and `stop` are the way to reach it. After `client stop`
+  it stays off until the next login. If you end only `client autostart run` in the Task Manager, `client run` may go on,
+  and `client stop` ends that too.
+- Windows allows 260 characters for the whole command. Longer ones are refused, and so are paths with `%` and paths which
+  are not on a drive of this computer.
+- Windows can start it a while after the login, and lets you turn it off in the Task Manager; `status` does not see that.
+- When you lock the screen the client becomes Idle and goes on, as far as the [session
+  gate](WINDOWS-PILOT.md#session-gate) notices. At logout Windows ends it.
+
+**It has never been started by a login.** The tests on a hosted Windows Server write, read and remove the value in a key of their
+own, and run such a command with a launch file which is refused. The login, the window, lock, logout and an ordinary
+account were not tried.
+
 ## Retries
 
 | Cause | Status | First delay | Longest delay |
@@ -639,7 +793,8 @@ A successful connection resets them. The constants are in
 pass, the next ones also wait longer, from 250 ms up to 4 s.
 
 A clipboard, local state or protocol failure inside an established session
-still ends the client with `failed` and exit code 2; nothing restarts it.
+still ends the client with `failed` and exit code 2; nothing restarts it, also not after a
+[start at login](#start-at-login).
 
 ## Limits
 
@@ -661,7 +816,6 @@ still ends the client with `failed` and exit code 2; nothing restarts it.
   to notice that its connection is dead.
 - A Pause marker is not noticed during a TCP connect (at most 5 seconds per
   relay address).
-- Nothing starts at login.
 - Saved consent and the stored token are protected only against other users:
   any program running as you can use an unlocked credential store.
 - Saving the token in the macOS Keychain has been tested only with an in-memory
