@@ -844,6 +844,11 @@ impl MembershipStore {
         let chain =
             Chain::evaluate_histories(3, self.group, &all, POLICY).map_err(|_| StoreError::Full)?;
         require_accepted(&chain, new.keys().chain(others.keys()))?;
+        // The history can be kept alone, so nothing in it may follow only what is beside it.
+        let mut parents = new.values().flat_map(|revision| &revision.body().parents);
+        if parents.any(|parent| others.contains_key(parent)) {
+            return Err(StoreError::MissingParents);
+        }
         let settled = |kept: usize| {
             let kept = (&all[..kept], kept.min(in_history));
             settle(&chain, kept, self.head, &self.revoked)

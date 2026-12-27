@@ -465,6 +465,35 @@ fn a_removal_without_room_is_judged_by_all_that_is_kept_of_its_history() {
     }
 }
 
+/// The history has to be complete without what comes beside it, because it can be kept alone.
+#[test]
+fn a_history_with_a_gap_is_refused_whatever_comes_beside_it() {
+    let _serial = serial();
+    let history = start();
+    let base = history.last().unwrap();
+    let before = join(base, OWNER, NEW, false);
+    let after = join(&before, OWNER, 20, false);
+    let others: Vec<_> = (10..18)
+        .map(|new| join(&genesis(), OWNER, new, false))
+        .collect();
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    let entries = store.entries();
+    // With room for all of them, and for the history only.
+    for more in [&others[..0], &others[..]] {
+        let beside = [std::slice::from_ref(&before), more].concat();
+        let refused = store.append_with(std::slice::from_ref(&after), &beside);
+        assert_eq!(refused, Err(E::MissingParents));
+        assert_eq!(store.entries(), entries);
+        // Without a gap it is kept in both cases.
+        let directory = profile();
+        let mut store = create(directory.path(), &history).unwrap();
+        let whole = [before.clone(), after.clone()];
+        store.append_with(&whole, more).unwrap();
+        assert_eq!(store.head(), Ok(id_of(&after)));
+    }
+}
+
 /// Another removal says nothing about the one for which there was no room. Here the thief has let in the
 /// device which signs it.
 #[test]
