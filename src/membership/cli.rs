@@ -237,14 +237,11 @@ fn find_member(members: &[Member], device: &str) -> Result<[u8; 32], &'static st
 /// What a removal does, after its exact result.
 const REMOVAL: &str = "The removed device gets no more text from this device, and from every other member as soon as that one has heard of the change. What it has received already stays there. It can return only by a new pairing.";
 
-const ALSO_OUT: &str = "\nALSO OUT, at once or when this device goes on to this list, because of changes by other devices:";
-const NEW_HERE: &str =
-    "\nNEW: not in the list of 'group show' yet, and trusted when this device goes on to this one:";
+const NEW_HERE: &str = "\nNEW: not trusted here now, but at once or when this device goes on to this list. Others have added:";
 
 /// The removal counts here, but it is in no version of the list which all others could follow.
 const STOPPED: &str = "The device is out here, although the list above still names it: other changes of the same list are known, so this device cannot go on to the new one. If they were signed by another device of the same owner, remove that one as well, on this same computer: removed on another one, the list does not go on. If that has happened already, see 'Removing a device' in docs/PAIRING.md. If none of this is the case, the group has split, and only a new group ends that.";
 const REMOVED_ALREADY: &str = "That device was removed already, so it is out here; see 'group show'. The list still names it, because other changes of the same list are known.";
-const NOT_KEPT: &str = "The device is out here, but nobody else learns of it: too many conflicting changes of the list are known to keep the removal. See 'group show' for who has signed those. If it was another device of the same owner, remove that one as well, on this same computer, and then repeat this command.";
 
 fn remove(
     profile: &Path,
@@ -291,10 +288,10 @@ fn remove(
         })?;
         let fingerprint = DeviceId::from_public_key(&target).fingerprint();
         let removal = change::removal(&store, identity, target).map_err(|error| match error {
-            ChangeError::After(first) => {
-                let first = DeviceId::from_public_key(&first).fingerprint();
+            ChangeError::LetInBy(member) => {
+                let member = DeviceId::from_public_key(&member).fingerprint();
                 // The command ends with it.
-                &*format!("{fingerprint} cannot be removed yet: too many changes of the list are known to keep the removal, and one of them would then take this device out of the group. If you do not trust {first} either, which has signed some of them, remove that one first and repeat this command. Nothing was changed.").leak()
+                &*format!("{fingerprint} is not trusted here. It is only in another version of the list, where {member} has let it in, and where it has changed the list as well. That takes effect only if this device goes on to that version. If you do not trust {member} either, remove that one: then both are left behind. Otherwise wait: once 'group show' lists it as a member here, it can be removed like any other. Nothing was changed.").leak()
             }
             error => error.message(),
         })?;
@@ -309,35 +306,29 @@ fn remove(
         let label_here = label(&parent.members, &target).unwrap_or_default();
         let label_shown = label(&followed.members, &target).filter(|label| *label != label_here);
         let also = label_shown.map(|label| format!(", {label:?} in 'group show'"));
-        let named = |text: &str, keys: &BTreeSet<[u8; 32]>, labels: &[Member]| {
-            let mut lines = String::new();
-            for key in keys {
-                if lines.is_empty() {
-                    lines.push_str(text);
-                }
-                let fingerprint = DeviceId::from_public_key(key).fingerprint();
-                let label = label(labels, key).unwrap_or_default();
-                write!(lines, "\n  {fingerprint} {label:?}").expect("String write cannot fail");
-            }
-            lines
+        // They can be in neither of the two lists.
+        let known = store.revisions().map_err(|e| e.message())?;
+        let label_anywhere = |key: &[u8; 32]| {
+            let mut lists = known.iter().map(|known| &known.body().members[..]);
+            label(&body.members, key).or_else(|| lists.find_map(|list| label(list, key)))
         };
-        let mut lost = named(ALSO_OUT, &removal.lost, &followed.members);
-        if let Some(first) = removal.first {
-            let first = DeviceId::from_public_key(&first).fingerprint();
-            write!(lost, "\nIf you do not trust {first} either, answer no and remove that one first: then they stay.")
-                .expect("String write cannot fail");
+        let mut new = String::new();
+        for key in &removal.new {
+            if new.is_empty() {
+                new.push_str(NEW_HERE);
+            }
+            let fingerprint = DeviceId::from_public_key(key).fingerprint();
+            let label = label_anywhere(key).unwrap_or_default();
+            write!(new, "\n  {fingerprint} {label:?}").expect("String write cannot fail");
         }
-        let new: BTreeSet<_> = removal.trusted.difference(&trusted).copied().collect();
         let shown = format!(
-            "Remove {fingerprint} {label_here:?}{}\n\nGroup {:?} after this change (it had {} members before):\n{}\n{}{}{}{}\n{REMOVAL}",
+            "Remove {fingerprint} {label_here:?}{}\n\nGroup {:?} after this change (it had {} members before):\n{}\n{}{}{new}\n{REMOVAL}",
             also.unwrap_or_default(),
             body.name,
             parent.members.len(),
             store.group().fingerprint(),
             member_lines(&body.members, &own, None),
             removed_elsewhere(&body.members, &removal.trusted),
-            lost,
-            named(NEW_HERE, &new, &body.members),
         );
         (removal.revisions, shown)
     };
@@ -347,10 +338,7 @@ fn remove(
     let last = revisions.last().ok_or(StoreError::InvalidState.message())?;
     let new = last.body().id().map_err(|e| e.message())?;
     let is_empty = last.body().members.len() == 1;
-    store.append(&revisions).map_err(|error| match error {
-        StoreError::TooManyBranches => NOT_KEPT,
-        error => error.message(),
-    })?;
+    store.append(&revisions).map_err(|e| e.message())?;
     let followed = store.head().map_err(|e| e.message())? == new;
     // The list which is followed can have members which the new one does not have.
     let trusted = store.trusted_members().map_err(|e| e.message())?;
