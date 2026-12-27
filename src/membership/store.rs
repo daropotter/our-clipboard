@@ -1015,7 +1015,7 @@ impl MembershipStore {
         }
         let left = left_of(kept);
         drop(chain);
-        if kept > stored || revoked != self.revoked {
+        if kept > stored || head != self.head || revoked != self.revoked {
             self.commit(&all[stored..kept], head, revoked, left)?;
         }
         refused.map_or(Ok(true), Err)
