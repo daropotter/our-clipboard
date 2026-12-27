@@ -37,9 +37,9 @@ pub(super) struct Member {
 pub(super) struct Standing {
     pub head: [u8; 32],
     /// See [`MembershipStore::entries`]. A removal on another branch takes trust away without moving
-    /// the head, and one which finds no room is stored without its revision.
+    /// the head.
     entries: usize,
-    /// How many removals from other branches are in force.
+    /// See [`MembershipStore::applied`].
     pub revoked: usize,
     /// Whom this device may connect to. Empty if it may connect to nobody, for example because it
     /// is no longer a member itself.
@@ -102,7 +102,7 @@ impl Member {
         Ok(Standing {
             head: store.head().map_err(|_| Error::Worker)?.0,
             entries: store.entries().map_err(|_| Error::Worker)?,
-            revoked: store.revoked().map_err(|_| Error::Worker)?.len(),
+            revoked: store.applied().map_err(|_| Error::Worker)?,
             peers,
         })
     }
@@ -305,10 +305,7 @@ fn refused(error: ExchangeError) -> Failure {
         | ExchangeError::Removed
         | ExchangeError::PeerNotAMember
         | ExchangeError::RefusedByPeer
-        // The peer's revisions do not fit beside the stored ones.
-        | ExchangeError::Store(StoreError::Full | StoreError::TooManyBranches) => {
-            Failure::MembershipRefused
-        }
+        | ExchangeError::Store(StoreError::Full) => Failure::MembershipRefused,
         ExchangeError::Store(_) => Failure::Local,
     };
     eprintln!("GROUP MEMBERSHIP: {}", error.message());

@@ -31,11 +31,12 @@ pub enum ChangeError {
     Conflict,
     /// A device cannot remove itself.
     OwnDevice,
-    /// The removal would let other changes take effect which take this device out. After that of this one it
-    /// does not.
-    After([u8; 32]),
-    /// The same, and nobody is known whose removal helps.
-    WouldEndOwnMembership,
+    /// The device was removed already. To repeat that in the own version would let a change there take effect
+    /// which takes out somebody else.
+    OutAlready,
+    /// The device is not trusted here, but it is in the own version of the list, where it has taken out another member.
+    /// To remove it there would let that take effect. This one has let it in.
+    LetInBy([u8; 32]),
     /// This device may not make the change at its own head.
     Refused(Rejection),
     Store(StoreError),
@@ -49,11 +50,11 @@ impl ChangeError {
             Self::RandomUnavailable => "Secure random numbers are unavailable.",
             Self::Conflict => "The group has conflicting membership changes; nobody can be added.",
             Self::OwnDevice => "This is this device itself, which only another member can remove.",
-            Self::After(_) => {
-                "This removal would take this device out of the group as well. Another one has to be removed first."
+            Self::OutAlready => {
+                "That device was removed already, so it is out here; see 'group show'. Nothing was changed."
             }
-            Self::WouldEndOwnMembership => {
-                "This removal would take this device out of the group as well, because of other changes of the list. Another member which manages members can make it; otherwise only a new group is left."
+            Self::LetInBy(_) => {
+                "That device is not in the list which this device follows, so it is not trusted here. A change which it has signed would take effect with its removal."
             }
             Self::Refused(Rejection::SignerLacksRight) => {
                 "This device may not manage members of its group."
@@ -134,8 +135,7 @@ impl JoinOffer {
             return Err(ChangeError::Conflict);
         }
         let body = chain.revision(head).ok_or(StoreError::InvalidState)?;
-        // The new device would trust everybody in the list. It could not be told of a removal which had no
-        // room here. An ordinary one in the list itself settles that.
+        // The new device would trust everybody in the list.
         if store.trusted_members()?.len() != body.members.len() {
             return Err(ChangeError::Conflict);
         }
@@ -235,10 +235,8 @@ pub(crate) struct Removal {
     pub revisions: Vec<Revision>,
     /// Whom this device trusts once it follows the removal.
     pub trusted: BTreeSet<[u8; 32]>,
-    /// Who else is not trusted any more then, or at once, because of changes by others.
-    pub lost: BTreeSet<[u8; 32]>,
-    /// If somebody is, whose removal before this one would prevent that.
-    pub first: Option<[u8; 32]>,
+    /// Who is trusted then, or at once, and is not trusted now. Others have added them.
+    pub new: BTreeSet<[u8; 32]>,
 }
 
 /// Takes `target` out of the list. Other versions of the list are no reason to refuse it: it is the common way to
@@ -249,11 +247,15 @@ pub(crate) struct Removal {
 /// once and nobody could remove it any more. The removal counts from the moment when it is stored, also if
 /// the device still cannot follow any of them after that.
 ///
-/// The place is the first of [`MembershipStore::places_to_remove`] where nobody else gets lost, or where the
-/// fewest do. What others have changed on top of the own changes can wait for this removal: a key which the
-/// target has let in there could then take out this device, or others. This is not guessed from the changes,
-/// but tried, with what the store would do. An earlier version still lists whom this device has removed since, so
-/// these are taken out there again. Otherwise what their keys have let in later would count.
+/// **Nobody else gets lost, and nobody comes in whom the target has let in.** The place is the latest of
+/// [`MembershipStore::places_to_remove`] of which that is true. What others have changed on top of the own changes
+/// can wait for this removal: a key which the target has let in there could then take out this device, or
+/// others, also on a device which hears of both together. This is not guessed from the changes, but tried, with what
+/// the store would do. The last place is the followed list, where it is always true: the store has [`super::room`] for
+/// the removal, so that stands beside all other ways on. This device can then go on to it or to none, and it
+/// trusts whom it trusts now, without the target.
+///
+/// An earlier version still lists whom this device has removed since, so these are taken out there again.
 ///
 /// Nothing is stored by that, although the removal is signed already.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
@@ -269,76 +271,41 @@ pub(crate) fn removal(
     if !store.trusted_members()?.contains(&own) {
         return Err(ChangeError::Refused(Rejection::SignerNotAMember));
     }
-    let mut best = best_removal(store, identity, target)?;
-    if let Some(removal) = best.take_if(|removal| removal.lost.is_empty()) {
-        return Ok(removal);
-    }
-    let first = who_goes_first(store, identity, target)?;
-    match (best, first) {
-        (Some(removal), first) => Ok(Removal { first, ..removal }),
-        (None, Some(first)) => Err(ChangeError::After(first)),
-        (None, None) => Err(ChangeError::WouldEndOwnMembership),
-    }
-}
-
-/// If there is no room to keep a removal, nothing stands beside what others have changed on top of the own
-/// changes. It needs none if somebody else is out before who has signed some of that. Only one whose own removal
-/// takes nobody else out.
-fn who_goes_first(
-    store: &MembershipStore,
-    identity: &DeviceIdentity,
-    target: [u8; 32],
-) -> Result<Option<[u8; 32]>, ChangeError> {
-    let removable = store.removable_members()?;
-    for first in store.signers_after_head(&identity.public_key())? {
-        if first != target && removable.contains(&first) {
-            let removal = best_removal(store, identity, first)?;
-            if removal.is_some_and(|removal| removal.lost.is_empty()) {
-                return Ok(Some(first));
-            }
-        }
-    }
-    Ok(None)
-}
-
-/// The removal at the best place, if there is one which leaves this device in and takes `target` out.
-fn best_removal(
-    store: &MembershipStore,
-    identity: &DeviceIdentity,
-    target: [u8; 32],
-) -> Result<Option<Removal>, ChangeError> {
-    let own = identity.public_key();
     let before = store.trusted_members()?;
-    let mut best: Option<Removal> = None;
     for parent in store.places_to_remove(&own, &target)? {
         let revisions = removal_at(store, parent, identity, target)?;
-        let after = store.trusted_after(&revisions)?;
-        if (after.iter()).any(|trusted| !trusted.contains(&own) || trusted.contains(&target)) {
+        // One which there is no room for would not count, and nobody would hear of it.
+        let Some(after) = store.trusted_after(&revisions)? else {
             continue;
+        };
+        let is_good = |trusted: &BTreeSet<[u8; 32]>| {
+            let stays = |key: &[u8; 32]| *key == target || trusted.contains(key);
+            before.iter().all(stays) && !trusted.contains(&target)
+        };
+        let [at_once, trusted] = &after;
+        let new = at_once.union(trusted).copied();
+        let new: BTreeSet<[u8; 32]> = new.filter(|key| !before.contains(key)).collect();
+        let mut is_good = after.iter().all(is_good);
+        for key in &new {
+            is_good &= store.let_in_by(parent, key)? != Some(target);
         }
-        let stays = |key: &[u8; 32]| after.iter().all(|trusted| trusted.contains(key));
-        let lost = before.iter().copied();
-        let lost: BTreeSet<_> = lost.filter(|key| *key != target && !stays(key)).collect();
-        if (best.as_ref()).is_none_or(|best| lost.len() < best.lost.len()) {
+        if is_good {
             let [_, trusted] = after;
-            let is_clean = lost.is_empty();
-            best = Some(Removal {
+            return Ok(Removal {
                 parent,
                 revisions,
                 trusted,
-                lost,
-                first: None,
+                new,
             });
-            if is_clean {
-                break;
-            }
         }
     }
-    Ok(best)
+    // It is a member of the own version only.
+    let by = store.let_in_by(store.own_tip(&own)?, &target)?;
+    Err(by.map_or(ChangeError::OutAlready, ChangeError::LetInBy))
 }
 
-/// The signed changes which take `target` out of the list at `parent`: the last one, after those for whoever else
-/// is out here and still listed there.
+/// The signed changes which take `target` out of the list at `parent`: the last one, after those for whoever was
+/// removed by this device and is still listed there.
 fn removal_at(
     store: &MembershipStore,
     parent: RevisionId,
@@ -352,8 +319,8 @@ fn removal_at(
         .cloned()
         .ok_or(StoreError::InvalidState)?;
     let mut revisions = Vec::new();
-    for gone in store.taken_out_since(parent, &own)? {
-        if gone != target {
+    for gone in store.taken_out_elsewhere(parent, &own)? {
+        if gone != target && body.members.iter().any(|member| member.key == gone) {
             body = without(store.group(), &body, own, gone)?;
             revisions.push(sign_alone(body.clone(), identity)?);
         }

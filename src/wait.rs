@@ -44,7 +44,7 @@ fn poll_read(_: &TcpStream, _: Duration) -> Result<(), ()> {
 }
 
 /// How one who waits for a change of the clipboard can learn of it.
-#[cfg(feature = "clipboard")]
+#[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
 pub(crate) enum Changes<'a> {
     /// There is something to read here when it may have changed.
     #[cfg(unix)]
@@ -54,7 +54,7 @@ pub(crate) enum Changes<'a> {
     Sampled(Duration, std::marker::PhantomData<&'a ()>),
 }
 
-#[cfg(feature = "clipboard")]
+#[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
 impl Changes<'_> {
     pub fn every(interval: Duration) -> Self {
         Self::Sampled(interval, std::marker::PhantomData)
