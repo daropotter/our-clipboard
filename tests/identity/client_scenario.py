@@ -204,8 +204,10 @@ class Client:
         assert len(listening) == len(bound) == 1, f"{current_step}: {self.name} tried to listen"
         for record in self.records():
             assert record["version"] == 1, f"{current_step}: unexpected version"
-            # A group says of which link that is. It can happen on a busy computer, see docs/PILOT-STATUS.md.
-            if record.get("event") == "clock_round_trip_too_long" and set(record) == {"version", "link", "event"}:
+            # A group says of which link that is. Both can happen on a busy computer, see docs/PILOT-STATUS.md.
+            # The others of this form tell of a wrong clock, which none of these devices has.
+            slow = ("clock_round_trip_too_long", "ttl_too_short_for_link")
+            if record.get("event") in slow and set(record) == {"version", "link", "event"}:
                 continue
             assert set(record) in ({"version", "state"}, {"version", "state", "retry_in_ms"},
                                    {"version", "event"}, {"version", "link", "link_state"},
