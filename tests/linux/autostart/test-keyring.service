@@ -1,0 +1,6 @@
+[Unit]
+Description=Unlocked Secret Service of the test user
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=/bin/bash /usr/local/bin/keyring.sh
