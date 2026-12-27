@@ -1,5 +1,6 @@
 //! Native data-control subscriptions. Offers are discarded without requesting data.
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use std::os::fd::{AsFd, BorrowedFd};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop, event_created_child,
     protocol::{wl_registry, wl_seat::WlSeat},
@@ -107,6 +108,11 @@ impl Watcher {
 
     pub fn backend_name(&self) -> &'static str {
         self.name
+    }
+
+    /// Readable when the compositor has sent something which [`Self::changed`] has not taken.
+    pub fn signal(&self) -> BorrowedFd<'_> {
+        self.connection.as_fd()
     }
 
     pub fn changed(&mut self) -> Result<bool, &'static str> {
