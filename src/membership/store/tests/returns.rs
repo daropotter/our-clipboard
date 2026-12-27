@@ -430,9 +430,23 @@ fn a_removal_which_is_kept_later_does_not_speak_against_what_it_builds_on() {
         assert_eq!(store.head(), Ok(id_of(&back)));
         assert!(trusts(&store, THIEF));
     }
+    // With another way on beside it nobody chooses, as if this device had never heard of the removal before.
+    let three = [&change[..], &siblings[..1]].concat();
+    for heard in [false, true] {
+        let directory = profile();
+        let mut store = create(directory.path(), &history).unwrap();
+        if heard {
+            let all = [&change[..], &siblings[..]].concat();
+            assert_eq!(store.append(&all), Err(E::TooManyBranches));
+        }
+        store.append(&three).unwrap();
+        assert_eq!(store.head(), Ok(id_of(base)), "{heard}");
+        assert!(!trusts(&store, THIEF));
+    }
 }
 
-/// There is still no room for the removal itself, but by now for the change on which it builds.
+/// There is still no room for the removal itself, but by now for the change on which it builds. It does not
+/// matter whether its signer has been removed since then.
 #[test]
 fn a_removal_without_room_is_judged_by_all_that_is_kept_of_its_history() {
     let _serial = serial();
@@ -440,28 +454,38 @@ fn a_removal_without_room_is_judged_by_all_that_is_kept_of_its_history() {
     let base = history.last().unwrap();
     let theirs = join(base, THIEF, SPARE, true);
     let removal = remove(&theirs, OTHER, THIEF);
+    let without_signer = remove(&history[history.len() - 2], OWNER, OTHER);
     let elsewhere: Vec<_> = (10..18)
         .map(|new| join(&genesis(), OWNER, new, false))
         .collect();
-    let directory = profile();
-    let mut store = create(directory.path(), &history).unwrap();
-    let all = [&[theirs.clone(), removal.clone()], &elsewhere[..]].concat();
-    assert_eq!(store.append(&all), Err(E::TooManyBranches));
-    store.append(std::slice::from_ref(&theirs)).unwrap();
-    assert_eq!(
-        store.head(),
-        Ok(id_of(base)),
-        "nobody knows yet what it builds on"
-    );
-    store.append(&elsewhere[..6]).unwrap();
-    let too_many = [&[removal], &elsewhere[6..]].concat();
-    assert_eq!(store.append(&too_many), Err(E::TooManyBranches));
-    for _ in 0..2 {
-        assert_eq!(store.head(), Ok(id_of(&theirs)));
-        assert!(!trusts(&store, THIEF) && trusts(&store, SPARE));
-        assert_eq!(store.revoked().unwrap().unkept.len(), 1);
-        drop(store);
-        store = open(directory.path()).unwrap();
+    for signer_out in [false, true] {
+        let directory = profile();
+        let mut store = create(directory.path(), &history).unwrap();
+        let all = [&[theirs.clone(), removal.clone()], &elsewhere[..]].concat();
+        assert_eq!(store.append(&all), Err(E::TooManyBranches));
+        store.append(std::slice::from_ref(&theirs)).unwrap();
+        assert_eq!(
+            store.head(),
+            Ok(id_of(base)),
+            "nobody knows yet what it builds on"
+        );
+        let mut others = elsewhere[..6].to_vec();
+        if signer_out {
+            others[0] = without_signer.clone();
+        }
+        store.append(&others).unwrap();
+        assert_eq!(trusts(&store, OTHER), !signer_out);
+        assert_eq!(store.head(), Ok(id_of(base)));
+        let too_many = [std::slice::from_ref(&removal), &elsewhere[6..]].concat();
+        assert_eq!(store.append(&too_many), Err(E::TooManyBranches));
+        for _ in 0..2 {
+            assert_eq!(store.head(), Ok(id_of(&theirs)));
+            assert!(!trusts(&store, THIEF) && trusts(&store, SPARE));
+            assert_eq!(trusts(&store, OTHER), !signer_out);
+            assert_eq!(store.revoked().unwrap().unkept.len(), 1);
+            drop(store);
+            store = open(directory.path()).unwrap();
+        }
     }
 }
 
