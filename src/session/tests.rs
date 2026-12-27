@@ -106,6 +106,20 @@ fn poll(
     Ok(None)
 }
 
+/// A round of the session loop which has slept somewhere else gives no time to wait, and may be
+/// the only one which looks.
+#[test]
+fn a_call_without_time_looks_once_and_does_not_wait() {
+    let (mut fake, mut retry) = (Fake::new(), Retry::default());
+    let started = fake.now;
+    assert_eq!(observe(&mut fake, &mut retry, Duration::ZERO), Ok(None));
+    fake.copy("copied");
+    let outcome = observe(&mut fake, &mut retry, Duration::ZERO);
+    assert_eq!(outcome, Ok(Some("copied".into())));
+    assert_eq!(observe(&mut fake, &mut retry, Duration::ZERO), Ok(None));
+    assert_eq!(fake.now, started);
+}
+
 #[test]
 fn only_access_denied_means_that_the_clipboard_is_held() {
     assert!(crate::origin::held_by_another(5));

@@ -274,7 +274,7 @@ jobs:
             our-clipboard-signed-relay-tests bash /run-signed-relay.sh /pilot /helper
   delivery-partition:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -286,6 +286,8 @@ jobs:
         run: python3 tests/delivery/chain_scenario.py
       - name: Texts of 10 MB over slow connections
         run: python3 tests/delivery/long_scenario.py
+      - name: Idle clients stay asleep
+        run: python3 tests/delivery/idle_scenario.py
   wayland-relay-pilot:
     name: wayland-relay-pilot (${{ matrix.name }})
     strategy:
