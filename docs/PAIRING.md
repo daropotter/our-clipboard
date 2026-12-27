@@ -268,8 +268,9 @@ It stores each removal together with whether it has applied it, because the orde
   before stays behind in the same way, with everything that builds on it: whoever had followed it before
   hearing of the removal is on the other side of a split then.
 - **A device which the removed one had added in time stays a member**, also if it is only another key of the
-  same owner. It cannot bring the removed device back. Look at the list after a removal, and remove
-  such a device as well.
+  same owner. If the one who removed the other one had it in the list already, it is a member like any other, and
+  with the right to add devices it can pair the removed one again. Look at the list after a removal, and
+  remove such a device as well.
 - **Two devices with the same member list can therefore trust different devices**, if one had heard of a
   removal in time and the other one had not. Nobody can tell afterwards which of the two is right. They
   then share nothing with each other (`membership_conflict`), because the one would pass on the text of the
