@@ -259,7 +259,17 @@ impl PeerState {
         owner: [u8; 32],
         peer: [u8; 32],
     ) -> Result<PeerStateStatus, StateError> {
-        let scope = Scope::new(profile, owner, peer);
+        Self::inspect_scope(profile, Scope::new(profile, owner, peer))
+    }
+    /// The same for the state of a group.
+    pub fn inspect_group(
+        profile: &Path,
+        owner: [u8; 32],
+        group: [u8; 32],
+    ) -> Result<PeerStateStatus, StateError> {
+        Self::inspect_scope(profile, Scope::of_group(profile, owner, group))
+    }
+    fn inspect_scope(profile: &Path, scope: Scope) -> Result<PeerStateStatus, StateError> {
         durable::private_directory(profile)?;
         let recorded = scope.recorded()?;
         let state = profile.join("state");
