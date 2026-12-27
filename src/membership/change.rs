@@ -117,6 +117,11 @@ impl JoinOffer {
             return Err(ChangeError::Conflict);
         }
         let body = chain.revision(head).ok_or(StoreError::InvalidState)?;
+        // The new device would trust everybody in the list. It could not be told of a removal which had no
+        // room here. An ordinary one in the list itself settles that.
+        if store.trusted_members()?.len() != body.members.len() {
+            return Err(ChangeError::Conflict);
+        }
         let own = body
             .members
             .iter()

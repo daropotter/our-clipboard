@@ -115,14 +115,26 @@ pub(crate) fn describe(local: &LocalGroup, own: &[u8; 32]) -> Result<String, Sto
         ),
         _ => "no conflict, no pending join".into(),
     };
-    Ok(format!(
+    let trusted = store.trusted_members()?;
+    let mut text = format!(
         "Group: {:?}\nGroup fingerprint: {}\nHead: {} (change {})\nState: {state}\n{}",
         body.name,
         store.group().fingerprint(),
         hex(head),
         body.height,
         member_lines(&body.members, own, None),
-    ))
+    );
+    let out = body.members.iter().filter(|m| !trusted.contains(&m.key));
+    for (index, member) in out.enumerate() {
+        if index == 0 {
+            text.push_str(
+                "\nREMOVED in another version of the list, so not trusted here and sent no text:",
+            );
+        }
+        let fingerprint = DeviceId::from_public_key(&member.key).fingerprint();
+        write!(text, "\n  {fingerprint}").expect("String write cannot fail");
+    }
+    Ok(text)
 }
 
 fn create(

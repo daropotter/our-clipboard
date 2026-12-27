@@ -35,18 +35,18 @@ pub(super) struct Member {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Standing {
     pub head: [u8; 32],
-    /// A revision on another branch can take trust away without moving the head.
-    revisions: usize,
+    /// See [`MembershipStore::entries`]. A removal on another branch takes trust away without moving
+    /// the head, and one which finds no room is stored without its revision.
+    entries: usize,
     /// Whom this device may connect to. Empty if it may connect to nobody, for example because it
     /// is no longer a member itself.
     pub peers: BTreeSet<[u8; 32]>,
 }
 impl Standing {
-    /// Revisions are only ever added, so their number tells whether there are new ones.
     fn is_of(&self, store: &MembershipStore) -> Result<bool> {
         let head = store.head().map_err(|_| Error::Worker)?.0;
-        let revisions = store.revisions().map_err(|_| Error::Worker)?.len();
-        Ok((head, revisions) == (self.head, self.revisions))
+        let entries = store.entries().map_err(|_| Error::Worker)?;
+        Ok((head, entries) == (self.head, self.entries))
     }
 }
 // Only a profile in the system credential store has a group.
@@ -98,7 +98,7 @@ impl Member {
         };
         Ok(Standing {
             head: store.head().map_err(|_| Error::Worker)?.0,
-            revisions: store.revisions().map_err(|_| Error::Worker)?.len(),
+            entries: store.entries().map_err(|_| Error::Worker)?,
             peers,
         })
     }

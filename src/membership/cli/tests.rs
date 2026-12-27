@@ -84,6 +84,25 @@ fn a_profile_gets_one_group_and_shows_it() {
     assert!(show().contains("State: CONFLICT between 2 versions"));
 }
 #[test]
+fn a_member_which_another_version_removes_is_shown_as_not_trusted() {
+    use crate::membership::store::tests as members;
+    let _serial = members::serial();
+    let directory = members::profile();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let base = members::join(&second, 1, 3, false);
+    let mut store = members::create(directory.path(), &[first, second, base.clone()]).unwrap();
+    store.append(&[members::join(&base, 1, 4, false)]).unwrap();
+    let show = |store| describe(&LocalGroup::Member(store), &members::key(1)).unwrap();
+    assert!(!show(store).contains("REMOVED"));
+    let mut store = MembershipStore::open(directory.path(), members::key(1)).unwrap();
+    store.append(&[members::remove(&base, 2, 3)]).unwrap();
+    let removed = DeviceId::from_public_key(&members::key(3)).fingerprint();
+    let text = show(store);
+    let (_, listed) = text.split_once("\nREMOVED in another version").unwrap();
+    assert!(listed.ends_with(&format!(":\n  {removed}")), "{text}");
+}
+#[test]
 fn a_pending_join_is_never_shown_as_membership_and_can_be_discarded() {
     let _serial = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (directory, identity) = (profile(), device(2));

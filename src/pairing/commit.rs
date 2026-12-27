@@ -644,14 +644,13 @@ impl<'a> Commit<'a> {
     }
 
     fn redeliver(&mut self, resumed: Resumed) -> Result<bool, CommitFailure> {
-        let head = self.store()?.head()?;
         let history = self.history()?;
         let joined = history.iter().any(|revision| {
             id_of(revision) == resumed.revision
                 && revision.body().kind == RevisionKind::Join
                 && revision.body().signers.contains(&self.peer)
         });
-        let trusted = self.store()?.chain()?.trusted_members(head);
+        let trusted = self.store()?.trusted_members()?;
         if !joined || !trusted.contains(&self.peer) {
             return Ok(false);
         }
