@@ -408,9 +408,8 @@ fn removes(by: &mut Device, target: u8) -> bool {
     let identity = device(by.seed);
     let store = by.store();
     let removal = change::removal(store, &identity, key(target)).unwrap();
-    let removal = removal.revision;
-    store.append(std::slice::from_ref(&removal)).unwrap();
-    store.head().unwrap() == id(&removal)
+    store.append(&removal.revisions).unwrap();
+    store.head().unwrap() == id(removal.revisions.last().unwrap())
 }
 
 /// A device shows several changes at once, so that nobody chooses between them. That must not keep it in the
@@ -744,4 +743,44 @@ fn a_device_which_a_friend_has_removed_is_not_removed_again() {
     assert!(meet_all(&mut owner, &mut friend));
     assert_eq!(owner.stored_head(), friend.stored_head());
     assert_eq!(trusted_by(&mut owner), [OWNER, PEER, FRIEND]);
+}
+
+/// The second key is out already, but the own removal of it stands after the new key which it had let in. So that key
+/// would come in with the own version as soon as the first one is out. It does not, because the second one is taken
+/// out at the earlier place as well. Otherwise nobody could remove the first key, if there is not much room.
+#[test]
+fn a_removal_which_goes_back_takes_out_again_who_was_removed_later() {
+    const SPARE: u8 = 9;
+    const HELPER: u8 = 12;
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, LOST, SPARE, true));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let history = with(history, |head| join(head, OWNER, 5, false));
+    let base = history.last().unwrap();
+    for ways in [2, 6] {
+        let [mut owner, mut friend] = [OWNER, FRIEND].map(|seed| Device::new(seed, &history));
+        let shown: Vec<_> = (20..20 + ways)
+            .map(|new| join(base, LOST, new, false))
+            .collect();
+        owner.store().append(&shown).unwrap();
+        assert!(!removes(&mut owner, 5));
+        let joined = join(&latest_own(&mut owner), SPARE, HELPER, true);
+        owner.store().append(&[joined]).unwrap();
+        assert!(!removes(&mut owner, SPARE));
+        let first = remove(&latest_own(&mut owner), HELPER, LOST);
+        let second = remove(&first, HELPER, OWNER);
+        owner.store().append(&[first, second]).unwrap();
+        assert_eq!(trusted_by(&mut owner), [OWNER, PEER, LOST, FRIEND]);
+
+        let removal = change::removal(owner.store(), &device(OWNER), key(LOST)).unwrap();
+        assert!(removal.lost.is_empty());
+        owner.store().append(&removal.revisions).unwrap();
+        let honest = [OWNER, PEER, FRIEND];
+        assert_eq!(trusted_by(&mut owner), honest);
+        assert_eq!(removal.revisions.len(), 2);
+        assert!(meet_all(&mut owner, &mut friend));
+        assert_eq!(owner.stored_head(), friend.stored_head());
+        assert_eq!(trusted_by(&mut friend), honest);
+    }
 }

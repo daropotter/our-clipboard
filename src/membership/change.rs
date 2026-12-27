@@ -231,7 +231,8 @@ pub(crate) fn join_body(
 pub(crate) struct Removal {
     /// The version of the list from which the target is taken out.
     pub parent: RevisionId,
-    pub revision: Revision,
+    /// The last one, after those for others which are out here already. Never empty.
+    pub revisions: Vec<Revision>,
     /// Whom this device trusts once it follows the removal.
     pub trusted: BTreeSet<[u8; 32]>,
     /// Who else is not trusted any more then, or at once, because of changes by others.
@@ -251,7 +252,10 @@ pub(crate) struct Removal {
 /// The place is the first of [`MembershipStore::places_to_remove`] where nobody else gets lost, or where the
 /// fewest do. What others have changed on top of the own changes can wait for this removal: a key which the
 /// target has let in there could then take out this device, or others. This is not guessed from the changes,
-/// but tried, with what the store would do. Nothing is stored by that, although the removal is signed already.
+/// but tried, with what the store would do. An earlier version still lists whom this device has removed since, so
+/// these are taken out there again. Otherwise what their keys have let in later would count.
+///
+/// Nothing is stored by that, although the removal is signed already.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 pub(crate) fn removal(
     store: &MembershipStore,
@@ -307,8 +311,8 @@ fn best_removal(
     let before = store.trusted_members()?;
     let mut best: Option<Removal> = None;
     for parent in store.places_to_remove(&own, &target)? {
-        let revision = removal_at(store, parent, identity, target)?;
-        let after = store.trusted_after(std::slice::from_ref(&revision))?;
+        let revisions = removal_at(store, parent, identity, target)?;
+        let after = store.trusted_after(&revisions)?;
         if (after.iter()).any(|trusted| !trusted.contains(&own) || trusted.contains(&target)) {
             continue;
         }
@@ -320,7 +324,7 @@ fn best_removal(
             let is_clean = lost.is_empty();
             best = Some(Removal {
                 parent,
-                revision,
+                revisions,
                 trusted,
                 lost,
                 first: None,
@@ -333,22 +337,49 @@ fn best_removal(
     Ok(best)
 }
 
-/// The signed change which takes `target` out of the list at `tip`.
+/// The signed changes which take `target` out of the list at `parent`: the last one, after those for whoever else
+/// is out here and still listed there.
 fn removal_at(
     store: &MembershipStore,
-    tip: RevisionId,
+    parent: RevisionId,
     identity: &DeviceIdentity,
     target: [u8; 32],
-) -> Result<Revision, ChangeError> {
+) -> Result<Vec<Revision>, ChangeError> {
+    let own = identity.public_key();
     let chain = store.chain()?;
-    let parent = chain.revision(tip).ok_or(StoreError::InvalidState)?;
+    let mut body = chain
+        .revision(parent)
+        .cloned()
+        .ok_or(StoreError::InvalidState)?;
+    let mut revisions = Vec::new();
+    for gone in store.taken_out_since(parent, &own)? {
+        if gone != target {
+            body = without(store.group(), &body, own, gone)?;
+            revisions.push(sign_alone(body.clone(), identity)?);
+        }
+    }
+    let last = without(store.group(), &body, own, target)?;
+    revisions.push(sign_alone(last, identity)?);
+    Ok(revisions)
+}
+
+/// The body which takes `target` out after `parent`.
+fn without(
+    group: GroupId,
+    parent: &RevisionBody,
+    own: [u8; 32],
+    target: [u8; 32],
+) -> Result<RevisionBody, ChangeError> {
     let mut members = parent.members.clone();
     members.retain(|member| member.key != target);
+    let parent_id = parent
+        .id()
+        .map_err(|_| ChangeError::Store(StoreError::InvalidState))?;
     let body = RevisionBody {
         kind: RevisionKind::Remove,
-        group: Some(store.group()),
+        group: Some(group),
         height: parent.height.saturating_add(1),
-        parents: vec![tip],
+        parents: vec![parent_id],
         entropy: None,
         pairing_request: [0; 16],
         pairing_binding: [0; 32],
@@ -356,12 +387,12 @@ fn removal_at(
         aliases: parent.aliases.clone(),
         members,
         leave_notices: vec![],
-        signers: vec![identity.public_key()],
+        signers: vec![own],
     };
     body.validate()
         .map_err(|_| ChangeError::Refused(Rejection::WrongMemberChange))?;
     check_change(&body, parent).map_err(ChangeError::Refused)?;
-    sign_alone(body, identity)
+    Ok(body)
 }
 /// Signs a change which needs no other device.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
