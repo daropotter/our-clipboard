@@ -29,7 +29,8 @@
 //! cannot make them so elsewhere. It only says in which order all this counts: first its history and those
 //! removals, and then the rest. It could say the same in two meetings, so that gives it no power.
 //!
-//! The two can therefore still trust different devices. Then **nothing may pass between them**: each would hand on the text of the other to whom that one has put out. So
+//! The two can therefore still trust different devices. Then **nothing may pass between them**: each
+//! would hand on the text of the other to whom that one has put out. So
 //! the last message also names whom its sender trusts, as a hash, and it is a conflict if that is not the
 //! same. A member of an earlier version can neither be told of such a removal nor say whom it
 //! trusts, so nothing passes to one while such a removal is in force here for a listed member.
