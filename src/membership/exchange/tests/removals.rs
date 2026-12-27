@@ -745,6 +745,40 @@ fn a_device_which_a_friend_has_removed_is_not_removed_again() {
     assert_eq!(trusted_by(&mut owner), [OWNER, PEER, FRIEND]);
 }
 
+/// There is no room to keep the removal, so what others have changed cannot take effect through it yet. The list
+/// which it signs must not have the new key all the same: a removal of an honest device by that key is waiting,
+/// and would count as soon as this device goes on to that list.
+#[test]
+fn a_removal_without_room_is_not_signed_with_a_new_key() {
+    const HELPER: u8 = 9;
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, LOST, HELPER, true));
+    let history = with(history, |head| join(head, OWNER, 5, false));
+    let history = with(history, |head| join(head, OWNER, 6, false));
+    let base = history.last().unwrap();
+    let mut owner = Device::new(OWNER, &history);
+    let ways: Vec<_> = (20..26).map(|new| join(base, LOST, new, true)).collect();
+    owner.store().append(&ways).unwrap();
+    removes(&mut owner, 5);
+    let joined = join(&latest_own(&mut owner), HELPER, 12, true);
+    owner.store().append(&[joined]).unwrap();
+    removes(&mut owner, 6);
+    let gone = remove(&latest_own(&mut owner), 12, PEER);
+    owner.store().append(&[gone]).unwrap();
+
+    let store = owner.store();
+    let removal = change::removal(store, &device(OWNER), key(HELPER)).unwrap();
+    let last = removal.revisions.last().unwrap().body();
+    assert!(last.members.iter().all(|member| member.key != key(12)));
+    assert_eq!(removal.trusted, [OWNER, PEER, LOST].map(key).into());
+    assert_eq!(
+        store.append(&removal.revisions),
+        Err(StoreError::TooManyBranches)
+    );
+    assert!(!owner.trusts(HELPER) && owner.trusts(PEER));
+}
+
 /// The second key is out already, but the own removal of it stands after the new key which it had let in. So that key
 /// would come in with the own version as soon as the first one is out. It does not, because the second one is taken
 /// out at the earlier place as well. Otherwise nobody could remove the first key, if there is not much room.
