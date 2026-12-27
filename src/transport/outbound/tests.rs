@@ -676,7 +676,8 @@ fn a_writer_goes_on_while_the_reader_of_its_end_waits() {
 }
 #[test]
 fn a_waiting_reader_wakes_when_its_end_is_shut_down_and_when_the_peer_is() {
-    for own in [true, false] {
+    // On Windows the first one also needs the relay, which closes the connection in reply.
+    for (own, which) in [(true, "its own end"), (false, "the end of the peer")] {
         let h = Harness::new();
         let ((mut ar, _aw, ag), (_br, _bw, bg)) = patient_pair(&h);
         let (done, ended) = mpsc::sync_channel(1);
@@ -691,9 +692,22 @@ fn a_waiting_reader_wakes_when_its_end_is_shut_down_and_when_the_peer_is() {
             drop(bg);
             ag
         };
-        let read = ended.recv_timeout(SOON).expect("the reader sleeps on");
-        assert!(matches!(read, Ok(0) | Err(_)));
+        let read = ended.recv_timeout(SOON).unwrap_or_else(|error| {
+            panic!("the reader sleeps on after {which} was shut down: {error}")
+        });
+        assert!(matches!(read, Ok(0) | Err(_)), "{which}: {read:?}");
         drop(kept);
+    }
+}
+/// See [`RelayLifetime`]. The failure itself is rare and only on Windows.
+#[test]
+fn all_parts_of_a_connection_share_one_handle_of_the_socket() {
+    let h = Harness::new();
+    let (a, b) = h.pair(false);
+    for (reader, _writer, lifetime) in [a.unwrap(), b.unwrap()] {
+        assert!(Arc::ptr_eq(&reader.0.socket, &lifetime.0));
+        let mut stream = reader.0.stream.lock().unwrap();
+        assert!(Arc::ptr_eq(&stream.network().unwrap().socket, &lifetime.0));
     }
 }
 #[test]
