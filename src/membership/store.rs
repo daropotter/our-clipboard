@@ -40,7 +40,8 @@
 //! this store.
 use super::{
     chain::{
-        Chain, ChainError, ChainPolicy, JoinGrants, MAX_CHAIN_BYTES, Rejection, Revoked, Status,
+        Chain, ChainError, ChainPolicy, JoinGrants, MAX_CHAIN_BYTES, MAX_UNKEPT, Rejection,
+        Revoked, Status, Unkept,
     },
     *,
 };
@@ -76,7 +77,8 @@ const FIRST_SCHEMA_VERSION: i64 = 1;
 /// Those of version 2.
 const REVOKED_TABLES: &str = "CREATE TABLE removals (id BLOB PRIMARY KEY NOT NULL);
     CREATE TABLE unkept (
-        gone BLOB NOT NULL, known BLOB NOT NULL, PRIMARY KEY (gone, known)
+        gone BLOB NOT NULL, known BLOB NOT NULL, removal BLOB NOT NULL,
+        PRIMARY KEY (gone, known, removal)
     );
     PRAGMA user_version=2;";
 pub(crate) const DIRECTORY: &str = "membership";
@@ -301,9 +303,10 @@ fn digest_of(head: RevisionId, ids: &BTreeSet<RevisionId>, revoked: &Revoked) ->
         }
     }
     content.extend((revoked.unkept.len() as u64).to_be_bytes());
-    for (gone, known) in &revoked.unkept {
-        content.extend(gone);
-        content.extend(known.0);
+    for unkept in &revoked.unkept {
+        content.extend(unkept.gone);
+        content.extend(unkept.known.0);
+        content.extend(unkept.removal.0);
     }
     hash(DIGEST_DOMAIN, &content)
 }
@@ -359,14 +362,9 @@ fn settle(
     before: &Revoked,
 ) -> (RevisionId, Revoked) {
     let ids: BTreeSet<RevisionId> = kept.iter().map(id_of).collect();
+    let before = &before.with_kept(&ids);
     // As it can be written down, because the next start has nothing else to judge by.
-    let revoke = |at| {
-        let mut revoked = chain.revoke(head, at, before);
-        let unkept = chain.unkept(&ids, revoked.removals.difference(&ids));
-        revoked.unkept.extend(unkept);
-        revoked.removals.retain(|id| ids.contains(id));
-        revoked
-    };
+    let revoke = |at| chain.as_kept(chain.revoke(head, at, before), &ids);
     let (mut at, mut revoked) = (head, before.clone());
     loop {
         let next = advance(chain, kept, at, &revoked);
@@ -442,17 +440,23 @@ fn read_ids(connection: &Connection, sql: &str) -> Result<BTreeSet<RevisionId>, 
     Ok(ids)
 }
 
-/// Those of the removals which were not kept. Each names another member at some revision of one history.
-fn read_unkept(connection: &Connection) -> Result<BTreeSet<([u8; 32], RevisionId)>, StoreError> {
+/// Those of the removals which were not kept.
+fn read_unkept(connection: &Connection) -> Result<BTreeSet<Unkept>, StoreError> {
     let corrupt = |_| StoreError::InvalidState;
-    let sql = "SELECT gone,known FROM unkept";
+    let sql = "SELECT gone,known,removal FROM unkept";
     let mut statement = connection.prepare(sql).map_err(corrupt)?;
-    let rows = statement
-        .query_map([], |row| Ok((row.get(0)?, RevisionId(row.get(1)?))))
-        .map_err(corrupt)?;
+    let read = |row: &rusqlite::Row<'_>| {
+        Ok(Unkept {
+            gone: row.get(0)?,
+            known: RevisionId(row.get(1)?),
+            removal: RevisionId(row.get(2)?),
+        })
+    };
+    let rows = statement.query_map([], read).map_err(corrupt)?;
     let mut unkept = BTreeSet::new();
     for row in rows {
-        if unkept.len() == MAX_REVISIONS * MAX_MEMBERS || !unkept.insert(row.map_err(corrupt)?) {
+        let most = MAX_REVISIONS * (MAX_MEMBERS + MAX_UNKEPT);
+        if unkept.len() == most || !unkept.insert(row.map_err(corrupt)?) {
             return Err(StoreError::InvalidState);
         }
     }
@@ -473,8 +477,12 @@ fn is_consistent(chain: &Chain<'_>, head: RevisionId, revoked: &Revoked) -> bool
         (chain.revision(id)).is_some_and(|body| body.members.iter().any(|m| m.key == *key))
     };
     revoked.removals.iter().all(|id| is_removal(*id))
-        && (revoked.unkept.iter())
-            .all(|(gone, known)| chain.lineage(*known).any(|id| was_member(id, gone)))
+        && revoked.unkept.iter().all(|unkept| {
+            let is_kept =
+                unkept.removal != unkept.known && chain.revision(unkept.removal).is_some();
+            let mut before = chain.lineage(unkept.known);
+            !is_kept && before.any(|id| was_member(id, &unkept.gone))
+        })
         && chain.revoke(head, head, revoked) == *revoked
 }
 
@@ -623,7 +631,7 @@ fn require_accepted<'a>(
     }
 }
 
-/// `added` are the new ones among `ids`. What is revoked already is left as it is.
+/// `added` are the new ones among `ids`.
 fn insert(
     connection: &Connection,
     added: &[Revision],
@@ -640,10 +648,11 @@ fn insert(
     for id in &revoked.removals {
         connection.execute("INSERT OR IGNORE INTO removals VALUES (?1)", params![id.0])?;
     }
-    for (gone, known) in &revoked.unkept {
+    connection.execute("DELETE FROM unkept", [])?;
+    for unkept in &revoked.unkept {
         connection.execute(
-            "INSERT OR IGNORE INTO unkept VALUES (?1,?2)",
-            params![gone, known.0],
+            "INSERT INTO unkept VALUES (?1,?2,?3)",
+            params![unkept.gone, unkept.known.0, unkept.removal.0],
         )?;
     }
     connection.execute(
