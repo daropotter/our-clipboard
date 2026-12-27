@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     freshness,
-    transport::outbound::{self, AccessToken, ApprovedPair},
+    transport::outbound::{self, AccessToken, ApprovedPair, RelayError},
 };
 use std::{
     fs,
@@ -163,7 +163,7 @@ impl Farewell {
         }))
     }
 
-    /// These members know it now. Returns the others. If the file is about something else meanwhile, or
+    /// These members know it now, or have removed this device themselves. Returns the others. If the file is about something else meanwhile, or
     /// is not there any more, there are none.
     pub fn heard(
         profile: &Path,
@@ -186,6 +186,18 @@ impl Farewell {
             farewell.save(profile)?;
         }
         Ok(left)
+    }
+
+    /// The members of another group than this one which have not said that they know. Leaving this one as well
+    /// drops the notice for them.
+    pub fn waiting(
+        profile: &Path,
+        owner: [u8; 32],
+        group: GroupId,
+    ) -> Result<Vec<[u8; 32]>, StoreError> {
+        let earlier = Self::load(profile, owner)?.filter(|farewell| farewell.group != group);
+        let goodbye = earlier.and_then(|farewell| farewell.goodbye);
+        Ok(goodbye.map_or(Vec::new(), |goodbye| goodbye.peers))
     }
 
     pub fn discard(profile: &Path) -> Result<(), StoreError> {
@@ -271,6 +283,10 @@ pub(crate) struct Met {
     pub older: Vec<[u8; 32]>,
     /// For them the notice is about an earlier membership of this device.
     pub later: Vec<[u8; 32]>,
+    /// They have removed this device already, so they never take the notice, and need not.
+    pub removed: Vec<[u8; 32]>,
+    /// Why nobody could be met at all, if that was because of the relay.
+    pub trouble: Option<RelayError>,
 }
 pub(crate) struct Relay<'a> {
     pub url: &'a str,
@@ -281,28 +297,39 @@ enum Heard {
     Yes,
     TooOld,
     OfEarlier,
+    Removed,
 }
 impl Goodbye {
-    /// Looks for all members at once, until each of them has said that it knows, the time is over, or
-    /// the user has cancelled it.
+    /// Looks for all members at once, until each of them has said that it knows, the time is over, the relay
+    /// refuses this device, or the user has cancelled it.
     pub fn tell(
         &self,
         identity: &Arc<DeviceIdentity>,
         relay: &Relay<'_>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Met {
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop, joined) = (Arc::new(AtomicBool::new(false)), Arc::default());
         let until = Instant::now() + TELL_FOR;
         let mut all = Met::default();
+        let mut last = None;
         thread::scope(|scope| {
             let (sender, met) = mpsc::channel();
             for peer in &self.peers {
-                let (sender, stop) = (sender.clone(), stop.clone());
+                let (sender, stop, joined) = (sender.clone(), stop.clone(), &joined);
                 scope.spawn(move || {
                     while !stop.load(Ordering::Relaxed) && Instant::now() < until {
-                        if let Some(heard) = self.meet(identity, relay, *peer, &stop, until) {
-                            let _ = sender.send((*peer, heard));
-                            return;
+                        let heard = self.meet(identity, relay, *peer, (&stop, joined), until);
+                        match heard {
+                            Ok(None) => {}
+                            // The attempt was only cut off.
+                            Err(_) if stop.load(Ordering::Relaxed) => return,
+                            Ok(Some(heard)) => {
+                                let _ = sender.send(Ok((*peer, heard)));
+                                return;
+                            }
+                            Err(error) => {
+                                let _ = sender.send(Err(error));
+                            }
                         }
                         thread::sleep(RETRY_DELAY);
                     }
@@ -315,25 +342,37 @@ impl Goodbye {
                     stop.store(true, Ordering::Relaxed);
                 }
                 match met.recv_timeout(Duration::from_millis(50)) {
-                    Ok((peer, Heard::Yes)) => all.told.push(peer),
-                    Ok((peer, Heard::TooOld)) => all.older.push(peer),
-                    Ok((peer, Heard::OfEarlier)) => all.later.push(peer),
+                    Ok(Ok((peer, Heard::Yes))) => all.told.push(peer),
+                    Ok(Ok((peer, Heard::TooOld))) => all.older.push(peer),
+                    Ok(Ok((peer, Heard::OfEarlier))) => all.later.push(peer),
+                    Ok(Ok((peer, Heard::Removed))) => all.removed.push(peer),
+                    // To try again cannot help. No absent member causes either of them.
+                    Ok(Err(error @ (RelayError::Authentication | RelayError::Configuration))) => {
+                        all.trouble = Some(error);
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    Ok(Err(error)) => last = Some(error),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         });
+        // Whoever was in a room there has only not found the member.
+        if !joined.load(Ordering::Relaxed) {
+            all.trouble = all.trouble.or(last);
+        }
         all
     }
 
+    /// None if the member was not met, or has not answered.
     fn meet(
         &self,
         identity: &Arc<DeviceIdentity>,
         relay: &Relay<'_>,
         peer: [u8; 32],
-        stop: &Arc<AtomicBool>,
+        (stop, joined): (&Arc<AtomicBool>, &Arc<AtomicBool>),
         until: Instant,
-    ) -> Option<Heard> {
+    ) -> Result<Option<Heard>, RelayError> {
         let control = outbound::SetupControl {
             until,
             cancel: stop.clone(),
@@ -341,9 +380,9 @@ impl Goodbye {
         };
         let patience = outbound::Patience {
             tcp_wait: TCP_WAIT,
-            joined: Arc::default(),
+            joined: joined.clone(),
         };
-        let pair = ApprovedPair::in_group(identity.clone(), self.notice.group, peer).ok()?;
+        let pair = ApprovedPair::in_group(identity.clone(), self.notice.group, peer)?;
         let (mut input, mut output, _guard) = outbound::connect_pair_controlled(
             &pair,
             relay.url,
@@ -351,10 +390,9 @@ impl Goodbye {
             relay.outer.clone(),
             Some(&control),
             Some(&patience),
-        )
-        .ok()?;
-        if outbound::group_version(&input).ok()? < 3 {
-            return Some(Heard::TooOld);
+        )?;
+        if outbound::group_version(&input)? < 3 {
+            return Ok(Some(Heard::TooOld));
         }
         let (goodbye, (sender, told)) = (self.clone(), mpsc::sync_channel(1));
         // Dropping the guard ends the transport, and with it this thread.
@@ -364,17 +402,18 @@ impl Goodbye {
             let _ = sender.send(match said {
                 Ok(Answer::Stored) => Some(Heard::Yes),
                 Ok(Answer::NoEffect) => Some(Heard::OfEarlier),
+                Ok(Answer::Removed) => Some(Heard::Removed),
                 _ => None,
             });
         });
         while !stop.load(Ordering::Relaxed) && Instant::now() < until {
             match told.recv_timeout(Duration::from_millis(25)) {
-                Ok(heard) => return heard,
+                Ok(heard) => return Ok(heard),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
             }
         }
-        None
+        Ok(None)
     }
 }
 #[cfg(test)]

@@ -563,20 +563,27 @@ fn a_device_which_has_left_hears_from_each_running_member_that_it_knows() {
     let left = farewell::leave(leaver.1.path(), leaver.open(), &identity).unwrap();
     let ends = relay.ends();
     let goodbye = left.goodbye.unwrap();
-    // The second time it is no news to anybody.
-    for _ in 0..2 {
+    let tell = || {
         let mut met = goodbye.tell(&identity, &ends, || false);
         met.told.sort();
         let mut both = vec![members::key(1), members::key(2)];
         both.sort();
         assert_eq!((met.told, met.older), (both, vec![]));
-    }
+    };
+    tell();
     for client in [&a, &b] {
         client.wait("the link to c", "link_state", "ended", 1);
         assert_eq!(client.count("event", "membership_updated"), 0);
     }
     a.pause("stop a");
     b.pause("stop b");
+    // It is no news to anybody now. A member says so once in each run, and may have done that already in the first
+    // one, if the other member was faster.
+    let [a, b] = [(1, "a"), (2, "b")]
+        .map(|(seed, name)| Client::member(&relay, name, seed, &profiles[usize::from(seed) - 1]));
+    tell();
+    a.pause("stop a again");
+    b.pause("stop b again");
     for profile in &profiles[..2] {
         let store = profile.open();
         assert_eq!(store.departed().unwrap().len(), 1);
@@ -636,6 +643,96 @@ fn only_a_member_which_says_so_has_been_told_that_a_device_has_left() {
             ..Met::default()
         };
         assert_eq!(told, expected);
+    }
+}
+
+/// Whether the members have removed the device before it left or after that, they do not take its notice. It learns
+/// that from them, and does not go on looking for them.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn a_device_which_leaves_learns_that_members_have_removed_it() {
+    use crate::{
+        identity::DeviceIdentity,
+        membership::farewell::{self, Met},
+    };
+    use std::sync::Arc;
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let known = history(&[&|head| members::join(head, 1, 3, false)]);
+    let gone = members::remove(known.last().unwrap(), 1, 3);
+    let all = [&known[..], std::slice::from_ref(&gone)].concat();
+    let profiles = [1, 2].map(|seed| Profile::new(seed, &all));
+    let leaver = Profile::new(3, &known);
+    let identity = Arc::new(DeviceIdentity::from_test_seed(3));
+    let left = farewell::leave(leaver.1.path(), leaver.open(), &identity).unwrap();
+    let a = Client::member(&relay, "a", 1, &profiles[0]);
+    let b = Client::member(&relay, "b", 2, &profiles[1]);
+    let began = Instant::now();
+    let mut met = left
+        .goodbye
+        .unwrap()
+        .tell(&identity, &relay.ends(), || false);
+    met.removed.sort();
+    let mut removed = vec![members::key(1), members::key(2)];
+    removed.sort();
+    let expected = Met {
+        removed,
+        ..Met::default()
+    };
+    assert_eq!(met, expected);
+    assert!(began.elapsed() < WAIT, "it went on looking");
+    a.pause("stop a");
+    b.pause("stop b");
+}
+
+/// Otherwise it looks as if only the members were away.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn a_device_which_leaves_learns_that_the_relay_is_the_problem() {
+    use crate::{
+        identity::DeviceIdentity,
+        membership::farewell::{self, Met},
+        transport::outbound::RelayError,
+    };
+    use std::sync::Arc;
+    let _serial = members::serial();
+    let (relay, other) = (Relay::start(), Relay::start());
+    let known = history(&[&|head| members::join(head, 1, 3, false)]);
+    let leaver = Profile::new(3, &known);
+    let identity = Arc::new(DeviceIdentity::from_test_seed(3));
+    let left = farewell::leave(leaver.1.path(), leaver.open(), &identity).unwrap();
+    let goodbye = left.goodbye.unwrap();
+    let nobody = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let nobody = format!("wss://{nobody}/our-clipboard/v1");
+
+    let mut refused = relay.ends();
+    refused.token = AccessToken::from_bytes_for_test("b".repeat(64).as_bytes());
+    let mut untrusted = relay.ends();
+    untrusted.outer = other.ends().outer;
+    let mut absent = relay.ends();
+    absent.url = &nobody;
+    for (ends, trouble, ends_early) in [
+        (refused, Some(RelayError::Authentication), true),
+        (untrusted, Some(RelayError::Authentication), true),
+        (absent, Some(RelayError::Transport), false),
+        // The members are away, which is not the fault of the relay.
+        (relay.ends(), None, false),
+    ] {
+        let began = Instant::now();
+        let mut was_cancelled = false;
+        let met = goodbye.tell(&identity, &ends, || {
+            let limit = if ends_early { WAIT / 2 } else { WAIT / 6 };
+            was_cancelled = began.elapsed() > limit;
+            was_cancelled
+        });
+        let expected = Met {
+            trouble,
+            ..Met::default()
+        };
+        assert_eq!((met, was_cancelled), (expected, !ends_early));
     }
 }
 
