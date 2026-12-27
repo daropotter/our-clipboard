@@ -602,36 +602,76 @@ fn a_removal_which_is_kept_later_outlasts_its_signer() {
     }
 }
 
-/// Whoever may remove can sign as many removals of one device as it likes.
+/// Ten removals of one device, each after another pairing, and all of them after a change by that device. Once
+/// there is room for them, none of them speaks against that change.
 #[test]
-fn only_some_removals_of_one_device_are_named() {
+fn each_of_many_removals_of_one_device_can_be_kept_later() {
     let _serial = serial();
     let history = start();
     let base = history.last().unwrap();
+    let mut theirs = vec![join(base, THIEF, SPARE, true)];
+    for _ in 0..10 {
+        theirs.push(remove(theirs.last().unwrap(), OTHER, THIEF));
+        theirs.push(join(theirs.last().unwrap(), OTHER, THIEF, true));
+    }
+    theirs.pop();
+    let siblings: Vec<_> = (10..18).map(|new| join(base, OWNER, new, false)).collect();
     let directory = profile();
     let mut store = create(directory.path(), &history).unwrap();
-    let siblings: Vec<_> = (10..17).map(|new| join(base, OWNER, new, false)).collect();
-    store.append(&siblings).unwrap();
-    let (mut tip, mut last) = (join(base, OTHER, 30, false), Vec::new());
-    for round in 0..12 {
-        let beside = join(&tip, OTHER, 40, false);
-        let removal = remove(&tip, OTHER, THIEF);
-        let offered = [&last[..], &[tip.clone(), beside, removal]].concat();
-        assert_eq!(store.append(&offered), Err(E::TooManyBranches));
-        assert_eq!(
-            store.revoked().unwrap().unkept.len(),
-            (round + 1).min(MAX_UNKEPT + 1)
-        );
-        assert!(!trusts(&store, THIEF));
-        last.push(tip.clone());
-        tip = match round % 2 {
-            0 => remove(&tip, OTHER, 30),
-            _ => join(&tip, OTHER, 30, false),
-        };
-    }
+    let all = [&theirs[..], &siblings[..]].concat();
+    assert_eq!(store.append(&all), Err(E::TooManyBranches));
+    assert_eq!(store.revoked().unwrap().unkept.len(), 10);
     let entries = store.entries();
     drop(store);
-    assert_eq!(open(directory.path()).unwrap().entries(), entries);
+    let mut store = open(directory.path()).unwrap();
+    assert_eq!(store.append(&all), Err(E::TooManyBranches));
+    assert_eq!(store.entries(), entries);
+    store.append(&theirs).unwrap();
+    assert_eq!(store.head(), Ok(id_of(theirs.last().unwrap())));
+    assert!(store.revoked().unwrap().unkept.is_empty());
+    assert!(!trusts(&store, THIEF));
+}
+
+/// Whoever may remove can sign as many removals as it likes. More than a store can hold are not named.
+#[test]
+fn the_number_of_named_removals_is_limited() {
+    let history = start();
+    let base = history.last().unwrap();
+    let removal = remove(base, OTHER, THIEF);
+    let kept: BTreeSet<_> = history.iter().map(id_of).collect();
+    let all = [&history[..], std::slice::from_ref(&removal)].concat();
+    let chain = judge(group(), &all).unwrap();
+    for (before, named) in [(MAX_REVISIONS - 1, true), (MAX_REVISIONS, false)] {
+        let other = |number: usize| {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&number.to_be_bytes());
+            RevisionId(id)
+        };
+        let revoked = Revoked {
+            removals: [id_of(&removal)].into(),
+            unkept: (0..before)
+                .map(|number| Unkept {
+                    gone: key(FRIEND),
+                    known: id_of(base),
+                    removal: other(number),
+                })
+                .collect(),
+            ..Revoked::default()
+        };
+        let mut after = chain.as_kept(&revoked, &kept);
+        assert_eq!(after.unkept.len(), before + 1);
+        let new = after.unkept.iter().find(|unkept| unkept.gone == key(THIEF));
+        let expected = if named { &removal } else { base };
+        assert_eq!(new.unwrap().removal, id_of(expected));
+        // It counts in both cases, and once.
+        assert!(
+            !chain
+                .trusted_members(id_of(base), &after)
+                .contains(&key(THIEF))
+        );
+        after.removals.insert(id_of(&removal));
+        assert_eq!(chain.as_kept(&after, &kept).unkept, after.unkept);
+    }
 }
 
 /// The same if there is no room for the removal. It is not known any more then, but on what it was built is.
