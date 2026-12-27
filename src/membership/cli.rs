@@ -260,7 +260,7 @@ fn remove(
             return Err("A join is pending in this profile; see 'group show'.");
         }
     };
-    let (revision, shown) = {
+    let (revisions, shown) = {
         let chain = store.chain().map_err(|e| e.message())?;
         let list = |at: Result<RevisionId, StoreError>| {
             let body = at.map(|at| chain.revision(at)).map_err(|e| e.message())?;
@@ -300,7 +300,8 @@ fn remove(
         })?;
         // It can have members which the followed list does not have yet.
         let parent = list(Ok(removal.parent))?;
-        let body = removal.revision.body();
+        let body = (removal.revisions.last()).ok_or(StoreError::InvalidState.message())?;
+        let body = body.body();
         let label = |members: &[Member], key: &[u8; 32]| {
             let member = members.iter().find(|member| member.key == *key);
             member.map(|member| member.label.clone())
@@ -338,14 +339,15 @@ fn remove(
             lost,
             named(NEW_HERE, &new, &body.members),
         );
-        (removal.revision, shown)
+        (removal.revisions, shown)
     };
     if !confirm(&shown, "Remove the device, with EXACTLY this result?") {
         return Err("Nothing was changed.");
     }
-    let new = revision.body().id().map_err(|e| e.message())?;
-    let is_empty = revision.body().members.len() == 1;
-    store.append(&[revision]).map_err(|error| match error {
+    let last = revisions.last().ok_or(StoreError::InvalidState.message())?;
+    let new = last.body().id().map_err(|e| e.message())?;
+    let is_empty = last.body().members.len() == 1;
+    store.append(&revisions).map_err(|error| match error {
         StoreError::TooManyBranches => NOT_KEPT,
         error => error.message(),
     })?;

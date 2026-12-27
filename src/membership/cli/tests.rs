@@ -532,7 +532,8 @@ fn a_device_with_another_label_in_the_own_version_is_found_by_that_of_the_list()
     let history = [first, second, base];
     let own = members::key(1);
     let of = |seed| DeviceId::from_public_key(&members::key(seed)).fingerprint();
-    for has_decoy in [false, true] {
+    // The third time it comes back with the same label, but may not manage members any more. That is one device.
+    for (own_label, has_decoy) in [("printer", false), ("printer", true), ("device 2", false)] {
         for name in ["device 2".to_owned(), of(2)] {
             let directory = taken_out_of_the_own_list(&history, 2, "device 4", &[2], None);
             let path = directory.path();
@@ -544,9 +545,9 @@ fn a_device_with_another_label_in_the_own_version_is_found_by_that_of_the_list()
                 .find(|r| r.body().id() == Ok(last))
                 .unwrap()
                 .clone();
-            for (new, label) in [(2, "printer"), (13, "device 2")] {
+            for (new, label) in [(2, own_label), (13, "device 2")] {
                 if new == 2 || has_decoy {
-                    let mut body = members::join(&last, 12, new, true).body().clone();
+                    let mut body = members::join(&last, 12, new, false).body().clone();
                     let new = body.members.iter_mut().find(|m| m.key == members::key(new));
                     new.unwrap().label = label.into();
                     last = members::sign(body);
