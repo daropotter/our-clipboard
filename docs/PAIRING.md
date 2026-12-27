@@ -169,11 +169,20 @@ the same identity. It can also come back to this one, by a new pairing.
 - `group notify` looks for those which are left. It ends with an error (exit code 2) until the last one has said
   that it knows, and with success from then on. A member which has heard it from another one says so as
   well, when it next looks for this device. If the members meet each other, nothing depends on this command.
-- Two devices which leave at the same time cannot tell each other anything, and neither counts as told. The same
-  holds for a member which has removed this device without knowing that it has left: that one is not
-  told, but does not trust this device either.
+- **A member which has removed this device already need not be told.** The command says so when it meets that
+  member, and does not look for it again. The others stay on the list, since they may not know of the
+  removal yet.
+- Two devices which leave at the same time cannot tell each other anything, and neither counts as told. A member
+  which has left the group, or is never switched on again, never says that it knows, so `group notify` goes
+  on ending with an error. Nothing more is needed for a member which has left.
+- If the relay refuses the access token or its certificate is not trusted, the command ends at once and says
+  so. If the relay cannot be reached, it says that after the two minutes.
 - **The member list stays as it is until somebody changes it.** The next `pair` or `group remove`
   takes the device out as well, with its notice. Until then `group show` names it as having left.
+- **Use `group remove` on a member if the computer was lost or is given away**, also if it has left. The notice names
+  the last member list which the device knew. If it had changed the list shortly before and the members do not know
+  that change, they cannot tell which of its changes came before it left. What its key signs can then still count,
+  until the device is out of the list.
 - Until they are told, the others list this device and look for it. They can also use `group remove`. A
   device which nobody was told about can join the same group again only after that.
 - If the last member leaves which may manage members, nobody can add or remove devices any more. The
@@ -186,7 +195,7 @@ the same identity. It can also come back to this one, by a new pairing.
 | --- | --- |
 | Its identity, peer approvals and their counters | They do not belong to the group |
 | The directory of the group in `state/` | Counters without any text or name. A later copy in the same group must not count as an old one |
-| `membership/farewell` | The notice and the keys of the members which have not said that they know, until there are none or the device leaves another group |
+| `membership/farewell` | The notice and the keys of the members which have not said that they know, until there are none or the device leaves another group. The question of `group leave` warns of that |
 | `membership/membership.lock` and the pairing counts | As without a group |
 
 The member list and its history are deleted. Texts were never on disk.

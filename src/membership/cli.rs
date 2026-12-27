@@ -403,6 +403,14 @@ fn leave(
                 "\nWARNING: this is the last device which manages members. Nobody can add or remove a device afterwards.",
             );
         }
+        let waiting = Farewell::waiting(profile, own, store.group()).map_err(|e| e.message())?;
+        if !waiting.is_empty() {
+            shown.push_str(DROPS_NOTICE);
+            for key in &waiting {
+                let fingerprint = DeviceId::from_public_key(key).fingerprint();
+                write!(shown, "\n  {fingerprint}").expect("String write cannot fail");
+            }
+        }
         shown
     };
     if !confirm(&shown, "Leave this group?") {
@@ -412,9 +420,17 @@ fn leave(
     Ok(farewell.goodbye)
 }
 
-const NOTIFY_LATER: &str = "The other members do not know it yet: they still list this device and look for it. Tell them with 'our-clipboard group notify --relay URL' while the client of one of them is running, or let one which manages members use 'group remove'.";
+const DROPS_NOTICE: &str = "\nWARNING: this device had left another group before, and leaving this one drops its notice for that. Tell the others first with 'our-clipboard group notify --relay URL'. These have not said that they know:";
+
+/// It can also be said when an earlier run has told somebody, or when the ones which are left will never answer.
+const NOTIFY_LATER: &str = "Not every member has said that it knows that this device has left. One which does not know it still lists this device and looks for it. Tell it with 'our-clipboard group notify --relay URL' while its client is running, or let a member which manages members use 'group remove'. One which has removed this device already, or has left the group itself, may never say so. Nothing more is needed for that one.";
 
 const NOTIFY_REST: &str = "Not every member has said that it knows. Those which were told pass it on when they meet the others. 'our-clipboard group notify --relay URL' tells the rest while their clients are running, and is needed only if they do not meet.";
+
+/// Before the message about the relay.
+const RELAY_TROUBLE: &str = "The members were not looked for to the end, because the relay could not be used. The notice is kept. Repeat 'our-clipboard group notify --relay URL' once this is solved:";
+
+const NOBODY_LEFT: &str = "Nobody is left to tell for the group which this device left last.";
 
 /// What `notify` has to do. None once every member has said that it knows, which is what whoever repeats the
 /// command waits for.
@@ -435,12 +451,15 @@ fn told(
     notice: &LeaveNotice,
     met: &Met,
 ) -> Result<(String, Option<&'static str>), &'static str> {
-    let rest = Farewell::heard(profile, own, notice, &met.told).map_err(|e| e.message())?;
+    let done = [&met.told[..], &met.removed].concat();
+    let rest = Farewell::heard(profile, own, notice, &done).map_err(|e| e.message())?;
     let line = |key: &[u8; 32]| {
         let why = if met.older.contains(key) {
             "  (has an earlier version, which cannot be told; use 'group remove' on a member)"
         } else if met.later.contains(key) {
             "  (says that this device was paired again since)"
+        } else if met.removed.contains(key) {
+            "  (has removed this device already)"
         } else {
             ""
         };
@@ -450,11 +469,18 @@ fn told(
         [] => String::new(),
         keys => format!("{title}{}\n", keys.iter().map(line).collect::<String>()),
     };
-    let shown = list("Told:", &met.told) + &list("Not told:", &rest);
+    let shown = list("Told:", &met.told)
+        + &list("Need not be told:", &met.removed)
+        + &list("Not told:", &rest);
     Ok(match (&rest[..], &met.told[..]) {
+        ([], []) => (shown + NOBODY_LEFT, None),
         ([], _) => (
             format!("{shown}The next change of their member list takes this device out."),
             None,
+        ),
+        _ if met.trouble.is_some() => (
+            format!("{shown}{RELAY_TROUBLE}\n"),
+            met.trouble.map(|error| error.message()),
         ),
         (_, []) => (shown, Some(NOTIFY_LATER)),
         _ => (shown, Some(NOTIFY_REST)),
@@ -565,7 +591,7 @@ fn run_in(args: &[String], terminal: bool) -> Result<String, &'static str> {
             )
         } else {
             let Some(goodbye) = still_to_tell(&profile, own)? else {
-                return Ok("No member is waiting to hear that this device has left.".to_owned());
+                return Ok(NOBODY_LEFT.to_owned());
             };
             (Some(goodbye), "This device has left that group before.")
         };

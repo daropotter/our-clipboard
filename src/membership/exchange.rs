@@ -665,6 +665,8 @@ pub enum Answer {
     Refused,
     /// It has judged it, and it changes nothing: that membership was over, and there is a later one.
     NoEffect,
+    /// It takes no notice any more, because it has removed the device which wants to tell that it has left.
+    Removed,
     /// It does not count as told, because it only tells as well or was the one to learn something.
     Nothing,
 }
@@ -751,6 +753,10 @@ fn learn(
 /// A device which has left tells a member so, in the messages of [`meet_with`]. It presents itself at its own
 /// admission, of `height`, which every member knows that still lists it. What the member says is not
 /// stored.
+///
+/// A member which has removed this device in the meantime only tells it that: see [`dismiss`]. It will never
+/// say that it knows the notice, but it does not need it either. This is its own word about itself, so
+/// nothing of it is taken for what other members think.
 pub fn say_goodbye(
     notice: &LeaveNotice,
     height: u64,
@@ -759,7 +765,36 @@ pub fn say_goodbye(
     output: &mut impl Write,
 ) -> Result<Answer> {
     let ends = (&notice.device, peer);
-    tell_of(notice, height, ends, |_| Ok(false), input, output)
+    let mut is_out = false;
+    let look = |told: &Told| {
+        is_out = takes_out(notice, height, &told.history);
+        Ok(false)
+    };
+    let answer = tell_of(notice, height, ends, look, input, output)?;
+    Ok(match answer {
+        Answer::Nothing if is_out => Answer::Removed,
+        answer => answer,
+    })
+}
+
+/// Whether one of these removals ends the membership which the notice is about. A removal which is not later than
+/// that, by `height`, has ended an earlier one: then the member has only not heard of the new pairing yet.
+fn takes_out(notice: &LeaveNotice, height: u64, history: &[Revision]) -> bool {
+    let lists = |revision: &Revision| {
+        let mut members = revision.body().members.iter();
+        members.any(|member| member.key == notice.device)
+    };
+    history.iter().any(|removal| {
+        let body = removal.body();
+        body.kind == RevisionKind::Remove
+            && body.group == Some(notice.group)
+            && body.height > height
+            && !lists(removal)
+            && history.iter().any(|before| {
+                lists(before) && (before.body().id()).is_ok_and(|id| body.parents == [id])
+            })
+            && removal.verify_signatures().is_ok()
+    })
 }
 
 fn tell_of(

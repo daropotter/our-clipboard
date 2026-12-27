@@ -649,6 +649,15 @@ fn a_device_leaves_only_after_it_was_told_what_that_means() {
             assert!(shown.contains(&fingerprint(&members::key(2))));
             assert_eq!(waits(), goodbye.peers);
         }
+        // The relay is what the user has to look at, and nothing is forgotten.
+        let refused = Met {
+            trouble: Some(outbound::RelayError::Authentication),
+            ..Met::default()
+        };
+        let (shown, left) = told(path, own, notice, &refused).unwrap();
+        assert_eq!(left, Some(outbound::RelayError::Authentication.message()));
+        assert!(shown.contains(RELAY_TROUBLE) && !shown.contains("Told:\n"));
+        assert_eq!(waits(), goodbye.peers);
         // Each of them has to say so, and the command names them.
         for (count, peer) in goodbye.peers.iter().enumerate() {
             let met = Met {
@@ -669,6 +678,69 @@ fn a_device_leaves_only_after_it_was_told_what_that_means() {
         // So the next `notify` has nothing to do and does not fail.
         assert!(still_to_tell(path, own).unwrap().is_none());
     }
+}
+
+/// It does not list this device any more, but another member may not know that.
+#[test]
+fn a_member_which_has_removed_the_device_need_not_be_told() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, false);
+    let third = members::join(&second, 1, 3, true);
+    let own = members::key(1);
+    let directory = group_of(&[first, second, third]);
+    let path = directory.path();
+    let goodbye = leave(path, &device(1), |_, _| true).unwrap().unwrap();
+    let fingerprint = |key: &[u8; 32]| DeviceId::from_public_key(key).fingerprint();
+    let [one, other] = goodbye.peers[..] else {
+        panic!("{} peers", goodbye.peers.len());
+    };
+    for (peer, rest) in [(one, vec![other]), (other, vec![])] {
+        let met = Met {
+            removed: vec![peer],
+            ..Met::default()
+        };
+        let (shown, left) = told(path, own, &goodbye.notice, &met).unwrap();
+        let line = format!("{}  (has removed this device already)", fingerprint(&peer));
+        assert!(shown.contains(&line) && !shown.contains("Told:\n"));
+        assert_eq!(shown.contains("Not told:"), !rest.is_empty());
+        assert_eq!(shown.contains(NOBODY_LEFT), rest.is_empty());
+        assert_eq!(left, (!rest.is_empty()).then_some(NOTIFY_LATER));
+        let waits = still_to_tell(path, own).unwrap();
+        assert_eq!(waits.map_or(vec![], |goodbye| goodbye.peers), rest);
+    }
+}
+
+/// Only the last notice is kept, so the question says whom that leaves without one.
+#[test]
+fn leaving_another_group_warns_of_a_notice_which_nobody_has_heard() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let directory = group_of(&[first.clone(), members::join(&first, 1, 2, false)]);
+    let (path, own) = (directory.path(), members::key(1));
+    let peer = DeviceId::from_public_key(&members::key(2)).fingerprint();
+    let warned = |leaves: bool| {
+        let mut shown = String::new();
+        let left = leave(path, &device(1), |text, _| {
+            shown = text.to_owned();
+            leaves
+        });
+        assert_eq!(left.is_ok(), leaves);
+        let warned = shown.contains(DROPS_NOTICE);
+        assert_eq!(warned, shown.contains(&format!("know:\n  {peer}")));
+        warned
+    };
+    assert!(!warned(true));
+    create(path, &device(1), "Mine", "").unwrap();
+    assert!(warned(false));
+    // The notice can still be told from within the next group, as the question says.
+    let goodbye = still_to_tell(path, own).unwrap().unwrap();
+    let met = Met {
+        told: goodbye.peers.clone(),
+        ..Met::default()
+    };
+    told(path, own, &goodbye.notice, &met).unwrap();
+    assert!(!warned(true));
 }
 
 /// Another member managed the group before. That is no news which this device could tell.

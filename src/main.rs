@@ -76,7 +76,7 @@ fn help() -> String {
     if cfg!(feature = "os-keyring") {
         text.push_str("\n\nIdentity (system credential store):\n  identity init [--profile name]\n  identity show [--profile name]\n  peer --help    Explicit local peer trust/show commands; EXPERIMENTAL upgrade to a group");
         text.push_str(
-            "\n  group --help   EXPERIMENTAL group of devices: create, show, remove\n  pair --help    EXPERIMENTAL adding of a device to a group with a six-digit code",
+            "\n  group --help   EXPERIMENTAL group of devices: create, show, remove, leave, notify\n  pair --help    EXPERIMENTAL adding of a device to a group with a six-digit code",
         );
     }
     text

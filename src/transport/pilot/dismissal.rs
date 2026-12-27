@@ -100,7 +100,7 @@ impl Dismissal {
             let first = match answer {
                 Some(Answer::Stored) => self.told.insert(search.end),
                 Some(Answer::Refused) => self.refused.insert(search.end),
-                Some(Answer::NoEffect | Answer::Nothing) | None => false,
+                Some(Answer::NoEffect | Answer::Removed | Answer::Nothing) | None => false,
             };
             // One which has left knows it, so that is no news to the user here.
             let was_removed = (self.due.iter())
