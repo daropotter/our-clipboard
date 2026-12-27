@@ -132,7 +132,9 @@ So it also works for a computer which is lost or switched off.
   it cannot check the way there; it then says so at each start, and its own list stays as it is.
   A group of which only one device is left has no client which could tell it.
 - If the device was paired again and the member had not heard of that, it is the member which learns it.
-- The device returns only by a new pairing.
+- The device returns only by a new pairing. Any member which is still trusted and may add devices can do that. **So
+  look through `group show` after removing a lost or hostile device, and also remove every other device of
+  the same owner.** Otherwise that one can bring it back.
 - If two members change the list without knowing of each other's change, the group splits, as when two members
   [add devices](#what-joining-means). A removal still counts on both sides.
 - No device can remove itself, and one which may not manage members can remove nobody.
@@ -215,8 +217,9 @@ It stores each removal together with whether it has applied it, because the orde
   hearing of the removal is on the other side of a split then.
 - **A device which the removed one had added in time stays a member**, also if it is only another key of the
   same owner. If the one who removed the other one had it in the list already, it is a member like any other, and
-  with the right to add devices it can pair the removed one again. Look at the list after a removal, and
-  remove such a device as well.
+  with the right to add devices it can pair the removed one again. **Whoever removes a lost or hostile device has
+  to look through `group show` and also remove every other device of the same owner. Otherwise that one can
+  bring it back.**
 - **Two devices with the same member list can therefore trust different devices**, if one had heard of a
   removal in time and the other one had not. Nobody can tell afterwards which of the two is right. They
   then share nothing with each other (`membership_conflict`), because the one would pass on the text of the
