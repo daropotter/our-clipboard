@@ -1001,6 +1001,10 @@ impl MembershipStore {
     ) -> Result<(), StoreError> {
         let paths = Paths::new(profile);
         let _lock = freshness::lock_file(&paths.directory, LOCK)?;
+        // It has joined a group since then. The next start judges that store as usual.
+        if private_file(&paths.database)? {
+            return Err(StoreError::Busy);
+        }
         match read_record(&paths, &owner)? {
             None => Ok(()),
             Some(recorded) if recorded == group => erase_files(&paths),
