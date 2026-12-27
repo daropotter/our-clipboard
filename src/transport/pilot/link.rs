@@ -4,10 +4,14 @@ use super::status::State as StatusState;
 use super::wire::Version;
 use super::writer::{Queued, Writer};
 use super::*;
-use crate::freshness::{Reach, WallClock};
-use crate::membership::exchange::Contents;
+use crate::{
+    freshness::{Reach, WallClock},
+    membership::exchange::Contents,
+    wait::Bell,
+};
 use outbound::{RelayError, RelayLifetime, RelayParts};
 use std::sync::{
+    OnceLock,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     mpsc::{Receiver, SyncSender},
 };
@@ -57,6 +61,8 @@ pub(super) struct Link {
     /// None for an approved pair, whose context follows from the two keys.
     pub context: Option<Context>,
     pub version: Version,
+    /// Rung after each frame which is put into `incoming`, once the session has set it.
+    pub bell: Arc<OnceLock<Bell>>,
     /// So many messages find no room next, whether or not there is some.
     #[cfg(test)]
     pub refuses: std::cell::Cell<u32>,
@@ -66,6 +72,7 @@ fn read_frames(
     version: Version,
     incoming: SyncSender<Incoming>,
     failed: Arc<AtomicU8>,
+    bell: Arc<OnceLock<Bell>>,
 ) {
     loop {
         let frame = wire::read_frame(&mut input, version);
@@ -74,7 +81,11 @@ fn read_frames(
         if let Err(error) = frame.as_ref() {
             failed.fetch_max(code(*error), Ordering::Relaxed);
         }
-        if incoming.send(frame).is_err() || stop {
+        let taken = incoming.send(frame).is_ok();
+        if let Some(bell) = bell.get() {
+            bell.ring();
+        }
+        if !taken || stop {
             break;
         }
     }
@@ -119,6 +130,8 @@ impl Link {
         let (incoming_tx, incoming) = mpsc::sync_channel(1);
         let fault = Arc::new(AtomicU8::new(0));
         let failed = fault.clone();
+        let bell = Arc::<OnceLock<Bell>>::default();
+        let rung = bell.clone();
         thread::spawn(move || {
             let mut input = input;
             let peer = Hello::receive(&mut input);
@@ -126,7 +139,7 @@ impl Link {
             if hello_tx.send(peer).is_err() || !valid {
                 return;
             }
-            read_frames(input, Version::First, incoming_tx, failed);
+            read_frames(input, Version::First, incoming_tx, failed, rung);
         });
         let hello = await_setup(&hello_rx, HELLO_LIMIT, control).ok_or(Error::Io)??;
         if expected.is_some_and(|e| !same_peer(e, hello.peer)) {
@@ -144,6 +157,7 @@ impl Link {
                 told,
                 context: None,
                 version: Version::First,
+                bell,
                 #[cfg(test)]
                 refuses: Default::default(),
             },
@@ -174,7 +188,9 @@ impl Link {
         let (incoming_tx, incoming) = mpsc::sync_channel(1);
         let fault = Arc::new(AtomicU8::new(0));
         let failed = fault.clone();
-        thread::spawn(move || read_frames(input, version, incoming_tx, failed));
+        let bell = Arc::<OnceLock<Bell>>::default();
+        let rung = bell.clone();
+        thread::spawn(move || read_frames(input, version, incoming_tx, failed, rung));
         Ok((
             Self {
                 incoming,
@@ -187,6 +203,7 @@ impl Link {
                 told,
                 context: Some(context),
                 version,
+                bell,
                 #[cfg(test)]
                 refuses: Default::default(),
             },
@@ -559,7 +576,13 @@ mod tests {
         let (incoming_tx, incoming) = mpsc::sync_channel(1);
         let input = Flood(read.clone());
         let reader = thread::spawn(move || {
-            read_frames(input, Version::Second, incoming_tx, Default::default())
+            read_frames(
+                input,
+                Version::Second,
+                incoming_tx,
+                Default::default(),
+                Default::default(),
+            )
         });
         for taken in 1..=5 {
             let frame = incoming.recv_timeout(Duration::from_secs(10)).unwrap();
