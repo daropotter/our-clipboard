@@ -1,5 +1,6 @@
 //! Whether a client could start with its settings while nobody is there to type or to confirm
-//! anything. Nothing is started, connected or written, and the clipboard is not opened.
+//! anything. Nothing is started or connected, and the clipboard is not opened. Nothing is written either,
+//! except that a leave of the group which was interrupted is finished.
 use super::*;
 use crate::freshness::{PeerStateStatus, StateError};
 
@@ -121,9 +122,10 @@ fn in_a_group(
     directory: &Path,
     owner: Arc<crate::identity::DeviceIdentity>,
 ) -> std::result::Result<(), &'static str> {
-    use crate::membership::store::{MembershipStore, StoreError};
-    match MembershipStore::open(directory, owner.public_key()) {
-        Ok(store) => {
+    use crate::membership::{pending::LocalGroup, store::StoreError};
+    // As the client does it: a device which was interrupted while it left the group is no member.
+    match LocalGroup::open(directory, owner.public_key()) {
+        Ok(LocalGroup::Member(store)) => {
             let own = owner.public_key();
             let member = group::Member::new(owner, store)?;
             let peers = member.standing().map_err(|_| UNREADABLE)?.peers;
@@ -132,6 +134,7 @@ fn in_a_group(
             }
             usable_state(PeerState::inspect_group(directory, own, member.group().0))
         }
+        Ok(_) => Err(StoreError::NotInitialized.message()),
         // By a client, or by a pairing which can still be cancelled.
         Err(StoreError::Busy) => Err(GROUP_IN_USE),
         Err(error) => Err(error.message()),
@@ -252,6 +255,22 @@ mod tests {
             let alone = in_a_group(profile.path(), owner());
             assert_eq!(alone.is_ok(), member, "{alone:?}");
         }
+        // One which a member has removed learns here already what it would find in its log.
+        let removed = members::profile();
+        let genesis = members::genesis();
+        let join = members::join(&genesis, members::OWNER, 2, false);
+        let gone = members::remove(&join, members::OWNER, 2);
+        let mut store = crate::membership::store::MembershipStore::initialize(
+            removed.path(),
+            members::key(2),
+            members::group(),
+            &[genesis, join],
+        )
+        .unwrap();
+        store.append(&[gone]).unwrap();
+        drop(store);
+        let refused = in_a_group(removed.path(), Arc::new(members::device(2)));
+        assert_eq!(refused, Err(group::NO_LONGER));
         // What the client reads besides: the state of the group, and of the pairs with its members.
         let own = members::key(members::OWNER);
         let history = [
@@ -267,5 +286,38 @@ mod tests {
             damage(profile.path(), pair.unwrap_or(group));
             assert!(in_a_group(profile.path(), owner()).is_err());
         }
+    }
+    /// The store is still there, but the device has said already that it leaves.
+    #[cfg(feature = "os-keyring")]
+    #[test]
+    fn an_interrupted_leave_is_no_membership() {
+        use crate::membership::{farewell, store};
+        let _serial = members::serial();
+        let owner = Arc::new(members::device(members::OWNER));
+        let genesis = members::genesis();
+        let history = [
+            genesis.clone(),
+            members::join(&genesis, members::OWNER, 2, false),
+        ];
+        let profile = members::profile();
+        let place = profile.path().join(store::DIRECTORY);
+        // Closed again, since Windows does not let anybody read a locked file.
+        drop(members::create(profile.path(), &history).unwrap());
+        let files: Vec<_> = std::fs::read_dir(&place)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect();
+        let member = store::MembershipStore::open(profile.path(), owner.public_key()).unwrap();
+        farewell::leave(profile.path(), member, &owner).unwrap();
+        // As if it had ended before it deleted them.
+        for (path, bytes) in files {
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&path, bytes).unwrap();
+            crate::private::restrict(&path).unwrap();
+        }
+        assert!(store::MembershipStore::open(profile.path(), owner.public_key()).is_ok());
+        let refused = in_a_group(profile.path(), owner);
+        assert!(refused.unwrap_err().contains("no group membership"));
     }
 }
