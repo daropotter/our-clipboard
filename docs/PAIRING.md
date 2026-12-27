@@ -170,12 +170,12 @@ It stores each removal together with whether it has applied it, because the orde
 
 | This device learns | The removed device |
 | --- | --- |
-| of the removal, and later that the one who signed it was removed | stays out |
+| of the removal, and later that the one who signed it was removed | stays out, also if that one is paired again |
 | of both in one step | is out |
 | of the removal after it knew that the one who signed it was removed | stays a member here |
 | of the removal after the removed device was removed here as well and paired again | stays a member; the removal meant its earlier membership |
 | of the removal after the removed device has let itself in again, with another key of its own | is out |
-| of a removal which was signed by a device before that one was removed and paired again | stays a member here; the removal ended with the membership of its signer |
+| of the removal only after the one who signed it was removed and paired again | stays a member here; the removal was signed in a membership which had ended |
 
 - A removal which finds no room, because there are too many versions of the list already, is not
   kept, but still applied. What else the other device has to say counts as usual.
