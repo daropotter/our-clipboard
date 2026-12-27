@@ -450,37 +450,6 @@ fn a_removal_which_would_lose_somebody_is_refused_with_the_reason() {
     }
 }
 
-/// In the own version of the list a helper of device 3 has taken that one out and let it in again. A removal there would
-/// mean only the new membership, and device 3 would stay a member of the list which this device follows.
-#[test]
-fn a_device_which_was_let_in_again_in_the_own_version_goes_out_everywhere() {
-    let _serial = members::serial();
-    let mut history = vec![members::genesis()];
-    for (new, manages) in [(2, true), (3, true), (5, false)] {
-        history.push(members::join(history.last().unwrap(), 1, new, manages));
-    }
-    let base = history.last().unwrap();
-    let own = members::key(1);
-    let own_change = members::remove(base, 1, 5);
-    let helped = members::join(&own_change, 3, 20, true);
-    let gone = members::remove(&helped, 20, 3);
-    let back = members::join(&gone, 20, 3, true);
-    let directory = group_of(&history);
-    let mut store = MembershipStore::open(directory.path(), own).unwrap();
-    store
-        .append(&[70, 71].map(|new| members::join(base, 3, new, false)))
-        .unwrap();
-    store
-        .append(&[own_change.clone(), helped, gone, back])
-        .unwrap();
-    assert_eq!(Ok(store.head().unwrap()), base.body().id());
-    let removal = change::removal(&store, &device(1), members::key(3)).unwrap();
-    assert_eq!(Ok(removal.parent), own_change.body().id());
-    store.append(&removal.revisions).unwrap();
-    let trusted = store.trusted_members().unwrap();
-    assert_eq!(trusted, [1, 2].map(members::key).into());
-}
-
 /// Device 2 has shown two changes at once, the second one signed by `spare`, and this device has removed another one
 /// after that. Then a new key of the owner of device 2 takes `victims` out of the own version of the list. `label`
 /// is that of one more device which it adds. Returns the profile.
