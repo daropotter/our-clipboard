@@ -28,7 +28,7 @@ pub(super) struct Own {
 /// What became of an attempt.
 pub(super) enum Outcome {
     Pending,
-    Met(Link),
+    Met(Box<Link>),
     /// It failed and is repeated after the delay which the policy gave.
     Failed(Failure),
 }
@@ -280,7 +280,7 @@ impl Channel {
             };
             self.attempt = None;
             match finished.and_then(|link| link.check_date(&own.wall)) {
-                Ok(link) => return Ok(Outcome::Met(link)),
+                Ok(link) => return Ok(Outcome::Met(Box::new(link))),
                 Err(failure) => {
                     self.retry(failure, now, supervision)?;
                     outcome = Outcome::Failed(failure);
