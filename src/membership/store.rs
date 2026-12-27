@@ -718,6 +718,21 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
     })
 }
 
+/// What storing some revisions comes to.
+struct Outcome {
+    /// The stored ones and then the new ones.
+    all: Vec<Revision>,
+    /// How many of these are stored then.
+    kept: usize,
+    head: RevisionId,
+    revoked: Revoked,
+    /// The new notices.
+    left: Notices,
+    trusted: BTreeSet<[u8; 32]>,
+    /// Why not all new ones are kept.
+    refused: Option<StoreError>,
+}
+
 /// The first copy with valid signatures of every revision not already in `known`.
 fn unknown<'a>(
     offered: &'a [Revision],
@@ -995,9 +1010,33 @@ impl MembershipStore {
     /// nothing is stored, and this is false.
     pub fn append_if(
         &mut self,
-        (history, beside, notices): (&[Revision], &[Revision], &[LeaveNotice]),
+        offered: (&[Revision], &[Revision], &[LeaveNotice]),
         accept: impl FnOnce(&BTreeSet<[u8; 32]>) -> bool,
     ) -> Result<bool, StoreError> {
+        let stored = self.revisions.len();
+        let outcome = self.outcome(offered)?;
+        if !accept(&outcome.trusted) {
+            return Ok(false);
+        }
+        let Outcome {
+            all,
+            kept,
+            head,
+            revoked,
+            left,
+            ..
+        } = outcome;
+        if kept > stored || head != self.head || revoked != self.revoked {
+            self.commit(&all[stored..kept], head, revoked, left)?;
+        }
+        outcome.refused.map_or(Ok(true), Err)
+    }
+
+    /// What [`Self::append_with`] does with these. Changes nothing.
+    fn outcome(
+        &self,
+        (history, beside, notices): (&[Revision], &[Revision], &[LeaveNotice]),
+    ) -> Result<Outcome, StoreError> {
         self.healthy()?;
         if (notices.iter()).any(|notice| notice.verify(self.group).is_err()) {
             return Err(StoreError::Rejected(Rejection::InvalidSignature));
@@ -1005,10 +1044,18 @@ impl MembershipStore {
         let new = unknown(history, &self.ids)?;
         let known = self.ids.iter().chain(new.keys()).copied().collect();
         let others = unknown(beside, &known)?;
-        if new.is_empty() && others.is_empty() && notices.is_empty() {
-            return Ok(accept(&self.trusted_members()?));
-        }
         let stored = self.revisions.len();
+        if new.is_empty() && others.is_empty() && notices.is_empty() {
+            return Ok(Outcome {
+                all: self.revisions.clone(),
+                kept: stored,
+                head: self.head,
+                revoked: self.revoked.clone(),
+                left: Notices::new(),
+                trusted: self.trusted_members()?,
+                refused: None,
+            });
+        }
         let mut all = self.revisions.clone();
         all.extend(new.values().map(|revision| (*revision).clone()));
         let in_history = all.len();
@@ -1053,15 +1100,45 @@ impl MembershipStore {
             }
         };
         let (head, revoked) = settled(kept);
-        if !accept(&chain.trusted_members(head, &revoked)) {
-            return Ok(false);
-        }
+        let trusted = chain.trusted_members(head, &revoked);
         let left = left_of(kept);
         drop(chain);
-        if kept > stored || head != self.head || revoked != self.revoked {
-            self.commit(&all[stored..kept], head, revoked, left)?;
-        }
-        refused.map_or(Ok(true), Err)
+        Ok(Outcome {
+            all,
+            kept,
+            head,
+            revoked,
+            left,
+            trusted,
+            refused,
+        })
+    }
+
+    /// Whom this device will trust after it has stored this removal: at once, and when it follows the removal
+    /// itself. The second one can take longer, if other ways on are known, and then the changes on which the
+    /// removal builds have their effect here as well. Changes nothing.
+    #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+    pub(crate) fn trusted_after(
+        &self,
+        removal: &[Revision],
+    ) -> Result<[BTreeSet<[u8; 32]>; 2], StoreError> {
+        let Outcome {
+            all,
+            trusted,
+            refused,
+            ..
+        } = self.outcome((removal, &[], &[]))?;
+        // One which is not kept is never followed.
+        let last = removal.last().filter(|_| refused.is_none());
+        let Some(last) = last.map(id_of) else {
+            return Ok([trusted.clone(), trusted]);
+        };
+        let chain =
+            Chain::evaluate_histories(3, self.group, &all, POLICY).map_err(|_| StoreError::Full)?;
+        let revoked = chain.revoke(self.head, last, &self.revoked);
+        let there = chain.trusted_members(last, &revoked);
+        drop(chain);
+        Ok([trusted, there])
     }
 
     /// Whether this notice, or another one for the same membership, has ended the last membership of its
@@ -1225,32 +1302,62 @@ impl MembershipStore {
         }
     }
 
-    /// The version of the list from which `own`, this device, has to take `target` out. That is
-    /// [`Self::own_tip`], if both are members there. But others can have changed the list after the last own
-    /// change, and those who are members only there count for nothing at the head: a new key of the target's owner
-    /// could take out the target there, or this device, and nobody could remove the target any more. So if it is
-    /// still trusted, this goes back to the last own change which has both, or to the head. Not only to where
-    /// both still are: the new key would be a member there.
+    /// The members of the followed list which can still be removed: those whom no removal in force has put out.
+    /// Also one which has only left, since what its key had signed before that can still count.
     #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
-    pub(crate) fn tip_to_remove(
+    pub(crate) fn removable_members(&self) -> Result<BTreeSet<[u8; 32]>, StoreError> {
+        let mut revoked = self.revoked.clone();
+        revoked.left.clear();
+        Ok(self.chain()?.trusted_members(self.head, &revoked))
+    }
+
+    /// The versions of the list from which `own`, this device, could take `target` out, the best one first. That
+    /// is [`Self::own_tip`]. But others can have changed the list after the last own change, and those who are
+    /// members only there count for nothing at the head: a new key of the target's owner could take out the
+    /// target there, or this device, and nobody could remove the target any more. So the earlier own changes
+    /// follow, and at last the head. Not every version between them: the new key would be a member there.
+    ///
+    /// For a target which is out here already there is only the first one. Otherwise a removal which another
+    /// member has made there as well would be made a second time beside it, and the group would split.
+    #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+    pub(crate) fn places_to_remove(
         &self,
         own: &[u8; 32],
         target: &[u8; 32],
-    ) -> Result<RevisionId, StoreError> {
+    ) -> Result<Vec<RevisionId>, StoreError> {
         let tip = self.own_tip(own)?;
+        if !self.removable_members()?.contains(target) {
+            return Ok(vec![tip]);
+        }
         let chain = self.chain()?;
-        let has_both = |at: RevisionId| {
-            let members = chain.revision(at).map_or(&[][..], |body| &body.members);
+        let is_own = |change| chain.approver(change).is_some_and(|(by, _)| by == *own);
+        let has_both = |at: &RevisionId| {
+            let members = chain.revision(*at).map_or(&[][..], |body| &body.members);
             let has = |key: &[u8; 32]| members.iter().any(|member| member.key == *key);
             has(own) && has(target)
         };
-        if has_both(tip) || !self.trusted_members()?.contains(target) {
-            return Ok(tip);
-        }
-        let is_own = |change| chain.approver(change).is_some_and(|(by, _)| by == *own);
-        let mut changes = chain.lineage(tip).take_while(|at| *at != self.head);
-        let last = changes.find(|at| is_own(*at) && has_both(*at));
-        Ok(last.unwrap_or(self.head))
+        let later = chain.lineage(tip).take_while(|at| *at != self.head);
+        let later = later.filter(|at| *at == tip || is_own(*at));
+        Ok(later.chain([self.head]).filter(has_both).collect())
+    }
+
+    /// The members which have signed something after the followed list: the other ways on, and what the own
+    /// change builds on.
+    #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+    pub(crate) fn signers_after_head(
+        &self,
+        own: &[u8; 32],
+    ) -> Result<BTreeSet<[u8; 32]>, StoreError> {
+        let mut signers = self.undecided_by()?;
+        let (chain, tip) = (self.chain()?, self.own_tip(own)?);
+        let changes = chain.lineage(tip).take_while(|at| *at != self.head);
+        signers.extend(
+            changes
+                .filter_map(|at| chain.approver(at))
+                .map(|(by, _)| by),
+        );
+        signers.remove(own);
+        Ok(signers)
     }
 
     /// What another device at this head needs to apply the removals from other branches which are in
