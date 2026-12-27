@@ -1062,10 +1062,13 @@ impl MembershipStore {
 
     /// The members of the list which have left, each with its own word for it.
     pub fn departed(&self) -> Result<Vec<&LeaveNotice>, StoreError> {
+        self.departed_at(self.head)
+    }
+    /// The same for the list at another revision. A device can have been paired again there, or not yet.
+    pub(super) fn departed_at(&self, at: RevisionId) -> Result<Vec<&LeaveNotice>, StoreError> {
         let chain = self.chain()?;
-        let current = |notice: &&LeaveNotice| {
-            chain.admission(self.head, &notice.device) == Some(notice.admitted_at)
-        };
+        let current =
+            |notice: &&LeaveNotice| chain.admission(at, &notice.device) == Some(notice.admitted_at);
         Ok(self.notices.values().filter(current).collect())
     }
 

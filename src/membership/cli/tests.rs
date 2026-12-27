@@ -662,6 +662,74 @@ fn who_has_left_is_taken_out_only_once_where_the_history_splits() {
     assert_eq!(store.revisions().unwrap().len(), history.len() + 5);
 }
 
+/// Device 3 was paired again after the own change which has taken it out. Only the list there says so, since the
+/// head stays before two changes by device 5. Its old notice ends nothing any more, but a new one does.
+#[test]
+fn who_was_paired_again_where_the_history_splits_has_not_left() {
+    let _serial = members::serial();
+    let mut history = vec![members::genesis()];
+    for new in 2..=5 {
+        history.push(members::join(history.last().unwrap(), 1, new, true));
+    }
+    let base = history.last().unwrap();
+    let own = members::key(1);
+    // Whom to remove then, and whether device 3 has left again before that.
+    for (target, left_again) in [(4, false), (4, true), (3, false), (3, true)] {
+        let directory = group_of(&history);
+        let path = directory.path();
+        let open = || MembershipStore::open(path, own).unwrap();
+        let tip = |store: &MembershipStore| {
+            let tip = store.own_tip(&own).unwrap();
+            let mut all = store.revisions().unwrap().iter();
+            all.find(|r| r.body().id() == Ok(tip)).unwrap().clone()
+        };
+        let run = |target: u8| {
+            let fingerprint = DeviceId::from_public_key(&members::key(target)).fingerprint();
+            let done = remove(path, &device(1), &fingerprint, |_, _| true).unwrap();
+            assert!(done.contains(STOPPED));
+        };
+        let mut store = open();
+        let ways = [10, 11].map(|new| members::join(base, 5, new, false));
+        store.append(&ways).unwrap();
+        let old = members::leaves(3, &history[2], base);
+        store.depart(from_ref(&old)).unwrap();
+        drop(store);
+        run(2);
+        let mut store = open();
+        let without = tip(&store);
+        assert!(
+            without
+                .body()
+                .members
+                .iter()
+                .all(|m| m.key != members::key(3))
+        );
+        let again = members::join(&without, 4, 3, false);
+        store.append(from_ref(&again)).unwrap();
+        assert_eq!(tip(&store), again);
+        let new = members::leaves(3, &again, &again);
+        if left_again {
+            store.depart(from_ref(&new)).unwrap();
+        }
+        let known = store.revisions().unwrap().len();
+        drop(store);
+
+        run(target);
+        let store = open();
+        let last = tip(&store);
+        let is_listed = last.body().members.iter().any(|m| m.key == members::key(3));
+        assert_eq!(is_listed, target == 4 && !left_again);
+        let changes = 1 + usize::from(target == 4 && left_again);
+        assert_eq!(store.revisions().unwrap().len(), known + changes);
+        let notices: Vec<_> = (store.revisions().unwrap().iter())
+            .flat_map(|revision| &revision.body().leave_notices)
+            .filter(|notice| **notice == new)
+            .collect();
+        assert_eq!(notices.len(), usize::from(left_again));
+        assert!(target == 4 || last.body().leave_notices.len() == notices.len());
+    }
+}
+
 /// The removed device has signed another change after its removal elsewhere. That is nothing to decide.
 #[test]
 fn a_change_by_a_removed_device_does_not_stop_its_removal() {
