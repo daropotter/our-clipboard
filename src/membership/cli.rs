@@ -6,7 +6,7 @@
 //! direction-changing characters escaped.
 use super::{
     chain::Status,
-    change,
+    change::{self, ChangeError},
     farewell::{self, Farewell, Goodbye, Met, Relay},
     pending::{LocalGroup, PendingJoin},
     store::{MembershipStore, StoreError},
@@ -265,9 +265,11 @@ fn find_member(members: &[Member], device: &str) -> Result<[u8; 32], &'static st
     if let Some(member) = members.iter().find(named) {
         return Ok(member.key);
     }
-    let mut labelled = members.iter().filter(|member| member.label == device);
+    let labelled = members.iter().filter(|member| member.label == device);
+    let labelled: BTreeSet<_> = labelled.map(|member| member.key).collect();
+    let mut labelled = labelled.into_iter();
     match (labelled.next(), labelled.next()) {
-        (Some(member), None) => Ok(member.key),
+        (Some(key), None) => Ok(key),
         (None, _) => Err("No member has this fingerprint or label; see 'group show'."),
         _ => Err("Several members have this label; use the fingerprint which 'group show' prints."),
     }
@@ -276,9 +278,13 @@ fn find_member(members: &[Member], device: &str) -> Result<[u8; 32], &'static st
 /// What a removal does, after its exact result.
 const REMOVAL: &str = "The removed device gets no more text from this device, and from every other member as soon as that one has heard of the change. What it has received already stays there. It can return only by a new pairing.";
 
+const ALSO_OUT: &str = "\nALSO OUT, at once or when this device goes on to this list, because of changes by other devices:";
+const NEW_HERE: &str =
+    "\nNEW: not in the list of 'group show' yet, and trusted when this device goes on to this one:";
+
 /// The removal counts here, but it is in no version of the list which all others could follow.
 const STOPPED: &str = "The device is out here, although the list above still names it: other changes of the same list are known, so this device cannot go on to the new one. If they were signed by another device of the same owner, remove that one as well, on this same computer: removed on another one, the list does not go on. If that has happened already, see 'Removing a device' in docs/PAIRING.md. If none of this is the case, the group has split, and only a new group ends that.";
-const REMOVED_ALREADY: &str = "This device has removed that one already, so it is out here; see 'group show'. The list still names it, because other changes of the same list are known.";
+const REMOVED_ALREADY: &str = "That device was removed already, so it is out here; see 'group show'. The list still names it, because other changes of the same list are known.";
 const NOT_KEPT: &str = "The device is out here, but nobody else learns of it: too many conflicting changes of the list are known to keep the removal. See 'group show' for who has signed those. If it was another device of the same owner, remove that one as well, on this same computer, and then repeat this command.";
 
 fn remove(
@@ -295,7 +301,7 @@ fn remove(
             return Err("A join is pending in this profile; see 'group show'.");
         }
     };
-    let (bodies, shown) = {
+    let (revisions, shown) = {
         let chain = store.chain().map_err(|e| e.message())?;
         let list = |at: Result<RevisionId, StoreError>| {
             let body = at.map(|at| chain.revision(at)).map_err(|e| e.message())?;
@@ -304,66 +310,92 @@ fn remove(
         let latest = list(store.own_tip(&own))?;
         let followed = list(store.head())?;
         let trusted = store.trusted_members().map_err(|e| e.message())?;
-        // The latest own version can have other members than the list which is followed, or have lost some which
-        // are still trusted, or this device. All count, so that a label names nobody if two of them have it.
+        let removable = store.removable_members().map_err(|e| e.message())?;
+        // The latest own version can have other members than the list which is followed. It can also have lost
+        // some which are still trusted, or this device, or have them with another label. All count, so that a
+        // label names nobody if two of them have it.
         let mut members = latest.members.clone();
         if !members.iter().any(|member| member.key == own) {
             members.clear();
         }
         for member in &followed.members {
-            let is_new = members.iter().all(|known| known.key != member.key);
-            if is_new && trusted.contains(&member.key) {
+            if removable.contains(&member.key) && !members.contains(member) {
                 members.push(member.clone());
             }
         }
         let target = find_member(&members, device).map_err(|error| {
             let repeated = members.iter().any(|member| member.label == device);
             match find_member(&followed.members, device) {
-                Ok(_) if !repeated => REMOVED_ALREADY,
+                Ok(key) if !repeated && !trusted.contains(&key) => REMOVED_ALREADY,
                 _ => error,
             }
         })?;
-        // The list which is about to change. It can have members which the followed one does not have yet.
-        let tip = store
-            .tip_to_remove(&own, &target)
-            .map_err(|e| e.message())?;
-        let parent = list(Ok(tip))?;
-        let revoked = store.revoked().map_err(|e| e.message())?;
-        let remaining = chain.trusted_members(tip, revoked);
-        let bodies = change::removal(&store, own, target).map_err(|e| e.message())?;
-        let (body, before) = bodies
-            .split_last()
-            .ok_or(StoreError::InvalidState.message())?;
-        let gone: Vec<Member> = (parent.members.iter())
-            .filter(|member| member.key == target)
-            .cloned()
-            .collect();
         let fingerprint = DeviceId::from_public_key(&target).fingerprint();
+        let removal = change::removal(&store, identity, target).map_err(|error| match error {
+            ChangeError::After(first) => {
+                let first = DeviceId::from_public_key(&first).fingerprint();
+                // The command ends with it.
+                &*format!("{fingerprint} cannot be removed yet: too many changes of the list are known to keep the removal, and one of them would then take this device out of the group. If you do not trust {first} either, which has signed some of them, remove that one first and repeat this command. Nothing was changed.").leak()
+            }
+            error => error.message(),
+        })?;
+        // It can have members which the followed list does not have yet.
+        let parent = list(Ok(removal.parent))?;
+        let (body, before) =
+            (removal.revisions.split_last()).ok_or(StoreError::InvalidState.message())?;
+        let body = body.body();
+        let label = |members: &[Member], key: &[u8; 32]| {
+            let member = members.iter().find(|member| member.key == *key);
+            member.map(|member| member.label.clone())
+        };
+        let label_here = label(&parent.members, &target).unwrap_or_default();
+        let label_shown = label(&followed.members, &target).filter(|label| *label != label_here);
+        let also = label_shown.map(|label| format!(", {label:?} in 'group show'"));
+        let named = |text: &str, keys: &BTreeSet<[u8; 32]>, labels: &[Member]| {
+            let mut lines = String::new();
+            for key in keys {
+                if lines.is_empty() {
+                    lines.push_str(text);
+                }
+                let fingerprint = DeviceId::from_public_key(key).fingerprint();
+                let label = label(labels, key).unwrap_or_default();
+                write!(lines, "\n  {fingerprint} {label:?}").expect("String write cannot fail");
+            }
+            lines
+        };
+        let mut lost = named(ALSO_OUT, &removal.lost, &followed.members);
+        if let Some(first) = removal.first {
+            let first = DeviceId::from_public_key(&first).fingerprint();
+            write!(lost, "\nIf you do not trust {first} either, answer no and remove that one first: then they stay.")
+                .expect("String write cannot fail");
+        }
+        let new: BTreeSet<_> = removal.trusted.difference(&trusted).copied().collect();
         let mut shown = format!(
-            "Remove {fingerprint} {:?}\n\nGroup {:?} after this change (it had {} members before):\n{}\n{}{}\n{REMOVAL}",
-            gone[0].label,
+            "Remove {fingerprint} {label_here:?}{}\n\nGroup {:?} after this change (it had {} members before):\n{}\n{}{}{}{}\n{REMOVAL}",
+            also.unwrap_or_default(),
             body.name,
             parent.members.len(),
             store.group().fingerprint(),
             member_lines(&body.members, &own, None),
-            removed_elsewhere(&body.members, &remaining),
+            removed_elsewhere(&body.members, &removal.trusted),
+            lost,
+            named(NEW_HERE, &new, &body.members),
         );
         if !before.is_empty() {
-            let left = before.iter().flat_map(|body| &body.leave_notices);
+            let left = before
+                .iter()
+                .flat_map(|revision| &revision.body().leave_notices);
             shown.push_str(&format!("\n{}", departures(left)));
         }
-        (bodies, shown)
+        (removal.revisions, shown)
     };
     if !confirm(&shown, "Remove the device, with EXACTLY this result?") {
         return Err("Nothing was changed.");
     }
-    let last = bodies.last().ok_or(StoreError::InvalidState.message())?;
-    let new = last.id().map_err(|e| e.message())?;
-    let is_empty = last.members.len() == 1;
-    let revisions: Result<Vec<_>, _> = (bodies.into_iter())
-        .map(|body| change::sign_alone(body, identity).map_err(|e| e.message()))
-        .collect();
-    store.append(&revisions?).map_err(|error| match error {
+    let last = revisions.last().ok_or(StoreError::InvalidState.message())?;
+    let new = last.body().id().map_err(|e| e.message())?;
+    let is_empty = last.body().members.len() == 1;
+    store.append(&revisions).map_err(|error| match error {
         StoreError::TooManyBranches => NOT_KEPT,
         error => error.message(),
     })?;
