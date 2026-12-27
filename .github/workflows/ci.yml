@@ -436,3 +436,12 @@ jobs:
             -v "$binary:/test-binary:ro" \
             -v "$PWD/tests/identity/run.sh:/run-tests.sh:ro" \
             our-clipboard-keyring-tests bash /run-tests.sh /test-binary
+  linux-autostart:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --bin our-clipboard --example synthetic-clipboard-sync
+      - name: Start at login with real systemd, logind and user manager
+        run: tests/linux/run-autostart.sh
