@@ -196,6 +196,30 @@ fn only_a_later_removal_of_the_device_itself_takes_it_out() {
     assert!(!out(&[]) && !out(&[last]) && !out(&[&gone]));
     assert!(!out(&[last, &other]) && !out(&[&gone, &next]));
     assert!(!out(&[last, &forged]));
+
+    // The signer has to be a member which may remove others, and nothing else may change.
+    let base = join(&join(last, OWNER, 5, false), OWNER, 6, true);
+    let good = remove(&base, 6, LEAVER);
+    assert!(out(&[&base, &good]));
+    assert!(!out(&[&base, &remove(&base, 5, LEAVER)]));
+    assert!(!out(&[&base, &remove(&base, 7, LEAVER)]));
+    assert!(!out(&[&base, &remove(&base, LEAVER, LEAVER)]));
+    let altered = |change: &dyn Fn(&mut RevisionBody)| {
+        let mut body = good.body().clone();
+        change(&mut body);
+        out(&[&base, &sign(body)])
+    };
+    assert!(altered(&|_| {}));
+    assert!(!altered(&|body| body
+        .members
+        .retain(|member| member.key != key(5))));
+    assert!(!altered(&|body| body.members[0].rights.may_add ^= true));
+    assert!(!altered(&|body| body.height += 1));
+    assert!(!altered(&|body| body.kind = RevisionKind::Join));
+    // Nor may the list before be forged, which gives the right.
+    let mut wire = base.to_wire();
+    *wire.last_mut().unwrap() ^= 1;
+    assert!(!out(&[&Revision::from_wire(&wire).unwrap(), &good]));
 }
 
 /// The member knows that the device was paired again, after it had left.

@@ -671,6 +671,8 @@ If the device is no member of its group any more:
 
 - **Removed while the client runs**: it goes on, shares nothing, and says so in its log and as `membership_refused`. Each later
   start ends with exit code 2 and the reason. That is an error and no crash, so it stays off until the next login.
+  A device which had missed other changes as well cannot store its removal. It starts each time, and
+  a running member tells it again: `membership_refused`.
 - **It has left**: `group leave` needs the client stopped. A later start ends in the same way, with "This profile has no
   group membership."
 - `disable` ends these starts. After a new pairing they work again.

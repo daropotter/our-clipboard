@@ -169,6 +169,30 @@ fn a_crash_while_leaving_leaves_a_member_or_none() {
         }
     }
 }
+/// Two processes find the same interrupted leave. The second one gets the lock when the first one is ready.
+#[test]
+fn a_leave_can_be_finished_by_two_at_once() {
+    let _serial = serial();
+    let profile = member(LEAVER, &history());
+    // The database is gone, and its record is still there.
+    helper(profile.path(), "leave 2", false);
+    assert_eq!(opened_now(&profile), Err(StoreError::Missing));
+    let first = MembershipStore::open(profile.path(), key(LEAVER));
+    let second = MembershipStore::open(profile.path(), key(LEAVER));
+    let other = GroupId([9; 32]);
+    let erased = MembershipStore::erase_rest(profile.path(), key(LEAVER), other);
+    assert_eq!(erased, Err(StoreError::Missing));
+    for opened in [first, second] {
+        let settled = settle(profile.path(), key(LEAVER), opened).map(|_| ());
+        assert_eq!(settled, Err(StoreError::NotInitialized));
+        assert_eq!(opened_now(&profile), Err(StoreError::NotInitialized));
+    }
+    let left = farewell(&profile, LEAVER).unwrap();
+    assert!(left.goodbye.is_some());
+}
+fn opened_now(profile: &tempfile::TempDir) -> Result<(), StoreError> {
+    MembershipStore::open(profile.path(), key(LEAVER)).map(|_| ())
+}
 fn member_again(profile: &tempfile::TempDir) {
     let genesis = change::found(&device(LEAVER), "Mine", "").unwrap();
     let group = genesis.body().group_id().unwrap();

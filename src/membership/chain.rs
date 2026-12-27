@@ -132,7 +132,7 @@ impl Rejection {
 }
 
 /// Which removals outside its own history a device has applied. It only grows, so whoever was put out
-/// stays out, also when the device which has signed that is removed later.
+/// stays out, also when the device which has signed that is removed later, or is paired again after that.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Revoked {
     /// Applied removals which are among the revisions.
@@ -594,6 +594,11 @@ impl<'a> Chain<'a> {
     /// removal by a device which was out before it arrived has no effect, and gets none by a later
     /// pairing of that device. Except if that one has left itself, and says that it knew the removal. Nor
     /// has one which ends no membership at `to`: see [`Self::puts_out`].
+    ///
+    /// **What was in force `before` stays, and its signer is not looked at again.** This is a product decision
+    /// of 2026-12-26: an accepted removal holds also when its signer is removed later, and the removed device
+    /// returns only through a new pairing of its own. A new pairing of the signer changes nothing about it
+    /// either. The membership of the signer matters only for a removal which had no effect until then.
     ///
     /// Removals which were known but had no effect are judged again each time, because their signer
     /// may have become a member here meanwhile. This makes the result the same as if they came now.

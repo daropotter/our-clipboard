@@ -57,8 +57,8 @@
 //!
 //! The caller sets the time limit, by making the streams fail when it has passed.
 use super::{
-    chain::{Chain, HeadRelation, MAX_CHAIN_BYTES, MAX_CHAIN_REVISIONS, Revoked},
-    store::{MembershipStore, StoreError},
+    chain::{self, Chain, HeadRelation, MAX_CHAIN_BYTES, MAX_CHAIN_REVISIONS, Revoked},
+    store::{MembershipStore, POLICY, StoreError},
     *,
 };
 use crate::events::SessionId;
@@ -779,19 +779,19 @@ pub fn say_goodbye(
 
 /// Whether one of these removals ends the membership which the notice is about. A removal which is not later than
 /// that, by `height`, has ended an earlier one: then the member has only not heard of the new pairing yet.
+///
+/// It has to follow the rules for a change of the list which it follows. That list is the word of the peer as well:
+/// a device which has left has no history to check it with. A member which shows an invented one takes only itself off
+/// the devices to tell, as it could by saying that it knows.
 fn takes_out(notice: &LeaveNotice, height: u64, history: &[Revision]) -> bool {
-    let lists = |revision: &Revision| {
-        let mut members = revision.body().members.iter();
-        members.any(|member| member.key == notice.device)
-    };
     history.iter().any(|removal| {
         let body = removal.body();
-        body.kind == RevisionKind::Remove
-            && body.group == Some(notice.group)
+        body.group == Some(notice.group)
             && body.height > height
-            && !lists(removal)
             && history.iter().any(|before| {
-                lists(before) && (before.body().id()).is_ok_and(|id| body.parents == [id])
+                (before.body().id()).is_ok_and(|id| body.parents == [id])
+                    && chain::judge(body, before.body(), POLICY) == Ok(Some(notice.device))
+                    && before.verify_signatures().is_ok()
             })
             && removal.verify_signatures().is_ok()
     })
