@@ -667,6 +667,16 @@ replaces or removes a file which this program did not write, or which was change
 The client reads the relay token from the system credential store, also when the identity is in a
 [key file](PEER-TRUST.md). So a computer without such a store cannot use the start at login.
 
+If the device is no member of its group any more:
+
+- **Removed while the client runs**: it goes on, shares nothing, and says so in its log and as `membership_refused`. Each later
+  start ends with exit code 2 and the reason. That is an error and no crash, so it stays off until the next login.
+- **It has left**: `group leave` needs the client stopped. A later start ends in the same way, with "This profile has no
+  group membership."
+- `disable` ends these starts. After a new pairing they work again.
+- `group remove` and `group leave` need `client stop` first. After that the client stays off until the next login or a start by
+  hand. A removal reaches the others only while the client runs.
+
 ### Linux
 
 `enable` writes the unit `our-clipboard-client-PROFILE.service` for the systemd user manager, mode 0600, under

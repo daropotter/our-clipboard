@@ -52,6 +52,8 @@ impl Standing {
         Ok((head, entries) == (self.head, self.entries))
     }
 }
+/// Also read in a log, by somebody who has not started the client by hand.
+pub(super) const NO_LONGER: &str = "This device is not a member of the group any more: a member has removed it. 'our-clipboard group leave' deletes its old member list. Then it can be paired again.";
 // Only a profile in the system credential store has a group.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 impl Member {
@@ -60,7 +62,10 @@ impl Member {
         store: MembershipStore,
     ) -> std::result::Result<Self, &'static str> {
         let peers =
-            exchange::peers(&store, &identity.public_key()).map_err(ExchangeError::message)?;
+            exchange::peers(&store, &identity.public_key()).map_err(|error| match error {
+                ExchangeError::NotAMember => NO_LONGER,
+                error => error.message(),
+            })?;
         if peers.is_empty() {
             return Err("This group has no other device yet; add one with `pair` first.");
         }
