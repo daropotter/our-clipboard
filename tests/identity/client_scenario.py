@@ -761,6 +761,9 @@ def group_scenario(env):
     for client, side in zip(gone, "cd"):
         assert "NOT A MEMBER" in show(side), f"{current_step}: {side} did not store its removal"
         assert client.log("This device is not a member of the group."), f"{current_step}: {side} gives no reason"
+    # Whatever starts it again, for example a login, gets an error and no crash.
+    for side in "cd":
+        assert "a member has removed it" in refused(side + "-was-removed", side), f"{current_step}: {side} may start"
     remove("a", "c")
     assert "REMOVED" not in show("a"), f"{current_step}: c is still listed"
 
