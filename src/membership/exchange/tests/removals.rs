@@ -673,12 +673,16 @@ fn whatever_is_prepared_on_the_own_version_no_removal_loses_anybody() {
         owner.store().append(&ways).unwrap();
         let mut targets = vec![5, 6, LOST, SPARE];
         let mut turns = 0;
+        let mut all_kept = true;
         while let Some(target) = targets.first().copied() {
             turns += 1;
             assert!(turns < 60, "case {case}: {targets:?} are left");
             match take_out(&mut owner, target, &format!("case {case}, turn {turns}")) {
                 Taken::Kept { further_back: is } => further_back += usize::from(is),
-                Taken::WithoutRoom => without_room += 1,
+                Taken::WithoutRoom => {
+                    without_room += 1;
+                    all_kept = false;
+                }
                 Taken::After(first) => {
                     after_another += 1;
                     targets.insert(0, first);
@@ -734,7 +738,7 @@ fn whatever_is_prepared_on_the_own_version_no_removal_loses_anybody() {
             3,
             "case {case}"
         );
-        if without_room == 0 {
+        if all_kept {
             assert!(meet_all(&mut owner, &mut peer), "case {case}");
             assert!(meet_all(&mut peer, &mut friend), "case {case}");
             assert_eq!(friend.stored_head(), owner.stored_head(), "case {case}");
