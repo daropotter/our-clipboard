@@ -103,6 +103,9 @@ pub enum StoreError {
     /// Stored data is corrupt or inconsistent.
     InvalidState,
     UnsupportedVersion,
+    /// The stored data is intact, but an earlier version has accepted a change which the rules do not allow
+    /// any more. This device can neither follow it nor leave it out: what builds on it can be a removal.
+    NotAllowedAnyMore,
     /// The store belongs to another device key.
     WrongScope,
     /// This device is not a member at the head of the history offered for a new store.
@@ -137,6 +140,9 @@ impl StoreError {
             Self::InvalidState => "Group membership data is corrupt; it was not reset.",
             Self::UnsupportedVersion => {
                 "Group membership data has an unsupported version; it was not changed."
+            }
+            Self::NotAllowedAnyMore => {
+                "An earlier version of this application accepted a change of this group which is not allowed any more, so the group cannot go on. The data is not damaged, but it needs a new group; see 'If a group cannot go on' in docs/PAIRING.md."
             }
             Self::WrongScope => "Group membership data belongs to another device identity.",
             Self::NotAMember => "This device is not a member of the offered group history.",
@@ -484,6 +490,22 @@ fn is_consistent(chain: &Chain<'_>, head: RevisionId, revoked: &Revoked) -> bool
         && chain.revoke(head, head, revoked) == *revoked
 }
 
+/// Whether nothing else is wrong with these than what an earlier version has accepted. They are the ones which are
+/// refused now, and what builds on them.
+fn is_refused_only_now<'a>(
+    chain: &Chain<'_>,
+    mut refused: impl Iterator<Item = &'a RevisionId>,
+) -> bool {
+    refused.all(|id| {
+        matches!(
+            chain.rejection(*id),
+            Some(
+                Rejection::TooLateToJoin | Rejection::UnexpectedNotice | Rejection::RejectedParent
+            )
+        )
+    })
+}
+
 /// Reads and judges everything again; writes nothing.
 fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> {
     let corrupt = |_| StoreError::InvalidState;
@@ -540,33 +562,40 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
     }
 
     let chain = judge(group, &revisions).map_err(|_| StoreError::InvalidState)?;
-    if ids.iter().any(|id| chain.revision(*id).is_none())
-        || !ids.contains(&head)
-        // An earlier version has kept no place for the own next change.
-        || no_room(&chain, &revisions, head, MAX_STORED_HEADS).is_some()
+    let known = match version {
+        FIRST_SCHEMA_VERSION => Revoked::default(),
+        _ => Revoked {
+            removals: read_ids(connection, "SELECT id FROM removals")?,
+            unkept: read_unkept(connection)?,
+        },
+    };
+    let expected = match version {
+        FIRST_SCHEMA_VERSION => first_digest_of(head, &ids),
+        _ => digest_of(head, &ids, &known),
+    };
+    if digest != expected || !ids.contains(&head) {
+        return Err(StoreError::InvalidState);
+    }
+    let mut refused = (ids.iter())
+        .filter(|id| chain.revision(**id).is_none())
+        .peekable();
+    if refused.peek().is_some() {
+        return Err(match is_refused_only_now(&chain, refused) {
+            true => StoreError::NotAllowedAnyMore,
+            false => StoreError::InvalidState,
+        });
+    }
+    // An earlier version has kept no place for the own next change.
+    if no_room(&chain, &revisions, head, MAX_STORED_HEADS).is_some()
+        || (version != FIRST_SCHEMA_VERSION && !is_consistent(&chain, head, &known))
+        || advance(&chain, &revisions, head, &known) != head
     {
         return Err(StoreError::InvalidState);
     }
-    let stays = |revoked: &Revoked| advance(&chain, &revisions, head, revoked) == head;
-    let (head, revoked) = if version == FIRST_SCHEMA_VERSION {
-        let none = Revoked::default();
-        if digest != first_digest_of(head, &ids) || !stays(&none) {
-            return Err(StoreError::InvalidState);
-        }
+    let (head, revoked) = match version {
         // What that version applied, except for the memberships which a removal or its signer does not mean.
-        settle(&chain, (&revisions, revisions.len()), head, &none)
-    } else {
-        let revoked = Revoked {
-            removals: read_ids(connection, "SELECT id FROM removals")?,
-            unkept: read_unkept(connection)?,
-        };
-        if digest != digest_of(head, &ids, &revoked)
-            || !is_consistent(&chain, head, &revoked)
-            || !stays(&revoked)
-        {
-            return Err(StoreError::InvalidState);
-        }
-        (head, revoked)
+        FIRST_SCHEMA_VERSION => settle(&chain, (&revisions, revisions.len()), head, &known),
+        _ => (head, known),
     };
     drop(chain);
     Ok(Saved {
