@@ -143,9 +143,10 @@ So it also works for a computer which is lost or switched off.
   one as well, **on this same computer**: then the list goes on. If the changes are by members which you trust, the
   group has split.
 - **If another member has removed the second one**, the list does not go on, since two changes by members
-  follow it now. Both devices are out, and the others still share text, but nobody can be added. To go
-  on, take the computer which removed the first device. Remove there the member which removed the second
-  one, and then the second one again. Pair that member again afterwards; it uses `group leave` first.
+  follow it now. Both devices are out, the others still share text, and further devices can be removed.
+- **Once a device knows of two versions of the list, it can add nobody**, also after a removal has settled which
+  one it follows. If the group needs another device after that, or a removed one again, it has to be a new
+  group: each member uses [`group leave`](#leaving-a-group), and then one of them creates it.
 - After 928 changes a group takes no more devices. What is left of the 1,024 which a computer keeps is for
   removing every other member and for other versions of the list. All members have to follow the same
   rule, so one which runs an older build and adds a device after that is on its own.
