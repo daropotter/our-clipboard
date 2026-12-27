@@ -233,3 +233,33 @@ fn the_own_removal_is_told_before_those_of_others() {
     assert_eq!(in_force.len(), 3);
     assert_eq!(in_force[0], id_of(own.last().unwrap()));
 }
+
+/// The thief has left, and its notice names an own change which is further away than many others. That one stays
+/// although there is no room for so many. Without it nobody could tell that what the thief signs now is later.
+#[test]
+fn the_last_change_which_a_notice_names_is_kept() {
+    let _serial = serial();
+    let history = start();
+    let base = history.last().unwrap();
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    // It goes on nowhere.
+    let ways = [50, 51].map(|new| join(base, OWNER, new, false));
+    store.append(&ways).unwrap();
+    let first = join(base, THIEF, NEW, false);
+    let mut changes = vec![first.clone(), join(&first, THIEF, SPARE, false)];
+    let nearer = 60..61 + room::MAX_BRANCH_REVISIONS as u8;
+    changes.extend(nearer.map(|new| join(base, THIEF, new, false)));
+    let last = &changes[1];
+    let notice = leaves(THIEF, &history[2], last);
+    let notice = std::slice::from_ref(&notice);
+    store.append_with(&[], &changes, notice).unwrap();
+    assert_eq!(store.head(), Ok(id_of(base)));
+    for _ in 0..2 {
+        assert!(store.revisions().unwrap().contains(last));
+        drop(store);
+        store = open(directory.path()).unwrap();
+    }
+    store.append(&[remove(base, THIEF, OTHER)]).unwrap();
+    assert!(trusts(&store, OTHER) && !trusts(&store, THIEF));
+}
