@@ -340,9 +340,9 @@ fn a_repeated_label_does_not_pass_for_a_removed_device() {
         let again = remove(path, &device(1), &of(3), |_, _| panic!("asked"));
         assert_eq!(again, Err(REMOVED_ALREADY));
         remove(path, &device(1), &of(2), |text, _| {
-            // The new member is not in the list which is followed here, but nobody has removed it.
+            // The new member was let in by the device which goes, so it does not come in.
             assert!(
-                text.contains(&of(12)) && !text.contains("REMOVED"),
+                !text.contains(&of(12)) && !text.contains("REMOVED"),
                 "{text}"
             );
             true
@@ -387,6 +387,67 @@ fn a_label_which_is_repeated_in_the_own_list_is_not_said_to_be_out() {
             .unwrap_err()
             .contains("Several members have this label")
     );
+}
+
+/// Another member has removed device 3 already, but the own version of the list still has it, and there a new key has
+/// taken out that member. To remove device 3 again would make that count. The new key cannot be removed either, but
+/// the command says who has let it in, and with that one it goes.
+#[test]
+fn a_removal_which_would_lose_somebody_is_refused_with_the_reason() {
+    let _serial = members::serial();
+    let mut history = vec![members::genesis()];
+    for (new, manages) in [(2, true), (4, true), (5, false), (3, true), (9, true)] {
+        history.push(members::join(history.last().unwrap(), 1, new, manages));
+    }
+    let base = history.last().unwrap();
+    let own = members::key(1);
+    let fingerprint = |seed| DeviceId::from_public_key(&members::key(seed)).fingerprint();
+    for let_in_by in [9, 4] {
+        let directory = group_of(&history);
+        let path = directory.path();
+        let run = |seed| remove(path, &device(1), &fingerprint(seed), |_, _| true);
+        let trusts = |seeds: &[u8]| {
+            let store = MembershipStore::open(path, own).unwrap();
+            let expected: BTreeSet<_> = seeds.iter().map(|seed| members::key(*seed)).collect();
+            store.trusted_members().unwrap() == expected
+        };
+        let mut store = MembershipStore::open(path, own).unwrap();
+        let ways = [70, 71].map(|new| members::join(base, 9, new, false));
+        store.append(&ways).unwrap();
+        drop(store);
+        assert!(run(5).unwrap().contains(STOPPED));
+        let mut store = MembershipStore::open(path, own).unwrap();
+        let tip = store.own_tip(&own).unwrap();
+        let known = store.revisions().unwrap();
+        let last = known.iter().find(|r| r.body().id() == Ok(tip)).unwrap();
+        let joined = members::join(last, let_in_by, 20, true);
+        let gone = members::remove(&joined, 20, 2);
+        let theirs = members::remove(base, 2, 3);
+        store.append(&[joined, gone, theirs]).unwrap();
+        let before = store.revisions().unwrap().len();
+        drop(store);
+        assert!(trusts(&[1, 2, 4, 9]));
+
+        assert_eq!(run(3), Err(ChangeError::OutAlready.message()));
+        let refused = run(20).unwrap_err();
+        let hint = format!("If you do not trust {} either", fingerprint(let_in_by));
+        assert!(refused.contains(&hint), "{refused}");
+        let store = MembershipStore::open(path, own).unwrap();
+        assert_eq!(store.revisions().unwrap().len(), before);
+        drop(store);
+        assert!(trusts(&[1, 2, 4, 9]));
+
+        run(let_in_by).unwrap();
+        let left: Vec<u8> = [1, 2, 4, 9]
+            .into_iter()
+            .filter(|s| *s != let_in_by)
+            .collect();
+        assert!(trusts(&left));
+        // Device 3 can be taken off the list as well now. That loses nobody any more.
+        assert!(run(20).is_err());
+        run(3).unwrap();
+        assert!(trusts(&left));
+    }
 }
 
 /// Device 2 has shown two changes at once, the second one signed by `spare`, and this device has removed another one
@@ -642,10 +703,10 @@ fn the_question_names_the_label_of_the_list_and_who_is_new() {
     assert_eq!(refused, Err("Nothing was changed."));
 }
 
-/// Six changes by device 2 leave no room for a removal of it. If it counts without being kept, only the own version
-/// is left as a way on, and there the new key of device 3 has taken out this device, or an honest one.
+/// Device 2 has shown many changes, and the new key of device 3 has taken out this device or an honest one on the own
+/// version. Whichever of the two is removed first, nobody else is lost, and the others learn of both removals.
 #[test]
-fn a_removal_without_room_says_who_has_to_go_first() {
+fn a_removal_beside_many_versions_loses_nobody() {
     let _serial = members::serial();
     let first = members::genesis();
     let second = members::join(&first, 1, 2, true);
@@ -654,63 +715,52 @@ fn a_removal_without_room_says_who_has_to_go_first() {
     let base = members::join(&fourth, 1, 5, false);
     let history = [first, second, third, fourth, base.clone()];
     let own = members::key(1);
-    let of = |seed| DeviceId::from_public_key(&members::key(seed)).fingerprint();
     for victim in [1, 5] {
-        let directory = group_of(&history);
-        let path = directory.path();
-        let trusted = || {
-            let store = MembershipStore::open(path, own).unwrap();
-            store.trusted_members().unwrap()
-        };
-        let mut store = MembershipStore::open(path, own).unwrap();
-        let ways: Vec<_> = (20..26)
-            .map(|new| members::join(&base, 2, new, false))
-            .collect();
-        store.append(&ways).unwrap();
-        drop(store);
-        remove(path, &device(1), "device 4", |_, _| true).unwrap();
-        let mut store = MembershipStore::open(path, own).unwrap();
-        let tip = store.own_tip(&own).unwrap();
-        let known = store.revisions().unwrap();
-        let last = known
-            .iter()
-            .find(|r| r.body().id() == Ok(tip))
-            .unwrap()
-            .clone();
-        let joined = members::join(&last, 3, 12, true);
-        let gone = members::remove(&joined, 12, victim);
-        store.append(&[joined, gone]).unwrap();
-        drop(store);
-        let before = [1, 2, 3, 5].map(members::key);
-        assert_eq!(trusted(), before.into());
+        for targets in [[2, 3], [3, 2]] {
+            let directory = group_of(&history);
+            let path = directory.path();
+            let trusted = || {
+                let store = MembershipStore::open(path, own).unwrap();
+                store.trusted_members().unwrap()
+            };
+            let mut store = MembershipStore::open(path, own).unwrap();
+            let ways: Vec<_> = (20..100)
+                .map(|new| members::join(&base, 2, new, false))
+                .collect();
+            store.append(&ways).unwrap();
+            drop(store);
+            remove(path, &device(1), "device 4", |_, _| true).unwrap();
+            let mut store = MembershipStore::open(path, own).unwrap();
+            let tip = store.own_tip(&own).unwrap();
+            let known = store.revisions().unwrap();
+            let last = known.iter().find(|r| r.body().id() == Ok(tip));
+            let joined = members::join(last.unwrap(), 3, 12, true);
+            let gone = members::remove(&joined, 12, victim);
+            store.append(&[joined, gone]).unwrap();
+            drop(store);
+            assert_eq!(trusted(), [1, 2, 3, 5].map(members::key).into());
 
-        let refused = remove(path, &device(1), "device 2", |text, _| {
-            // Whoever would be lost is named, and how to keep that one.
-            assert_eq!(victim, 5, "{text}");
-            let (_, lost) = text.split_once("\nALSO OUT").unwrap();
-            assert!(lost.contains(&of(5)) && lost.contains(&of(3)), "{text}");
-            false
-        });
-        let refused = refused.unwrap_err();
-        assert_eq!(refused.contains(&of(3)), victim == 1, "{refused}");
-        assert_eq!(trusted(), before.into());
-
-        // This way ends: both are out, and nobody else.
-        let first = remove(path, &device(1), "device 3", |_, _| true);
-        assert_eq!(first, Err(NOT_KEPT));
-        assert_eq!(trusted(), [1, 2, 5].map(members::key).into());
-        remove(path, &device(1), "device 2", |text, _| {
-            assert!(!text.contains("ALSO OUT"), "{text}");
-            true
-        })
-        .unwrap();
-        assert_eq!(trusted(), [1, 5].map(members::key).into());
-        let done = remove(path, &device(1), "device 3", |_, _| true).unwrap();
-        assert!(
-            !done.contains("STOPPED") && !done.contains("REMOVED"),
-            "{done}"
-        );
-        assert_eq!(trusted(), [1, 5].map(members::key).into());
+            for (target, left) in targets.into_iter().zip([&[1, 5, targets[1]][..], &[1, 5]]) {
+                let name = format!("device {target}");
+                let done = remove(path, &device(1), &name, |text, _| {
+                    assert!(!text.contains("NEW"), "{text}");
+                    true
+                })
+                .unwrap();
+                let left: BTreeSet<_> = left.iter().map(|seed| members::key(*seed)).collect();
+                assert_eq!(trusted(), left);
+                let is_last = target == targets[1];
+                assert_eq!(done.contains(STOPPED), !is_last, "{done}");
+                let store = MembershipStore::open(path, own).unwrap();
+                let shown = [store.history().unwrap(), store.beside().unwrap()].concat();
+                let is_removal = |shown: &&&Revision| {
+                    let body = shown.body();
+                    body.kind == RevisionKind::Remove
+                        && body.members.iter().all(|m| m.key != members::key(target))
+                };
+                assert!(shown.iter().any(|shown| is_removal(&shown)));
+            }
+        }
     }
 }
 
@@ -792,10 +842,10 @@ fn whoever_was_removed_later_is_not_said_to_have_left() {
     assert_eq!(store.trusted_members().unwrap(), [own].into());
 }
 
-/// The own list has nobody else any more, but the common one still has device 2. The question says that it is lost
-/// there.
+/// The new key has taken out device 2, which had let it in. Its own removal there would make that count, and it is
+/// not trusted here anyway. The command names device 2 instead.
 #[test]
-fn a_device_is_not_alone_while_another_one_is_trusted() {
+fn a_new_key_which_has_taken_somebody_out_is_left_behind_with_whoever_let_it_in() {
     let _serial = members::serial();
     let first = members::genesis();
     let second = members::join(&first, 1, 2, true);
@@ -806,22 +856,21 @@ fn a_device_is_not_alone_while_another_one_is_trusted() {
         let store = MembershipStore::open(path, members::key(1)).unwrap();
         store.trusted_members().unwrap()
     };
-    let done = remove(path, &device(1), "device 12", |text, _| {
-        let (_, lost) = text.split_once("\nALSO OUT").unwrap();
-        assert!(lost.contains("\"device 2\""), "{text}");
-        true
-    })
-    .unwrap();
-    assert!(!done.contains("only member now"));
+    let second = DeviceId::from_public_key(&members::key(2)).fingerprint();
+    let refused = remove(path, &device(1), "device 12", |_, _| panic!("asked")).unwrap_err();
+    assert!(
+        refused.contains(&format!("If you do not trust {second} either")),
+        "{refused}"
+    );
     assert_eq!(trusted(), [1, 2].map(members::key).into());
-    let done = remove(path, &device(1), "device 2", |_, _| true).unwrap();
+    let done = remove(path, &device(1), &second, |_, _| true).unwrap();
     assert!(done.contains("only member now"));
     assert_eq!(trusted(), [members::key(1)].into());
 }
 
-/// There is no room left for the removal. It works once the other key is out as well.
+/// Two keys of one owner have shown as many changes as they like.
 #[test]
-fn a_removal_which_was_not_kept_can_be_repeated() {
+fn two_keys_can_be_removed_one_after_the_other_beside_many_versions() {
     let _serial = members::serial();
     let first = members::genesis();
     let second = members::join(&first, 1, 2, true);
@@ -829,23 +878,25 @@ fn a_removal_which_was_not_kept_can_be_repeated() {
     let directory = group_of(&[first, second, base.clone()]);
     let (path, own) = (directory.path(), members::key(1));
     let mut store = MembershipStore::open(path, own).unwrap();
-    let ways: Vec<_> = (10..17)
+    let ways: Vec<_> = (10..210)
         .map(|new| members::join(&base, 2 + new % 2, new, false))
         .collect();
     store.append(&ways).unwrap();
     drop(store);
     let [target, spare] = [2, 3].map(|s| DeviceId::from_public_key(&members::key(s)).fingerprint());
-    let run = |device_| remove(path, &device(1), device_, |_, _| true);
-    let trusted = || {
-        let store = MembershipStore::open(path, own).unwrap();
-        store.trusted_members().unwrap()
-    };
-    assert_eq!(run(&target), Err(NOT_KEPT));
-    assert_eq!(trusted(), [1, 3].map(members::key).into());
-    assert!(run(&spare).unwrap().contains("REMOVED in another version"));
-    assert_eq!(trusted(), [own].into());
-    let done = run(&target).unwrap();
+    let run = |device_: &str| remove(path, &device(1), device_, |_, _| true);
+    assert!(run(&target).unwrap().contains(STOPPED));
+    let again = remove(path, &device(1), &target, |_, _| panic!("asked"));
+    assert_eq!(again, Err(REMOVED_ALREADY));
+    let store = MembershipStore::open(path, own).unwrap();
+    assert_eq!(
+        store.trusted_members().unwrap(),
+        [1, 3].map(members::key).into()
+    );
+    drop(store);
+    let done = run(&spare).unwrap();
     assert!(done.contains("Members: 1") && !done.contains("REMOVED"));
+    assert!(done.contains("only member now") && !done.contains(STOPPED));
 }
 
 /// This is how two devices which trust different members agree again.
@@ -989,7 +1040,7 @@ fn no_member_can_fill_the_history_to_stay_in_it() {
     assert!(full(&store));
     // Nor do other versions of the list help.
     let mut beside = vec![largest_join(&history[30], 2, 40)];
-    while beside.len() < store::MAX_BRANCH_REVISIONS {
+    while beside.len() < room::MAX_BRANCH_REVISIONS {
         let tip = beside.last().unwrap();
         beside.push(match beside.len() % 2 {
             0 => largest_join(tip, 2, 40),
@@ -1324,8 +1375,9 @@ fn who_has_left_is_taken_out_only_once_where_the_history_splits() {
     assert_eq!(store.revisions().unwrap().len(), history.len() + 5);
 }
 
-/// Device 3 was paired again after the own change which has taken it out. Only the list there says so, since the
-/// head stays before two changes by device 5. Its old notice ends nothing any more, but a new one does.
+/// Device 3 was paired again after the own change which has taken it out, by this device or by device 4. Only the list
+/// there says so, since the head stays before two changes by device 5. If device 4 has paired it and is the one to go,
+/// that pairing is left behind with it. Its old notice ends nothing any more, but a new one does.
 #[test]
 fn who_was_paired_again_where_the_history_splits_has_not_left() {
     let _serial = members::serial();
@@ -1336,7 +1388,11 @@ fn who_was_paired_again_where_the_history_splits_has_not_left() {
     let base = history.last().unwrap();
     let own = members::key(1);
     // Whom to remove then, and whether device 3 has left again before that.
-    for (target, left_again) in [(4, false), (4, true), (3, false), (3, true)] {
+    let cases = [(4, false), (4, true), (3, false), (3, true)];
+    for (by, (target, left_again)) in [1, 4]
+        .into_iter()
+        .flat_map(|by| cases.map(|case| (by, case)))
+    {
         let directory = group_of(&history);
         let path = directory.path();
         let open = || MembershipStore::open(path, own).unwrap();
@@ -1366,7 +1422,7 @@ fn who_was_paired_again_where_the_history_splits_has_not_left() {
                 .iter()
                 .all(|m| m.key != members::key(3))
         );
-        let again = members::join(&without, 4, 3, false);
+        let again = members::join(&without, by, 3, false);
         store.append(from_ref(&again)).unwrap();
         assert_eq!(tip(&store), again);
         let new = members::leaves(3, &again, &again);
@@ -1380,14 +1436,15 @@ fn who_was_paired_again_where_the_history_splits_has_not_left() {
         let store = open();
         let last = tip(&store);
         let is_listed = last.body().members.iter().any(|m| m.key == members::key(3));
-        assert_eq!(is_listed, target == 4 && !left_again);
-        let changes = 1 + usize::from(target == 4 && left_again);
+        let left_behind = target == by && !left_again;
+        assert_eq!(is_listed, target == 4 && !left_again && !left_behind);
+        let changes = 1 + usize::from(target == 4 && left_again && !left_behind);
         assert_eq!(store.revisions().unwrap().len(), known + changes);
         let notices: Vec<_> = (store.revisions().unwrap().iter())
             .flat_map(|revision| &revision.body().leave_notices)
             .filter(|notice| **notice == new)
             .collect();
-        assert_eq!(notices.len(), usize::from(left_again));
+        assert_eq!(notices.len(), usize::from(left_again && !left_behind));
         assert!(target == 4 || last.body().leave_notices.len() == notices.len());
     }
 }
