@@ -531,29 +531,257 @@ fn a_label_which_another_version_gives_to_another_device_is_refused() {
     }
 }
 
-/// The own list has nobody else any more, but the common one still has device 2.
+/// The new key takes device 2 out of the own version and lets it in again with another label. `group show` still
+/// prints the first one, so that one has to work, also if the new key gives it to a device of its own.
+#[test]
+fn a_device_with_another_label_in_the_own_version_is_found_by_that_of_the_list() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let base = members::join(&second, 1, 4, false);
+    let history = [first, second, base];
+    let own = members::key(1);
+    let of = |seed| DeviceId::from_public_key(&members::key(seed)).fingerprint();
+    for has_decoy in [false, true] {
+        for name in ["device 2".to_owned(), of(2)] {
+            let directory = taken_out_of_the_own_list(&history, 2, "device 4", &[2], None);
+            let path = directory.path();
+            let mut store = MembershipStore::open(path, own).unwrap();
+            let last = store.own_tip(&own).unwrap();
+            let known = store.revisions().unwrap();
+            let mut last = known
+                .iter()
+                .find(|r| r.body().id() == Ok(last))
+                .unwrap()
+                .clone();
+            for (new, label) in [(2, "printer"), (13, "device 2")] {
+                if new == 2 || has_decoy {
+                    let mut body = members::join(&last, 12, new, true).body().clone();
+                    let new = body.members.iter_mut().find(|m| m.key == members::key(new));
+                    new.unwrap().label = label.into();
+                    last = members::sign(body);
+                    store.append(from_ref(&last)).unwrap();
+                }
+            }
+            assert!(store.trusted_members().unwrap().contains(&members::key(2)));
+            drop(store);
+            let shown = describe(&open_group(path, own).unwrap(), &own).unwrap();
+            assert!(shown.contains(&format!("{} \"device 2\"", of(2))));
+            let done = remove(path, &device(1), &name, |text, _| {
+                assert!(text.contains(&format!("Remove {} \"", of(2))), "{text}");
+                true
+            });
+            let is_label = name != of(2);
+            if is_label && has_decoy {
+                let refused = done.unwrap_err();
+                assert!(
+                    refused.contains("Several members have this label"),
+                    "{refused}"
+                );
+                continue;
+            }
+            done.unwrap();
+            let store = MembershipStore::open(path, own).unwrap();
+            let trusted = store.trusted_members().unwrap();
+            assert!(!trusted.contains(&members::key(2)) && trusted.contains(&own));
+        }
+    }
+}
+
+/// The question names a device under both labels, and whoever comes in with the list on which the removal builds.
+#[test]
+fn the_question_names_the_label_of_the_list_and_who_is_new() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let third = members::join(&second, 2, 3, true);
+    let base = members::join(&third, 1, 4, false);
+    let own = members::key(1);
+    let of = |seed| DeviceId::from_public_key(&members::key(seed)).fingerprint();
+    let directory = group_of(&[first, second, third, base.clone()]);
+    let path = directory.path();
+    let mut store = MembershipStore::open(path, own).unwrap();
+    let ways = [(2, 10), (3, 11)].map(|(by, new)| members::join(&base, by, new, false));
+    store.append(&ways).unwrap();
+    drop(store);
+    remove(path, &device(1), "device 4", |text, _| {
+        assert!(
+            !text.contains("NEW") && !text.contains("ALSO OUT"),
+            "{text}"
+        );
+        true
+    })
+    .unwrap();
+    let mut store = MembershipStore::open(path, own).unwrap();
+    let tip = store.own_tip(&own).unwrap();
+    let known = store.revisions().unwrap();
+    let last = known
+        .iter()
+        .find(|r| r.body().id() == Ok(tip))
+        .unwrap()
+        .clone();
+    // Device 3 is the one with two labels, and device 12 is new.
+    let joined = members::join(&last, 2, 12, true);
+    let gone = members::remove(&joined, 12, 3);
+    let mut body = members::join(&gone, 12, 3, true).body().clone();
+    let back = body.members.iter_mut().find(|m| m.key == members::key(3));
+    back.unwrap().label = "printer".into();
+    store.append(&[joined, gone, members::sign(body)]).unwrap();
+    drop(store);
+    let refused = remove(path, &device(1), "device 3", |text, _| {
+        let named = format!(
+            "Remove {} \"printer\", \"device 3\" in 'group show'\n",
+            of(3)
+        );
+        assert!(text.contains(&named), "{text}");
+        let (_, new) = text.split_once("\nNEW").unwrap();
+        assert!(new.contains(&of(12)) && !new.contains(&of(2)), "{text}");
+        false
+    });
+    assert_eq!(refused, Err("Nothing was changed."));
+}
+
+/// Six changes by device 2 leave no room for a removal of it. If it counts without being kept, only the own version
+/// is left as a way on, and there the new key of device 3 has taken out this device, or an honest one.
+#[test]
+fn a_removal_without_room_says_who_has_to_go_first() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let third = members::join(&second, 2, 3, true);
+    let fourth = members::join(&third, 1, 4, false);
+    let base = members::join(&fourth, 1, 5, false);
+    let history = [first, second, third, fourth, base.clone()];
+    let own = members::key(1);
+    let of = |seed| DeviceId::from_public_key(&members::key(seed)).fingerprint();
+    for victim in [1, 5] {
+        let directory = group_of(&history);
+        let path = directory.path();
+        let trusted = || {
+            let store = MembershipStore::open(path, own).unwrap();
+            store.trusted_members().unwrap()
+        };
+        let mut store = MembershipStore::open(path, own).unwrap();
+        let ways: Vec<_> = (20..26)
+            .map(|new| members::join(&base, 2, new, false))
+            .collect();
+        store.append(&ways).unwrap();
+        drop(store);
+        remove(path, &device(1), "device 4", |_, _| true).unwrap();
+        let mut store = MembershipStore::open(path, own).unwrap();
+        let tip = store.own_tip(&own).unwrap();
+        let known = store.revisions().unwrap();
+        let last = known
+            .iter()
+            .find(|r| r.body().id() == Ok(tip))
+            .unwrap()
+            .clone();
+        let joined = members::join(&last, 3, 12, true);
+        let gone = members::remove(&joined, 12, victim);
+        store.append(&[joined, gone]).unwrap();
+        drop(store);
+        let before = [1, 2, 3, 5].map(members::key);
+        assert_eq!(trusted(), before.into());
+
+        let refused = remove(path, &device(1), "device 2", |text, _| {
+            // Whoever would be lost is named, and how to keep that one.
+            assert_eq!(victim, 5, "{text}");
+            let (_, lost) = text.split_once("\nALSO OUT").unwrap();
+            assert!(lost.contains(&of(5)) && lost.contains(&of(3)), "{text}");
+            false
+        });
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.contains(&of(3)), victim == 1, "{refused}");
+        assert_eq!(trusted(), before.into());
+
+        // This way ends: both are out, and nobody else.
+        let first = remove(path, &device(1), "device 3", |_, _| true);
+        assert_eq!(first, Err(NOT_KEPT));
+        assert_eq!(trusted(), [1, 2, 5].map(members::key).into());
+        remove(path, &device(1), "device 2", |text, _| {
+            assert!(!text.contains("ALSO OUT"), "{text}");
+            true
+        })
+        .unwrap();
+        assert_eq!(trusted(), [1, 5].map(members::key).into());
+        let done = remove(path, &device(1), "device 3", |_, _| true).unwrap();
+        assert!(
+            !done.contains("STOPPED") && !done.contains("REMOVED"),
+            "{done}"
+        );
+        assert_eq!(trusted(), [1, 5].map(members::key).into());
+    }
+}
+
+/// The same for a device which has also said that it left. What its key had signed can still count, so `group show`
+/// asks to remove it.
+#[test]
+fn a_device_which_has_left_is_removed_although_the_own_version_has_lost_it() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let base = members::join(&second, 1, 4, false);
+    let history = [first, second.clone(), base];
+    let own = members::key(1);
+    let of = |seed| DeviceId::from_public_key(&members::key(seed)).fingerprint();
+    for victims in [&[1][..], &[2], &[1, 2]] {
+        for name in ["device 2".to_owned(), of(2)] {
+            let directory = taken_out_of_the_own_list(&history, 2, "device 4", victims, None);
+            let path = directory.path();
+            let mut store = MembershipStore::open(path, own).unwrap();
+            let unknown = members::join(&history[2], 2, 30, false);
+            store
+                .depart(&[members::leaves(2, &second, &unknown)])
+                .unwrap();
+            assert_eq!(store.trusted_members().unwrap(), [own].into());
+            drop(store);
+            let shown = describe(&open_group(path, own).unwrap(), &own).unwrap();
+            assert!(
+                shown.contains("take it out now with 'group remove'"),
+                "{shown}"
+            );
+            let done = remove(path, &device(1), &name, |text, _| {
+                assert!(
+                    text.contains(&format!("Remove {} \"device 2\"\n", of(2))),
+                    "{text}"
+                );
+                true
+            })
+            .unwrap();
+            assert!(
+                !done.contains(STOPPED) && done.contains("only member now"),
+                "{done}"
+            );
+            assert!(!done.contains(&of(2)), "{done}");
+        }
+    }
+}
+
+/// The own list has nobody else any more, but the common one still has device 2. The question says that it is lost
+/// there.
 #[test]
 fn a_device_is_not_alone_while_another_one_is_trusted() {
     let _serial = members::serial();
     let first = members::genesis();
     let second = members::join(&first, 1, 2, true);
-    let third = members::join(&second, 1, 3, false);
-    let base = members::join(&third, 1, 4, false);
-    let directory =
-        taken_out_of_the_own_list(&[first, second, third, base], 2, "device 4", &[2], None);
+    let base = members::join(&second, 1, 4, false);
+    let directory = taken_out_of_the_own_list(&[first, second, base], 2, "device 4", &[2], None);
     let path = directory.path();
-    let run = |device_: &str| remove(path, &device(1), device_, |_, _| true).unwrap();
-    let not_yet = [run("device 12"), run("device 3")];
-    assert!(not_yet.iter().all(|done| !done.contains("only member now")));
     let trusted = || {
         let store = MembershipStore::open(path, members::key(1)).unwrap();
         store.trusted_members().unwrap()
     };
+    let done = remove(path, &device(1), "device 12", |text, _| {
+        let (_, lost) = text.split_once("\nALSO OUT").unwrap();
+        assert!(lost.contains("\"device 2\""), "{text}");
+        true
+    })
+    .unwrap();
+    assert!(!done.contains("only member now"));
     assert_eq!(trusted(), [1, 2].map(members::key).into());
-    // Its removal goes back to the list which still had device 3. That one stays out, and can be taken off the list.
-    assert!(run("device 2").contains("REMOVED in another version"));
+    let done = remove(path, &device(1), "device 2", |_, _| true).unwrap();
+    assert!(done.contains("only member now"));
     assert_eq!(trusted(), [members::key(1)].into());
-    assert!(run("device 3").contains("only member now"));
 }
 
 /// There is no room left for the removal. It works once the other key is out as well.

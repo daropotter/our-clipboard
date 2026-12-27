@@ -115,8 +115,10 @@ our-clipboard group remove DEVICE
 our-clipboard client run --group ...
 ```
 
-`DEVICE` is the full fingerprint from `group show`, or a label if only one member has it. The command
-shows the exact member list which results, and asks. It needs no connection and nobody else's approval.
+`DEVICE` is the full fingerprint from `group show`, or a label if only one member has it. If this computer has
+changed the list but cannot go on to its own version, the members of that version count as well, which
+`group show` does not list. The fingerprint always works. The command shows the exact member list which
+results, who else gets lost with it and who is new, and asks. It needs no connection and nobody else's approval.
 So it also works for a computer which is lost or switched off.
 
 - **From this moment this computer has no connection to the removed device.** It sends it no text, applies
@@ -145,6 +147,12 @@ So it also works for a computer which is lost or switched off.
   `group show` who has signed the other changes. If that was another device of the same owner, remove that
   one as well, **on this same computer**: then the list goes on. If the changes are by members which you trust, the
   group has split.
+- **Others can have changed the own version of the list since.** A key which the removed device has let in there could
+  take out this computer or other members as soon as this one goes on. So the command first tries what the removal
+  would come to. If somebody else would be lost, it starts from an earlier version, and leaves the later changes
+  behind. A member which had already followed those is then on the other side of a split, which only a new
+  group ends. If too many versions are known to keep the removal, no earlier version may help. Then the command
+  names the device which has to be removed first.
 - **If another member has removed the second one**, the list does not go on, since two changes by members
   follow it now. Both devices are out, the others still share text, and further devices can be removed.
 - **Once a device knows of two versions of the list, it can add nobody**, also after a removal has settled which
