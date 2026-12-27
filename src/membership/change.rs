@@ -242,10 +242,10 @@ fn without_departed(
         .cloned()
         .ok_or(StoreError::InvalidState)?;
     let mut departures = Vec::new();
-    for notice in store.departed()? {
-        // An own change which this device could not follow may have taken it out already.
-        let is_listed = (body.members.iter()).any(|member| member.key == notice.device);
-        if is_listed && ![Some(own), other].contains(&Some(notice.device)) {
+    // Not at the head: an own change which this device could not follow may have taken one out already, and it
+    // may have been paired again after that.
+    for notice in store.departed_at(tip)? {
+        if ![Some(own), other].contains(&Some(notice.device)) {
             body = without(store.group(), &body, own, notice.device, Some(notice))?;
             departures.push(body.clone());
         }
@@ -306,7 +306,7 @@ pub(crate) fn removal(
         return Err(ChangeError::Refused(Rejection::SignerNotAMember));
     }
     let (mut bodies, parent) = without_departed(store, own, Some(target))?;
-    let departed = store.departed()?;
+    let departed = store.departed_at(store.own_tip(&own)?)?;
     let notice = departed.into_iter().find(|notice| notice.device == target);
     bodies.push(without(store.group(), &parent, own, target, notice)?);
     Ok(bodies)
