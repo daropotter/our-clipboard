@@ -282,10 +282,11 @@ fn write_record(paths: &Paths, owner: &[u8; 32], group: GroupId) -> Result<(), S
 #[cfg(feature = "os-keyring")]
 fn erase_files(paths: &Paths) -> Result<(), StoreError> {
     let journal = paths.directory.join(format!("{DATABASE}-journal"));
-    for path in [&journal, &paths.database] {
-        if private_journal(path)? {
-            fs::remove_file(path).map_err(|_| StoreError::Storage)?;
-        }
+    if private_journal(&journal)? {
+        fs::remove_file(journal).map_err(|_| StoreError::Storage)?;
+    }
+    if private_file(&paths.database)? {
+        fs::remove_file(&paths.database).map_err(|_| StoreError::Storage)?;
     }
     freshness::sync(&paths.directory)?;
     crash_point();
