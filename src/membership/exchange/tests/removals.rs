@@ -503,23 +503,12 @@ fn the_second_key_has_to_be_removed_on_the_same_device() {
                     .all(|seed| device.trusts(*seed))
             );
         }
-        if same {
-            continue;
-        }
-
-        // The way out: the first device removes the other member, and the second key once more.
-        let [a, _, c] = &mut devices;
-        removes(a, PEER);
-        assert!(removes(a, SPARE));
-        assert!(meet_all(a, c) && a.stored_head() == c.stored_head());
-        let list: Vec<_> = a.store().history().unwrap().into_iter().cloned().collect();
-        let list = with(list, |head| join(head, OWNER, PEER, true));
-        a.store().append(&list).unwrap();
-        devices[1] = Device::new(PEER, &list);
-        assert_eq!(all_meet(&mut devices), id(list.last().unwrap()));
-        for device in &mut devices {
-            let trusted = device.store().trusted_members().unwrap();
-            assert_eq!(trusted, [OWNER, PEER, FRIEND].map(key).into());
+        // The other versions are still known, so nobody can be added, in any of these cases. The way out is a new
+        // group, as docs/PAIRING.md says.
+        for (seed, device) in [OWNER, PEER, FRIEND].into_iter().zip(&mut devices) {
+            let rights = history[1].body().members[0].rights;
+            let offer = change::JoinOffer::new(device.store(), key(seed), rights);
+            assert_eq!(offer.err(), Some(change::ChangeError::Conflict));
         }
     }
 }

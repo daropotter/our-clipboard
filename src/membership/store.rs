@@ -469,7 +469,7 @@ fn read_unkept(connection: &Connection) -> Result<BTreeSet<Unkept>, StoreError> 
     let rows = statement.query_map([], read).map_err(corrupt)?;
     let mut unkept = BTreeSet::new();
     for row in rows {
-        let most = MAX_REVISIONS * (MAX_MEMBERS + MAX_UNKEPT);
+        let most = MAX_REVISIONS * MAX_MEMBERS + MAX_UNKEPT;
         if unkept.len() == most || !unkept.insert(row.map_err(corrupt)?) {
             return Err(StoreError::InvalidState);
         }
