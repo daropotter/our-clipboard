@@ -260,9 +260,13 @@ fn remove(
             let body = at.map(|at| chain.revision(at)).map_err(|e| e.message())?;
             body.ok_or(StoreError::InvalidState.message())
         };
-        let parent = list(store.own_tip(&own))?;
+        let tip = store.own_tip(&own).map_err(|e| e.message())?;
+        let parent = list(Ok(tip))?;
         let followed = list(store.head())?;
         let trusted = store.trusted_members().map_err(|e| e.message())?;
+        // Of the list which is about to change. It can have members which the other one does not have yet.
+        let revoked = store.revoked().map_err(|e| e.message())?;
+        let remaining = chain.trusted_members(tip, revoked);
         // The own change can have other members than the list which is followed, also two with one label.
         let target = find_member(&parent.members, device).map_err(|error| {
             match find_member(&followed.members, device) {
@@ -283,7 +287,7 @@ fn remove(
             parent.members.len(),
             store.group().fingerprint(),
             member_lines(&body.members, &own, None),
-            removed_elsewhere(&body.members, &trusted),
+            removed_elsewhere(&body.members, &remaining),
         );
         (body, shown)
     };
