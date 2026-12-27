@@ -391,6 +391,37 @@ fn a_change_on_which_the_removal_builds_is_no_reason_to_stay_behind() {
     assert!(!trusts(&store, THIEF));
 }
 
+/// The removed device has added another one before. What that one may do depends on whether the remover had it in the
+/// list. Otherwise nobody whom the founder has added could ever pair the founder again.
+#[test]
+fn a_device_which_the_remover_knew_can_pair_the_removed_one_again() {
+    let _serial = serial();
+    let start = start();
+    let known = join(start.last().unwrap(), THIEF, SPARE, true);
+    for remover_knew in [true, false] {
+        let base = if remover_knew {
+            &known
+        } else {
+            start.last().unwrap()
+        };
+        let removal = remove(base, OTHER, THIEF);
+        let ours = line(
+            &known,
+            &[&|tip| remove(tip, OWNER, THIEF), &|tip| {
+                join(tip, SPARE, THIEF, false)
+            }],
+        );
+        let directory = profile();
+        let mut store = create(directory.path(), &start).unwrap();
+        store.append(std::slice::from_ref(&known)).unwrap();
+        store.append(&ours).unwrap();
+        store.append(&[removal]).unwrap();
+        assert_eq!(store.head(), Ok(id_of(&ours[1])));
+        assert_eq!(trusts(&store, THIEF), remover_knew);
+        assert!(trusts(&store, SPARE));
+    }
+}
+
 /// The thief has let another device in, and the removal builds on that. First there is no room for them. Once
 /// they are kept, the removal is judged by what it says, and not any more by what was written down for it.
 #[test]
