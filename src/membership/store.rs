@@ -1168,23 +1168,15 @@ impl MembershipStore {
 
     /// Whom this device will trust after it has stored this removal: at once, and when it follows the removal
     /// itself. The second one can take longer, if other ways on are known, and then the changes on which the
-    /// removal builds have their effect here as well. Changes nothing.
+    /// removal builds have their effect here as well. That is also asked of one for which there is no room: it still
+    /// counts, and whatever it builds on is then older than it. Changes nothing.
     #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
     pub(crate) fn trusted_after(
         &self,
         removal: &[Revision],
     ) -> Result<[BTreeSet<[u8; 32]>; 2], StoreError> {
-        let Outcome {
-            all,
-            trusted,
-            refused,
-            ..
-        } = self.outcome((removal, &[], &[]))?;
-        // One which is not kept is never followed.
-        let last = removal.last().filter(|_| refused.is_none());
-        let Some(last) = last.map(id_of) else {
-            return Ok([trusted.clone(), trusted]);
-        };
+        let Outcome { all, trusted, .. } = self.outcome((removal, &[], &[]))?;
+        let last = removal.last().map(id_of).ok_or(StoreError::InvalidState)?;
         let chain =
             Chain::evaluate_histories(3, self.group, &all, POLICY).map_err(|_| StoreError::Full)?;
         let revoked = chain.revoke(self.head, last, &self.revoked);
