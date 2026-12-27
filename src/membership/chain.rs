@@ -501,10 +501,9 @@ impl<'a> Chain<'a> {
     /// Whether a removal of `gone` ends the membership which that device has at `at`. `known` is the removal, or
     /// the last revision here which its signer knew.
     ///
-    /// It ends the membership which its signer knew. A later one counts as a new pairing only if whoever
-    /// approved it is independent of the removed device. So the approvals are followed back to the first
-    /// member which the signer knew as well. If that is the removed device itself, it has let itself in
-    /// again, directly or with another key.
+    /// It ends the membership which its signer knew. A later pairing counts only if it does not depend on
+    /// that membership. Follow the approvals back even through known admissions: the removed device may
+    /// already have approved one of them.
     fn puts_out(&self, known: RevisionId, gone: &[u8; 32], at: RevisionId) -> bool {
         let theirs: BTreeSet<RevisionId> = self.lineage(known).collect();
         let (mut key, mut at) = (*gone, at);
@@ -512,8 +511,8 @@ impl<'a> Chain<'a> {
             let Some(admission) = self.admission(at, &key) else {
                 return false;
             };
-            if theirs.contains(&admission) {
-                return key == *gone;
+            if key == *gone && theirs.contains(&admission) {
+                return true;
             }
             let Some(approved) = self.approver(admission) else {
                 return false;
@@ -532,8 +531,10 @@ impl<'a> Chain<'a> {
         but_for: Option<RevisionId>,
     ) -> bool {
         let counts = |removal| but_for.is_none_or(|change| !self.is_ancestor(change, removal));
+        // A removal in the own history already acts through its member list.
         let kept = (revoked.removals.iter()).filter(|removal| {
             (self.accepted.get(removal)).is_some_and(|node| node.removed == Some(*key))
+                && !self.is_ancestor(**removal, at)
         });
         let unkept = revoked.unkept.iter().filter(|unkept| unkept.gone == *key);
         kept.copied()
