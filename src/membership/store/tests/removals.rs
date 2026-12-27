@@ -82,6 +82,40 @@ fn an_accepted_removal_outlasts_its_signer() {
     assert!(!trusts(&store, LOST) && trusts(&store, FRIEND));
 }
 
+/// It does not end with the membership of its signer either, and a new one of the signer does not lift it. Only
+/// a new pairing of the removed device does. If the removal arrives after all that, it has no effect.
+#[test]
+fn an_accepted_removal_outlasts_a_new_pairing_of_its_signer() {
+    let _serial = serial();
+    let fork = fork();
+    let again = join(&fork.without_other, OWNER, OTHER, true);
+    let own = [fork.ours.clone(), fork.without_other.clone(), again.clone()];
+    for known_before in [true, false] {
+        let directory = profile();
+        let mut store = create(directory.path(), &fork.history).unwrap();
+        store.append(&own[..1]).unwrap();
+        let removal = std::slice::from_ref(&fork.removal);
+        if known_before {
+            store.append(removal).unwrap();
+        }
+        store.append(&own[1..2]).unwrap();
+        store.append(&own[2..]).unwrap();
+        store.append(removal).unwrap();
+        assert_eq!(store.head(), Ok(id_of(&again)));
+        assert!(trusts(&store, OTHER));
+        assert_eq!(trusts(&store, LOST), !known_before);
+        drop(store);
+        let mut store = open(directory.path()).unwrap();
+        assert_eq!(trusts(&store, LOST), !known_before);
+        // The way back: the list says it as well, and then the device is paired again.
+        let without = remove(&again, OWNER, LOST);
+        store.append(std::slice::from_ref(&without)).unwrap();
+        assert!(!trusts(&store, LOST));
+        store.append(&[join(&without, OWNER, LOST, false)]).unwrap();
+        assert!(trusts(&store, LOST));
+    }
+}
+
 #[test]
 fn the_revenge_of_a_removed_device_has_no_effect() {
     let _serial = serial();
