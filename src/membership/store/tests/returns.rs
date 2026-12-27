@@ -339,6 +339,33 @@ fn a_removal_without_room_can_leave_only_one_way_on() {
     }
 }
 
+/// The way which is left ends that membership in the list itself. So nothing remains to be written down but the
+/// new head, and without that the device would be trusted as before.
+#[test]
+fn a_removal_without_room_can_only_move_the_head() {
+    let _serial = serial();
+    let history = start();
+    let base = history.last().unwrap();
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    let siblings: Vec<_> = (10..16).map(|new| join(base, THIEF, new, false)).collect();
+    store.append(&siblings).unwrap();
+    // A removal by a device which is no member here yet, so it has no effect before this way is followed.
+    let good = join(base, FRIEND, NEW, true);
+    let without = remove(&good, NEW, THIEF);
+    store.append(&[good, without.clone()]).unwrap();
+    assert_eq!(store.head(), Ok(id_of(base)));
+    assert!(trusts(&store, THIEF));
+    let removal = remove(base, OTHER, THIEF);
+    assert_eq!(store.append(&[removal]), Err(E::TooManyBranches));
+    for _ in 0..2 {
+        assert_eq!(store.head(), Ok(id_of(&without)));
+        assert!(!trusts(&store, THIEF) && trusts(&store, NEW));
+        drop(store);
+        store = open(directory.path()).unwrap();
+    }
+}
+
 /// The removal follows this change, so whoever has signed it has accepted the change.
 #[test]
 fn a_change_on_which_the_removal_builds_is_no_reason_to_stay_behind() {
