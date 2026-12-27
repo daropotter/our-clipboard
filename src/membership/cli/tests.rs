@@ -542,7 +542,8 @@ fn a_device_with_another_label_in_the_own_version_is_found_by_that_of_the_list()
     let history = [first, second, base];
     let own = members::key(1);
     let of = |seed| DeviceId::from_public_key(&members::key(seed)).fingerprint();
-    for has_decoy in [false, true] {
+    // The third time it comes back with the same label, but may not manage members any more. That is one device.
+    for (own_label, has_decoy) in [("printer", false), ("printer", true), ("device 2", false)] {
         for name in ["device 2".to_owned(), of(2)] {
             let directory = taken_out_of_the_own_list(&history, 2, "device 4", &[2], None);
             let path = directory.path();
@@ -554,9 +555,9 @@ fn a_device_with_another_label_in_the_own_version_is_found_by_that_of_the_list()
                 .find(|r| r.body().id() == Ok(last))
                 .unwrap()
                 .clone();
-            for (new, label) in [(2, "printer"), (13, "device 2")] {
+            for (new, label) in [(2, own_label), (13, "device 2")] {
                 if new == 2 || has_decoy {
-                    let mut body = members::join(&last, 12, new, true).body().clone();
+                    let mut body = members::join(&last, 12, new, false).body().clone();
                     let new = body.members.iter_mut().find(|m| m.key == members::key(new));
                     new.unwrap().label = label.into();
                     last = members::sign(body);
@@ -755,6 +756,40 @@ fn a_device_which_has_left_is_removed_although_the_own_version_has_lost_it() {
             assert!(!done.contains(&of(2)), "{done}");
         }
     }
+}
+
+/// The removal goes back to a version which still has device 5, which this device had removed later. That one is
+/// taken out again, and has not left.
+#[test]
+fn whoever_was_removed_later_is_not_said_to_have_left() {
+    let _serial = members::serial();
+    let first = members::genesis();
+    let second = members::join(&first, 1, 2, true);
+    let third = members::join(&second, 1, 5, false);
+    let base = members::join(&third, 1, 4, false);
+    let own = members::key(1);
+    let history = [first, second, third, base];
+    let directory = taken_out_of_the_own_list(&history, 2, "device 4", &[], None);
+    let path = directory.path();
+    remove(path, &device(1), "device 5", |_, _| true).unwrap();
+    let mut store = MembershipStore::open(path, own).unwrap();
+    let tip = store.own_tip(&own).unwrap();
+    let known = store.revisions().unwrap();
+    let last = known.iter().find(|r| r.body().id() == Ok(tip)).unwrap();
+    let gone = members::remove(last, 12, 1);
+    store.append(&[gone]).unwrap();
+    drop(store);
+    remove(path, &device(1), "device 2", |text, _| {
+        assert!(text.contains("it had 3 members before"), "{text}");
+        assert!(
+            text.contains("Members: 1") && !text.contains("LEFT"),
+            "{text}"
+        );
+        true
+    })
+    .unwrap();
+    let store = MembershipStore::open(path, own).unwrap();
+    assert_eq!(store.trusted_members().unwrap(), [own].into());
 }
 
 /// The own list has nobody else any more, but the common one still has device 2. The question says that it is lost

@@ -304,7 +304,7 @@ fn without(
 pub(crate) struct Removal {
     /// The version of the list from which the target is taken out.
     pub parent: RevisionId,
-    /// The last one, after those for whoever has left.
+    /// The last one, after those for whoever has left or is out here already. Never empty.
     pub revisions: Vec<Revision>,
     /// Whom this device trusts once it follows the removal.
     pub trusted: BTreeSet<[u8; 32]>,
@@ -325,7 +325,10 @@ pub(crate) struct Removal {
 /// The place is the first of [`MembershipStore::places_to_remove`] where nobody else gets lost, or where the
 /// fewest do. What others have changed on top of the own changes can wait for this removal: a key which the
 /// target has let in there could then take out this device, or others. This is not guessed from the changes,
-/// but tried, with what the store would do. Nothing is stored by that, although the removal is signed already.
+/// but tried, with what the store would do. An earlier version still lists whom this device has removed since, so
+/// these are taken out there again. Otherwise what their keys have let in later would count.
+///
+/// Nothing is stored by that, although the removal is signed already.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 pub(crate) fn removal(
     store: &MembershipStore,
@@ -407,18 +410,25 @@ fn best_removal(
     Ok(best)
 }
 
-/// The signed changes which take `target` out of the list at `tip`: the last one, after those for whoever has left.
+/// The signed changes which take `target` out of the list at `parent`: the last one, after those for whoever has left,
+/// or is out here for another reason and still listed there.
 fn removal_at(
     store: &MembershipStore,
-    tip: RevisionId,
+    parent: RevisionId,
     identity: &DeviceIdentity,
     target: [u8; 32],
 ) -> Result<Vec<Revision>, ChangeError> {
     let own = identity.public_key();
-    let (mut bodies, parent) = without_departed(store, tip, own, Some(target))?;
-    let departed = store.departed_at(tip)?;
+    let (mut bodies, mut body) = without_departed(store, parent, own, Some(target))?;
+    for gone in store.taken_out_since(parent, &own)? {
+        if gone != target && body.members.iter().any(|member| member.key == gone) {
+            body = without(store.group(), &body, own, gone, None)?;
+            bodies.push(body.clone());
+        }
+    }
+    let departed = store.departed_at(parent)?;
     let notice = departed.into_iter().find(|notice| notice.device == target);
-    bodies.push(without(store.group(), &parent, own, target, notice)?);
+    bodies.push(without(store.group(), &body, own, target, notice)?);
     (bodies.into_iter())
         .map(|body| sign_alone(body, identity))
         .collect()
