@@ -125,9 +125,9 @@ pub struct Unkept {
     /// [`MAX_UNKEPT`].
     pub removal: RevisionId,
 }
-/// For how many of them it is written down which they are, for each removed device. Anybody who may remove can
-/// sign as many as it likes.
-pub(super) const MAX_UNKEPT: usize = 8;
+/// For how many of them it is written down which they are. Anybody who may remove can sign as many as it likes, but
+/// a store can never keep more than these.
+pub(super) const MAX_UNKEPT: usize = MAX_CHAIN_REVISIONS;
 
 /// Which removals outside its own history a device has applied. It only grows, so whoever was put out
 /// stays out, also when the device which has signed that is removed later, or is paired again after that.
@@ -630,8 +630,7 @@ impl<'a> Chain<'a> {
                 continue;
             };
             revoked.unkept.retain(|unkept| unkept.removal != removal);
-            let theirs = revoked.unkept.iter().filter(|unkept| unkept.gone == gone);
-            let removal = if theirs.filter(named).count() < MAX_UNKEPT {
+            let removal = if revoked.unkept.iter().filter(named).count() < MAX_UNKEPT {
                 removal
             } else {
                 known
