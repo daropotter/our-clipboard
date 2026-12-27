@@ -134,7 +134,7 @@ So it also works for a computer which is lost or switched off.
   A group of which only one device is left has no client which could tell it.
 - If the device was paired again and the member had not heard of that, it is the member which learns it.
 - The device returns only by a new pairing. A device which knows of a split of
-  its group can add nobody, until only one way on is left.
+  its group can add nobody, also after a removal has settled which version it follows.
 - If two members change the list without knowing of each other's change, the group splits, as when two members
   [add devices](#what-joining-means). A removal still counts on both sides.
 - No device can remove itself: it [leaves](#leaving-a-group). One which may not manage members can remove nobody.
