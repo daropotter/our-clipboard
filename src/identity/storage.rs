@@ -409,9 +409,12 @@ pub(crate) mod memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Processes which other tests are just starting inherit the lock of a profile for a moment.
+    use crate::membership::store::tests::serial;
     use memory::Memory;
     #[test]
     fn opening_a_profile_never_creates_a_key_or_recovers_a_missing_pin() {
+        let _serial = serial();
         let root = tempfile::tempdir().unwrap();
         let store = Memory::default();
         assert!(matches!(
@@ -432,6 +435,7 @@ mod tests {
     }
     #[test]
     fn reopening_does_not_repair_a_missing_lock_but_explicit_init_can() {
+        let _serial = serial();
         let root = tempfile::tempdir().unwrap();
         let store = Memory::default();
         let original = load(&store, root.path(), "pilot", true).unwrap().id();
@@ -451,6 +455,7 @@ mod tests {
     }
     #[test]
     fn initializes_once_and_reloads_the_same_identity() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let store = Memory::default();
         let a = load(&store, dir.path(), "default", true).unwrap();
@@ -468,6 +473,7 @@ mod tests {
     }
     #[test]
     fn missing_or_unavailable_credentials_never_replace_a_pinned_identity() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let store = Memory::default();
         load(&store, dir.path(), "default", true).unwrap();
@@ -485,6 +491,7 @@ mod tests {
     }
     #[test]
     fn corrupt_secret_or_public_pin_fails_closed() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let store = Memory::default();
         load(&store, dir.path(), "default", true).unwrap();
@@ -502,6 +509,7 @@ mod tests {
     }
     #[test]
     fn existing_credential_recovers_missing_pin_without_key_rotation() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let store = Memory::default();
@@ -512,6 +520,7 @@ mod tests {
     }
     #[test]
     fn concurrent_profile_access_is_rejected_before_storage_mutation() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let store = Memory::default();
         let (_lock, _) = lock(dir.path(), "default").unwrap();
@@ -524,6 +533,7 @@ mod tests {
     }
     #[test]
     fn replacement_key_is_detected_without_overwriting_it() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let store = Memory::default();
@@ -539,6 +549,7 @@ mod tests {
     }
     #[test]
     fn a_key_file_profile_never_consults_the_credential_store() {
+        let _serial = serial();
         let root = tempfile::tempdir().unwrap();
         let keys = tempfile::tempdir().unwrap();
         let key = std::path::absolute(keys.path().join("server.key")).unwrap();
@@ -584,6 +595,7 @@ mod tests {
     }
     #[test]
     fn a_credential_store_profile_never_selects_a_key_file() {
+        let _serial = serial();
         let root = tempfile::tempdir().unwrap();
         let store = Memory::default();
         let original = load(&store, root.path(), "pilot", true).unwrap();
@@ -618,6 +630,7 @@ mod tests {
     }
     #[test]
     fn an_existing_profile_can_be_bound_to_one_key_file_only() {
+        let _serial = serial();
         let root = tempfile::tempdir().unwrap();
         let keys = tempfile::tempdir().unwrap();
         let key = std::path::absolute(keys.path().join("server.key")).unwrap();
@@ -675,6 +688,7 @@ mod tests {
     }
     #[test]
     fn a_credential_store_profile_cannot_switch_to_a_key_file() {
+        let _serial = serial();
         let root = tempfile::tempdir().unwrap();
         let keys = tempfile::tempdir().unwrap();
         let store = Memory::default();
@@ -713,6 +727,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_marker_replaced_by_a_symlink_cannot_be_rebound_to_its_target() {
+        let _serial = serial();
         use std::os::unix::fs::symlink;
         let root = tempfile::tempdir().unwrap();
         let keys = tempfile::tempdir().unwrap();
@@ -768,6 +783,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlink_key_file_is_refused_when_binding() {
+        let _serial = serial();
         use std::os::unix::fs::symlink;
         let root = tempfile::tempdir().unwrap();
         let keys = tempfile::tempdir().unwrap();
@@ -793,6 +809,7 @@ mod tests {
     }
     #[test]
     fn a_key_file_inside_the_profile_metadata_directory_is_refused() {
+        let _serial = serial();
         let root = tempfile::tempdir().unwrap();
         for name in [
             "identity.key-file",
@@ -829,6 +846,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_key_file_inside_the_metadata_directory_through_a_symlink_is_refused() {
+        let _serial = serial();
         use std::os::unix::fs::symlink;
         let outer = tempfile::tempdir().unwrap();
         let root = outer.path().join("config");
@@ -852,6 +870,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlinked_config_root_with_dot_dot_cannot_hide_the_profile_metadata() {
+        let _serial = serial();
         use std::os::unix::fs::symlink;
         let outer = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(outer.path().join("some/dir")).unwrap();
@@ -874,6 +893,7 @@ mod tests {
     }
     #[test]
     fn an_overlong_key_path_is_refused_before_creating_profile_metadata() {
+        let _serial = serial();
         let root = tempfile::tempdir().unwrap();
         let key = root.path().join("a".repeat(4090));
         assert!(matches!(
@@ -891,6 +911,7 @@ mod tests {
     }
     #[test]
     fn a_relative_dot_dot_key_path_is_bound_to_its_normalized_path() {
+        let _serial = serial();
         let root = tempfile::tempdir().unwrap();
         let keys = tempfile::tempdir().unwrap();
         std::fs::create_dir(keys.path().join("sub")).unwrap();
