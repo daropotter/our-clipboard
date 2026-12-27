@@ -4,7 +4,7 @@ use StoreError as E;
 use std::{cell::Cell, sync::MutexGuard};
 
 mod notices;
-mod removals;
+pub(crate) mod removals;
 mod returns;
 
 const HELPER_PROFILE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_PROFILE";

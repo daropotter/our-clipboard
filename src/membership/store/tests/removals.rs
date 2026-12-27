@@ -724,7 +724,7 @@ fn devices_differ_only_about_the_removals_of_a_removed_device() {
 }
 
 /// Deterministic test randomness (xorshift).
-pub(super) struct Random(u64);
+pub(crate) struct Random(u64);
 impl Random {
     pub fn new(case: u64) -> Self {
         Self(case.wrapping_mul(0x9E37_79B9_7F4A_7C15))

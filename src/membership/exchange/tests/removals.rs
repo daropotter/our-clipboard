@@ -1,6 +1,9 @@
 //! Removals from other branches, which two devices at the same head can lack.
 use super::*;
-use crate::membership::{change, store::tests::device};
+use crate::membership::{
+    change,
+    store::tests::{device, removals::Random},
+};
 
 /// The members of [`Fork::history`] beside the two devices which meet. `LOST` is removed by `FRIEND`.
 const LOST: u8 = 3;
@@ -480,4 +483,137 @@ fn a_device_is_removed_although_the_history_splits_after_the_common_list() {
         }
         assert!(a.trusts(FRIEND) && b.trusts(FRIEND));
     }
+}
+
+/// A device with two keys shows any changes at once, again and again, while the members meet each other and add
+/// devices. Whatever comes of that: a member which removes both keys is rid of them, everybody whom it
+/// meets then as well, and they do not come back.
+#[test]
+fn whatever_a_device_shows_every_member_can_get_rid_of_it() {
+    const SPARE: u8 = 9;
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, FRIEND, true));
+    let history = with(history, |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, LOST, SPARE, true));
+    let is_free = |device: &mut Device| !device.trusts(LOST) && !device.trusts(SPARE);
+    // Removals before several ways on, and those for which there was no room at first.
+    let (mut before_a_split, mut without_room) = (0, 0);
+    for case in 1..=10 {
+        let mut random = Random::new(case);
+        let mut devices = [OWNER, PEER, FRIEND].map(|seed| Device::new(seed, &history));
+        let mut free = [false; 3];
+        for step in 0..12u8 {
+            let at = random.below(3);
+            match random.below(4) {
+                0 | 1 => {
+                    let known: Vec<_> = devices[at].store().history().unwrap();
+                    let known: Vec<Revision> = known.into_iter().cloned().collect();
+                    let parents = &known[..known.len() - random.below(2)];
+                    let parent = parents.last().unwrap();
+                    let is_listed = |seed| {
+                        let mut members = parent.body().members.iter();
+                        members.any(|member| member.key == key(seed))
+                    };
+                    let signers: Vec<u8> = [LOST, SPARE]
+                        .into_iter()
+                        .filter(|s| is_listed(*s))
+                        .collect();
+                    if signers.is_empty() {
+                        continue;
+                    }
+                    let shown: Vec<Revision> = (0..1 + random.below(9) as u8)
+                        .map(|new| {
+                            let by = signers[random.below(signers.len())];
+                            match [OWNER, PEER, FRIEND][random.below(3)] {
+                                target if new == 0 && is_listed(target) => {
+                                    remove(parent, by, target)
+                                }
+                                _ => join(parent, by, 20 + new + 4 * (step % 4), true),
+                            }
+                        })
+                        .collect();
+                    let told = [parents, &shown[..]].concat();
+                    for device in &mut devices {
+                        if random.below(3) > 0 {
+                            // It takes them, or has no room for so many.
+                            let taken = device.store().append(&told);
+                            assert!(matches!(taken, Ok(()) | Err(StoreError::TooManyBranches)));
+                        }
+                    }
+                }
+                2 => {
+                    let other = &mut devices[(at + 1) % 3];
+                    let own = other.seed;
+                    let store = other.store();
+                    let offer = change::JoinOffer::new(store, key(own), change::NO_RIGHTS);
+                    if offer.is_ok_and(|offer| !offer.is_full()) {
+                        let head = store.history().unwrap().last().map(|last| (*last).clone());
+                        let new = join(&head.unwrap(), own, 60 + step, false);
+                        store.append(&[new]).unwrap();
+                    }
+                }
+                _ => {
+                    let [a, b] = devices.get_disjoint_mut([at, (at + 1) % 3]).unwrap();
+                    if a.trusts(b.seed) && b.trusts(a.seed) {
+                        // Whether they agree depends on what each of them had followed before.
+                        let _ = run_with(Contents::WithRemovals, a, b);
+                    }
+                }
+            }
+            for (device, free) in devices.iter_mut().zip(&mut free) {
+                assert!(!*free || is_free(device), "case {case}: it is back");
+                *free = is_free(device);
+            }
+        }
+
+        // Each of them in turn, as if nobody else did it. One which was removed itself cannot.
+        for at in 0..3 {
+            let own = devices[at].seed;
+            if !devices[at].trusts(own) {
+                continue;
+            }
+            for repeated in [false, true] {
+                for target in [LOST, SPARE] {
+                    let store = devices[at].store();
+                    before_a_split += usize::from(!store.undecided_by().unwrap().is_empty());
+                    let Ok(bodies) = change::removal(store, key(own), key(target)) else {
+                        // It is not in the list any more, or was put out by a change which that does not show.
+                        continue;
+                    };
+                    let signed = bodies
+                        .into_iter()
+                        .map(|body| change::sign_alone(body, &device(own)));
+                    let signed: Vec<_> = signed.map(|removal| removal.unwrap()).collect();
+                    match store.append(&signed) {
+                        Err(StoreError::TooManyBranches) if !repeated => without_room += 1,
+                        taken => taken.unwrap(),
+                    }
+                    assert!(
+                        !devices[at].trusts(target),
+                        "case {case}: {own} trusts {target}"
+                    );
+                }
+            }
+            assert!(is_free(&mut devices[at]), "case {case}");
+            for other in (0..3).filter(|other| *other != at) {
+                let [a, b] = devices.get_disjoint_mut([at, other]).unwrap();
+                if a.trusts(b.seed) && b.trusts(a.seed) {
+                    let (at_a, _) = run_with(Contents::WithRemovals, a, b);
+                    assert!(
+                        at_a.is_err() || is_free(b),
+                        "case {case}: {} trusts it",
+                        b.seed
+                    );
+                }
+            }
+            for (device, free) in devices.iter_mut().zip(&free) {
+                assert!(!*free || is_free(device), "case {case}: it is back");
+            }
+        }
+    }
+    // Both have to happen for this to say anything.
+    assert!(
+        before_a_split > 3 && without_room > 0,
+        "{before_a_split} {without_room}"
+    );
 }
