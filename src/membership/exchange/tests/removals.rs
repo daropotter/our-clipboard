@@ -1,6 +1,6 @@
 //! Removals from other branches, which two devices at the same head can lack.
 use super::*;
-use crate::membership::{change, store::tests::device};
+use crate::membership::{chain::Rejection, change, store::tests::device};
 
 /// The members of [`Fork::history`] beside the two devices which meet. `LOST` is removed by `FRIEND`.
 const LOST: u8 = 3;
@@ -402,10 +402,10 @@ fn what_a_removed_device_signs_moves_nobody_who_knows_of_the_removal() {
 
 /// Removes a device as `group remove` does. Whether this device follows its change then.
 fn removes(by: &mut Device, target: u8) -> bool {
-    let (own, identity) = (key(by.seed), device(by.seed));
+    let identity = device(by.seed);
     let store = by.store();
-    let body = change::removal(store, own, key(target)).unwrap();
-    let removal = change::sign_alone(body, &identity).unwrap();
+    let removal = change::removal(store, &identity, key(target)).unwrap();
+    let removal = removal.revision;
     store.append(std::slice::from_ref(&removal)).unwrap();
     store.head().unwrap() == id(&removal)
 }
@@ -599,4 +599,146 @@ fn a_second_removal_follows_what_an_honest_member_has_added_to_the_first_one() {
         let trusted = device.store().trusted_members().unwrap();
         assert_eq!(trusted, [OWNER, PEER, FRIEND, 30].map(key).into());
     }
+}
+
+/// Whom it trusts, by number.
+fn trusted_by(device: &mut Device) -> Vec<u8> {
+    let trusted = device.store().trusted_members().unwrap();
+    let seeds = (1..=60).filter(|seed| trusted.contains(&key(*seed)));
+    seeds.collect()
+}
+/// The latest own version of the list on this device.
+fn latest_own(device: &mut Device) -> Revision {
+    let own = key(device.seed);
+    let tip = device.store().own_tip(&own).unwrap();
+    let known = device.store().revisions().unwrap();
+    known.iter().find(|r| id(r) == tip).unwrap().clone()
+}
+
+/// The new key was let in on top of the first own change, and the own second change builds on that. What the new
+/// key signs after that has no effect until the removal of the first key takes this device there: then it would
+/// put out this device, or another honest one.
+#[test]
+fn a_removal_does_not_bring_what_a_new_key_has_prepared() {
+    const HELPER: u8 = 12;
+    const BACK: u8 = 0;
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let history = with(history, |head| join(head, OWNER, 5, false));
+    let history = with(history, |head| join(head, OWNER, 6, false));
+    let base = history.last().unwrap();
+    let honest = [OWNER, PEER, FRIEND];
+    // Whom the new key takes out, and whether the own second change is good enough to go on from.
+    for (victims, stays) in [
+        (&[LOST][..], true),
+        (&[OWNER], false),
+        (&[PEER], false),
+        (&[LOST, OWNER], false),
+        (&[PEER, LOST], false),
+        (&[LOST, PEER], false),
+        (&[LOST, OWNER, BACK], false),
+    ] {
+        for followed in [false, true] {
+            let case = format!("{victims:?} {followed}");
+            let mut hostile = Device::new(LOST, &history);
+            let ways = [20, 21].map(|new| join(base, LOST, new, false));
+            hostile.store().append(&ways).unwrap();
+            let mut devices = honest.map(|seed| Device::new(seed, &history));
+            assert!(meet_all(&mut devices[0], &mut hostile));
+            assert!(!removes(&mut devices[0], 5));
+            let first = latest_own(&mut devices[0]);
+            let joined = join(&first, LOST, HELPER, true);
+            hostile
+                .store()
+                .append(&[first.clone(), joined.clone()])
+                .unwrap();
+            assert!(meet_all(&mut devices[0], &mut hostile));
+            assert!(!removes(&mut devices[0], 6));
+            let second = latest_own(&mut devices[0]);
+            assert_eq!(second.body().parents, [id(&joined)]);
+            if followed {
+                devices[2]
+                    .store()
+                    .append(&[first, joined, second.clone()])
+                    .unwrap();
+            }
+            let mut more = vec![second];
+            for victim in victims {
+                let last = more.last().unwrap();
+                more.push(match *victim {
+                    BACK => join(last, HELPER, LOST, true),
+                    victim => remove(last, HELPER, victim),
+                });
+            }
+            hostile.store().append(&more).unwrap();
+            assert!(meet_all(&mut devices[0], &mut hostile));
+            assert_eq!(id(&latest_own(&mut devices[0])), id(more.last().unwrap()));
+            assert_eq!(trusted_by(&mut devices[0]), [OWNER, PEER, LOST, FRIEND]);
+
+            // The new key can stay, but has a change of its own there. So the list goes on when it is out as well.
+            assert_eq!(removes(&mut devices[0], LOST), !stays, "{case}");
+            let mut expected = honest.to_vec();
+            if stays {
+                expected.push(HELPER);
+            }
+            assert_eq!(trusted_by(&mut devices[0]), expected, "{case}");
+            let [owner, peer, friend] = &mut devices;
+            assert!(meet_all(owner, peer), "{case}");
+            assert_eq!(trusted_by(peer), expected, "{case}");
+            // Whoever had followed the second own change stays there, if the removal had to go back further.
+            let met = run_with(Contents::WithRemovals, owner, friend);
+            let is_split = followed && !stays;
+            let conflict = Some(ExchangeError::Conflict);
+            let expected_error = conflict.filter(|_| is_split);
+            assert_eq!(
+                (met.0.err(), met.1.err()),
+                (expected_error, expected_error),
+                "{case}"
+            );
+            assert_eq!(
+                owner.stored_head() == friend.stored_head(),
+                !is_split,
+                "{case}"
+            );
+            assert_eq!(trusted_by(owner), expected, "{case}");
+            assert!(friend.trusts(OWNER) && !friend.trusts(LOST), "{case}");
+            if stays {
+                assert!(removes(owner, HELPER), "{case}");
+                assert!(meet_all(owner, peer) && meet_all(owner, friend), "{case}");
+                assert_eq!(peer.stored_head(), friend.stored_head(), "{case}");
+                assert_eq!(trusted_by(friend), honest, "{case}");
+            }
+        }
+    }
+}
+
+/// An honest member has taken a device out already, on top of the first own change. It is out here, although the
+/// common list still names it. A second removal beside that one would split the two for good.
+#[test]
+fn a_device_which_a_friend_has_removed_is_not_removed_again() {
+    const SPARE: u8 = 9;
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, LOST, SPARE, true));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let history = with(history, |head| join(head, OWNER, 5, true));
+    let base = history.last().unwrap();
+    let ways = [(LOST, 20), (SPARE, 21)].map(|(by, new)| join(base, by, new, false));
+    let [mut owner, mut friend] = [OWNER, FRIEND].map(|seed| Device::new(seed, &history));
+    owner.store().append(&ways).unwrap();
+    assert!(!removes(&mut owner, LOST));
+    let first = latest_own(&mut owner);
+    let second = remove(&first, FRIEND, 5);
+    friend.learns(&[&first, &second]);
+    let _ = run_with(Contents::WithRemovals, &mut owner, &mut friend);
+    assert_eq!(id(&latest_own(&mut owner)), id(&second));
+    assert!(!owner.trusts(5));
+    let again = change::removal(owner.store(), &device(OWNER), key(5));
+    let refused = change::ChangeError::Refused(Rejection::WrongMemberChange);
+    assert_eq!(again.err(), Some(refused));
+    assert!(removes(&mut owner, SPARE));
+    assert!(meet_all(&mut owner, &mut friend));
+    assert_eq!(owner.stored_head(), friend.stored_head());
+    assert_eq!(trusted_by(&mut owner), [OWNER, PEER, FRIEND]);
 }
