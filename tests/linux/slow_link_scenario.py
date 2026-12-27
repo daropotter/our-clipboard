@@ -137,7 +137,7 @@ def main(root):
         return (root / f"{side}.log").read_text()
 
     def records(side):
-        # The last line may still be on its way.
+        # The pilot may be in the middle of its latest line.
         lines = (root / f"{side}.jsonl").read_text().splitlines(True)
         return [json.loads(line) for line in lines if line.endswith("\n")]
 

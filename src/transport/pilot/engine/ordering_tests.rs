@@ -4,6 +4,7 @@ use super::super::gate::injected::{self, Extension};
 use super::super::source::Source;
 use super::super::{group::Member, outbound::tests::Harness};
 use super::*;
+use crate::wait::Changes;
 use crate::{
     events::SessionId,
     freshness::{
@@ -112,6 +113,9 @@ struct Fake {
     opened: Arc<AtomicBool>,
     /// The next local clipboard read is above the text limit.
     too_large: Arc<AtomicBool>,
+    /// As where nothing tells of a change: a copy does not end a rest of the session, and a text
+    /// which is applied before that copy was looked at overwrites it, so that it is never seen.
+    sampled: bool,
 }
 impl NativeSession for Fake {
     fn rebaseline_observer(&mut self) -> std::result::Result<(), &'static str> {
@@ -123,6 +127,9 @@ impl NativeSession for Fake {
     }
     fn apply_received_text(&mut self, text: &str) -> std::result::Result<(), &'static str> {
         injected::call()?;
+        if self.sampled {
+            while self.copies.try_recv().is_ok() {}
+        }
         *self.content.lock().unwrap() = text.into();
         self.applied.send(text.into()).map_err(|_| "test ended")
     }
@@ -143,6 +150,10 @@ impl NativeSession for Fake {
     }
     fn take_too_large(&mut self) -> bool {
         self.too_large.swap(false, Ordering::Relaxed)
+    }
+    fn changes(&self) -> Changes<'_> {
+        let sample = if self.sampled { 60_000 } else { 15 };
+        Changes::every(Duration::from_millis(sample))
     }
 }
 
@@ -267,6 +278,8 @@ struct How {
     ttl: Option<u32>,
     /// Instead of [`RECONNECT_WINDOW`], which real time uses up while a device writes to a slow disk.
     window: Option<Duration>,
+    /// See [`Fake::sampled`].
+    sampled_clipboard: bool,
 }
 /// The device writes copies to its disk between the two hellos of a new connection, and the peer comes
 /// back only once. So the attempt may not end because that takes long.
@@ -282,6 +295,7 @@ const COPIES_WHILE_MEETING: How = How {
     first_version_only: false,
     ttl: None,
     window: Some(Duration::from_secs(60)),
+    sampled_clipboard: false,
 };
 /// The system session gate of the device.
 #[derive(Clone, Copy, Default)]
@@ -422,6 +436,7 @@ impl Device {
             follows_baseline: how.extension.is_some(),
             opened: opened.clone(),
             too_large: too_large.clone(),
+            sampled: how.sampled_clipboard,
         };
         let clock = scenario::clock();
         let (counted, commits) = channel();
@@ -1173,5 +1188,33 @@ fn a_new_head_moves_the_running_session_and_keeps_its_order() {
     let fresh = b.copy("fresh");
     b.send(&fresh);
     assert_eq!(a.receives().as_deref(), Some("fresh"));
+    a.stop().unwrap();
+}
+
+/// A frame ends the rest of a session, also one which the sample of its clipboard has not come to
+/// yet. The text which the frame brings may not be applied before the clipboard was looked at.
+#[test]
+fn a_copy_made_during_a_rest_is_seen_before_a_text_of_the_peer_is_applied() {
+    let mode = Mode::Pair;
+    let (ours, theirs) = pipes();
+    let how = How {
+        sampled_clipboard: true,
+        ..Default::default()
+    };
+    let a = Device::open(how, &mode, 1, 2, Some(ours), None);
+    let mut b = Peer::meet(&mode, 2, theirs, || {});
+    b.synchronize();
+    a.wait("ready", 1);
+    for round in 1..=5u64 {
+        // Ahead of every copy made here, so that the text of the peer is applied.
+        b.protocol.observe_watermark(100 * round).unwrap();
+        let event = b.copy("from the peer");
+        // Old enough to be judged at once, and long enough for the session to fall asleep.
+        pass(300);
+        a.copies.send("local").unwrap();
+        wire::send(&mut b.output, Kind::Event, &event.to_wire()).unwrap();
+        a.wait("local_copy_selected", round as usize);
+        assert_eq!(a.receives().as_deref(), Some("from the peer"));
+    }
     a.stop().unwrap();
 }
