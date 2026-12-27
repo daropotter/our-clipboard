@@ -128,8 +128,10 @@ def launch_file(name, side, *, peer="remote", saved=False, group=None, prefix="p
 
 class Client:
     """One `client run` under strace; `name` keeps its files apart."""
-    def __init__(self, name, side, env, *, peer="remote", saved=False, group=None, prefix="pilot", user=None, more=()):
-        """`saved`: no relay in the launch file and no consent flag. `user`: who runs it, if not this one."""
+    def __init__(self, name, side, env, *, peer="remote", saved=False, group=None, prefix="pilot", user=None, more=(),
+                 command=("run",)):
+        """`saved`: no relay in the launch file and no consent flag. `user`: who runs it, if not this one. `command`: one
+        which becomes `client run`, and takes no consent flag either."""
         self.name, self.side = name, side
         settings = launch_file(name, side, peer=peer, saved=saved, group=group, prefix=prefix, owner=user, more=more)
         self.profile = Path(env["OUR_CLIPBOARD_CONFIG_DIR"]) / json.loads(settings.read_text())["identity_profile"]
@@ -139,9 +141,9 @@ class Client:
             shutil.chown(self.trace, user)
         self.log_path = root / f"{name}.log"
         self.status_path = root / f"{name}.jsonl"
-        consent = [] if saved else ["--replace-clipboard"]
+        consent = [] if saved or command != ("run",) else ["--replace-clipboard"]
         self.process = spawn(["strace", "-f", "-qq", "-e", "trace=listen,connect,bind", "-o", str(self.trace),
-                              binary, "client", "run", "--config", str(settings), *consent],
+                              binary, "client", *command, "--config", str(settings), *consent],
                              env=display_env(DISPLAYS[side], env), log=self.log_path, out=self.status_path, user=user)
 
     def log(self, label):
@@ -970,12 +972,45 @@ def gnome_scenario(env):
     assert b.process.wait(timeout=15) == 2, "the client outlived its desktop"
     assert b.state() == "failed" and b.log("GNOME Shell or the session bus is gone"), "no reason was given"
     b.checked()
+
+    Saved(envs["b"]).terminal("client", "consent", "grant", "--profile", "pilot-b", prompt="Type yes", answer="yes\n")
+
+    def waiting(name):
+        """The client as the unit of `client autostart` starts it."""
+        client = Client(name, "b", envs["b"], command=("autostart", "start"), more={"logind_idle": True})
+        client.wait_log("WAITING for the clipboard")
+        return client
+
+    def starts(client):
+        client.wait_state("ready", 90)
+        copies_both_ways(a, client)
+
+    step("gnome-start-at-login")
+    # The client is started before the Shell is there, and the Shell answers before it is ready.
+    b = waiting("b-login")
+    time.sleep(3)
+    sessions["b"].start_shell()
+    starts(b)
+
+    step("gnome-start-while-locked")
+    # As after a crash. An ordinary client is refused.
+    b.kill()
+    sessions["b"].lock()
+    b = waiting("b-locked")
+    refused = subprocess.run([binary, "client", "run", "--config", str(root / "b-locked.json"), "--replace-clipboard"],
+                             env=envs["b"], capture_output=True, text=True, timeout=20)
+    assert refused.returncode == 2 and "Shell extension does not answer" in refused.stderr, refused.stderr
+    time.sleep(8)
+    assert b.process.poll() is None and not b.records(), "it did not wait for the unlock"
+    sessions["b"].unlock()
+    starts(b)
+    b.pause()
     a.pause()
     for client in (a, b):
         assert "X11-unix" not in client.trace.read_text(), "a GNOME client connected to X11"
     print("GNOME scenario passed: refusal without the extension, startup isolation, copies both ways, no echo, no second "
           "copy when a program ends, Idle and TTL, GNOME's own lock on both sides, the extension turned off and on, "
-          "restart and end of the desktop.")
+          "restart and end of the desktop, a start before the Shell and while the screen is locked.")
 
 
 class Saved:
