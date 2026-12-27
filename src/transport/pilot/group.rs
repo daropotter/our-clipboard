@@ -342,6 +342,9 @@ pub(super) mod tests {
         let member = Member::new(identity, store);
         (directory, member)
     }
+    pub fn depart(member: &Member, notice: crate::membership::LeaveNotice) {
+        member.store.lock().unwrap().depart(&[notice]).unwrap();
+    }
     pub fn append(member: &Member, revisions: &[Revision]) {
         member.store.lock().unwrap().append(revisions).unwrap();
     }
