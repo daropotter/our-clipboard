@@ -608,8 +608,9 @@ fn whatever_a_device_shows_every_member_can_get_rid_of_it() {
                     );
                 }
             }
-            for (device, free) in devices.iter_mut().zip(&free) {
+            for (device, free) in devices.iter_mut().zip(&mut free) {
                 assert!(!*free || is_free(device), "case {case}: it is back");
+                *free = is_free(device);
             }
         }
     }
