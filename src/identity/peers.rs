@@ -222,6 +222,8 @@ pub fn remember_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Processes which other tests are just starting inherit the lock of a profile for a moment.
+    use crate::membership::store::tests::serial;
     fn setup(root: &Path, owner: &DeviceIdentity) {
         let (_guard, pin) = storage::lock(root, "local").unwrap();
         let mut b = b"OCIP\x01".to_vec();
@@ -231,6 +233,7 @@ mod tests {
     }
     #[test]
     fn immutable_named_approval_is_bound_to_owner_name_and_every_byte() {
+        let _serial = serial();
         let root = tempfile::tempdir().unwrap();
         let owner = DeviceIdentity::generate().unwrap();
         let peer = DeviceIdentity::generate().unwrap().public_key();
@@ -282,6 +285,7 @@ mod tests {
     }
     #[test]
     fn profile_lock_missing_owner_and_path_names_fail_closed() {
+        let _serial = serial();
         let root = tempfile::tempdir().unwrap();
         let owner = DeviceIdentity::generate().unwrap();
         let peer = DeviceIdentity::generate().unwrap().public_key();
@@ -309,6 +313,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinks_and_exposed_directory_are_rejected() {
+        let _serial = serial();
         use std::os::unix::fs::{PermissionsExt, symlink};
         let root = tempfile::tempdir().unwrap();
         let owner = DeviceIdentity::generate().unwrap();
