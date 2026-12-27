@@ -71,7 +71,7 @@ impl BufferedDelivery {
         self.pending = None;
         self.closed = true;
     }
-    #[cfg(feature = "clipboard")]
+    #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
     pub(crate) fn pending_event(&self) -> Result<Option<SignedTextEvent>, BufferError> {
         self.pending
             .as_ref()
@@ -143,7 +143,7 @@ impl BufferedDelivery {
             .map_err(|e| BufferError::Delivery(DeliveryError::State(e)))
     }
     /// Forget a buffered event of a source which may no longer be trusted.
-    #[cfg(feature = "clipboard")]
+    #[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
     pub(crate) fn drop_pending_from(&mut self, source: DeviceId) {
         if self.pending_source().is_some_and(|p| p.source == source) {
             self.pending = None;

@@ -111,6 +111,7 @@ fn a_false_notice_ends_the_exchange_and_too_many_are_not_read() {
             hello(PEER, &history[2]).to_wire(),
             batch(&[]),
             batch(&[]),
+            in_force_message(&[]),
             notices,
             at(head),
             vec![0; 32],
@@ -310,6 +311,7 @@ fn a_notice_without_effect_is_not_reported_as_known() {
         from_member.to_wire(),
         batch(&[]),
         batch(&[]),
+        in_force_message(&[]),
         notices_message(&[&wrong]),
         message(TOLD),
     ]

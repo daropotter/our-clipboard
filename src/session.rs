@@ -1,4 +1,5 @@
 //! Local change/application prototype. No network, clipboard history, or content logging.
+pub(crate) use crate::native_session::NativeSession;
 use crate::{
     clipboard::TextClipboard,
     origin::{BUSY, TaggedClipboard, UNREAD},
@@ -15,21 +16,6 @@ const BUSY_GAP: Duration = Duration::from_secs(1);
 const BUSY_PAUSE: Duration = Duration::from_millis(10);
 const HELD: &str = "Another program held the clipboard open for too long.";
 
-/// What a synchronizing session needs from the native clipboard. Tests replace it,
-/// so that ordering can be checked without touching a real clipboard.
-pub(crate) trait NativeSession {
-    fn rebaseline_observer(&mut self) -> Result<(), &'static str>;
-    fn apply_received_text(&mut self, text: &str) -> Result<(), &'static str>;
-    fn next_local_text(&mut self, timeout: Duration) -> Result<Option<String>, &'static str>;
-    /// How to learn that a call of [`Self::next_local_text`] may find something.
-    fn changes(&self) -> Changes<'_> {
-        Changes::every(Duration::from_millis(15))
-    }
-    /// Whether the latest local copy was above the text limit and was not sent.
-    fn take_too_large(&mut self) -> bool {
-        false
-    }
-}
 /// What GNOME's extension looks like from outside: `gnome::Follower`, or a test.
 pub(crate) trait Presence {
     /// False at least once after each time the extension went away. An error is final.

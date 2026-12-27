@@ -20,6 +20,7 @@ pub mod exchange;
 #[cfg(feature = "os-keyring")]
 pub(crate) mod farewell;
 pub mod pending;
+mod room;
 pub mod store;
 #[cfg(test)]
 mod tests;

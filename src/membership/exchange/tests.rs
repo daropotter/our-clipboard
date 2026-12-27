@@ -6,6 +6,7 @@ use std::{io, sync::mpsc, thread};
 
 mod dismissal;
 mod notices;
+mod order;
 mod removals;
 
 /// The second device; it manages members, so either device can make a change.
@@ -253,6 +254,38 @@ fn a_fork_is_a_conflict_on_both_devices_and_moves_neither() {
         for device in [&mut a, &mut b] {
             // Both branches are kept, so that a person can be shown them.
             assert_eq!(device.store().revisions().unwrap().len(), 4);
+        }
+    }
+}
+
+/// The peer has shown how it got to its head. This device does not keep so many versions, but that is not the fault
+/// of the peer.
+#[test]
+fn a_head_which_is_shown_but_not_kept_is_a_conflict() {
+    let _serial = serial();
+    let base = pair();
+    let siblings: Vec<_> = (10..110)
+        .map(|new| join(&base[1], PEER, new, false))
+        .collect();
+    let mut first = Device::new(OWNER, &base);
+    first.store().append(&siblings).unwrap();
+    let kept = first.store().revisions().unwrap().to_vec();
+    let dropped = siblings.iter().find(|r| !kept.contains(r)).unwrap();
+    // Whether this device already has all it can keep of them, or hears of them now.
+    for mut a in [first, Device::new(OWNER, &base)] {
+        let head = a.head();
+        for wrong in [0, 1] {
+            let mut hello = hello(PEER, dropped);
+            hello.height += wrong;
+            let end = at(id(dropped));
+            let script = [hello.to_wire(), batch(&siblings), end].concat();
+            let expected = match wrong {
+                0 => ExchangeError::Conflict,
+                _ => ExchangeError::InvalidMessage,
+            };
+            assert_eq!(a.against(PEER, &script).0, Err(expected));
+            assert_eq!(a.stored_head(), head);
+            assert!(!a.store().revisions().unwrap().contains(dropped));
         }
     }
 }
