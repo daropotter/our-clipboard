@@ -1,4 +1,5 @@
 //! EXPERIMENT, not to be merged: what ends a wait for a socket, and how surely.
+#![allow(dead_code)]
 use super::*;
 use std::{collections::BTreeMap, sync::Barrier};
 
@@ -108,13 +109,9 @@ impl Tally {
 enum Peer {
     /// Keeps its end open until the round is over.
     Holds,
-    /// Reads until the end of the stream, waits this long and closes.
     ClosesAfterEof(u64),
-    /// Reads until the end of the stream, sends a byte, waits this long and closes.
     SendsAfterEof(u64),
-    /// The same, but it keeps its end open until the round is over.
     SendsAndHolds,
-    /// Closes with bytes which it has not read.
     Resets,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -124,20 +121,31 @@ enum Start {
     /// The wait begins this many ms after the event.
     After(u64),
 }
-fn plain(name: &str, own: Option<Shutdown>, peer: Peer, start: Start, budget: Duration) -> String {
+fn plain(
+    name: &str,
+    one_handle: bool,
+    own: Option<Shutdown>,
+    peer: Peer,
+    start: Start,
+    budget: Duration,
+) -> String {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let mut tally = Tally::default();
     let until = Instant::now() + budget;
     while tally.rounds < 600 && Instant::now() < until {
-        let mut client = TcpStream::connect(address).unwrap();
+        let client = Arc::new(TcpStream::connect(address).unwrap());
         let (mut server, _) = listener.accept().unwrap();
         client.set_nodelay(true).unwrap();
         client.set_nonblocking(true).unwrap();
         // As in the product: one handle reads, one waits and one shuts down.
-        let (waits, ends) = (client.try_clone().unwrap(), client.try_clone().unwrap());
+        let handle = || match one_handle {
+            true => client.clone(),
+            false => Arc::new(client.try_clone().unwrap()),
+        };
+        let (waits, ends) = (handle(), handle());
         if peer == Peer::Resets {
-            client.write_all(b"unread").unwrap();
+            (&*client).write_all(b"unread").unwrap();
             thread::sleep(Duration::from_millis(1));
         }
         let (event, happened) = mpsc::sync_channel::<Instant>(1);
@@ -145,7 +153,7 @@ fn plain(name: &str, own: Option<Shutdown>, peer: Peer, start: Start, budget: Du
         let waiting = {
             let ready = ready.clone();
             thread::spawn(move || {
-                let before = outcome(client.read(&mut [0]));
+                let before = outcome((&*client).read(&mut [0]));
                 ready.wait();
                 let first = match start {
                     Start::Before(_) => None,
@@ -160,7 +168,7 @@ fn plain(name: &str, own: Option<Shutdown>, peer: Peer, start: Start, budget: Du
                 let ended = Instant::now();
                 let missed = polled.count == 0;
                 let again = missed.then(|| poll(&waits, Duration::ZERO));
-                let after = outcome(client.read(&mut [0]));
+                let after = outcome((&*client).read(&mut [0]));
                 let at = first.unwrap_or_else(|| happened.recv().unwrap());
                 let mut seen = format!("{polled} then read {after}");
                 if let Some(again) = again {
@@ -230,7 +238,7 @@ fn read_and_tell(reader: RelayReader, waits: mpsc::SyncSender<()>) -> (Instant, 
             }
         };
         match result {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock && waited.len() < 8 => {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && waited.len() < 3 => {
                 let _ = waits.try_send(());
                 waited.push(poll(&shared.socket, LIMIT));
             }
@@ -287,9 +295,12 @@ fn through_the_relay(name: &str, lead: u64, talk: bool, budget: Duration) -> Str
                 let _ = bw.write_all(b"x").and_then(|()| bw.flush());
             }
             let at = Instant::now();
-            drop(ag);
+            // What the drop does, but its result is not thrown away.
+            let shut = ag.0.shutdown(Shutdown::Both);
+            let shut = shut.map_or_else(|e| format!("{:?}", e.raw_os_error()), |()| "ok".into());
             [a, b].map(|reader| {
                 let (ended, missed, seen) = reader.join().unwrap();
+                let seen = format!("shutdown {shut}: {seen}");
                 let mut tally = Tally::default();
                 tally.add(missed, ended.saturating_duration_since(at), seen);
                 tally
@@ -338,65 +349,198 @@ fn product(name: &str, own: bool, lead: u64, rest: Duration, budget: Duration) -
     );
     tally.report(name)
 }
-fn everything(load: &str) -> String {
-    use Peer::*;
-    use Start::*;
-    let both = Some(Shutdown::Both);
-    let short = Duration::from_secs(5);
+#[derive(Clone, Copy, PartialEq)]
+enum Made {
+    ConnectTimeout,
+    Connect,
+    Accept,
+}
+/// The handle which is shut down.
+#[derive(Clone, Copy, PartialEq)]
+enum Handle {
+    /// The first one.
+    Original,
+    /// One which was duplicated as soon as the connection stood, as in `open_wss_within`.
+    Early,
+    /// One which was duplicated after bytes went both ways.
+    AfterIo,
+    /// As `Early`, and then bytes went both ways through the duplicate itself.
+    EarlyThenIo,
+}
+/// Does a shutdown work on each handle of a connection? Missed: the peer has not seen the end.
+fn handles(name: &str, made: Made, handle: Handle, settle: u64, budget: Duration) -> String {
+    let until = Instant::now() + budget;
+    let mut all = Tally::default();
+    let code =
+        |r: io::Result<()>| r.map_or_else(|e| format!("{:?}", e.raw_os_error()), |()| "ok".into());
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..12)
+            .map(|_| {
+                scope.spawn(|| {
+                    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+                    let address = listener.local_addr().unwrap();
+                    let mut mine = Tally::default();
+                    while mine.rounds < 80 && Instant::now() < until {
+                        let limit = Duration::from_secs(5);
+                        let client = match made {
+                            Made::ConnectTimeout => TcpStream::connect_timeout(&address, limit),
+                            _ => TcpStream::connect(address),
+                        }
+                        .unwrap();
+                        let early = client.try_clone().unwrap();
+                        let (server, _) = listener.accept().unwrap();
+                        let (one, early, mut other) = if made == Made::Accept {
+                            let early = server.try_clone().unwrap();
+                            (server, early, client)
+                        } else {
+                            (client, early, server)
+                        };
+                        other.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+                        let mut echo = |mut through: &TcpStream| {
+                            through.write_all(b"x").unwrap();
+                            other.read_exact(&mut [0]).unwrap();
+                            other.write_all(b"y").unwrap();
+                            through.read_exact(&mut [0]).unwrap();
+                        };
+                        let used = match handle {
+                            Handle::Original => None,
+                            Handle::Early => Some(early),
+                            Handle::AfterIo => {
+                                echo(&one);
+                                Some(one.try_clone().unwrap())
+                            }
+                            Handle::EarlyThenIo => {
+                                echo(&early);
+                                Some(early)
+                            }
+                        };
+                        if settle > 0 {
+                            thread::sleep(Duration::from_millis(settle));
+                        }
+                        let used = used.as_ref().unwrap_or(&one);
+                        let at = Instant::now();
+                        let result = used.shutdown(Shutdown::Both);
+                        let failed = result.is_err();
+                        let mut seen = format!("shutdown {}", code(result));
+                        let read = other.read(&mut [0]);
+                        let took = at.elapsed();
+                        let missed = read.is_err();
+                        seen += &format!(", peer reads {}", outcome(read));
+                        if failed {
+                            seen += &format!(
+                                ", peer_addr {}, again {}, a duplicate of it {}, a new duplicate of the first {}, the first {}",
+                                code(used.peer_addr().map(drop)),
+                                code(used.shutdown(Shutdown::Both)),
+                                code(used.try_clone().and_then(|s| s.shutdown(Shutdown::Both))),
+                                code(one.try_clone().and_then(|s| s.shutdown(Shutdown::Both))),
+                                code(one.shutdown(Shutdown::Both)),
+                            );
+                            seen += &format!(", then peer reads {}", outcome(other.read(&mut [0])));
+                        }
+                        mine.add(missed, took, seen);
+                    }
+                    mine
+                })
+            })
+            .collect();
+        for worker in workers {
+            all.merge(worker.join().unwrap());
+        }
+    });
+    all.report(name)
+}
+fn everything(load: &str, before: bool, part: u32) -> String {
+    use Handle::*;
+    use Made::*;
     let mut all = String::new();
-    for (name, own, peer, start) in [
-        ("own Both, peer holds", both, Holds, Before(20)),
+    for (name, made, handle, settle) in [
         (
-            "own Both, peer sends on EOF and holds",
-            both,
-            SendsAndHolds,
-            Before(20),
+            "connect_timeout, early duplicate, 5 ms later",
+            ConnectTimeout,
+            Early,
+            5,
         ),
         (
-            "own Both, peer sends on EOF and closes",
-            both,
-            SendsAfterEof(0),
-            Before(20),
+            "connect_timeout, early duplicate, at once",
+            ConnectTimeout,
+            Early,
+            0,
         ),
         (
-            "own Both, peer sends on EOF, closes 5 ms later",
-            both,
-            SendsAfterEof(5),
-            Before(20),
+            "connect_timeout, early duplicate which was used",
+            ConnectTimeout,
+            EarlyThenIo,
+            5,
         ),
         (
-            "own Both, peer sends on EOF and closes, wait begins after",
-            both,
-            SendsAfterEof(0),
-            After(5),
+            "connect_timeout, duplicate after use",
+            ConnectTimeout,
+            AfterIo,
+            5,
         ),
         (
-            "own Both, peer closes on EOF",
-            both,
-            ClosesAfterEof(0),
-            Before(20),
+            "connect_timeout, first handle, 5 ms later",
+            ConnectTimeout,
+            Original,
+            5,
         ),
+        (
+            "connect_timeout, first handle, at once",
+            ConnectTimeout,
+            Original,
+            0,
+        ),
+        ("connect, early duplicate, 5 ms later", Connect, Early, 5),
+        ("accept, early duplicate, 5 ms later", Accept, Early, 5),
     ] {
-        all += &plain(&format!("[{load}] tcp: {name}"), own, peer, start, short);
+        let budget = Duration::from_secs(4);
+        all += &handles(
+            &format!("[{load}] tcp: {name}"),
+            made,
+            handle,
+            settle,
+            budget,
+        );
     }
-    let (some, long) = (Duration::from_secs(18), Duration::from_secs(4));
-    all += &through_the_relay(&format!("[{load}] relay"), 20, false, some);
-    all += &through_the_relay(&format!("[{load}] relay, peer talks"), 20, true, some);
-    for (name, own, lead, rest) in [
-        ("own end, rest 4 s, lead 0", true, 0, long),
-        ("own end, rest 4 s, lead 20", true, 20, long),
-        ("own end, rest READ_REST, lead 0", true, 0, READ_REST),
-        ("end of the peer, rest 4 s, lead 0", false, 0, long),
-        ("end of the peer, rest 4 s, lead 20", false, 20, long),
+    for (name, one_handle, start) in [
+        ("handles of their own", false, Start::Before(20)),
+        ("one handle", true, Start::Before(20)),
+        ("one handle, wait begins after", true, Start::After(5)),
     ] {
-        all += &product(&format!("[{load}] read: {name}"), own, lead, rest, some);
+        let name = format!("[{load}] tcp: own Both, peer holds, {name}");
+        let limit = Duration::from_secs(3);
+        all += &plain(
+            &name,
+            one_handle,
+            Some(Shutdown::Both),
+            Peer::Holds,
+            start,
+            limit,
+        );
+    }
+    let some = Duration::from_secs(60) / part;
+    if before {
+        OWN_HANDLES.store(true, Ordering::Relaxed);
+        all += &through_the_relay(&format!("[{load}] BEFORE relay"), 20, false, some);
+        OWN_HANDLES.store(false, Ordering::Relaxed);
+    }
+    all += &through_the_relay(&format!("[{load}] AFTER relay"), 20, false, some);
+    all += &through_the_relay(
+        &format!("[{load}] AFTER relay, peer talks"),
+        20,
+        true,
+        some / 2,
+    );
+    for (name, own) in [("own end", true), ("end of the peer", false)] {
+        let name = format!("[{load}] AFTER read, rest 10 s: {name}");
+        all += &product(&name, own, 200, Duration::from_secs(10), some / 2);
     }
     all
 }
 /// Next to all the other tests. Fails, as only then its output is shown.
 #[test]
 fn what_ends_a_wait_next_to_other_tests() {
-    panic!("the experiment is over:\n{}", everything("suite"));
+    panic!("the experiment is over:\n{}", everything("suite", false, 2));
 }
 /// The CI job of the native Windows session runs what has this path, alone and with its output.
 mod windows_session {
@@ -405,7 +549,7 @@ mod windows_session {
         #[test]
         #[ignore = "experiment for a CI runner"]
         fn what_ends_a_wait_alone_and_under_load() {
-            everything("alone");
+            everything("alone", true, 1);
             let stop = Arc::new(AtomicBool::new(false));
             let count = thread::available_parallelism().map_or(4, |n| n.get()) * 2;
             let busy: Vec<_> = (0..count)
@@ -418,7 +562,7 @@ mod windows_session {
                     })
                 })
                 .collect();
-            everything("busy");
+            everything("busy", true, 3);
             stop.store(true, Ordering::Relaxed);
             for thread in busy {
                 thread.join().unwrap();

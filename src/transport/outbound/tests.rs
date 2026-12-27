@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::mpsc;
 mod wake;
+/// EXPERIMENT: as before the change, each part of a connection has a handle of its own.
+pub(super) static OWN_HANDLES: AtomicBool = AtomicBool::new(false);
 fn dial(
     url: &str,
     room: Room,
