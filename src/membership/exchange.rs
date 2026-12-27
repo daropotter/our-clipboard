@@ -34,13 +34,14 @@
 //! cannot make them so elsewhere. It only says in which order all this counts: first its history and those
 //! removals, and then the rest. It could say the same in two meetings, so that gives it no power.
 //!
-//! The two can therefore still trust different devices. Then **nothing may pass between them**: each would hand on the text of the other to whom that one has put out. So
+//! The two can therefore still trust different devices. Then **nothing may pass between them**: each
+//! would hand on the text of the other to whom that one has put out. So
 //! the last message also names whom its sender trusts, as a hash, and it is a conflict if that is not the
 //! same. A member of an earlier version can neither be told of such a removal nor say whom it
 //! trusts, so nothing passes to one while such a removal is in force here for a listed member.
 //!
-//! **A device can also have only something to tell**, as in [`dismiss`] and [`say_goodbye`]. It takes the same turns, but the last
-//! message says so instead of naming a head. The other one then answers whether it has stored that and it
+//! **A device can also have only something to tell**, as in [`dismiss`] and
+//! [`say_goodbye`]. It takes the same turns, but the last message says so instead of naming a head. The other one then answers whether it has stored that and it
 //! is in force. Only this answer counts: another device which only tells gives none.
 //!
 //! **Nothing is taken from the peer's word.** Received revisions go through
