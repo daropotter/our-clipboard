@@ -130,8 +130,9 @@ impl Rejection {
     }
 }
 
-/// Which removals outside its own history a device has applied. It only grows, so whoever was put out
-/// stays out, also when the device which has signed that is removed later, or is paired again after that.
+/// Which removals outside its own history a device has applied. Whoever was put out stays out, also when the device
+/// which has signed that is removed later, or is paired again after that. A removal is only dropped from here if
+/// another one says the same: see [`super::room`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Revoked {
     /// Applied removals. All of them are among the revisions.
@@ -185,6 +186,44 @@ struct Node<'a> {
     body: &'a RevisionBody,
     /// The device a removal takes out.
     removed: Option<[u8; 32]>,
+    /// When a walk over the tree comes to this revision, and when it has seen all which build on it.
+    span: (u32, u32),
+}
+impl<'a> Node<'a> {
+    fn new(body: &'a RevisionBody, removed: Option<[u8; 32]>) -> Self {
+        let span = (0, 0);
+        Self {
+            body,
+            removed,
+            span,
+        }
+    }
+}
+
+/// Lets a test say how much work it allows. A clock would depend on the computer.
+#[cfg(test)]
+pub(super) mod steps {
+    thread_local! {
+        static LEFT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+    /// Runs `work`, which must not look at more than `most` revisions, and returns how many it was.
+    pub fn at_most<T>(most: u64, work: impl FnOnce() -> T) -> (T, u64) {
+        LEFT.set(Some(most));
+        let done = work();
+        let left = LEFT.replace(None).unwrap();
+        (done, most - left)
+    }
+    pub fn count() {
+        if let Some(left) = LEFT.get() {
+            LEFT.set(None);
+            LEFT.set(Some(left.checked_sub(1).expect("too much work")));
+        }
+    }
+}
+/// One revision is looked at.
+fn count_step() {
+    #[cfg(test)]
+    steps::count();
 }
 
 /// The verdict on one set of revisions of one group.
@@ -366,13 +405,7 @@ impl<'a> Chain<'a> {
                 if body.pairing_request != [0; 16] || body.pairing_binding != [0; 32] {
                     chain.rejected.insert(id, Rejection::UnexpectedPairing);
                 } else {
-                    chain.accepted.insert(
-                        id,
-                        Node {
-                            body,
-                            removed: None,
-                        },
-                    );
+                    chain.accepted.insert(id, Node::new(body, None));
                 }
                 ready.push(id);
             } else {
@@ -390,7 +423,7 @@ impl<'a> Chain<'a> {
                     .and_then(|parent| judge(body, parent.body, policy));
                 match verdict {
                     Ok(removed) => {
-                        chain.accepted.insert(id, Node { body, removed });
+                        chain.accepted.insert(id, Node::new(body, removed));
                     }
                     Err(refusal) => {
                         chain.rejected.insert(id, refusal);
@@ -409,7 +442,36 @@ impl<'a> Chain<'a> {
         }
 
         chain.find_heads();
+        chain.number();
         Ok(chain)
+    }
+
+    /// Numbers the tree, so that [`Self::is_ancestor`] does not have to walk it. A peer chooses how far apart the
+    /// revisions are, and there are many questions of that kind for each of them.
+    fn number(&mut self) {
+        let mut children: BTreeMap<Option<RevisionId>, Vec<RevisionId>> = BTreeMap::new();
+        for (id, node) in &self.accepted {
+            let parent = node.body.parents.first().copied();
+            children.entry(parent).or_default().push(*id);
+        }
+        // Whether all which build on it were seen.
+        let mut open = vec![(None, false)];
+        let mut count = 0;
+        while let Some((at, is_seen)) = open.pop() {
+            count += 1;
+            let node = at.and_then(|id| self.accepted.get_mut(&id));
+            if let Some(node) = node {
+                match is_seen {
+                    true => node.span.1 = count,
+                    false => node.span.0 = count,
+                }
+            }
+            if !is_seen {
+                open.push((at, true));
+                let next = children.remove(&at).unwrap_or_default();
+                open.extend(next.into_iter().map(|id| (Some(id), false)));
+            }
+        }
     }
 
     fn find_heads(&mut self) {
@@ -423,7 +485,7 @@ impl<'a> Chain<'a> {
     }
 
     /// The same history with only these of its accepted revisions, which have to include all on which they build.
-    /// Nothing has to be verified again for that.
+    /// Nothing has to be verified again for that. The numbers of the rest stay in order.
     pub(super) fn only(mut self, kept: impl Fn(RevisionId) -> bool) -> Self {
         self.accepted.retain(|id, _| kept(*id));
         self.find_heads();
@@ -444,6 +506,7 @@ impl<'a> Chain<'a> {
     /// `from` and its ancestors, newest first; nothing if `from` is not accepted.
     pub(super) fn lineage(&self, from: RevisionId) -> impl Iterator<Item = RevisionId> + '_ {
         std::iter::successors(self.accepted.contains_key(&from).then_some(from), |id| {
+            count_step();
             self.accepted[id].body.parents.first().copied()
         })
     }
@@ -492,7 +555,10 @@ impl<'a> Chain<'a> {
 
     /// Whether `ancestor` is `of` itself or lies before it. Both have to be accepted.
     pub fn is_ancestor(&self, ancestor: RevisionId, of: RevisionId) -> bool {
-        self.lineage(of).any(|id| id == ancestor)
+        count_step();
+        let nodes = self.accepted.get(&ancestor).zip(self.accepted.get(&of));
+        nodes
+            .is_some_and(|(first, last)| first.span.0 <= last.span.0 && last.span.1 <= first.span.1)
     }
 
     pub fn relation(&self, own_head: RevisionId, peer_head: RevisionId) -> HeadRelation {
@@ -530,26 +596,28 @@ impl<'a> Chain<'a> {
         Some((*approver, parent))
     }
 
-    /// Whether this removal of `gone` ends the membership which that device has at `at`.
-    ///
-    /// It ends the membership which its signer knew. A later pairing counts only if it does not depend on
-    /// that membership. Follow the approvals back even through known admissions: the removed device may
-    /// already have approved one of them.
-    fn puts_out(&self, removal: RevisionId, gone: &[u8; 32], at: RevisionId) -> bool {
-        let theirs: BTreeSet<RevisionId> = self.lineage(removal).collect();
-        let (mut key, mut at) = (*gone, at);
-        loop {
-            let Some(admission) = self.admission(at, &key) else {
-                return false;
-            };
-            if key == *gone && theirs.contains(&admission) {
-                return true;
+    /// The first membership of `key` on which the one at `at` depends, directly or through others. Follow the
+    /// approvals back even through admissions which a removal has known: the removed device may already have approved
+    /// one of them. All these admissions are in one history, so whoever knows any of the device knows this one.
+    fn first_owed(&self, at: RevisionId, key: &[u8; 32]) -> Option<RevisionId> {
+        let (mut by, mut at, mut first) = (*key, at, None);
+        while let Some(admission) = self.admission(at, &by) {
+            if by == *key {
+                first = Some(admission);
             }
             let Some(approved) = self.approver(admission) else {
-                return false;
+                break;
             };
-            (key, at) = approved;
+            (by, at) = approved;
         }
+        first
+    }
+    /// Whether this removal ends a membership at `at` which depends on `first`: see [`Self::first_owed`]. It ends the
+    /// membership which its signer knew, and a later pairing counts only if it does not depend on that
+    /// one. A removal in the history of `at` already acts through the member list there.
+    fn ends(&self, at: RevisionId, first: Option<RevisionId>, removal: RevisionId) -> bool {
+        !self.is_ancestor(removal, at)
+            && first.is_some_and(|first| self.is_ancestor(first, removal))
     }
 
     /// Whether the membership which `key` has at `at` has ended, by an applied removal or because the device has
@@ -570,10 +638,15 @@ impl<'a> Chain<'a> {
         {
             return true;
         }
-        (revoked.removals.iter().copied())
+        let mut removals = (revoked.removals.iter().copied())
             .filter(|removal| self.removed(*removal) == Some(*key))
             .filter(|removal| counts(*removal))
-            .any(|removal| self.ends_at(at, removal))
+            .peekable();
+        if removals.peek().is_none() {
+            return false;
+        }
+        let first = self.first_owed(at, key);
+        removals.any(|removal| self.ends(at, first, removal))
     }
     fn is_revoked(&self, at: RevisionId, key: &[u8; 32], revoked: &Revoked) -> bool {
         self.is_out(at, key, revoked, None)
@@ -586,11 +659,10 @@ impl<'a> Chain<'a> {
         self.approver(change)
             .is_some_and(|(by, parent)| self.is_out(parent, &by, revoked, Some(change)))
     }
-    /// Whether this removal ends the membership which its device has at `at`. One in the history of `at` already acts
-    /// through the member list there.
+    /// Whether this removal ends the membership which its device has at `at`: see [`Self::ends`].
     pub(super) fn ends_at(&self, at: RevisionId, removal: RevisionId) -> bool {
         self.removed(removal)
-            .is_some_and(|gone| !self.is_ancestor(removal, at) && self.puts_out(removal, &gone, at))
+            .is_some_and(|gone| self.ends(at, self.first_owed(at, &gone), removal))
     }
 
     /// What is revoked after this device has moved from `from` to `to`, a descendant or the same
@@ -602,7 +674,7 @@ impl<'a> Chain<'a> {
     /// narrows access, and whoever delivers the two could have delivered them one after the other. A
     /// removal by a device which was out before it arrived has no effect, and gets none by a later
     /// pairing of that device. Except if that one has left itself, and says that it knew the removal. Nor
-    /// has one which ends no membership at `to`: see [`Self::puts_out`].
+    /// has one which ends no membership at `to`: see [`Self::ends`].
     ///
     /// **What was in force `before` stays, and its signer is not looked at again.** This is a product decision
     /// of 2026-12-26: an accepted removal holds also when its signer is removed later, and the removed device
@@ -679,7 +751,7 @@ impl<'a> Chain<'a> {
         removals.sort_by_key(|removal| std::cmp::Reverse(height(removal)));
         let (mut seen, mut out) = (self.trusted_members(at, revoked), Vec::new());
         for removal in removals {
-            let Node { body, removed } = &self.accepted[&removal];
+            let Node { body, removed, .. } = &self.accepted[&removal];
             if let Some(key) = *removed
                 && seen.insert(key)
             {
@@ -724,7 +796,7 @@ impl<'a> Chain<'a> {
     ) -> Vec<&'a LeaveNotice> {
         within
             .filter_map(|id| self.accepted.get(&id))
-            .flat_map(|Node { body, removed }| {
+            .flat_map(|Node { body, removed, .. }| {
                 let own = move |notice: &&LeaveNotice| *removed == Some(notice.device);
                 body.leave_notices.iter().filter(own)
             })
