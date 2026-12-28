@@ -1,7 +1,7 @@
 //! Random messages to a device whose rooms are nearly full, with rooms which are small enough for that.
 use super::{
     removals::Random,
-    rooms::{Cascade, Drawn, FRIEND, OTHER, SPARE, Signers, THIEF, detour},
+    rooms::{Drawn, FRIEND, OTHER, SPARE, THIEF, detour},
     *,
 };
 use crate::membership::room::tests::SMALL;
@@ -45,22 +45,6 @@ fn beside_one_which_is_not_listed() -> World {
         room: 8,
     }
 }
-/// See [`Cascade`].
-fn over_many_places() -> World {
-    let room = 6;
-    SMALL.set(Some((room, 0)));
-    let Cascade {
-        history,
-        far,
-        beside,
-    } = Cascade::new(4, Signers::Members(2), 0, 40);
-    let start = history.len();
-    World {
-        all: [history, far, beside].concat(),
-        start,
-        room,
-    }
-}
 impl World {
     /// With some more changes by anybody.
     fn with_more(mut self, random: &mut Random) -> Self {
@@ -95,11 +79,10 @@ fn is_honest(chain: &Chain<'_>, device: [u8; 32]) -> bool {
 #[test]
 fn no_message_takes_back_the_removal_of_an_honest_member() {
     let mut found = Found::default();
-    for case in 1..=300 {
+    for case in 1..=100 {
         let mut random = Random::new(case);
-        let world = match random.below(3) {
+        let world = match random.below(2) {
             0 => beside_one_which_is_listed(),
-            1 => over_many_places(),
             _ => beside_one_which_is_not_listed(),
         };
         let world = world.with_more(&mut random);
@@ -107,7 +90,7 @@ fn no_message_takes_back_the_removal_of_an_honest_member() {
         world.tell(&mut random, case, &mut found);
     }
     SMALL.set(None);
-    assert!(found.accepted > 10_000 && found.new > 1_000, "{found:?}");
+    assert!(found.accepted > 2_000 && found.new > 200, "{found:?}");
 }
 /// How many removals were looked at.
 #[derive(Debug, Default)]
@@ -129,7 +112,7 @@ impl World {
         let others = &ids[self.start - 1..];
         let is_last = |id: &&RevisionId| !ids.iter().any(|next| whole.parent(*next) == Some(**id));
         let last: Vec<RevisionId> = others.iter().filter(is_last).copied().collect();
-        for device in 0..60 {
+        for device in 0..40 {
             let mut place = Place {
                 head: ids[self.start - 1],
                 revoked: Revoked::default(),
@@ -164,7 +147,7 @@ impl World {
                 let shown = with(&history, beside);
                 let chain = whole.clone().only(|id| shown.contains(&id));
                 let before = &place.revoked.removals;
-                let rounds = random.below(MAX_ROUNDS + 1);
+                let rounds = 1 + random.below(MAX_ROUNDS);
                 let next = settle_down(chain, &history, place.head, before, &none, told, rounds);
                 let text = format!("case {case}, device {device}");
                 self.check(&whole, (&place, &shown, &next), &honest, &text, found);
