@@ -198,8 +198,7 @@ pub struct MembershipStore {
     notices: Notices,
     /// Counts all which was ever stored, also what was dropped since this store was opened.
     entries: usize,
-    /// The same for [`Self::revoked`].
-    applied: usize,
+    removal_generation: u64,
     poisoned: bool,
 }
 
@@ -1017,11 +1016,11 @@ impl MembershipStore {
             owner,
             group,
             entries: revisions.len() + revoked.len(),
-            applied: revoked.len(),
             revisions,
             ids,
             head,
             revoked,
+            removal_generation: 0,
             notices,
             poisoned: false,
         })
@@ -1072,11 +1071,11 @@ impl MembershipStore {
             owner,
             group: saved.group,
             entries: saved.revisions.len() + saved.revoked.len(),
-            applied: saved.revoked.len(),
             revisions: saved.revisions,
             ids: saved.ids,
             head: saved.head,
             revoked: saved.revoked,
+            removal_generation: 0,
             notices: saved.notices,
             poisoned: false,
         })
@@ -1350,10 +1349,12 @@ impl MembershipStore {
         (self.revisions).retain(|revision| kept.contains(&id_of(revision)));
         self.ids = kept;
         self.head = head;
+        if self.revoked != revoked {
+            self.removal_generation += 1;
+        }
         self.revoked = revoked;
         self.notices = notices;
         self.entries += entries;
-        self.applied += applied;
         #[cfg(test)]
         self.assert_it_opens_again();
         Ok(())
@@ -1407,10 +1408,12 @@ impl MembershipStore {
         self.healthy()?;
         Ok(self.entries)
     }
-    /// The same for the removals on other branches which are in force, and the notices of those who have left.
-    pub fn applied(&self) -> Result<usize, StoreError> {
+
+    /// Changes whenever the applied removals of this open store change, or the notices of those who have left, even
+    /// if their count stays the same. Connections using the store cannot outlive this handle.
+    pub(crate) fn removal_generation(&self) -> Result<u64, StoreError> {
         self.healthy()?;
-        Ok(self.applied)
+        Ok(self.removal_generation)
     }
 
     /// The removals on other branches which have taken effect here.

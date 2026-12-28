@@ -704,7 +704,7 @@ impl Peer {
                 let context = Context {
                     group: members::group().0,
                     membership: head.0,
-                    revoked: 0,
+                    removal_generation: 0,
                 };
                 let hello = Hello {
                     peer: PublicPeer {
@@ -1103,7 +1103,7 @@ fn text_sent_before_the_update_ends_the_connection_unread() {
     let context = Context {
         group: members::group().0,
         membership: store.head().unwrap().0,
-        revoked: 0,
+        removal_generation: 0,
     };
     let peer = process(1).public();
     let settings = Settings {
