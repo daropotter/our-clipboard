@@ -21,7 +21,8 @@
 //! signed it is removed later. [`Chain::revoke`] says which ones are applied. They are written in the
 //! transaction which stores their revisions, since the revisions alone would not tell it any more.
 //!
-//! **There is always room for the next removal**, since each member can use up only its own: see [`super::room`].
+//! **There is always room for the next removal of a listed device**, since each member can use up only its own: see
+//! [`super::room`].
 //! What exceeds that is dropped, also when it was kept before.
 //!
 //! **What a peer tells counts here in the order in which it counts there**: see [`settle`]. So no member can bring
