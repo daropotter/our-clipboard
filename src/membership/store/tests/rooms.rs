@@ -168,6 +168,140 @@ fn what_is_dropped_brings_no_removal_into_force() {
     assert!(trusts(&store, OTHER) && !trusts(&store, THIEF));
 }
 
+/// How the removals of [`full_room`] differ from each other.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Differ {
+    /// In a notice which nobody has signed.
+    InNotice,
+    /// Each follows another change.
+    InParent,
+    /// In a notice, and the device has come back on another branch, so that none of them ends that membership.
+    BesideReturn,
+}
+/// As many removals of `gone` by `by` as fit into one message with many changes which `gone` has signed.
+pub(crate) fn full_room(base: &Revision, by: u8, gone: u8, differ: Differ) -> Vec<Revision> {
+    let parts = if differ == Differ::InParent { 3 } else { 2 };
+    let count = MAX_CHAIN_REVISIONS / parts - 2;
+    let mut all = Vec::new();
+    if differ == Differ::BesideReturn {
+        all.push(remove(base, by, gone));
+        all.push(join(&all[0], by, gone, true));
+    }
+    all.extend(detour(all.last().unwrap_or(base), gone, 40, count));
+    let mut tip = match differ {
+        Differ::BesideReturn => base,
+        _ => all.last().unwrap(),
+    }
+    .clone();
+    for number in 0..count {
+        let mut removal = remove(&tip, by, gone).body().clone();
+        if differ != Differ::InParent {
+            let mut named = [0; 32];
+            named[..8].copy_from_slice(&(number as u64).to_be_bytes());
+            removal.leave_notices = vec![LeaveNotice {
+                group: group(),
+                device: key(gone),
+                admitted_at: RevisionId(named),
+                last_head: RevisionId(named),
+                signature: [0; 64],
+            }];
+        }
+        all.push(sign(removal));
+        if differ == Differ::InParent {
+            tip = match number % 2 {
+                0 => join(&tip, by, 41, false),
+                _ => remove(&tip, by, 41),
+            };
+            all.push(tip.clone());
+        }
+    }
+    all
+}
+/// More than [`full_room`] ever needs, and far less than if each removal were compared with each change by a walk.
+pub(crate) const FEW_STEPS: u64 = 30_000_000;
+/// Two keys of one owner fill a room with removals of one by the other. That must not keep a device busy.
+#[test]
+fn a_room_full_of_removals_is_judged_in_few_steps() {
+    let _serial = serial();
+    for differ in [Differ::InNotice, Differ::InParent, Differ::BesideReturn] {
+        let history = start();
+        let base = history.last().unwrap();
+        let directory = profile();
+        let mut store = create(directory.path(), &history).unwrap();
+        // They keep the device where it is.
+        let ways = [50, 51].map(|new| join(base, THIEF, new, false));
+        store.append(&ways).unwrap();
+        let many = full_room(base, THIEF, FRIEND, differ);
+        let own = remove(base, OWNER, THIEF);
+        for changes in [&many[..], &[own], &[join(base, OTHER, 60, false)]] {
+            let (done, _) = chain::steps::at_most(FEW_STEPS, || store.append(changes));
+            done.unwrap();
+        }
+        assert!(store.revoked().unwrap().removals.len() > 300);
+        assert!(!trusts(&store, FRIEND) && !trusts(&store, THIEF));
+        drop(store);
+        let (opened, _) = chain::steps::at_most(FEW_STEPS, || open(directory.path()));
+        opened.unwrap();
+    }
+}
+
+/// The numbers of the tree against walks over it, on random trees, also after some of the changes were left out.
+#[test]
+fn numbers_say_the_same_as_walks() {
+    let mut ended = [0; 2];
+    for case in 1..=60 {
+        let mut random = Random::new(case);
+        let mut all = start();
+        while all.len() < 45 {
+            let parent = &all[all.len() - 1 - random.below(all.len().min(6))];
+            let listed = |seed: u8| parent.body().members.iter().any(|m| m.key == key(seed));
+            let signers: Vec<u8> = (1..=8).filter(|seed| listed(*seed)).collect();
+            let by = signers[random.below(signers.len())];
+            let who = 1 + random.below(8) as u8;
+            if who == by {
+                continue;
+            }
+            let next = match listed(who) {
+                true => remove(parent, by, who),
+                false => join(parent, by, who, true),
+            };
+            if !all.contains(&next) {
+                all.push(next);
+            }
+        }
+        let whole = judge(group(), &all).unwrap();
+        let left_out = id_of(&all[all.len() / 2]);
+        let part = (whole.clone()).only(|id| whole.lineage(id).all(|id| id != left_out));
+        for chain in [&whole, &part] {
+            let ids: Vec<RevisionId> = chain.ids().collect();
+            for (one, other) in ids
+                .iter()
+                .flat_map(|one| ids.iter().map(move |other| (*one, *other)))
+            {
+                let is_before = chain.lineage(other).any(|id| id == one);
+                assert_eq!(chain.is_ancestor(one, other), is_before);
+                // Whether the removal ends a membership on which the one at `other` depends.
+                let Some(gone) = chain.removed(one) else {
+                    assert!(!chain.ends_at(other, one));
+                    continue;
+                };
+                let known: BTreeSet<RevisionId> = chain.lineage(one).collect();
+                let (mut by, mut at, mut ends) = (gone, other, false);
+                while let Some(admission) = chain.admission(at, &by) {
+                    ends |= by == gone && known.contains(&admission);
+                    let Some(approved) = chain.approver(admission) else {
+                        break;
+                    };
+                    (by, at) = approved;
+                }
+                assert_eq!(chain.ends_at(other, one), ends && !is_before);
+                ended[usize::from(ends)] += 1;
+            }
+        }
+    }
+    assert!(ended.iter().all(|count| *count > 1_000), "{ended:?}");
+}
+
 /// The largest name and labels, and as many notices as the rules let through, although they mean nothing.
 fn largest(mut body: RevisionBody) -> RevisionBody {
     body.name = "n".repeat(MAX_GROUP_NAME_BYTES);
