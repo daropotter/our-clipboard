@@ -826,6 +826,7 @@ impl InMemory {
             self.head,
             &self.revoked.removals,
             None,
+            MAX_ROUNDS,
         );
         (self.head, self.revoked) = (place.head, place.revoked);
         assert!(is_consistent(&chain, self.head, &self.revoked));
