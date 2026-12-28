@@ -1,7 +1,7 @@
 //! What is kept beside the followed list, if somebody has shown more than anybody keeps.
 use super::removals::{InMemory, Random, trusts};
 use super::*;
-use crate::membership::{chain::MAX_JOIN_HEIGHT, room::tests::SMALL};
+use crate::membership::chain::MAX_JOIN_HEIGHT;
 
 pub(super) const OTHER: u8 = 2;
 pub(super) const THIEF: u8 = 3;
@@ -584,14 +584,6 @@ fn without(parent: &Revision, by: &DeviceIdentity, gone: &DeviceIdentity) -> Rev
         .retain(|member| member.key != gone.public_key());
     signed(body, &[by])
 }
-/// Who signs the removals without room in [`Cascade`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Signers {
-    /// So many members in turn.
-    Members(usize),
-    /// The same, but they are taken out before the first place, so they have one room together.
-    Leaving(usize),
-}
 /// A message which lets a device go on over many places. At each one there is a second way on, by a key which was taken out
 /// far away, by a removal for which there is no room. Without that one the device has to stop there. But only the last one of
 /// these keys is still listed where the device gets to with all of them.
@@ -604,8 +596,8 @@ pub(crate) struct Cascade {
 }
 impl Cascade {
     pub const DEVICE: u8 = 3;
-    /// `idle` more members make the rooms smaller. The message has `size` changes beside the far line.
-    pub fn new(places: usize, signers: Signers, idle: usize, size: usize) -> Self {
+    /// So many `signers` sign the removals without room in turn. The message has `size` changes beside the far line.
+    pub fn new(places: usize, signers: usize, size: usize) -> Self {
         let test_keys = |from: usize, count: usize| -> Vec<DeviceIdentity> {
             let numbers = (from..from + count).map(|number| number as u32);
             numbers.map(DeviceIdentity::from_test_number).collect()
@@ -616,15 +608,12 @@ impl Cascade {
         }
         let first = device(OWNER);
         let (victim, spare) = (device(OTHER), device(SPARE));
-        let count = match signers {
-            Signers::Members(count) | Signers::Leaving(count) => count,
-        };
-        let signing = test_keys(2_000, count);
+        let signing = test_keys(2_000, signers);
         // The keys which are taken out, and those which carry the list on.
         let (keys, carriers) = (test_keys(0, places), test_keys(1_000, places + 1));
         let mut history = vec![genesis()];
         push(&mut history, |at| joined(at, &first, &victim));
-        for new in signing.iter().chain(&test_keys(3_000, idle)) {
+        for new in &signing {
             push(&mut history, |at| joined(at, &first, new));
         }
         // Each one was let in by the one before it, so none of them belongs to a member.
@@ -641,11 +630,6 @@ impl Cascade {
         let parting = history.last().unwrap().clone();
         push(&mut history, |at| joined(at, &first, &device(Self::DEVICE)));
         let mut on = vec![history.last().unwrap().clone()];
-        if let Signers::Leaving(_) = signers {
-            for gone in &signing {
-                push(&mut on, |at| without(at, &first, gone));
-            }
-        }
         let mut beside = Vec::new();
         for (place, key) in keys.iter().enumerate() {
             let (carrier, next) = (&carriers[place], &carriers[place + 1]);
@@ -660,8 +644,7 @@ impl Cascade {
         on.remove(0);
         // Each signer has a removal in the near line, which leaves too little of its room for any in the far one.
         let members = on.last().unwrap().body().members.len();
-        let all = MAX_GROUP_DEVICES * MAX_CHAIN_REVISIONS / members.max(MAX_GROUP_DEVICES);
-        let half = SMALL.get().map_or(all, |(small, _)| small) / 2;
+        let half = MAX_GROUP_DEVICES * MAX_CHAIN_REVISIONS / members.max(MAX_GROUP_DEVICES) / 2;
         let mut near = detour(&parting, OWNER, 40, half);
         near.insert(0, parting.clone());
         let tip = near.last().unwrap().clone();
@@ -670,7 +653,7 @@ impl Cascade {
         far.extend(detour(&far[0], OWNER, 41, half));
         for (place, key) in keys.iter().enumerate() {
             push(&mut far, |at| joined(at, &first, key));
-            push(&mut far, |at| without(at, &signing[place % count], key));
+            push(&mut far, |at| without(at, &signing[place % signers], key));
         }
         beside.extend(near.drain(1..));
         beside.extend(on);
