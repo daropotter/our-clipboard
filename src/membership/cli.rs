@@ -256,7 +256,7 @@ fn find_member(members: &[Member], device: &str) -> Result<[u8; 32], &'static st
 /// What a removal does, after its exact result.
 const REMOVAL: &str = "The removed device gets no more text from this device, and from every other member as soon as that one has heard of the change. What it has received already stays there. It can return only by a new pairing.";
 
-const NOT_KNOWN_YET: &str = "\nThat device has let this one in. A member which this device has never met may not know it yet: it then does not hear of the removal, and goes on trusting the removed device. In that case let the removed device meet the others first, or remove it on one of them.";
+const NOT_KNOWN_YET: &str = "\nThat device has let this one in. If this device has met the other members since then, that does not matter. Otherwise they may not know it yet: they then do not hear of the removal, and go on trusting the removed device. In that case answer no, and let the removed device meet the others first. Only if it cannot, remove it on one of them INSTEAD of here. If 'group show' there does not list this device, this one still trusts the removed device and stays cut off. Then stop its client, delete two things in its profile directory, the directory 'membership' and the file 'membership.state', on this computer only, and pair it again with that member.";
 const NEW_HERE: &str = "\nNEW: not trusted here now, but at once or when this device goes on to this list. Others have added:";
 
 /// The removal counts here, but it is in no version of the list which all others could follow.

@@ -8,6 +8,8 @@ use crate::{
 };
 use std::slice::from_ref;
 
+mod replaced;
+
 fn args(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_owned).collect()
 }
