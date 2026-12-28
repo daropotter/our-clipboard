@@ -159,7 +159,8 @@ impl World {
                 let shown = with(&history, beside);
                 let chain = whole.clone().only(|id| shown.contains(&id));
                 let before = &place.revoked.removals;
-                let next = settle_down(chain, &history, place.head, before, told, MAX_ROUNDS);
+                let rounds = random.below(MAX_ROUNDS + 1);
+                let next = settle_down(chain, &history, place.head, before, told, rounds);
                 let text = format!("case {case}, device {device}");
                 self.check(&whole, (&place, &shown, &next), &honest, &text, found);
                 place = next;
@@ -224,4 +225,32 @@ impl World {
             }
         }
     }
+}
+
+/// The first removal by a member takes all of its room. The next one is near enough to be kept as another change, but it
+/// is refused, also if nothing is judged again for that.
+#[test]
+fn a_refused_removal_is_not_kept_as_another_change() {
+    let mut history = vec![genesis()];
+    for new in [OTHER, THIEF, FRIEND] {
+        history.push(join(history.last().unwrap(), OWNER, new, true));
+    }
+    let base = history.last().unwrap();
+    let mut line = detour(base, FRIEND, 10, 3);
+    line.push(remove(line.last().unwrap(), FRIEND, THIEF));
+    line.push(remove(line.last().unwrap(), FRIEND, OTHER));
+    let [first, next] = [3, 4].map(|at| id_of(&line[at]));
+    let ways = [50, 51].map(|new| join(base, OWNER, new, false));
+    let all = [&history[..], &line, &ways].concat();
+    let chain = judge(group(), &all).unwrap();
+    let known: BTreeSet<RevisionId> = chain.ids().collect();
+    let (head, before) = (id_of(base), BTreeSet::new());
+    SMALL.set(Some((4, 1)));
+    for rounds in [0, MAX_ROUNDS] {
+        let place = settle_down(chain.clone(), &known, head, &before, None, rounds);
+        assert_eq!(place.head, head);
+        assert_eq!(place.revoked.removals, BTreeSet::from([first]));
+        assert!(place.kept.contains(&first) && !place.kept.contains(&next));
+    }
+    SMALL.set(None);
 }
