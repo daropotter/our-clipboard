@@ -591,7 +591,8 @@ fn a_device_says_that_it_understands_pieces_before_it_is_ready() {
     let relay = Harness::new();
     let mode = members_up_to(3);
     let a = start_with(&mode, 1, &relay, PATIENT);
-    let end = ApprovedPair::in_group(process(3).identity, members::group(), members::key(1));
+    let end =
+        ApprovedPair::in_group_up_to(2, process(3).identity, members::group(), members::key(1));
     let (mut c, _guard) = Peer::dial(&end.unwrap(), &mode, 3, &relay);
     assert_eq!(c.version, Version::Second);
     let mut kinds = Vec::new();

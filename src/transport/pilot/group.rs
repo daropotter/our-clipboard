@@ -8,7 +8,7 @@ use crate::{
     identity::{DeviceId, DeviceIdentity},
     membership::{
         GroupId, MAX_GROUP_DEVICES,
-        exchange::{self, ExchangeError, GroupHello, Introduction},
+        exchange::{self, Contents, ExchangeError, Introduction},
         store::MembershipStore,
     },
 };
@@ -38,6 +38,7 @@ pub(super) struct Standing {
     /// See [`MembershipStore::entries`]. A removal on another branch takes trust away without moving
     /// the head, and one which finds no room is stored without its revision.
     entries: usize,
+    pub removal_generation: u64,
     /// Whom this device may connect to. Empty if it may connect to nobody, for example because it
     /// is no longer a member itself.
     pub peers: BTreeSet<[u8; 32]>,
@@ -46,7 +47,9 @@ impl Standing {
     fn is_of(&self, store: &MembershipStore) -> Result<bool> {
         let head = store.head().map_err(|_| Error::Worker)?.0;
         let entries = store.entries().map_err(|_| Error::Worker)?;
-        Ok((head, entries) == (self.head, self.entries))
+        let removal_generation = store.removal_generation().map_err(|_| Error::Worker)?;
+        Ok((head, entries, removal_generation)
+            == (self.head, self.entries, self.removal_generation))
     }
 }
 // Only a profile in the system credential store has a group.
@@ -99,6 +102,7 @@ impl Member {
         Ok(Standing {
             head: store.head().map_err(|_| Error::Worker)?.0,
             entries: store.entries().map_err(|_| Error::Worker)?,
+            removal_generation: store.removal_generation().map_err(|_| Error::Worker)?,
             peers,
         })
     }
@@ -137,7 +141,7 @@ impl Member {
         }
         #[cfg(test)]
         if self.first_version_only {
-            return ApprovedPair::in_group_first_version(self.identity.clone(), self.group, *peer)
+            return ApprovedPair::in_group_up_to(1, self.identity.clone(), self.group, *peer)
                 .map_err(|_| Failure::Local);
         }
         ApprovedPair::in_group(self.identity.clone(), self.group, *peer).map_err(|_| Failure::Local)
@@ -147,6 +151,7 @@ impl Member {
         &self,
         peer: &[u8; 32],
         own: Hello,
+        contents: Contents,
         input: &mut impl Read,
         output: &mut impl Write,
     ) -> std::result::Result<(Hello, Context), Failure> {
@@ -156,8 +161,9 @@ impl Member {
             ttl_ms: own.ttl,
             watermark: own.watermark,
         };
-        let (GroupHello { from, .. }, head) =
-            exchange::meet(&self.store, peer, own, input, output).map_err(refused)?;
+        let agreed = exchange::meet_with(&self.store, peer, own, contents, input, output)
+            .map_err(refused)?;
+        let from = agreed.hello.from;
         let hello = Hello {
             peer: PublicPeer {
                 key: from.key,
@@ -168,7 +174,8 @@ impl Member {
         };
         let context = Context {
             group: self.group.0,
-            membership: head.0,
+            membership: agreed.head.0,
+            removal_generation: agreed.removal_generation,
         };
         Ok((hello, context))
     }
@@ -241,7 +248,7 @@ fn refused(error: ExchangeError) -> Failure {
         ExchangeError::Transport | ExchangeError::Superseded => return Failure::Transport,
         ExchangeError::InvalidMessage => Failure::Protocol,
         ExchangeError::OtherDevice => Failure::PeerRejected,
-        ExchangeError::Conflict => Failure::MembershipConflict,
+        ExchangeError::Conflict | ExchangeError::TrustDiffers => Failure::MembershipConflict,
         ExchangeError::OtherGroup
         | ExchangeError::InvalidHistory
         | ExchangeError::UnknownHead

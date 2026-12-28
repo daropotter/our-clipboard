@@ -14,7 +14,7 @@ use crate::{
     identity::DeviceIdentity,
     membership::{
         Revision,
-        exchange::{self, ExchangeError, Introduction},
+        exchange::{self, Contents, ExchangeError, Introduction},
         store::{MembershipStore, tests as members},
     },
 };
@@ -220,7 +220,7 @@ impl Mode {
         let (identity, key) = (own.identity.clone(), members::key(peer));
         match self {
             Self::Pair => ApprovedPair::new(identity, key),
-            Self::Group(_) => ApprovedPair::in_group_first_version(identity, members::group(), key),
+            Self::Group(_) => ApprovedPair::in_group_up_to(1, identity, members::group(), key),
         }
         .unwrap()
     }
@@ -548,7 +548,7 @@ impl Device {
             let (sender, result) = std::sync::mpsc::sync_channel(1);
             let member = member.clone();
             thread::spawn(move || {
-                let end = (member, key);
+                let end = (member, key, Contents::History);
                 let link = Link::open_member(input, output, hello, end, Version::First, None, None);
                 _ = sender.send(link.map(|(link, _)| link));
             });
@@ -704,6 +704,7 @@ impl Peer {
                 let context = Context {
                     group: members::group().0,
                     membership: head.0,
+                    removal_generation: 0,
                 };
                 let hello = Hello {
                     peer: PublicPeer {
@@ -743,11 +744,13 @@ impl Peer {
             let (url, outer) = (&relay.url, relay.outer.clone());
             match outbound::connect_pair(end, url, &relay.token, outer) {
                 Ok((input, output, guard)) => {
-                    let second = outbound::second_group_version(&input).unwrap();
+                    let version = outbound::group_version(&input).unwrap();
+                    // This end exchanges only histories.
+                    assert!(version < 3);
                     let streams: Streams = (Box::new(input), Box::new(output));
                     match Self::try_meet(mode, seed, streams, || {}) {
                         Ok(mut peer) => {
-                            if second {
+                            if version == 2 {
                                 peer.version = Version::Second;
                             }
                             return (peer, guard);
@@ -1100,6 +1103,7 @@ fn text_sent_before_the_update_ends_the_connection_unread() {
     let context = Context {
         group: members::group().0,
         membership: store.head().unwrap().0,
+        removal_generation: 0,
     };
     let peer = process(1).public();
     let settings = Settings {

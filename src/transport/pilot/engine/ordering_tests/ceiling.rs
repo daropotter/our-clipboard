@@ -402,7 +402,7 @@ fn a_copy_made_right_after_the_clock_was_lowered_is_not_sent_to_a_peer_met_befor
         pass(5);
         // Device 3 is met again in the same session.
         let ((input, output), (their_input, mut their_output)) = pipes();
-        let end = (steps.member.clone(), members::key(3));
+        let end = (steps.member.clone(), members::key(3), Contents::History);
         let (peer, clock) = (steps.session.own.peer, steps.session.protocol.watermark());
         let session = c.protocol.own();
         let theirs = thread::spawn(move || {

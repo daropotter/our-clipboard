@@ -206,6 +206,7 @@ fn settings(
     let context = context.unwrap_or(link::Context {
         group: pair_group(own.key, peer.key),
         membership: pair_membership,
+        removal_generation: 0,
     });
     Ok(Settings {
         group: context.group,
@@ -415,7 +416,7 @@ impl Peers {
             self.follow(now, status)?;
             for at in 0..self.channels.len() {
                 let link = match self.channels[at].dial(own, now, supervision)? {
-                    Outcome::Met(link) => link,
+                    Outcome::Met(link) => *link,
                     Outcome::Failed(Failure::ClockBeyondDate) => {
                         self.beyond_date(at, status)?;
                         continue;
@@ -452,25 +453,32 @@ impl Peers {
         channels.position(|c| c.device == device && trusted(&c.key))
     }
     /// Whether this link was agreed on at the head which is followed now, with a device which is
-    /// trusted there. A pair has no membership.
+    /// trusted there and was told of every removal in force. A pair has no membership.
     fn current(&self, link: &Link) -> bool {
         self.roster.as_ref().is_none_or(|roster| {
+            let standing = (roster.standing.head, roster.standing.removal_generation);
             link.context
-                .is_some_and(|context| context.membership == roster.standing.head)
+                .is_some_and(|context| (context.membership, context.removal_generation) == standing)
                 && roster.standing.peers.contains(&link.peer.key)
         })
     }
     /// Follow the membership store, which connections change from their own threads. The channels
-    /// of devices which are no longer trusted are closed and returned, new members get one.
-    /// Whether the head has moved is for the session to compare.
-    fn follow(&mut self, now: u64, status: &mut Reporter) -> Result<Vec<Channel>> {
+    /// of devices which are no longer trusted are closed and returned, new members get one. None if
+    /// nothing was stored which changes whom this device follows or trusts. Whether the head has moved is for the session to compare.
+    fn follow(&mut self, now: u64, status: &mut Reporter) -> Result<Option<Vec<Channel>>> {
         let Some(roster) = &mut self.roster else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let Some(standing) = roster.member.moved(&roster.standing)? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
+        let known = &roster.standing;
+        let same =
+            (standing.head, standing.removal_generation) == (known.head, known.removal_generation);
         roster.standing = standing;
+        if same {
+            return Ok(None);
+        }
         let outdated = roster.outdated(&self.channels);
         let nobody = roster.standing.peers.is_empty();
         let mut closed = Vec::new();
@@ -497,7 +505,7 @@ impl Peers {
             closed.push(std::mem::replace(&mut self.channels[at], kept));
         }
         roster.fill(&mut self.channels, now);
-        Ok(closed)
+        Ok(Some(closed))
     }
     /// Say once per connection, or once for all refused ones in a row, why nothing passes.
     fn beyond_date(&mut self, at: usize, status: &mut Reporter) -> Result<()> {
@@ -839,7 +847,7 @@ impl<'a> Session<'a> {
             };
             match self.peers.channels[at].dial(&self.own, now, &mut *self.supervision)? {
                 Outcome::Pending => {}
-                Outcome::Met(link) => self.adopt(key, link, now)?,
+                Outcome::Met(link) => self.adopt(key, *link, now)?,
                 Outcome::Failed(failure) if failure.of_membership() => {
                     // The peer may be removed or on another branch.
                     self.forget(at, now)?;
@@ -940,7 +948,9 @@ impl<'a> Session<'a> {
     /// buffered under the old head is dropped. Every connection was made at the old head, so all
     /// are made again; this is also how the other members learn of the new one.
     fn follow(&mut self, now: u64) -> Result<()> {
-        let closed = self.peers.follow(now, self.status)?;
+        let Some(closed) = self.peers.follow(now, self.status)? else {
+            return Ok(());
+        };
         for channel in closed {
             self.protocol.drop_pending_from(&channel.key);
             self.withdraw(channel.device)?;
@@ -958,6 +968,18 @@ impl<'a> Session<'a> {
         };
         let head = roster.standing.head;
         if head == self.protocol.membership() {
+            // A removal on another branch has taken effect. The session goes on, but the members which
+            // may not have heard of it are met again, since they are told only then.
+            // One which was refused before may agree now.
+            for at in 0..self.peers.channels.len() {
+                let link = self.peers.channels[at].link.as_ref();
+                if link.is_some_and(|link| !self.peers.current(link)) {
+                    self.peers.channels[at].reset(now);
+                    self.supervision.connected(self.peers.channels[at].id);
+                }
+                let next = &mut self.peers.channels[at].next_attempt;
+                *next = (*next).min(now + link::delay_ms(0, 0));
+            }
             return Ok(());
         }
         discard(&mut self.protocol, &mut self.outgoing)?;

@@ -647,7 +647,7 @@ impl Steps<'_, '_> {
                 ttl,
                 watermark: 0,
             };
-            let end = (member.clone(), members::key(seed));
+            let end = (member.clone(), members::key(seed), Contents::History);
             let link = Link::open_member(input, output, hello, end, version, None, None);
             links.push(link.unwrap().0);
         }
@@ -828,6 +828,106 @@ fn no_text_passes_once_a_removal_is_stored_even_before_the_session_follows_it() 
         assert!(steps.applied.try_recv().is_err());
     });
     assert_eq!(sent, [["to members"], ["to members"]]);
+}
+
+/// The same if device 2 has removed device 3 on another branch, so that the head stays. The session goes
+/// on, but device 2 is met again: only a new connection tells it what is in force here.
+#[test]
+fn a_removal_on_another_branch_stops_text_at_once_and_renews_the_other_links() {
+    let _alone = alone();
+    let common = members_up_to(3);
+    let ours = next(&common, |head| members::join(head, 1, 4, false));
+    let Mode::Group(history) = &common else {
+        unreachable!()
+    };
+    let removal = members::remove(history.last().unwrap(), 2, 3);
+    let beside = members::join(history.last().unwrap(), 1, 5, false);
+    Steps::run_in(ours, Version::Second, |steps, c| {
+        steps.local_copy("to members");
+        steps.pass_text();
+        let head = steps.session.protocol.membership();
+        let sent = steps.session.outgoing.as_ref().unwrap().event.to_wire();
+        append(&steps.member, std::slice::from_ref(&removal));
+        // Device 4 is away, or could not agree with this one.
+        let (now, away) = (wire::now().unwrap(), steps.at(4));
+        steps.session.peers.channels[away].next_attempt = now + 300_000;
+
+        let event = steps.text_of_third(c, "from a removed device");
+        steps.offer(&event);
+        steps.pass_text();
+        assert!(steps.applied.try_recv().is_err());
+        steps.session.follow(wire::now().unwrap()).unwrap();
+        assert!(steps.session.peers.at(&members::key(3)).is_none());
+        assert!(steps.applied.try_recv().is_err());
+
+        assert_eq!(steps.session.protocol.membership(), head);
+        // The own copy is still there for the others.
+        let kept = steps.session.outgoing.as_ref().unwrap().event.to_wire();
+        assert!(kept == sent);
+        let at = steps.at(2);
+        assert!(steps.session.peers.channels[at].link.is_none());
+        let away = steps.at(4);
+        let next = steps.session.peers.channels[away].next_attempt;
+        assert!(next < now + 200_000);
+        // Only once for each change, and not for a branch which changes nothing here.
+        steps.session.peers.channels[away].next_attempt = now + 300_000;
+        steps.session.follow(wire::now().unwrap()).unwrap();
+        append(&steps.member, std::slice::from_ref(&beside));
+        steps.session.follow(wire::now().unwrap()).unwrap();
+        let next = steps.session.peers.channels[away].next_attempt;
+        assert_eq!(next, now + 300_000);
+    });
+}
+
+#[test]
+fn a_removal_kept_later_updates_channels_even_when_the_count_is_unchanged() {
+    use crate::membership::store::StoreError;
+
+    let _serial = members::serial();
+    let Mode::Group(history) = members_up_to(3) else {
+        unreachable!()
+    };
+    let base = history.last().unwrap();
+    let removed = members::remove(base, 1, 3);
+    let paired = members::join(&removed, 1, 3, true);
+    let ours = members::join(&paired, 1, 4, false);
+    let removal = members::remove(&paired, 2, 3);
+    let mut batch = vec![removed.clone(), paired.clone(), removal.clone()];
+    batch.extend((10..18).map(|seed| members::join(&history[0], 1, seed, false)));
+
+    let directory = members::profile();
+    let mut store = members::create(directory.path(), &history).unwrap();
+    assert_eq!(store.append(&batch), Err(StoreError::TooManyBranches));
+    store.append(&[removed, paired, ours]).unwrap();
+    assert!(store.trusted_members().unwrap().contains(&members::key(3)));
+    let count = store.revoked().unwrap().len();
+    let head = store.head().unwrap();
+    assert_eq!(store.revoked().unwrap().unkept.len(), 1);
+    let identity = Arc::new(DeviceIdentity::from_test_seed(1));
+    let member = Arc::new(Member::new(identity, store).unwrap());
+    let mut roster = Roster::new(member.clone(), None).unwrap();
+    let mut channels = Vec::new();
+    roster.fill(&mut channels, 0);
+    let mut peers = Peers {
+        channels,
+        roster: Some(roster),
+    };
+    assert!(peers.at(&members::key(3)).is_some());
+
+    append(&member, &[removal]);
+    let standing = member.standing().unwrap();
+    let store = member.unmoved(&standing).unwrap().unwrap();
+    assert_eq!(store.head().unwrap(), head);
+    assert_eq!(store.revoked().unwrap().len(), count);
+    assert!(store.revoked().unwrap().unkept.is_empty());
+    assert!(!standing.peers.contains(&members::key(3)));
+    drop(store);
+
+    let closed = peers.follow(0, &mut Reporter::new(None)).unwrap().unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].key, members::key(3));
+    assert!(peers.at(&members::key(3)).is_none());
+    assert!(peers.at(&members::key(2)).is_some());
 }
 
 /// The connection may be lost at any time after the session last looked at it.

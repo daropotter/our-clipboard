@@ -6,7 +6,7 @@ mod signed_offer;
 #[cfg(feature = "clipboard")]
 pub(crate) use pair::connect_pair_controlled;
 #[cfg(feature = "clipboard")]
-pub(crate) use pair::second_group_version;
+pub(crate) use pair::group_version;
 pub use pair::{ApprovedPair, connect_pair};
 use rustls::pki_types::pem::PemObject;
 pub use signed_offer::SignedRelayOffer;

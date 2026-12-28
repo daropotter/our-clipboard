@@ -23,12 +23,14 @@ use rustls::{
 const ALPN: &[&[u8]] = &[b"our-clipboard-pair/1"];
 const ROOM_DOMAIN: &[u8] = b"our-clipboard/approved-pair-room/v1\0";
 /// The same for two members of a group. The separate names keep the two modes apart. The second
-/// version has other frames after the same membership exchange; it is preferred, and a device which
-/// only knows the first one gets that. TLS covers the offer and the choice with the handshake
+/// version has other frames after the same membership exchange. The third one has those as well, and
+/// its exchange also carries removals from other branches. The latest is preferred, and a device which
+/// only knows an earlier one gets that. TLS covers the offer and the choice with the handshake
 /// signatures of both device keys, so a relay can prevent a connection but not lower its version.
-const GROUP_ALPN: &[&[u8]] = &[GROUP_SECOND, GROUP_FIRST];
+const GROUP_ALPN: &[&[u8]] = &[GROUP_THIRD, GROUP_SECOND, GROUP_FIRST];
 const GROUP_FIRST: &[u8] = b"our-clipboard-group/1";
 const GROUP_SECOND: &[u8] = b"our-clipboard-group/2";
+const GROUP_THIRD: &[u8] = b"our-clipboard-group/3";
 const GROUP_ROOM_DOMAIN: &[u8] = b"our-clipboard/group-member-room/v1\0";
 /// The same for turning an approved pair into a group. It carries membership and never text.
 pub(super) const UPGRADE_ALPN: &[&[u8]] = &[b"our-clipboard-pair-upgrade/1"];
@@ -333,16 +335,18 @@ impl ApprovedPair {
         let (room, side) = rendezvous(&identity.public_key(), &peer, Some(&group))?;
         Self::with_role(DeviceKey::certified(identity), peer, room, side, GROUP_ALPN)
     }
-    /// The same as a version before `our-clipboard-group/2` does it.
+    /// The same as a build does it which knows the group protocol only up to this version.
     #[cfg(all(test, feature = "clipboard"))]
-    pub(crate) fn in_group_first_version(
+    pub(crate) fn in_group_up_to(
+        version: u8,
         identity: Arc<DeviceIdentity>,
         group: GroupId,
         peer: [u8; 32],
     ) -> R<Self> {
         let (room, side) = rendezvous(&identity.public_key(), &peer, Some(&group))?;
         let own = DeviceKey::certified(identity);
-        Self::with_role(own, peer, room, side, &[GROUP_FIRST])
+        let known = &GROUP_ALPN[GROUP_ALPN.len() - usize::from(version)..];
+        Self::with_role(own, peer, room, side, known)
     }
     /// The approved pair, meeting to become a group. A session of the pair, which may be waiting
     /// in its own room meanwhile, is never met.
@@ -404,12 +408,20 @@ pub(crate) fn connect_pair_controlled(
         patience,
     )
 }
-/// Whether the two members agreed on the second version of the group protocol.
+/// The version of the group protocol which the two members agreed on, or 0 for a pair.
 #[cfg(feature = "clipboard")]
-pub(crate) fn second_group_version(connection: &RelayReader) -> R<bool> {
+pub(crate) fn group_version(connection: &RelayReader) -> R<u8> {
     let stream = connection.0.stream.lock();
     let stream = stream.map_err(|_| RelayError::Transport)?;
-    Ok(stream.protocol() == Some(GROUP_SECOND))
+    let agreed = stream.protocol();
+    let known = [GROUP_FIRST, GROUP_SECOND, GROUP_THIRD]
+        .into_iter()
+        .zip(1..);
+    Ok(known
+        .filter(|(name, _)| agreed == Some(*name))
+        .map(|(_, version)| version)
+        .next()
+        .unwrap_or(0))
 }
 #[cfg(test)]
 pub(super) mod tests;

@@ -489,6 +489,68 @@ fn a_removal_without_room_is_judged_by_all_that_is_kept_of_its_history() {
     }
 }
 
+/// The history of a peer finds room, but not the removal beside it, which is offered again. This device could go
+/// two ways then, and nobody chooses.
+#[test]
+fn a_removal_offered_again_beside_a_history_leaves_both_ways_open() {
+    let _serial = serial();
+    let history = start();
+    let base = history.last().unwrap();
+    let theirs = join(base, THIEF, SPARE, true);
+    let removal = remove(&theirs, OTHER, THIEF);
+    let way = join(base, OWNER, NEW, false);
+    let elsewhere: Vec<_> = (10..18)
+        .map(|new| join(&genesis(), OWNER, new, false))
+        .collect();
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    let all = [&[theirs.clone(), removal.clone()], &elsewhere[..]].concat();
+    assert_eq!(store.append(&all), Err(E::TooManyBranches));
+    store.append(&[theirs]).unwrap();
+    store.append(&elsewhere[..5]).unwrap();
+    let beside = [std::slice::from_ref(&removal), &elsewhere[5..]].concat();
+    store
+        .append_with(std::slice::from_ref(&way), &beside)
+        .unwrap();
+    assert!(store.revisions().unwrap().contains(&way));
+    assert!(!store.revisions().unwrap().contains(&removal));
+    for _ in 0..2 {
+        assert_eq!(store.head(), Ok(id_of(base)));
+        assert!(!trusts(&store, THIEF));
+        drop(store);
+        store = open(directory.path()).unwrap();
+    }
+}
+
+/// The history has to be complete without what comes beside it, because it can be kept alone.
+#[test]
+fn a_history_with_a_gap_is_refused_whatever_comes_beside_it() {
+    let _serial = serial();
+    let history = start();
+    let base = history.last().unwrap();
+    let before = join(base, OWNER, NEW, false);
+    let after = join(&before, OWNER, 20, false);
+    let others: Vec<_> = (10..18)
+        .map(|new| join(&genesis(), OWNER, new, false))
+        .collect();
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    let entries = store.entries();
+    // With room for all of them, and for the history only.
+    for more in [&others[..0], &others[..]] {
+        let beside = [std::slice::from_ref(&before), more].concat();
+        let refused = store.append_with(std::slice::from_ref(&after), &beside);
+        assert_eq!(refused, Err(E::MissingParents));
+        assert_eq!(store.entries(), entries);
+        // Without a gap it is kept in both cases.
+        let directory = profile();
+        let mut store = create(directory.path(), &history).unwrap();
+        let whole = [before.clone(), after.clone()];
+        store.append_with(&whole, more).unwrap();
+        assert_eq!(store.head(), Ok(id_of(&after)));
+    }
+}
+
 /// Another removal says nothing about the one for which there was no room. Here the thief has let in the
 /// device which signs it.
 #[test]
