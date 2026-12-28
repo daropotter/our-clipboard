@@ -7,8 +7,9 @@
 //!
 //! In the room of a member are, in this order:
 //!
-//! 1. for each listed device which it has taken out, the removal which needs the fewest other changes, and then its
-//!    other removals, each with all changes on which it builds: [`most_for_removals`],
+//! 1. for each listed device which it has taken out, the removal which needs the fewest other changes, but one which builds
+//!    on a change by that device without effect only after all others, and then its other removals, each with all
+//!    changes on which it builds: [`most_for_removals`],
 //! 2. its other changes, the nearest first, and then those of the devices which it has let in, up to
 //!    [`MAX_BRANCH_REVISIONS`].
 //!
@@ -145,13 +146,6 @@ pub(super) fn keep(
         return Ok(kept);
     }
     let members = chain.revision(head).map_or(0, |body| body.members.len());
-    // Those which still matter here, with whom they take out, the nearest first.
-    let mut removals: Vec<(usize, RevisionId, [u8; 32])> = (revoked.removals.iter())
-        .filter(|id| chain.ends_at(head, **id))
-        .filter_map(|id| Some((all.get(id)?.steps, *id, chain.removed(*id)?)))
-        .collect();
-    removals.sort();
-
     // A change by the device which is out, on which its removal builds, counts as older than that one. It can be
     // without effect here because of another removal, so that one has to stay.
     let without_effect: BTreeMap<RevisionId, [u8; 32]> = (all.keys())
@@ -163,16 +157,19 @@ pub(super) fn keep(
         let mut path = path.take_while(|id| all.contains_key(id));
         path.any(|id| without_effect.get(&id) == Some(gone))
     };
-    let mut accepted: Vec<_> = (removals.iter())
-        .filter(|(_, removal, _)| before.contains(removal))
-        .map(|(steps, removal, gone)| (speaks_for_it(*removal, gone), *steps, removal, gone))
+    // Those which still matter here, with whom they take out. This order is used for all places, so that they keep the same
+    // whatever was heard first: at last those which speak for such a change, and otherwise the nearest first.
+    let mut removals: Vec<(bool, usize, RevisionId, [u8; 32])> = (revoked.removals.iter())
+        .filter(|id| chain.ends_at(head, **id))
+        .filter_map(|id| Some((all.get(id)?.steps, *id, chain.removed(*id)?)))
+        .map(|(steps, id, gone)| (speaks_for_it(id, &gone), steps, id, gone))
         .collect();
-    accepted.sort();
+    removals.sort();
     let mut settled = BTreeSet::new();
     // The removals which have a place, with all on which they build.
     let mut placed = BTreeSet::new();
-    for (_, _, removal, gone) in accepted {
-        if settled.insert(*gone) {
+    for (_, _, removal, gone) in &removals {
+        if before.contains(removal) && settled.insert(*gone) {
             let path = chain.lineage(*removal);
             placed.extend(path.take_while(|id| all.contains_key(id)));
         }
@@ -185,7 +182,7 @@ pub(super) fn keep(
         let mut room = Room::default();
         let mut most = most_for_removals(members);
         let mut gone_by_it = BTreeSet::new();
-        for (_, removal, gone) in &removals {
+        for (_, _, removal, gone) in &removals {
             if all[removal].owner == owner
                 && !gone_by_it.contains(gone)
                 && let Some(needed) = room.add(chain, &history, *removal, most)
@@ -220,7 +217,7 @@ pub(super) fn keep(
     kept.extend(&placed);
     // One on which another one builds needs no room of its own. Without it that one would be lost as well, and somebody
     // could come back who is out.
-    let without_room = |(_, removal, gone): &(usize, RevisionId, [u8; 32])| {
+    let without_room = |(_, _, removal, gone): &(bool, usize, RevisionId, [u8; 32])| {
         (!settled.contains(gone) && !placed.contains(removal)).then_some(*removal)
     };
     let refused: BTreeSet<RevisionId> = removals.iter().filter_map(without_room).collect();
