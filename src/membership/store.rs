@@ -173,6 +173,7 @@ pub struct MembershipStore {
     ids: BTreeSet<RevisionId>,
     head: RevisionId,
     revoked: Revoked,
+    removal_generation: u64,
     poisoned: bool,
 }
 
@@ -754,6 +755,7 @@ impl MembershipStore {
             ids,
             head,
             revoked: Revoked::default(),
+            removal_generation: 0,
             poisoned: false,
         })
     }
@@ -805,6 +807,7 @@ impl MembershipStore {
             ids: saved.ids,
             head: saved.head,
             revoked: saved.revoked,
+            removal_generation: 0,
             poisoned: false,
         })
     }
@@ -896,6 +899,9 @@ impl MembershipStore {
         self.revisions.extend_from_slice(added);
         self.ids = ids;
         self.head = head;
+        if self.revoked != revoked {
+            self.removal_generation += 1;
+        }
         self.revoked = revoked;
         #[cfg(test)]
         self.assert_it_opens_again();
@@ -943,10 +949,17 @@ impl MembershipStore {
         Ok(&self.revisions)
     }
 
-    /// Grows with everything that is stored, so it tells whether there is something new.
+    /// The number of stored revisions and applied removal records.
     pub fn entries(&self) -> Result<usize, StoreError> {
         self.healthy()?;
         Ok(self.revisions.len() + self.revoked.len())
+    }
+
+    /// Changes whenever the applied removals of this open store change, even if their count stays
+    /// the same. Connections using the store cannot outlive this handle.
+    pub(crate) fn removal_generation(&self) -> Result<u64, StoreError> {
+        self.healthy()?;
+        Ok(self.removal_generation)
     }
 
     /// The removals on other branches which have taken effect here.
