@@ -28,8 +28,8 @@ fn code(error: Error) -> u8 {
 pub(super) struct Context {
     pub group: [u8; 32],
     pub membership: [u8; 32],
-    /// See [`crate::membership::exchange::Agreement`].
-    pub revoked: usize,
+    /// The local store's removal generation at the end of the membership exchange.
+    pub removal_generation: u64,
 }
 /// What the membership exchange has in this version of the group protocol.
 pub(super) fn contents_of(version: u8) -> Contents {

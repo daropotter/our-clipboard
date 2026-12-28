@@ -39,8 +39,7 @@ pub(super) struct Standing {
     /// See [`MembershipStore::entries`]. A removal on another branch takes trust away without moving
     /// the head.
     entries: usize,
-    /// See [`MembershipStore::applied`].
-    pub revoked: usize,
+    pub removal_generation: u64,
     /// Whom this device may connect to. Empty if it may connect to nobody, for example because it
     /// is no longer a member itself.
     pub peers: BTreeSet<[u8; 32]>,
@@ -49,7 +48,9 @@ impl Standing {
     fn is_of(&self, store: &MembershipStore) -> Result<bool> {
         let head = store.head().map_err(|_| Error::Worker)?.0;
         let entries = store.entries().map_err(|_| Error::Worker)?;
-        Ok((head, entries) == (self.head, self.entries))
+        let removal_generation = store.removal_generation().map_err(|_| Error::Worker)?;
+        Ok((head, entries, removal_generation)
+            == (self.head, self.entries, self.removal_generation))
     }
 }
 /// Also read in a log, by somebody who has not started the client by hand.
@@ -107,7 +108,7 @@ impl Member {
         Ok(Standing {
             head: store.head().map_err(|_| Error::Worker)?.0,
             entries: store.entries().map_err(|_| Error::Worker)?,
-            revoked: store.applied().map_err(|_| Error::Worker)?,
+            removal_generation: store.removal_generation().map_err(|_| Error::Worker)?,
             peers,
         })
     }
@@ -227,7 +228,7 @@ impl Member {
         let context = Context {
             group: self.group.0,
             membership: agreed.head.0,
-            revoked: agreed.revoked,
+            removal_generation: agreed.removal_generation,
         };
         Ok((hello, context))
     }
