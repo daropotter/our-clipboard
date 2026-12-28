@@ -1,4 +1,5 @@
-//! What a device which was removed goes on signing: it neither comes back by that nor moves anybody else.
+//! What a device which was removed goes on signing: where its removal counts, it neither comes back by that nor moves
+//! anybody else.
 use super::removals::{InMemory, Random, permutations, trusts};
 use super::*;
 

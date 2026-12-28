@@ -12,11 +12,14 @@
 //! 2. its other changes, the nearest first, and then those of the devices which it has let in, up to
 //!    [`MAX_BRANCH_REVISIONS`].
 //!
-//! Beside that, for each listed device which is out, one removal which says so stays in any case. So nobody comes back
-//! because somebody has filled a room.
+//! Beside that, for each listed device which is out, one removal which says so stays in any case.
 //!
-//! **What is dropped was only the word of a member which has said too much.** That is as if it had never shown
-//! it, which nobody can prevent. The order depends on nothing but the changes and the followed list, and leaving
+//! **That is not so for a device which is only in another version of the list.** Its removal has only a place in the room of
+//! a member, and if somebody has signed it who was let in there as well, it is one of the other changes. If this device goes on to that version later, it can trust the device again:
+//! see `a_removal_which_does_not_count_yet_can_lose_its_effect`, and `docs/PAIRING.md` for what users can do.
+//!
+//! **What is dropped was only the word of a member which has said too much**, or of a device which it has let in. That is
+//! as if it had never been shown, which nobody can prevent. The order depends on nothing but the changes and the followed list, and leaving
 //! out what is dropped changes nothing about the rest. So two devices which have shown each other what they
 //! keep, keep the same.
 //!
