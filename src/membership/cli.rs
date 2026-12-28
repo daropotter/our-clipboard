@@ -278,6 +278,7 @@ fn find_member(members: &[Member], device: &str) -> Result<[u8; 32], &'static st
 /// What a removal does, after its exact result.
 const REMOVAL: &str = "The removed device gets no more text from this device, and from every other member as soon as that one has heard of the change. What it has received already stays there. It can return only by a new pairing.";
 
+const NOT_KNOWN_YET: &str = "\nThat device has let this one in. A member which this device has never met may not know it yet: it then does not hear of the removal, and goes on trusting the removed device. In that case let the removed device meet the others first, or remove it on one of them.";
 const NEW_HERE: &str = "\nNEW: not trusted here now, but at once or when this device goes on to this list. Others have added:";
 
 /// The removal counts here, but it is in no version of the list which all others could follow.
@@ -330,8 +331,12 @@ fn remove(
         let fingerprint = DeviceId::from_public_key(&target).fingerprint();
         let removal = change::removal(&store, identity, target).map_err(|error| match error {
             ChangeError::LetInBy(member) => {
+                let is_here = removable.contains(&member);
                 let member = DeviceId::from_public_key(&member).fingerprint();
                 // The command ends with it.
+                if !is_here {
+                    return &*format!("{fingerprint} is not trusted here. It is only in another version of the list, where {member} has let it in, and {member} is out here already. So there is nothing to remove on this device. If 'group show' on another member lists {fingerprint}, remove it there. Nothing was changed.").leak();
+                }
                 &*format!("{fingerprint} is not trusted here. It is only in another version of the list, where {member} has let it in, and where it has changed the list as well. That takes effect only if this device goes on to that version. If you do not trust {member} either, remove that one: then both are left behind. Otherwise wait: once 'group show' lists it as a member here, it can be removed like any other. Nothing was changed.").leak()
             }
             error => error.message(),
@@ -379,6 +384,13 @@ fn remove(
         if left.peek().is_some() {
             shown.push_str(&format!("\n{}", departures(left)));
         }
+        // Only the one which has let this device in could have told the others about it.
+        let followed = store.head().map_err(|e| e.message())?;
+        let admission = chain.admission(followed, &own);
+        let let_in_by = admission.and_then(|admission| chain.approver(admission));
+        if body.members.len() > 1 && let_in_by.is_some_and(|(by, _)| by == target) {
+            shown.push_str(NOT_KNOWN_YET);
+        }
         (removal.revisions, shown)
     };
     if !confirm(&shown, "Remove the device, with EXACTLY this result?") {
@@ -401,7 +413,7 @@ fn remove(
     done += if is_last {
         "This device is the only member now. Its client can run with the group again once another device was added."
     } else {
-        "The other members learn of it when this device next runs 'our-clipboard client run --group' together with them. Until then they still trust the removed device."
+        "The other members which know this device learn of it when this device next runs 'our-clipboard client run --group' together with them. Until then they still trust the removed device."
     };
     Ok(done)
 }

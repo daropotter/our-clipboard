@@ -6,7 +6,7 @@ use std::{cell::Cell, sync::MutexGuard};
 mod notices;
 pub(crate) mod removals;
 mod returns;
-mod rooms;
+pub(crate) mod rooms;
 
 const HELPER_PROFILE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_PROFILE";
 const HELPER_MODE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_MODE";

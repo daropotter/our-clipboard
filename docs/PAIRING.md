@@ -63,6 +63,8 @@ fingerprint and one device label.
 - The computer which added the device tells the other members when it next runs
   [`client run --group`](CLIENT.md#group-session-experimental) at the same time as they do. They
   accept the new device without a question, and connect to it. Until then they refuse it.
+  **If the new computer replaces the old one, first let the old one meet the others, then remove it.** Otherwise they
+  never hear of the removal, and go on trusting the old one.
 - **Add devices on one computer at a time**, on one whose member list is up to date: run its group
   client together with the others first. If two members add devices without knowing of each other's
   change, the group splits. Members on different sides then share no text
@@ -76,6 +78,9 @@ fingerprint and one device label.
 - Unless a device was added with `--manage-members no`, it will be able to add and remove members
   itself, and the others will accept that without being asked.
 - Rights cannot be changed. A device can [leave](#leaving-a-group), and a member can [remove it](#removing-a-device).
+- After 928 changes a group takes no more devices. What is left of the 1,024 which a list can have is for
+  removing every other member. All members have to follow the same
+  rule, so one which runs an older build and adds a device after that is on its own.
 - Two groups cannot be merged; a device has to [leave](#leaving-a-group) its group before it joins another one.
 
 ## From an approved pair to a group
@@ -126,6 +131,10 @@ So it also works for a computer which is lost or switched off.
 - **The other members do the same as soon as they have heard of it**, which happens when they next connect to
   a member which knows it. Until then they trust the removed device. A running client ends its
   links to it at once, also while a long text is on its way.
+- **A member which does not know this computer yet does not hear of the removal.** That happens if the removed device has
+  let this computer in, and has not met the others since: they refuse this one, and go on trusting the removed one. The
+  command warns if the device has let this one in. First let the old one meet the others, then remove it; or
+  remove it on one of them.
 - **What was sent before cannot be recalled.** That includes a text which was already handed to a connection, and
   everything the device has stored: its key, the member list and its history.
 - **A removed device which was away learns it when it comes back**, from any running member, within a minute or
@@ -164,9 +173,6 @@ So it also works for a computer which is lost or switched off.
 - **Once a device knows of two versions of the list, it can add nobody**, also after a removal has settled which
   one it follows. If the group needs another device after that, or a removed one again, it has to be a new
   group: each member uses [`group leave`](#leaving-a-group), and then one of them creates it.
-- After 928 changes a group takes no more devices. What is left of the 1,024 which a list can have is for
-  removing every other member. All members have to follow the same
-  rule, so one which runs an older build and adds a device after that is on its own.
 
 ## Leaving a group
 
