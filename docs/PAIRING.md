@@ -143,9 +143,9 @@ So it also works for a computer which is lost or switched off.
      keep everything else. Then pair it again with that member.
 - **What was sent before cannot be recalled.** That includes a text which was already handed to a connection, and
   everything the device has stored: its key, the member list and its history.
-- The device returns only by a new pairing. Any member which is still trusted and may add devices can do that. **So
-  look through `group show` after removing a lost or hostile device, and also remove every other device of
-  the same owner.** Otherwise that one can bring it back.
+- The device returns only by a new pairing, apart from [one gap](#a-removal-which-does-not-count-yet). Any member
+  which is still trusted and may add devices can do that. **So look through `group show` after removing a lost or
+  hostile device, and also remove every other device of the same owner.** Otherwise that one can bring it back.
 - If two members change the list without knowing of each other's change, the group splits, as when two members
   [add devices](#what-joining-means). A removal still counts on both sides. That also happens if two members remove
   the same device before their computers have met. **So remove it on one computer**, and let the others meet that one.
@@ -271,6 +271,9 @@ before the computer goes on to that version:
 The computer can then trust the removed device again when it goes on, and give it text. All known ways to bring this
 about need a modified program with a key which was a member with the right to change the list. A removal in the list which
 a computer follows is not affected, nor is one of a device which that list names.
+
+**Let all computers meet soon after a removal, and then look at `group show` on each of them.** Where the device is still
+trusted, remove it again. If the computers do not agree any more after that, only a new group helps.
 
 ## Limits
 
