@@ -361,6 +361,55 @@ fn a_member_applies_a_removal_which_arrives_with_that_of_its_signer() {
     }
 }
 
+/// **A known limit, not a wish: a later change is meant to break this test.** `docs/PAIRING.md` describes it under "A
+/// removal which does not count yet".
+///
+/// The owner knows two ways on, so it stays before them. It hears that the peer has removed a device which only a later list
+/// names. That is stored, but it does not count yet. The device has removed the peer in turn, where nobody had heard of
+/// its own removal. The owner meets that member next, and its history counts first. Then the signer is out.
+#[test]
+fn a_removal_which_does_not_count_yet_can_lose_its_effect() {
+    const HOSTILE: u8 = 6;
+    let _serial = serial();
+    let mut history = pair();
+    for new in [LOST, FRIEND, 5] {
+        history = with(history, |head| join(head, OWNER, new, true));
+    }
+    let base = history.last().unwrap();
+    // Two members have removed the same device, and that one has shown both changes to the owner.
+    let ways = [PEER, LOST].map(|by| remove(base, by, 5));
+    let paired = join(&ways[0], PEER, HOSTILE, true);
+    let removal = remove(&paired, PEER, HOSTILE);
+    let in_turn = remove(&paired, HOSTILE, PEER);
+    // That settles which way the owner goes.
+    let settled = remove(&in_turn, FRIEND, LOST);
+    for is_removed_in_turn in [false, true] {
+        let [mut owner, mut peer, mut friend] =
+            [OWNER, PEER, FRIEND].map(|seed| Device::new(seed, &history));
+        owner.store().append(&ways).unwrap();
+        peer.learns(&[&ways[0], &paired, &removal]);
+        assert_eq!(owner.head(), id(base));
+        let _ = run_with(Contents::WithRemovals, &mut owner, &mut peer);
+        let has_removal = |device: &mut Device| {
+            let stored = device.store().revisions().unwrap();
+            stored.iter().any(|change| id(change) == id(&removal))
+        };
+        assert!(has_removal(&mut owner) && owner.trusts(PEER) && !owner.trusts(HOSTILE));
+
+        friend.learns(&[&ways[0], &paired]);
+        if is_removed_in_turn {
+            friend.learns(&[&in_turn, &settled]);
+        } else {
+            friend.learns(&[&remove(&paired, FRIEND, LOST)]);
+        }
+        let _ = run_with(Contents::WithRemovals, &mut owner, &mut friend);
+        assert!(has_removal(&mut owner));
+        // It should be out in both cases.
+        assert_eq!(owner.trusts(HOSTILE), is_removed_in_turn);
+        assert_eq!(owner.trusts(PEER), !is_removed_in_turn);
+    }
+}
+
 /// The lost device manages members, and signs changes on the common history after its removal elsewhere.
 #[test]
 fn what_a_removed_device_signs_moves_nobody_who_knows_of_the_removal() {

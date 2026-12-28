@@ -235,7 +235,10 @@ fn find_member(members: &[Member], device: &str) -> Result<[u8; 32], &'static st
 }
 
 /// What a removal does, after its exact result.
-const REMOVAL: &str = "The removed device gets no more text from this device, and from every other member as soon as that one has heard of the change. What it has received already stays there. It can return only by a new pairing.";
+const REMOVAL: &str = "The removed device gets no more text from this device, and from every other member as soon as that one has heard of the change. What it has received already stays there. It should return only by a new pairing: let all devices meet soon, look at 'group show' on each of them, and remove it again where it is still trusted.";
+
+const NOT_KNOWN_YET: &str = "\nThat device has let this one in. If this device has met the other members since then, that does not matter. Otherwise they may not know it yet: they then do not hear of the removal, and go on trusting the removed device. In that case answer no, and let the removed device meet the others first. Only if it cannot, remove it on one of them INSTEAD of here. If 'group show' there does not list this device, this one still trusts the removed device and stays cut off. Then stop its client, delete two things in its profile directory, the directory 'membership' and the file 'membership.state', on this computer only, and pair it again with that member.";
+const NEW_HERE: &str = "\nNEW: not trusted here now, but at once or when this device goes on to this list. Others have added:";
 
 /// The removal counts here, but it is in no version of the list which all others could follow.
 const STOPPED: &str = "The device is out here, although the list above still names it: other changes of the same list are known, so this device cannot go on to the new one. If they were signed by another device of the same owner, remove that one as well, on this same computer: removed on another one, the list does not go on. If that has happened already, see 'Removing a device' in docs/PAIRING.md. If none of this is the case, the group has split, and only a new group ends that.";
@@ -301,16 +304,44 @@ fn remove(
         let parent = list(Ok(removal.parent))?;
         let body = (removal.revisions.last()).ok_or(StoreError::InvalidState.message())?;
         let body = body.body();
-        let gone = parent.members.iter().find(|member| member.key == target);
-        let label = gone.map_or("", |member| &member.label);
-        let shown = format!(
-            "Remove {fingerprint} {label:?}\n\nGroup {:?} after this change (it had {} members before):\n{}\n{}{}\n{REMOVAL}",
+        let label = |members: &[Member], key: &[u8; 32]| {
+            let member = members.iter().find(|member| member.key == *key);
+            member.map(|member| member.label.clone())
+        };
+        let label_here = label(&parent.members, &target).unwrap_or_default();
+        let label_shown = label(&followed.members, &target).filter(|label| *label != label_here);
+        let also = label_shown.map(|label| format!(", {label:?} in 'group show'"));
+        // They can be in neither of the two lists.
+        let known = store.revisions().map_err(|e| e.message())?;
+        let label_anywhere = |key: &[u8; 32]| {
+            let mut lists = known.iter().map(|known| &known.body().members[..]);
+            label(&body.members, key).or_else(|| lists.find_map(|list| label(list, key)))
+        };
+        let mut new = String::new();
+        for key in &removal.new {
+            if new.is_empty() {
+                new.push_str(NEW_HERE);
+            }
+            let fingerprint = DeviceId::from_public_key(key).fingerprint();
+            let label = label_anywhere(key).unwrap_or_default();
+            write!(new, "\n  {fingerprint} {label:?}").expect("String write cannot fail");
+        }
+        let mut shown = format!(
+            "Remove {fingerprint} {label_here:?}{}\n\nGroup {:?} after this change (it had {} members before):\n{}\n{}{}{new}\n{REMOVAL}",
+            also.unwrap_or_default(),
             body.name,
             parent.members.len(),
             store.group().fingerprint(),
             member_lines(&body.members, &own, None),
             removed_elsewhere(&body.members, &removal.trusted),
         );
+        // Only the one which has let this device in could have told the others about it.
+        let followed = store.head().map_err(|e| e.message())?;
+        let admission = chain.admission(followed, &own);
+        let let_in_by = admission.and_then(|admission| chain.approver(admission));
+        if body.members.len() > 1 && let_in_by.is_some_and(|(by, _)| by == target) {
+            shown.push_str(NOT_KNOWN_YET);
+        }
         (removal.revisions, shown)
     };
     if !confirm(&shown, "Remove the device, with EXACTLY this result?") {
