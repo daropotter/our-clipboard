@@ -398,6 +398,14 @@ pub(super) fn crash_point() {
     }
 }
 
+thread_local! {
+    /// How much this thread writes, in histories. What is read stays the same.
+    static STORED_HISTORIES: Cell<usize> = const { Cell::new(MAX_STORED_HISTORIES) };
+}
+pub(super) fn stored_histories() -> usize {
+    STORED_HISTORIES.get()
+}
+
 /// Does nothing unless started by [`helper`].
 #[test]
 fn crash_helper() {
