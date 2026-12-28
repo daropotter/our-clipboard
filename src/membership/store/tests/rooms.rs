@@ -128,6 +128,62 @@ fn a_full_room_brings_nobody_back() {
     assert!(!trusts(&open(directory.path()).unwrap(), THIEF));
 }
 
+/// Another member has built its removal of the thief on one for which its signer has no room any more. That one stays with
+/// it, since it is needed there. Otherwise a member could bring somebody back by filling its own room.
+#[test]
+fn a_removal_without_room_takes_none_with_it_which_builds_on_it() {
+    let _serial = serial();
+    let mut history = start();
+    for new in 10..34 {
+        history.push(join(history.last().unwrap(), OWNER, new, false));
+    }
+    let base = history.last().unwrap();
+    let after = |mut line: Vec<Revision>, by, gone| {
+        line.push(remove(line.last().unwrap(), by, gone));
+        line
+    };
+    // Both are new, and arrive in one step.
+    let near = after(detour(base, FRIEND, 40, 90), FRIEND, 10);
+    let far = after(detour(base, FRIEND, 41, 100), FRIEND, 11);
+    let far = after(far, OTHER, THIEF);
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    let ways = [50, 51].map(|new| join(base, OWNER, new, false));
+    store.append(&ways).unwrap();
+    store.append_with(&[], &[near, far].concat()).unwrap();
+    assert_eq!(store.head(), Ok(id_of(base)));
+    for _ in 0..2 {
+        assert!(!trusts(&store, THIEF));
+        assert!(!trusts(&store, 10) && !trusts(&store, 11));
+        drop(store);
+        store = open(directory.path()).unwrap();
+    }
+
+    // The one of the thief is in force already. The other one gets its effect only when this device goes on to the change
+    // which has added its signer.
+    let signer = join(base, OTHER, SPARE, true);
+    let near = after(detour(&signer, SPARE, 40, 90), SPARE, 10);
+    let far = after(detour(&signer, SPARE, 41, 100), SPARE, 11);
+    let far = after(far, OTHER, THIEF);
+    let other_way = join(base, FRIEND, 50, false);
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    store.append(&[signer.clone(), other_way]).unwrap();
+    store.append(&far).unwrap();
+    assert_eq!(store.head(), Ok(id_of(base)));
+    assert!(!trusts(&store, THIEF) && trusts(&store, 11));
+    let only_way = remove(&signer, OTHER, FRIEND);
+    let last = [near, vec![only_way]].concat();
+    store.append_with(&[], &last).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&signer)));
+    for _ in 0..2 {
+        assert!(!trusts(&store, THIEF));
+        assert!(!trusts(&store, 10) && !trusts(&store, 11));
+        drop(store);
+        store = open(directory.path()).unwrap();
+    }
+}
+
 /// The friend has taken out the thief. A helper of the thief had done the same, but after a change by which the thief
 /// takes out somebody else. That one has no effect only because of the removal by the friend. Now both signers are out as
 /// well, and what the helper has signed fills the room for former members.
