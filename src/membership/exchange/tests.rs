@@ -4,6 +4,7 @@ use crate::membership::store::tests::{
 };
 use std::{io, sync::mpsc, thread};
 
+mod dismissal;
 mod removals;
 
 /// The second device; it manages members, so either device can make a change.
@@ -69,6 +70,12 @@ impl Device {
         (result.map(|(_, head)| head), sent)
     }
 }
+impl Device {
+    fn trusts(&mut self, seed: u8) -> bool {
+        self.store().trusted_members().unwrap().contains(&key(seed))
+    }
+}
+
 /// Runs both devices over bounded pipes, so that a turn taken wrongly would block.
 fn run(a: &mut Device, b: &mut Device) -> (Result<RevisionId>, Result<RevisionId>) {
     let (at_a, at_b) = run_with(Contents::History, a, b);
