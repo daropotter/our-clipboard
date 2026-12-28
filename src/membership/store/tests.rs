@@ -3,6 +3,7 @@ use crate::freshness::STATE_TEST_LOCK;
 use StoreError as E;
 use std::{cell::Cell, sync::MutexGuard};
 
+mod crowded;
 mod removals;
 mod returns;
 pub(crate) mod rooms;

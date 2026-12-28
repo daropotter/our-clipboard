@@ -30,8 +30,9 @@
 //! smaller, and a removal which lies further away from the followed list than that is not accepted.
 //!
 //! **One member can still sign removals of several devices which do not fit into its room together**, with a modified
-//! program. Those which were accepted stay, and one which arrives too late is refused. So two devices which have heard of
-//! them in another order trust different devices, and share nothing.
+//! program. Those which were accepted stay, with all on which they build. One which arrives too late is refused, together
+//! with all other new removals of that member which have no place. So two devices which have heard of them in another
+//! order trust different devices, and share nothing.
 use super::{
     chain::{Chain, MAX_CHAIN_REVISIONS, Revoked},
     *,
@@ -54,13 +55,29 @@ const HISTORIES: usize = MAX_GROUP_DEVICES;
 ///   so there were at least as many members as such removals, and the rooms were as much smaller. Several which had
 ///   their last room at the same time were no more than all rooms could hold then.
 ///
+/// A new removal on which an accepted one builds is not refused, but nothing more is kept for that: it needs a room as
+/// well, or it is dropped.
+///
 /// Nothing beyond that is written, or the next start would refuse all.
 pub(super) const MAX_STORED_HISTORIES: usize = 28;
 
 /// Most changes which a member can have kept for the devices which it has removed, if the followed list has so
 /// many members.
 fn most_for_removals(members: usize) -> usize {
+    #[cfg(test)]
+    if let Some((for_removals, _)) = tests::SMALL.get() {
+        return for_removals;
+    }
     HISTORIES * MAX_CHAIN_REVISIONS / members.max(MAX_GROUP_DEVICES)
+}
+
+/// Most other changes which are kept for one member.
+fn most_others() -> usize {
+    #[cfg(test)]
+    if let Some((_, others)) = tests::SMALL.get() {
+        return others;
+    }
+    MAX_BRANCH_REVISIONS
 }
 
 /// The member to which a change belongs. None stands for all those together who were members once.
@@ -134,20 +151,30 @@ fn beside(
     all
 }
 
+/// What a device at some place keeps, and what is not accepted there.
+pub(super) struct Keeps {
+    pub kept: BTreeSet<RevisionId>,
+    /// New removals in force for which there is no room, and what else their owners have said too much: all their new
+    /// removals without a place, also those of devices which are not listed here. Otherwise each of these could be
+    /// refused at another place on the way, one after another, and everything would be judged again each time.
+    ///
+    /// No accepted removal builds on any of them.
+    pub refused: BTreeSet<RevisionId>,
+}
 /// What a device at `head` keeps of `chain`. `revoked` are the removals in force, and `before` those of them which
-/// were accepted earlier. If there is no room for a new removal, the error names it: it is not accepted
-/// then.
+/// were accepted earlier.
 pub(super) fn keep(
     chain: &Chain<'_>,
     head: RevisionId,
     revoked: &Revoked,
     before: &BTreeSet<RevisionId>,
-) -> Result<BTreeSet<RevisionId>, BTreeSet<RevisionId>> {
+) -> Keeps {
     let history: BTreeSet<RevisionId> = chain.lineage(head).collect();
     let all = beside(chain, head, &history);
     let mut kept = history.clone();
     if all.is_empty() {
-        return Ok(kept);
+        let refused = BTreeSet::new();
+        return Keeps { kept, refused };
     }
     let members = chain.revision(head).map_or(0, |body| body.members.len());
     // A change by the device which is out, on which its removal builds, counts as older than that one. It can be
@@ -178,6 +205,8 @@ pub(super) fn keep(
             placed.extend(path.take_while(|id| all.contains_key(id)));
         }
     }
+    // Those which have a place in a room for removals, whether or not they matter here.
+    let mut in_rooms: BTreeSet<RevisionId> = BTreeSet::new();
     let mut owners: BTreeMap<Owner, Vec<RevisionId>> = BTreeMap::new();
     for (id, change) in &all {
         owners.entry(change.owner).or_default().push(*id);
@@ -207,33 +236,55 @@ pub(super) fn keep(
         for (_, removal) in others {
             most -= room.add(chain, &history, removal, most).unwrap_or(0);
         }
+        in_rooms.extend(&room.0);
         changes.sort_by_key(|id| {
             let follows_head = chain.parent(*id) == Some(head);
             let change = &all[id];
             (!change.is_own_word, !follows_head, change.steps, *id)
         });
-        let mut most = MAX_BRANCH_REVISIONS;
+        let mut most = most_others();
         for change in changes {
             most -= room.add(chain, &history, change, most).unwrap_or(0);
         }
         kept.extend(room.0);
     }
     kept.extend(&placed);
+    // An accepted removal builds on these. One of them can have got its effect only now, while the accepted one has
+    // none at this place. If it were refused, that one would be lost with it, also for the place where this device
+    // stands then.
+    let mut needed: BTreeSet<RevisionId> = BTreeSet::new();
+    for removal in before {
+        let path = chain.lineage(*removal);
+        let path = path.take_while(|id| all.contains_key(id) && !needed.contains(id));
+        let path: Vec<RevisionId> = path.collect();
+        needed.extend(path);
+    }
     // One on which another one builds needs no room of its own. Without it that one would be lost as well, and somebody
     // could come back who is out.
     let without_room = |(_, _, removal, gone): &(bool, usize, RevisionId, [u8; 32])| {
-        (!settled.contains(gone) && !placed.contains(removal)).then_some(*removal)
+        let has_place = settled.contains(gone) || placed.contains(removal);
+        (!has_place && !needed.contains(removal)).then_some(*removal)
     };
-    let refused: BTreeSet<RevisionId> = removals.iter().filter_map(without_room).collect();
-    match refused.is_empty() {
-        true => Ok(kept),
-        false => Err(refused),
-    }
+    let mut refused: BTreeSet<RevisionId> = removals.iter().filter_map(without_room).collect();
+    let too_much: BTreeSet<Owner> = refused.iter().map(|id| all[id].owner).collect();
+    let others = all.iter().filter(|(id, change)| {
+        too_much.contains(&change.owner)
+            && chain.removed(**id).is_some()
+            && !(in_rooms.contains(id) || placed.contains(id) || needed.contains(id))
+    });
+    refused.extend(others.map(|(id, _)| *id));
+    Keeps { kept, refused }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{super::chain::MAX_JOIN_HEIGHT, *};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Smaller rooms for this thread: for removals, and for other changes. Random changes never fill real ones.
+        pub static SMALL: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
 
     /// All that a member of a list of `members` can have kept, or all former members together.
     fn room(members: usize) -> usize {
