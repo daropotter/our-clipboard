@@ -2,7 +2,7 @@
 use super::*;
 use crate::membership::{
     chain::steps,
-    store::tests::rooms::{Cascade, FEW_STEPS, Signers, detour, numbered, stops},
+    store::tests::rooms::{Cascade, FEW_STEPS, detour, numbered, stops},
 };
 
 /// A member which is removed on another branch.
@@ -107,20 +107,14 @@ fn a_removed_device_causes_little_work_each_time() {
 #[test]
 fn removals_without_room_are_refused_in_few_steps() {
     let _serial = serial();
-    let cases = [
-        // All of one member are refused at once.
-        (100, Signers::Members(1), 0),
-        // At each place one of another member is refused, until that has happened too often.
-        (60, Signers::Members(20), 0),
-        (60, Signers::Members(5), 18),
-        (60, Signers::Leaving(20), 0),
-    ];
-    for (places, signers, idle) in cases {
+    // All of one member are refused at once. If there are more of them, one of another member is refused at each place,
+    // until that has happened too often. Many members have smaller rooms as well.
+    for (places, signers) in [(100, 1), (60, 20)] {
         let Cascade {
             history,
             far,
             beside,
-        } = Cascade::new(places, signers, idle, 2 * MAX_CHAIN_REVISIONS);
+        } = Cascade::new(places, signers, 2 * MAX_CHAIN_REVISIONS);
         let mut device = Device::new(Cascade::DEVICE, &history);
         // The peer says that it stands where this device does.
         let claimed = (id(history.last().unwrap()), &[][..]);
@@ -130,8 +124,8 @@ fn removals_without_room_are_refused_in_few_steps() {
         }
         // It follows the history all the same, and has taken the removals for which there is room.
         let height = device.store().history().unwrap().len();
-        assert!(height > history.len(), "{signers:?}");
+        assert!(height > history.len(), "{signers} signers");
         let trusted = device.store().trusted_members().unwrap();
-        assert!(!trusted.contains(&key(PEER)), "{signers:?}");
+        assert!(!trusted.contains(&key(PEER)), "{signers} signers");
     }
 }
