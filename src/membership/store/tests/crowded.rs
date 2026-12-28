@@ -1,0 +1,223 @@
+//! Random messages to a device whose rooms are nearly full, with rooms which are small enough for that.
+use super::{
+    removals::Random,
+    rooms::{Cascade, Drawn, FRIEND, OTHER, SPARE, Signers, THIEF, detour},
+    *,
+};
+use crate::membership::room::tests::SMALL;
+
+/// Changes of one group. The device has the first `start` of them, a line, and hears of the others.
+struct World {
+    all: Vec<Revision>,
+    start: usize,
+    /// How large its room for removals is.
+    room: usize,
+}
+/// A hostile member takes out two devices, and there is room for one of these removals. An honest member has taken out
+/// the thief after the other one.
+fn beside_one_which_is_listed() -> World {
+    let mut all = vec![genesis()];
+    for new in 2..=6 {
+        all.push(join(all.last().unwrap(), OWNER, new, true));
+    }
+    let start = all.len();
+    let base = all.last().unwrap().clone();
+    let signer = join(&base, OTHER, SPARE, true);
+    let mut near = detour(&signer, SPARE, 10, 2);
+    near.push(remove(near.last().unwrap(), SPARE, 5));
+    let mut far = detour(&signer, SPARE, 11, 3);
+    far.push(remove(far.last().unwrap(), SPARE, 6));
+    far.push(remove(far.last().unwrap(), OTHER, THIEF));
+    let only_way = remove(&signer, OTHER, FRIEND);
+    all.extend([only_way, join(&base, FRIEND, 12, false), signer]);
+    all.extend([near, far].concat());
+    let room = 7;
+    World { all, start, room }
+}
+/// See [`Drawn`].
+fn beside_one_which_is_not_listed() -> World {
+    let drawn = Drawn::with_lines(5, 4);
+    let start = drawn.history.len();
+    let parts = [drawn.history, drawn.accepted, drawn.on, drawn.ways.concat()];
+    World {
+        all: parts.concat(),
+        start,
+        room: 8,
+    }
+}
+/// See [`Cascade`].
+fn over_many_places() -> World {
+    let room = 6;
+    SMALL.set(Some((room, 0)));
+    let Cascade {
+        history,
+        far,
+        beside,
+    } = Cascade::new(4, Signers::Members(2), 0, 40);
+    let start = history.len();
+    World {
+        all: [history, far, beside].concat(),
+        start,
+        room,
+    }
+}
+impl World {
+    /// With some more changes by anybody.
+    fn with_more(mut self, random: &mut Random) -> Self {
+        for _ in 0..random.below(7) {
+            let parent = &self.all[1 + random.below(self.all.len() - 1)];
+            let [by, who] = [(); 2].map(|_| 1 + random.below(8) as u8);
+            let is_listed = |seed| (parent.body().members.iter()).any(|m| m.key == key(seed));
+            if by == who || !is_listed(by) {
+                continue;
+            }
+            let new = match is_listed(who) {
+                true => remove(parent, by, who),
+                false => join(parent, by, who, true),
+            };
+            if !self.all.contains(&new) {
+                self.all.push(new);
+            }
+        }
+        self
+    }
+}
+/// Whether all that this device has signed is in one line, as the program does it.
+fn is_honest(chain: &Chain<'_>, device: [u8; 32]) -> bool {
+    let is_by_it = |id: &RevisionId| chain.approver(*id).is_some_and(|(by, _)| by == device);
+    let own: Vec<RevisionId> = chain.ids().filter(is_by_it).collect();
+    let in_line = |a, b| chain.is_ancestor(a, b) || chain.is_ancestor(b, a);
+    own.iter().all(|a| own.iter().all(|b| in_line(*a, *b)))
+}
+
+/// Whoever says too much, no removal by an honest member which was in force loses its effect while its device is listed,
+/// and a new one counts if there is room for it. What is kept is always what the next start accepts.
+#[test]
+fn no_message_takes_back_the_removal_of_an_honest_member() {
+    let mut found = Found::default();
+    for case in 1..=300 {
+        let mut random = Random::new(case);
+        let world = match random.below(3) {
+            0 => beside_one_which_is_listed(),
+            1 => over_many_places(),
+            _ => beside_one_which_is_not_listed(),
+        };
+        let world = world.with_more(&mut random);
+        SMALL.set(Some((world.room, random.below(3))));
+        world.tell(&mut random, case, &mut found);
+    }
+    SMALL.set(None);
+    assert!(found.accepted > 10_000 && found.new > 1_000, "{found:?}");
+}
+/// How many removals were looked at.
+#[derive(Debug, Default)]
+struct Found {
+    /// They were in force before the message.
+    accepted: usize,
+    /// They came with it.
+    new: usize,
+}
+impl World {
+    /// Many devices hear of these changes, each in some random messages.
+    fn tell(&self, random: &mut Random, case: u64, found: &mut Found) {
+        let whole = judge(group(), &self.all).unwrap();
+        let ids: Vec<RevisionId> = self.all.iter().map(id_of).collect();
+        let honest: BTreeSet<RevisionId> = (ids.iter().copied())
+            .filter(|id| whole.removed(*id).is_some())
+            .filter(|id| is_honest(&whole, whole.approver(*id).unwrap().0))
+            .collect();
+        let others = &ids[self.start - 1..];
+        let is_last = |id: &&RevisionId| !ids.iter().any(|next| whole.parent(*next) == Some(**id));
+        let last: Vec<RevisionId> = others.iter().filter(is_last).copied().collect();
+        for device in 0..60 {
+            let mut place = Place {
+                head: ids[self.start - 1],
+                revoked: Revoked::default(),
+                kept: whole.lineage(ids[self.start - 1]).collect(),
+            };
+            for _ in 0..3 + random.below(6) {
+                let mut some = |most: usize| -> Vec<RevisionId> {
+                    let mut any = || match random.below(2) {
+                        0 => last[random.below(last.len())],
+                        _ => others[random.below(others.len())],
+                    };
+                    (0..most).map(|_| any()).collect()
+                };
+                let (way, beside, claimed, named) = (some(1), some(4), some(1), some(4));
+                let (way, beside) = (&way[..random.below(2)], &beside[..random.below(5)]);
+                let named = named[..random.below(5)].iter().copied();
+                let told: BTreeSet<RevisionId> = (whole.lineage(claimed[0]))
+                    .chain(named.filter(|id| whole.removed(*id).is_some()))
+                    .collect();
+                let told = (random.below(2) == 0).then_some(&told);
+                let with =
+                    |all: &BTreeSet<RevisionId>, new: &[RevisionId]| -> BTreeSet<RevisionId> {
+                        let new = new.iter().flat_map(|id| whole.lineage(*id));
+                        all.iter().copied().chain(new).collect()
+                    };
+                let history = with(&place.kept, way);
+                let shown = with(&history, beside);
+                let chain = whole.clone().only(|id| shown.contains(&id));
+                let before = &place.revoked.removals;
+                let next = settle_down(chain, &history, place.head, before, told, MAX_ROUNDS);
+                let text = format!("case {case}, device {device}");
+                self.check(&whole, (&place, &shown, &next), &honest, &text, found);
+                place = next;
+            }
+        }
+    }
+    /// A device was at `old`, was shown some changes, and is at `new` then.
+    fn check(
+        &self,
+        whole: &Chain<'_>,
+        (old, shown, new): (&Place, &BTreeSet<RevisionId>, &Place),
+        honest: &BTreeSet<RevisionId>,
+        text: &str,
+        found: &mut Found,
+    ) {
+        let stored = whole.clone().only(|id| new.kept.contains(&id));
+        let is_complete = |id: &RevisionId| whole.lineage(*id).all(|id| new.kept.contains(&id));
+        assert!(new.kept.iter().all(is_complete), "{text}");
+        assert!(new.revoked.removals.is_subset(&new.kept), "{text}");
+        assert!(is_consistent(&stored, new.head, &new.revoked), "{text}");
+        let all = successors(&stored, stored.ids());
+        let next = advance(&stored, &all, new.head, &new.revoked);
+        assert!(
+            next == new.head && whole.is_ancestor(old.head, new.head),
+            "{text}"
+        );
+        let trusted = [old, new].map(|at| whole.trusted_members(at.head, &at.revoked));
+        for removal in honest {
+            let gone = whole.removed(*removal).unwrap();
+            if !whole.ends_at(new.head, *removal) {
+                continue;
+            }
+            if old.revoked.removals.contains(removal) && whole.ends_at(old.head, *removal) {
+                found.accepted += 1;
+                assert!(
+                    !trusted[1].contains(&gone),
+                    "{text}: an accepted one is lost"
+                );
+            } else if shown.contains(removal) && !old.kept.contains(removal) {
+                let (by, at) = whole.approver(*removal).unwrap();
+                // It counts for the membership in which it was signed.
+                let admission = whole.admission(at, &by);
+                let is_same = |at: &&Place| whole.admission(at.head, &by) == admission;
+                let history: BTreeSet<RevisionId> = whole.lineage(new.head).collect();
+                let way = whole
+                    .lineage(*removal)
+                    .take_while(|id| !history.contains(id));
+                if [old, new].iter().all(is_same)
+                    && trusted.iter().all(|all| all.contains(&by))
+                    && way.count() <= self.room
+                {
+                    found.new += 1;
+                    assert!(
+                        !trusted[1].contains(&gone),
+                        "{text}: a new one does not count"
+                    );
+                }
+            }
+        }
+    }
+}

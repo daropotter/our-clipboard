@@ -1,5 +1,6 @@
 //! Removals from other branches, which two devices at the same head can lack.
 use super::*;
+use crate::membership::store::tests::rooms::Drawn;
 
 /// The members of [`Fork::history`] beside the two devices which meet. `LOST` is removed by `FRIEND`.
 const LOST: u8 = 3;
@@ -513,5 +514,48 @@ fn a_split_which_a_removal_settles_is_over_after_one_meeting() {
         assert_eq!(a.stored_head(), id(&further));
         assert_eq!(b.stored_head(), id(&further));
         assert!(!a.trusts(LOST) && !b.trusts(LOST));
+    }
+}
+
+/// A message must not make a device forget a removal which it has accepted, by one on which that builds and for which there is no
+/// room. After a restart it still shares nothing with the removed device.
+#[test]
+fn a_device_stays_out_when_a_removal_before_its_own_has_no_room() {
+    let _serial = serial();
+    let drawn = Drawn::new();
+    let at = drawn.on.last().unwrap();
+    for in_force in [
+        vec![drawn.without_effect],
+        vec![drawn.without_effect, drawn.of_thief],
+    ] {
+        let mut device = Device::new(Drawn::DEVICE, &drawn.history);
+        for part in drawn.accepted.chunks(MAX_CHAIN_REVISIONS) {
+            device.store().append_with(&[], part).unwrap();
+        }
+        let before = device.head();
+        assert!(!device.trusts(LOST));
+        let script = [
+            hello(Drawn::HOSTILE, at).to_wire(),
+            batch(&drawn.on),
+            batch(&drawn.ways.concat()),
+            in_force_message(&in_force),
+        ]
+        .concat();
+        let own = introduction(Drawn::DEVICE);
+        let _ = meet_with(
+            device.shared(),
+            &key(Drawn::HOSTILE),
+            own,
+            Contents::WithRemovals,
+            &mut &script[..],
+            &mut Vec::new(),
+        );
+        assert_ne!(device.stored_head(), before, "it has not taken the message");
+        // The removed device stands where both ways begin.
+        let history = [&drawn.history[..], &drawn.on].concat();
+        let mut lost = Device::new(LOST, &history);
+        let (here, there) = run_with(Contents::WithRemovals, &mut device, &mut lost);
+        assert!(here.is_err() && there.is_err());
+        assert!(!device.trusts(LOST));
     }
 }

@@ -47,7 +47,7 @@ use super::{
         Chain, ChainError, ChainPolicy, JoinGrants, MAX_CHAIN_BYTES, MAX_CHAIN_REVISIONS,
         Rejection, Revoked, Status,
     },
-    room::{self, MAX_STORED_HISTORIES},
+    room::{self, Keeps, MAX_STORED_HISTORIES},
     *,
 };
 use crate::freshness::{self, StateError};
@@ -423,32 +423,37 @@ struct Place {
     revoked: Revoked,
     kept: BTreeSet<RevisionId>,
 }
+/// How often one message can make a device judge it again. The members of an ordinary group never cause that.
+const MAX_ROUNDS: usize = 3;
 /// [`settle`] for a device which keeps only that for which there is [`room`]. A removal for which there is none is
-/// not accepted, as if it had never arrived.
+/// not accepted, as if it had never arrived: all is judged once more without it.
+///
+/// That happens at most `rounds` times. Several members which have said too much, or one with several keys, could
+/// otherwise have one removal refused at each place on the way. After that a removal without room is only not kept.
+/// This device still follows the history, and nothing else is lost by that.
 fn settle_down(
     mut chain: Chain<'_>,
     history: &BTreeSet<RevisionId>,
     from: RevisionId,
     before: &BTreeSet<RevisionId>,
     told: Option<&BTreeSet<RevisionId>>,
+    mut rounds: usize,
 ) -> Place {
     let mut place = loop {
         let (head, revoked) = settle(&chain, history, from, before, told);
-        match room::keep(&chain, head, &revoked, before) {
-            Ok(kept) => {
-                break Place {
-                    head,
-                    revoked,
-                    kept,
-                };
-            }
-            Err(refused) => {
-                let without: BTreeSet<RevisionId> = (chain.ids())
-                    .filter(|id| chain.lineage(*id).all(|id| !refused.contains(&id)))
-                    .collect();
-                chain = chain.only(|id| without.contains(&id));
-            }
+        let Keeps { kept, refused } = room::keep(&chain, head, &revoked, before);
+        if refused.is_empty() || rounds == 0 {
+            break Place {
+                head,
+                revoked,
+                kept,
+            };
         }
+        rounds -= 1;
+        let without: BTreeSet<RevisionId> = (chain.ids())
+            .filter(|id| chain.lineage(*id).all(|id| !refused.contains(&id)))
+            .collect();
+        chain = chain.only(|id| without.contains(&id));
     };
     // The next start has nothing to judge by but what is kept. Little of what is dropped can matter for that, but if
     // it does, this device has to go on from there at once.
@@ -456,11 +461,11 @@ fn settle_down(
         chain = chain.only(|id| place.kept.contains(&id));
         let in_force = &place.revoked.removals;
         let (head, revoked) = settle(&chain, &place.kept, place.head, in_force, None);
-        let kept = room::keep(&chain, head, &revoked, &revoked.removals);
+        // All of them are accepted already, so none is refused.
+        let Keeps { kept, .. } = room::keep(&chain, head, &revoked, &revoked.removals);
         let next = Place {
             head,
-            // All of them are accepted already.
-            kept: kept.unwrap_or_else(|_| place.kept.clone()),
+            kept,
             revoked,
         };
         let is_settled = next.head == place.head
@@ -659,7 +664,7 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
     }
     // The first version has written down no removals. It applied them, except that a removal means only the
     // memberships of its device and of its signer which it knew. The second one has kept less than there is room for.
-    let place = settle_down(chain, &ids, head, &known.removals, None);
+    let place = settle_down(chain, &ids, head, &known.removals, None, usize::MAX);
     revisions.retain(|revision| place.kept.contains(&id_of(revision)));
     Ok(Saved {
         group,
@@ -976,7 +981,8 @@ impl MembershipStore {
             chain.lineage(head).chain(removals).collect()
         });
         let before = &self.revoked.removals;
-        let place = settle_down(chain, &in_history, self.head, before, told.as_ref());
+        let told = told.as_ref();
+        let place = settle_down(chain, &in_history, self.head, before, told, MAX_ROUNDS);
         self.commit(all, place)?;
         Ok(height)
     }
