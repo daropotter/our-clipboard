@@ -51,7 +51,7 @@ use super::{
         Chain, ChainError, ChainPolicy, JoinGrants, MAX_CHAIN_BYTES, MAX_CHAIN_REVISIONS,
         Rejection, Revoked, Status,
     },
-    room::{self, MAX_STORED_HISTORIES},
+    room::{self, Keeps, MAX_STORED_HISTORIES},
     *,
 };
 use crate::freshness::{self, StateError};
@@ -460,8 +460,14 @@ struct Place {
     revoked: Revoked,
     kept: BTreeSet<RevisionId>,
 }
+/// How often one message can make a device judge it again. The members of an ordinary group never cause that.
+const MAX_ROUNDS: usize = 3;
 /// [`settle`] for a device which keeps only that for which there is [`room`]. A removal for which there is none is
-/// not accepted, as if it had never arrived.
+/// not accepted, as if it had never arrived: all is judged once more without it.
+///
+/// That happens at most `rounds` times. Several members which have said too much, or one with several keys, could
+/// otherwise have one removal refused at each place on the way. After that a removal without room is only not kept.
+/// This device still follows the history, and nothing else is lost by that.
 fn settle_down(
     mut chain: Chain<'_>,
     history: &BTreeSet<RevisionId>,
@@ -469,27 +475,26 @@ fn settle_down(
     before: &BTreeSet<RevisionId>,
     notices: &Notices,
     told: Option<&Order<'_>>,
+    mut rounds: usize,
 ) -> Place {
     let left: Vec<_> = (notices.values())
         .map(|notice| (notice.device, notice.last_head))
         .collect();
     let mut place = loop {
         let (head, revoked) = settle(&chain, history, from, before, notices, told);
-        match room::keep(&chain, head, &revoked, before, &left) {
-            Ok(kept) => {
-                break Place {
-                    head,
-                    revoked,
-                    kept,
-                };
-            }
-            Err(refused) => {
-                let without: BTreeSet<RevisionId> = (chain.ids())
-                    .filter(|id| chain.lineage(*id).all(|id| !refused.contains(&id)))
-                    .collect();
-                chain = chain.only(|id| without.contains(&id));
-            }
+        let Keeps { kept, refused } = room::keep(&chain, head, &revoked, before, &left);
+        if refused.is_empty() || rounds == 0 {
+            break Place {
+                head,
+                revoked,
+                kept,
+            };
         }
+        rounds -= 1;
+        let without: BTreeSet<RevisionId> = (chain.ids())
+            .filter(|id| chain.lineage(*id).all(|id| !refused.contains(&id)))
+            .collect();
+        chain = chain.only(|id| without.contains(&id));
     };
     // The next start has nothing to judge by but what is kept. Little of what is dropped can matter for that, but if
     // it does, this device has to go on from there at once.
@@ -497,11 +502,11 @@ fn settle_down(
         chain = chain.only(|id| place.kept.contains(&id));
         let in_force = &place.revoked.removals;
         let (head, revoked) = settle(&chain, &place.kept, place.head, in_force, notices, None);
-        let kept = room::keep(&chain, head, &revoked, &revoked.removals, &left);
+        // All of them are accepted already, so none is refused.
+        let Keeps { kept, .. } = room::keep(&chain, head, &revoked, &revoked.removals, &left);
         let next = Place {
             head,
-            // All of them are accepted already.
-            kept: kept.unwrap_or_else(|_| place.kept.clone()),
+            kept,
             revoked,
         };
         let is_settled = next.head == place.head
@@ -774,7 +779,15 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
     // signer which it knew. The second one has kept less than there is room for.
     let embedded = chain.embedded_notices(group, ids.iter().copied());
     let mut notices = first_notices(embedded.into_iter(), &notices);
-    let place = settle_down(chain, &ids, head, &known.removals, &notices, None);
+    let place = settle_down(
+        chain,
+        &ids,
+        head,
+        &known.removals,
+        &notices,
+        None,
+        usize::MAX,
+    );
     revisions.retain(|revision| place.kept.contains(&id_of(revision)));
     notices.retain(|admission, _| place.kept.contains(admission));
     let (ids, head, revoked) = (place.kept, place.head, place.revoked);
@@ -1187,6 +1200,7 @@ impl MembershipStore {
                 before,
                 &known,
                 told.as_ref(),
+                MAX_ROUNDS,
             );
             known.retain(|admission, _| place.kept.contains(admission));
             place

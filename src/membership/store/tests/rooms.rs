@@ -1,12 +1,12 @@
 //! What is kept beside the followed list, if somebody has shown more than anybody keeps.
 use super::removals::{InMemory, Random, trusts};
 use super::*;
-use crate::membership::chain::MAX_JOIN_HEIGHT;
+use crate::membership::{chain::MAX_JOIN_HEIGHT, room::tests::SMALL};
 
-const OTHER: u8 = 2;
-const THIEF: u8 = 3;
-const FRIEND: u8 = 4;
-const SPARE: u8 = 7;
+pub(super) const OTHER: u8 = 2;
+pub(super) const THIEF: u8 = 3;
+pub(super) const FRIEND: u8 = 4;
+pub(super) const SPARE: u8 = 7;
 const NEW: u8 = 9;
 
 /// Four devices which all manage members.
@@ -219,6 +219,95 @@ fn a_removal_without_room_takes_none_with_it_which_builds_on_it() {
         assert!(!trusts(&store, 10) && !trusts(&store, 11));
         drop(store);
         store = open(directory.path()).unwrap();
+    }
+}
+
+/// The founder let in a friend, a thief, a hostile member and another one. Then two versions of the list part. On the one the
+/// hostile member takes out the founder, far away, and only then the friend takes out the thief. The device
+/// follows the other one, and has accepted the removal of the thief. A nearer removal by the hostile member has filled
+/// its room.
+pub(crate) struct Drawn {
+    pub history: Vec<Revision>,
+    pub accepted: Vec<Revision>,
+    /// Of the founder, who is not in the list of the device.
+    pub without_effect: RevisionId,
+    pub of_thief: RevisionId,
+    /// The founder comes back.
+    pub on: Vec<Revision>,
+    /// The two ways on from there. The founder has signed the first one. Only at the end of the second one is the thief
+    /// not listed.
+    pub ways: [Vec<Revision>; 2],
+}
+impl Drawn {
+    pub const HOSTILE: u8 = 4;
+    pub const DEVICE: u8 = 6;
+    pub fn new() -> Self {
+        Self::with_lines(600, 590)
+    }
+    /// So many changes before the first removal in the far line, and in the near one.
+    pub fn with_lines(far: usize, near: usize) -> Self {
+        let (hostile, third) = (Self::HOSTILE, 5);
+        let mut history = vec![genesis()];
+        for (by, new) in [
+            (OWNER, OTHER),
+            (OWNER, THIEF),
+            (OWNER, hostile),
+            (OTHER, third),
+        ] {
+            history.push(join(history.last().unwrap(), by, new, true));
+        }
+        let parting = history.last().unwrap().clone();
+        let mut accepted = detour(&parting, hostile, 10, far);
+        accepted.push(remove(accepted.last().unwrap(), hostile, OWNER));
+        let without_effect = id_of(accepted.last().unwrap());
+        accepted.push(remove(accepted.last().unwrap(), OTHER, THIEF));
+        let of_thief = id_of(accepted.last().unwrap());
+        let mut near = detour(&parting, hostile, 11, near);
+        near.push(remove(near.last().unwrap(), hostile, OTHER));
+        accepted.extend(near);
+        history.push(remove(&parting, third, OWNER));
+        history.push(join(history.last().unwrap(), third, Self::DEVICE, true));
+        let without_hostile = remove(history.last().unwrap(), third, hostile);
+        let back = join(&without_hostile, third, OWNER, true);
+        let first = vec![remove(&back, OWNER, OTHER)];
+        let mut second = vec![remove(&back, third, OTHER)];
+        second.push(join(&second[0], third, SPARE, true));
+        second.push(remove(&second[1], SPARE, THIEF));
+        second.push(join(&second[2], third, OTHER, true));
+        Self {
+            history,
+            accepted,
+            without_effect,
+            of_thief,
+            on: vec![without_hostile, back],
+            ways: [first, second],
+        }
+    }
+}
+/// The same if the device of the accepted removal is not listed at the place which this one reaches first.
+#[test]
+fn a_removal_without_room_takes_none_with_it_whose_device_is_not_listed_there() {
+    let _serial = serial();
+    let drawn = Drawn::new();
+    let (named, of_thief) = (drawn.without_effect, drawn.of_thief);
+    for in_force in [vec![named], vec![named, of_thief]] {
+        let directory = profile();
+        let own = key(Drawn::DEVICE);
+        let mut store =
+            MembershipStore::initialize(directory.path(), own, group(), &drawn.history).unwrap();
+        for part in drawn.accepted.chunks(MAX_CHAIN_REVISIONS) {
+            store.append_with(&[], part, &[]).unwrap();
+        }
+        assert!(!trusts(&store, THIEF));
+        assert!(store.revoked().unwrap().removals.contains(&of_thief));
+        let claimed = (id_of(&drawn.on[1]), &in_force[..]);
+        let offered = (&drawn.on[..], &drawn.ways.concat()[..], &[][..]);
+        store.append_claimed(offered, claimed).unwrap();
+        for _ in 0..2 {
+            assert!(!trusts(&store, THIEF));
+            drop(store);
+            store = MembershipStore::open(directory.path(), own).unwrap();
+        }
     }
 }
 
@@ -490,40 +579,140 @@ pub(crate) fn numbered(parent: &Revision, by: u8, gone: u8, number: usize) -> Re
 /// A line by `by` on which each device stops at each of these. A new key is let in which shows another way on, so
 /// nobody can go on before it is taken out again, and that counts only from there. Three changes for each stop.
 pub(crate) fn stops(from: &Revision, by: u8, numbers: std::ops::Range<u32>) -> Vec<Revision> {
-    let signed = |body: RevisionBody, signers: &[&DeviceIdentity]| {
-        let mut signers = signers.to_vec();
-        signers.sort_by_key(|signer| signer.public_key());
-        let signatures = |body: &RevisionBody| {
-            let all = signers.iter().map(|signer| body.sign(signer).unwrap());
-            all.collect()
-        };
-        let keys = signers.iter().map(|signer| signer.public_key()).collect();
-        let body = RevisionBody {
-            signers: keys,
-            ..body
-        };
-        Revision::assemble(body.clone(), signatures(&body)).unwrap()
-    };
-    let joined = |parent: &Revision, by: &DeviceIdentity, new: &DeviceIdentity| {
-        let mut body = child(parent, RevisionKind::Join);
-        body.members.push(Member {
-            key: new.public_key(),
-            ..member(1, true)
-        });
-        body.members.sort_by_key(|member| member.key);
-        signed(body, &[by, new])
-    };
     let by = device(by);
     let mut all: Vec<Revision> = Vec::new();
     for number in numbers {
         let new = DeviceIdentity::from_test_number(number);
         let came = joined(all.last().unwrap_or(from), &by, &new);
-        let mut gone = child(&came, RevisionKind::Remove);
-        gone.members.retain(|member| member.key != new.public_key());
         let other_way = joined(&came, &new, &device(SPARE));
-        all.extend([other_way, came, signed(gone, &[&by])]);
+        let gone = without(&came, &by, &new);
+        all.extend([other_way, came, gone]);
     }
     all
+}
+fn signed(mut body: RevisionBody, signers: &[&DeviceIdentity]) -> Revision {
+    let mut signers = signers.to_vec();
+    signers.sort_by_key(|signer| signer.public_key());
+    body.signers = signers.iter().map(|signer| signer.public_key()).collect();
+    let signatures = signers.iter().map(|signer| body.sign(signer).unwrap());
+    let signatures = signatures.collect();
+    Revision::assemble(body, signatures).unwrap()
+}
+/// `new` comes in with all rights.
+fn joined(parent: &Revision, by: &DeviceIdentity, new: &DeviceIdentity) -> Revision {
+    let mut body = child(parent, RevisionKind::Join);
+    body.members.push(Member {
+        key: new.public_key(),
+        ..member(1, true)
+    });
+    body.members.sort_by_key(|member| member.key);
+    signed(body, &[by, new])
+}
+fn without(parent: &Revision, by: &DeviceIdentity, gone: &DeviceIdentity) -> Revision {
+    let mut body = child(parent, RevisionKind::Remove);
+    body.members
+        .retain(|member| member.key != gone.public_key());
+    signed(body, &[by])
+}
+/// Who signs the removals without room in [`Cascade`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Signers {
+    /// So many members in turn.
+    Members(usize),
+    /// The same, but they are taken out before the first place, so they have one room together.
+    Leaving(usize),
+}
+/// A message which lets a device go on over many places. At each one there is a second way on, by a key which was taken out
+/// far away, by a removal for which there is no room. Without that one the device has to stop there. But only the last one of
+/// these keys is still listed where the device gets to with all of them.
+pub(crate) struct Cascade {
+    pub history: Vec<Revision>,
+    /// The line with the removals without room.
+    pub far: Vec<Revision>,
+    /// The places with their other ways, and what fills the rooms.
+    pub beside: Vec<Revision>,
+}
+impl Cascade {
+    pub const DEVICE: u8 = 3;
+    /// `idle` more members make the rooms smaller. The message has `size` changes beside the far line.
+    pub fn new(places: usize, signers: Signers, idle: usize, size: usize) -> Self {
+        let test_keys = |from: usize, count: usize| -> Vec<DeviceIdentity> {
+            let numbers = (from..from + count).map(|number| number as u32);
+            numbers.map(DeviceIdentity::from_test_number).collect()
+        };
+        fn push(line: &mut Vec<Revision>, next: impl FnOnce(&Revision) -> Revision) {
+            let new = next(line.last().unwrap());
+            line.push(new);
+        }
+        let first = device(OWNER);
+        let (victim, spare) = (device(OTHER), device(SPARE));
+        let count = match signers {
+            Signers::Members(count) | Signers::Leaving(count) => count,
+        };
+        let signing = test_keys(2_000, count);
+        // The keys which are taken out, and those which carry the list on.
+        let (keys, carriers) = (test_keys(0, places), test_keys(1_000, places + 1));
+        let mut history = vec![genesis()];
+        push(&mut history, |at| joined(at, &first, &victim));
+        for new in signing.iter().chain(&test_keys(3_000, idle)) {
+            push(&mut history, |at| joined(at, &first, new));
+        }
+        // Each one was let in by the one before it, so none of them belongs to a member.
+        let mut by = &first;
+        for new in &keys {
+            push(&mut history, |at| joined(at, by, new));
+            if by.public_key() != first.public_key() {
+                push(&mut history, |at| without(at, &first, by));
+            }
+            by = new;
+        }
+        push(&mut history, |at| joined(at, by, &carriers[0]));
+        push(&mut history, |at| without(at, &first, by));
+        let parting = history.last().unwrap().clone();
+        push(&mut history, |at| joined(at, &first, &device(Self::DEVICE)));
+        let mut on = vec![history.last().unwrap().clone()];
+        if let Signers::Leaving(_) = signers {
+            for gone in &signing {
+                push(&mut on, |at| without(at, &first, gone));
+            }
+        }
+        let mut beside = Vec::new();
+        for (place, key) in keys.iter().enumerate() {
+            let (carrier, next) = (&carriers[place], &carriers[place + 1]);
+            push(&mut on, |at| joined(at, carrier, key));
+            beside.push(joined(on.last().unwrap(), key, &spare));
+            push(&mut on, |at| joined(at, carrier, next));
+            if place > 0 {
+                push(&mut on, |at| without(at, next, &keys[place - 1]));
+            }
+            push(&mut on, |at| without(at, next, carrier));
+        }
+        on.remove(0);
+        // Each signer has a removal in the near line, which leaves too little of its room for any in the far one.
+        let members = on.last().unwrap().body().members.len();
+        let all = MAX_GROUP_DEVICES * MAX_CHAIN_REVISIONS / members.max(MAX_GROUP_DEVICES);
+        let half = SMALL.get().map_or(all, |(small, _)| small) / 2;
+        let mut near = detour(&parting, OWNER, 40, half);
+        near.insert(0, parting.clone());
+        let tip = near.last().unwrap().clone();
+        near.extend(signing.iter().map(|by| without(&tip, by, &victim)));
+        let mut far = vec![parting];
+        far.extend(detour(&far[0], OWNER, 41, half));
+        for (place, key) in keys.iter().enumerate() {
+            push(&mut far, |at| joined(at, &first, key));
+            push(&mut far, |at| without(at, &signing[place % count], key));
+        }
+        beside.extend(near.drain(1..));
+        beside.extend(on);
+        far.remove(0);
+        let rest = size.checked_sub(beside.len()).unwrap();
+        beside.extend((0..rest).map(|number| numbered(&tip, OWNER, OTHER, number)));
+        Self {
+            history,
+            far,
+            beside,
+        }
+    }
 }
 /// As many removals of `gone` by `by` as fit into one message with many changes which `gone` has signed.
 pub(crate) fn full_room(base: &Revision, by: u8, gone: u8, differ: Differ) -> Vec<Revision> {
