@@ -441,19 +441,24 @@ fn settle_down(
 ) -> Place {
     let mut place = loop {
         let (head, revoked) = settle(&chain, history, from, before, told);
-        let Keeps { kept, refused } = room::keep(&chain, head, &revoked, before);
-        if refused.is_empty() || rounds == 0 {
-            break Place {
-                head,
-                revoked,
-                kept,
-            };
+        let Keeps { mut kept, refused } = room::keep(&chain, head, &revoked, before);
+        if !refused.is_empty() {
+            let without: BTreeSet<RevisionId> = (chain.ids())
+                .filter(|id| chain.lineage(*id).all(|id| !refused.contains(&id)))
+                .collect();
+            if rounds > 0 {
+                rounds -= 1;
+                chain = chain.only(|id| without.contains(&id));
+                continue;
+            }
+            // It can be near enough to be kept as one of the other changes, and would be in force then.
+            kept.retain(|id| without.contains(id));
         }
-        rounds -= 1;
-        let without: BTreeSet<RevisionId> = (chain.ids())
-            .filter(|id| chain.lineage(*id).all(|id| !refused.contains(&id)))
-            .collect();
-        chain = chain.only(|id| without.contains(&id));
+        break Place {
+            head,
+            revoked,
+            kept,
+        };
     };
     // The next start has nothing to judge by but what is kept. Little of what is dropped can matter for that, but if
     // it does, this device has to go on from there at once.
