@@ -235,6 +235,45 @@ fn the_own_removal_is_told_before_those_of_others() {
     assert_eq!(in_force[0], id_of(own.last().unwrap()));
 }
 
+/// There are more removals than a message can name. All which it shows are named, though they are neither those with the
+/// lowest numbers nor just the nearest ones.
+#[test]
+fn every_removal_which_is_shown_is_named() {
+    let _serial = serial();
+    let mut history = start();
+    history.push(join(history.last().unwrap(), OWNER, SPARE, false));
+    let base = history.last().unwrap();
+    let after = |mut line: Vec<Revision>, gone| {
+        line.push(remove(line.last().unwrap(), FRIEND, gone));
+        line
+    };
+    // Its second removal is the farthest, but needs only two more changes once the first one is shown.
+    let mut long = after(detour(base, FRIEND, 50, 5), SPARE);
+    long.push(join(long.last().unwrap(), FRIEND, 51, false));
+    let long = after(long, THIEF);
+    let others: Vec<_> = (40..49)
+        .map(|new| after(detour(base, FRIEND, new, 6), SPARE))
+        .collect();
+    let ways = [60, 61].map(|new| join(base, OWNER, new, false));
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    store.append(&ways).unwrap();
+    store.append_with(&[], &others.concat()).unwrap();
+    store.append_with(&[], &long).unwrap();
+    assert_eq!(store.head(), Ok(id_of(base)));
+    let chain = store.chain().unwrap();
+    let all = &store.revoked().unwrap().removals;
+    assert_eq!(all.len(), 11);
+    for most in 1..20 {
+        let (shown, named) = store.told(&chain, most);
+        assert!(shown.len() <= most && named.len() <= most);
+        for removal in all.intersection(&shown) {
+            assert!(named.contains(removal), "with at most {most}");
+        }
+        assert_eq!(named.len(), all.len().min(most));
+    }
+}
+
 /// A removal stays without a room only as long as its device is listed. The own history takes out both devices, so
 /// their removals share the room of the member which has signed them, and only one of them fits.
 #[test]
