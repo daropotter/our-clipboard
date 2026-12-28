@@ -438,6 +438,57 @@ fn a_removal_which_would_lose_somebody_is_refused_with_the_reason() {
         run(3).unwrap();
         assert!(trusts(&left));
     }
+
+    // Whoever has let the new key in is out already, so nothing is left to do here.
+    let directory = group_of(&history);
+    let path = directory.path();
+    let run = |seed| remove(path, &device(1), &fingerprint(seed), |_, _| true);
+    let open = || MembershipStore::open(path, own).unwrap();
+    let ways = [(4, 70), (9, 71)].map(|(by, new)| members::join(base, by, new, false));
+    open().append(&ways).unwrap();
+    run(5).unwrap();
+    let joined = members::join(&members::remove(base, 1, 5), 9, 20, true);
+    let without_9 = members::remove(&joined, 2, 9);
+    let gone = members::remove(&without_9, 20, 3);
+    open().append(&[joined, without_9, gone]).unwrap();
+    let left = [1, 2, 3, 4].map(members::key);
+    assert_eq!(open().trusted_members().unwrap(), left.into());
+    let refused = run(20).unwrap_err();
+    let hint = format!("{} is out here already", fingerprint(9));
+    assert!(refused.contains(&hint), "{refused}");
+    assert!(!refused.contains("remove that one"), "{refused}");
+    assert_eq!(run(9), Err(REMOVED_ALREADY));
+}
+
+/// Members which do not know this device do not connect to it, so they do not hear of what it has removed.
+#[test]
+fn the_question_warns_if_the_removed_device_has_let_this_one_in() {
+    let _serial = members::serial();
+    let mut history = vec![members::genesis()];
+    for (by, new) in [(1, 2), (1, 3), (3, 4)] {
+        history.push(members::join(history.last().unwrap(), by, new, true));
+    }
+    for (own, target, count, warns) in [
+        (3, 1, 4, true),
+        (4, 3, 4, true),
+        // Not the one which has let it in, or nobody is left who could know it.
+        (4, 1, 4, false),
+        (1, 2, 4, false),
+        (2, 1, 2, false),
+    ] {
+        let directory = profile();
+        let known = &history[..count];
+        let own_key = members::key(own);
+        MembershipStore::initialize(directory.path(), own_key, members::group(), known).unwrap();
+        let target = DeviceId::from_public_key(&members::key(target)).fingerprint();
+        let mut asked = String::new();
+        let ask = |text: &str, _: &str| {
+            asked = text.into();
+            true
+        };
+        remove(directory.path(), &device(own), &target, ask).unwrap();
+        assert_eq!(asked.contains(NOT_KNOWN_YET), warns, "{own}: {asked}");
+    }
 }
 
 /// Device 2 has shown two changes at once, the second one signed by `spare`, and this device has removed another one
@@ -953,111 +1004,9 @@ fn a_removed_device_is_told_that_it_is_no_member() {
     assert!(show(store).contains("State: NOT A MEMBER any more"));
 }
 
-/// The largest name and labels, and as many notices as the rules let through, although they mean nothing.
-fn largest(mut body: RevisionBody) -> RevisionBody {
-    body.name = "n".repeat(MAX_GROUP_NAME_BYTES);
-    for member in &mut body.members {
-        member.label = "l".repeat(MAX_LABEL_BYTES);
-    }
-    if body.kind == RevisionKind::Remove {
-        body.leave_notices = vec![LeaveNotice {
-            group: GroupId([1; 32]),
-            device: [2; 32],
-            admitted_at: RevisionId([3; 32]),
-            last_head: RevisionId([4; 32]),
-            signature: [5; 64],
-        }];
-    }
-    body
-}
-fn largest_genesis() -> Revision {
-    members::sign(largest(members::genesis().body().clone()))
-}
-fn largest_join(parent: &Revision, by: u8, new: u8) -> Revision {
-    let group = parent.body().group_id().unwrap();
-    let mut body = members::join(parent, by, new, true).body().clone();
-    body.group = Some(group);
-    members::sign(largest(body))
-}
-fn largest_removal(parent: &Revision, by: u8, gone: u8) -> Revision {
-    let group = parent.body().group_id().unwrap();
-    let mut body = members::remove(parent, by, gone).body().clone();
-    body.group = Some(group);
-    members::sign(largest(body))
-}
-
-/// A member which manages the others adds and removes a key of its own in turn, to leave no room for its
-/// removal. Every change is as large as it can be.
+/// The group takes no more devices then.
 #[test]
-fn no_member_can_fill_the_history_to_stay_in_it() {
-    let _serial = members::serial();
-    let first = largest_genesis();
-    let mut history = vec![first.clone()];
-    let next = |history: &[Revision]| {
-        let tip = history.last().unwrap();
-        match history.len() {
-            size @ ..32 => largest_join(tip, 1, size as u8 + 1),
-            size if size % 2 == 0 => largest_removal(tip, 2, 32),
-            _ => largest_join(tip, 2, 32),
-        }
-    };
-    while history.len() <= chain::MAX_JOIN_HEIGHT as usize {
-        history.push(next(&history));
-    }
-    // At this height there can be no more members, since every change adds or removes one.
-    let last = history.last().unwrap();
-    assert_eq!(last.body().height, chain::MAX_JOIN_HEIGHT);
-    assert_eq!(last.body().members.len(), MAX_MEMBERS - 1);
-    let too_late = next(&history);
-    assert_eq!(too_late.body().kind, RevisionKind::Join);
-
-    let group = first.body().group_id().unwrap();
-    let directory = members::profile();
-    let own = members::key(1);
-    let mut store =
-        MembershipStore::initialize(directory.path(), own, group, &history[..32]).unwrap();
-    let whole = [&history[..], &[too_late]].concat();
-    assert_eq!(
-        store.append(&whole),
-        Err(StoreError::Rejected(chain::Rejection::TooLateToJoin))
-    );
-    let full = |store: &_| {
-        let offer = change::JoinOffer::new(store, own, NO_RIGHTS);
-        offer.unwrap().is_full()
-    };
-    store.append(&history).unwrap();
-    assert_eq!(store.history().unwrap().len(), history.len());
-    assert!(full(&store));
-    // Nor do other versions of the list help.
-    let mut beside = vec![largest_join(&history[30], 2, 40)];
-    while beside.len() < room::MAX_BRANCH_REVISIONS {
-        let tip = beside.last().unwrap();
-        beside.push(match beside.len() % 2 {
-            0 => largest_join(tip, 2, 40),
-            _ => largest_removal(tip, 2, 40),
-        });
-    }
-    store.append(&beside).unwrap();
-    // Everybody else can still be removed, one after the other.
-    let mut left: Vec<u8> = (2..=31).collect();
-    let mut last = history.last().unwrap().clone();
-    let mut removals = Vec::new();
-    while let Some(target) = left.pop() {
-        last = largest_removal(&last, 1, target);
-        removals.push(last.clone());
-    }
-    store.append(&removals).unwrap();
-    assert_eq!(store.trusted_members().unwrap(), [own].into());
-    let kept = store.revisions().unwrap();
-    assert_eq!(kept.len(), chain::MAX_CHAIN_REVISIONS - 1);
-    // The number is what ends it, not the size.
-    let largest = kept.iter().map(|revision| revision.to_wire().len()).max();
-    assert!(largest.unwrap() * chain::MAX_CHAIN_REVISIONS <= chain::MAX_CHAIN_BYTES);
-}
-
-/// The own offer ends where the rule does.
-#[test]
-fn a_device_is_offered_as_long_as_a_join_would_be_accepted() {
+fn a_device_can_be_removed_after_very_many_changes() {
     let _serial = members::serial();
     let mut history = vec![members::genesis()];
     let next = |history: &[Revision]| {
@@ -1073,15 +1022,10 @@ fn a_device_is_offered_as_long_as_a_join_would_be_accepted() {
     let directory = group_of(&history);
     let own = members::key(1);
     let mut store = MembershipStore::open(directory.path(), own).unwrap();
-    let full = |store: &_| {
-        let offer = change::JoinOffer::new(store, own, NO_RIGHTS);
-        offer.unwrap().is_full()
-    };
-    assert_eq!(history.len() as u64, chain::MAX_JOIN_HEIGHT);
-    assert!(!full(&store));
     let tip = history.last().unwrap().clone();
     store.append(&[members::join(&tip, 1, 4, true)]).unwrap();
-    assert!(full(&store));
+    let offer = change::JoinOffer::new(&store, own, NO_RIGHTS);
+    assert!(offer.unwrap().is_full());
     drop(store);
     let fingerprint = DeviceId::from_public_key(&members::key(4)).fingerprint();
     remove(directory.path(), &device(1), &fingerprint, |_, _| true).unwrap();

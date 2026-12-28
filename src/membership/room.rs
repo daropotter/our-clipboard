@@ -143,14 +143,14 @@ pub(super) fn keep(
 
     // A change by the device which is out, on which its removal builds, counts as older than that one. It can be
     // without effect here because of another removal, so that one has to stay.
+    let without_effect: BTreeMap<RevisionId, [u8; 32]> = (all.keys())
+        .filter(|id| !revoked.removals.contains(id) && chain.is_by_revoked(**id, revoked))
+        .filter_map(|id| Some((*id, chain.approver(*id)?.0)))
+        .collect();
     let speaks_for_it = |removal: RevisionId, gone: &[u8; 32]| {
         let path = chain.lineage(removal);
         let mut path = path.take_while(|id| all.contains_key(id));
-        path.any(|id| {
-            chain.approver(id).is_some_and(|(by, _)| by == *gone)
-                && !revoked.removals.contains(&id)
-                && chain.is_by_revoked(id, revoked)
-        })
+        path.any(|id| without_effect.get(&id) == Some(gone))
     };
     let mut accepted: Vec<_> = (removals.iter())
         .filter(|(_, removal, _)| before.contains(removal))

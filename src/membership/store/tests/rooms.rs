@@ -1,6 +1,7 @@
 //! What is kept beside the followed list, if somebody has shown more than anybody keeps.
 use super::removals::{InMemory, Random, trusts};
 use super::*;
+use crate::membership::chain::MAX_JOIN_HEIGHT;
 
 const OTHER: u8 = 2;
 const THIEF: u8 = 3;
@@ -262,4 +263,268 @@ fn the_last_change_which_a_notice_names_is_kept() {
     }
     store.append(&[remove(base, THIEF, OTHER)]).unwrap();
     assert!(trusts(&store, OTHER) && !trusts(&store, THIEF));
+}
+
+/// How the removals of [`full_room`] differ from each other.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Differ {
+    /// In a notice which nobody has signed.
+    InNotice,
+    /// Each follows another change.
+    InParent,
+    /// In a notice, and the device has come back on another branch, so that none of them ends that membership.
+    BesideReturn,
+}
+/// As many removals of `gone` by `by` as fit into one message with many changes which `gone` has signed.
+pub(crate) fn full_room(base: &Revision, by: u8, gone: u8, differ: Differ) -> Vec<Revision> {
+    let parts = if differ == Differ::InParent { 3 } else { 2 };
+    let count = MAX_CHAIN_REVISIONS / parts - 2;
+    let mut all = Vec::new();
+    if differ == Differ::BesideReturn {
+        all.push(remove(base, by, gone));
+        all.push(join(&all[0], by, gone, true));
+    }
+    all.extend(detour(all.last().unwrap_or(base), gone, 40, count));
+    let mut tip = match differ {
+        Differ::BesideReturn => base,
+        _ => all.last().unwrap(),
+    }
+    .clone();
+    for number in 0..count {
+        let mut removal = remove(&tip, by, gone).body().clone();
+        if differ != Differ::InParent {
+            let mut named = [0; 32];
+            named[..8].copy_from_slice(&(number as u64).to_be_bytes());
+            removal.leave_notices = vec![LeaveNotice {
+                group: group(),
+                device: key(gone),
+                admitted_at: RevisionId(named),
+                last_head: RevisionId(named),
+                signature: [0; 64],
+            }];
+        }
+        all.push(sign(removal));
+        if differ == Differ::InParent {
+            tip = match number % 2 {
+                0 => join(&tip, by, 41, false),
+                _ => remove(&tip, by, 41),
+            };
+            all.push(tip.clone());
+        }
+    }
+    all
+}
+/// More than [`full_room`] ever needs, and far less than if each removal were compared with each change by a walk.
+pub(crate) const FEW_STEPS: u64 = 30_000_000;
+/// Two keys of one owner fill a room with removals of one by the other. That must not keep a device busy.
+#[test]
+fn a_room_full_of_removals_is_judged_in_few_steps() {
+    let _serial = serial();
+    for differ in [Differ::InNotice, Differ::InParent, Differ::BesideReturn] {
+        let history = start();
+        let base = history.last().unwrap();
+        let directory = profile();
+        let mut store = create(directory.path(), &history).unwrap();
+        // They keep the device where it is.
+        let ways = [50, 51].map(|new| join(base, THIEF, new, false));
+        store.append(&ways).unwrap();
+        let many = full_room(base, THIEF, FRIEND, differ);
+        let own = remove(base, OWNER, THIEF);
+        for changes in [&many[..], &[own], &[join(base, OTHER, 60, false)]] {
+            let (done, _) = chain::steps::at_most(FEW_STEPS, || store.append(changes));
+            done.unwrap();
+            // The command tries what the removal would come to.
+            let (removal, _) = chain::steps::at_most(FEW_STEPS, || {
+                change::removal(&store, &device(OWNER), key(OTHER))
+            });
+            assert!(!removal.unwrap().trusted.contains(&key(OTHER)));
+        }
+        assert!(store.revoked().unwrap().removals.len() > 300);
+        assert!(!trusts(&store, FRIEND) && !trusts(&store, THIEF));
+        drop(store);
+        let (opened, _) = chain::steps::at_most(FEW_STEPS, || open(directory.path()));
+        opened.unwrap();
+    }
+}
+
+/// The numbers of the tree against walks over it, on random trees, also after some of the changes were left out.
+#[test]
+fn numbers_say_the_same_as_walks() {
+    let mut ended = [0; 2];
+    for case in 1..=60 {
+        let mut random = Random::new(case);
+        let mut all = start();
+        while all.len() < 45 {
+            let parent = &all[all.len() - 1 - random.below(all.len().min(6))];
+            let listed = |seed: u8| parent.body().members.iter().any(|m| m.key == key(seed));
+            let signers: Vec<u8> = (1..=8).filter(|seed| listed(*seed)).collect();
+            let by = signers[random.below(signers.len())];
+            let who = 1 + random.below(8) as u8;
+            if who == by {
+                continue;
+            }
+            let next = match listed(who) {
+                true => remove(parent, by, who),
+                false => join(parent, by, who, true),
+            };
+            if !all.contains(&next) {
+                all.push(next);
+            }
+        }
+        let whole = judge(group(), &all).unwrap();
+        let left_out = id_of(&all[all.len() / 2]);
+        let part = (whole.clone()).only(|id| whole.lineage(id).all(|id| id != left_out));
+        for chain in [&whole, &part] {
+            let ids: Vec<RevisionId> = chain.ids().collect();
+            for (one, other) in ids
+                .iter()
+                .flat_map(|one| ids.iter().map(move |other| (*one, *other)))
+            {
+                let is_before = chain.lineage(other).any(|id| id == one);
+                assert_eq!(chain.is_ancestor(one, other), is_before);
+                // Whether the removal ends a membership on which the one at `other` depends.
+                let Some(gone) = chain.removed(one) else {
+                    assert!(!chain.ends_at(other, one));
+                    continue;
+                };
+                let known: BTreeSet<RevisionId> = chain.lineage(one).collect();
+                let (mut by, mut at, mut ends) = (gone, other, false);
+                while let Some(admission) = chain.admission(at, &by) {
+                    ends |= by == gone && known.contains(&admission);
+                    let Some(approved) = chain.approver(admission) else {
+                        break;
+                    };
+                    (by, at) = approved;
+                }
+                assert_eq!(chain.ends_at(other, one), ends && !is_before);
+                ended[usize::from(ends)] += 1;
+            }
+        }
+    }
+    assert!(ended.iter().all(|count| *count > 1_000), "{ended:?}");
+}
+
+/// The largest name and labels, and as many notices as the rules let through, although they mean nothing.
+fn largest(mut body: RevisionBody) -> RevisionBody {
+    body.name = "n".repeat(MAX_GROUP_NAME_BYTES);
+    for member in &mut body.members {
+        member.label = "l".repeat(MAX_LABEL_BYTES);
+    }
+    if body.kind == RevisionKind::Remove {
+        body.leave_notices = vec![LeaveNotice {
+            group: GroupId([1; 32]),
+            device: [2; 32],
+            admitted_at: RevisionId([3; 32]),
+            last_head: RevisionId([4; 32]),
+            signature: [5; 64],
+        }];
+    }
+    body
+}
+fn largest_genesis() -> Revision {
+    sign(largest(genesis().body().clone()))
+}
+fn largest_join(parent: &Revision, by: u8, new: u8) -> Revision {
+    let group = parent.body().group_id().unwrap();
+    let mut body = join(parent, by, new, true).body().clone();
+    body.group = Some(group);
+    sign(largest(body))
+}
+fn largest_removal(parent: &Revision, by: u8, gone: u8) -> Revision {
+    let group = parent.body().group_id().unwrap();
+    let mut body = remove(parent, by, gone).body().clone();
+    body.group = Some(group);
+    sign(largest(body))
+}
+
+/// A member which manages the others adds and removes a key of its own in turn, to leave no room for its
+/// removal. Every change is as large as it can be.
+#[test]
+fn no_member_can_fill_the_history_to_stay_in_it() {
+    let _serial = serial();
+    let first = largest_genesis();
+    let mut history = vec![first.clone()];
+    let next = |history: &[Revision]| {
+        let tip = history.last().unwrap();
+        match history.len() {
+            size @ ..32 => largest_join(tip, 1, size as u8 + 1),
+            size if size % 2 == 0 => largest_removal(tip, 2, 32),
+            _ => largest_join(tip, 2, 32),
+        }
+    };
+    while history.len() <= MAX_JOIN_HEIGHT as usize {
+        history.push(next(&history));
+    }
+    // At this height there can be no more members, since every change adds or removes one.
+    let last = history.last().unwrap();
+    assert_eq!(last.body().height, MAX_JOIN_HEIGHT);
+    assert_eq!(last.body().members.len(), MAX_MEMBERS - 1);
+    let too_late = next(&history);
+    assert_eq!(too_late.body().kind, RevisionKind::Join);
+
+    let group = first.body().group_id().unwrap();
+    let directory = profile();
+    let own = key(1);
+    let mut store =
+        MembershipStore::initialize(directory.path(), own, group, &history[..32]).unwrap();
+    let whole = [&history[..], &[too_late]].concat();
+    assert_eq!(
+        store.append(&whole),
+        Err(StoreError::Rejected(Rejection::TooLateToJoin))
+    );
+    let full = |store: &_| {
+        let offer = change::JoinOffer::new(store, own, change::NO_RIGHTS);
+        offer.unwrap().is_full()
+    };
+    store.append(&history).unwrap();
+    assert_eq!(store.history().unwrap().len(), history.len());
+    assert!(full(&store));
+    // Nor do other versions of the list help.
+    let mut beside = vec![largest_join(&history[30], 2, 40)];
+    while beside.len() < room::MAX_BRANCH_REVISIONS {
+        let tip = beside.last().unwrap();
+        beside.push(match beside.len() % 2 {
+            0 => largest_join(tip, 2, 40),
+            _ => largest_removal(tip, 2, 40),
+        });
+    }
+    store.append(&beside).unwrap();
+    // Everybody else can still be removed, one after the other.
+    let mut left: Vec<u8> = (2..=31).collect();
+    let mut last = history.last().unwrap().clone();
+    let mut removals = Vec::new();
+    while let Some(target) = left.pop() {
+        last = largest_removal(&last, 1, target);
+        removals.push(last.clone());
+    }
+    store.append(&removals).unwrap();
+    assert_eq!(store.trusted_members().unwrap(), [own].into());
+    let kept = store.revisions().unwrap();
+    assert_eq!(kept.len(), MAX_CHAIN_REVISIONS - 1);
+    // The number is what ends it, not the size.
+    let largest = kept.iter().map(|revision| revision.to_wire().len()).max();
+    assert!(largest.unwrap() * MAX_CHAIN_REVISIONS <= MAX_CHAIN_BYTES);
+}
+
+/// The own offer ends where the rule does.
+#[test]
+fn a_device_is_offered_as_long_as_a_join_would_be_accepted() {
+    let _serial = serial();
+    let first = genesis();
+    let line = detour(&first, OWNER, 3, MAX_JOIN_HEIGHT as usize - 1);
+    let directory = profile();
+    let mut store = create(directory.path(), &[&[first][..], &line].concat()).unwrap();
+    let full = |store: &_| {
+        let offer = change::JoinOffer::new(store, key(OWNER), change::NO_RIGHTS);
+        offer.unwrap().is_full()
+    };
+    let last = line.last().unwrap();
+    assert_eq!(last.body().height, MAX_JOIN_HEIGHT - 1);
+    let last = match last.body().kind {
+        RevisionKind::Join => remove(last, OWNER, 3),
+        _ => join(last, OWNER, 3, false),
+    };
+    assert!(!full(&store));
+    store.append(std::slice::from_ref(&last)).unwrap();
+    assert!(full(&store));
 }
