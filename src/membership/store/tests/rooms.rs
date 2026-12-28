@@ -303,6 +303,11 @@ fn a_room_full_of_removals_is_judged_in_few_steps() {
         for changes in [&many[..], &[own], &[join(base, OTHER, 60, false)]] {
             let (done, _) = chain::steps::at_most(FEW_STEPS, || store.append(changes));
             done.unwrap();
+            // The command tries what the removal would come to.
+            let (removal, _) = chain::steps::at_most(FEW_STEPS, || {
+                change::removal(&store, &device(OWNER), key(OTHER))
+            });
+            assert!(!removal.unwrap().trusted.contains(&key(OTHER)));
         }
         assert!(store.revoked().unwrap().removals.len() > 300);
         assert!(!trusts(&store, FRIEND) && !trusts(&store, THIEF));
