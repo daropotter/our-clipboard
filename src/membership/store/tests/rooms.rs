@@ -128,6 +128,44 @@ fn a_full_room_brings_nobody_back() {
     assert!(!trusts(&open(directory.path()).unwrap(), THIEF));
 }
 
+/// A member has removed the thief twice, once on top of a change by the thief. That change has no effect because of the
+/// other removal, although that one is further away. So the other one stays, whatever a device has heard first.
+#[test]
+fn the_same_one_of_two_removals_is_kept_in_every_order() {
+    let _serial = serial();
+    let mut history = start();
+    for new in 10..36 {
+        history.push(join(history.last().unwrap(), OWNER, new, false));
+    }
+    let base = history.last().unwrap();
+    let out = |mut line: Vec<Revision>| {
+        line.push(remove(line.last().unwrap(), OTHER, THIEF));
+        line
+    };
+    let by_the_thief = join(base, THIEF, 41, false);
+    let on_top = detour(&by_the_thief, OTHER, 42, 78);
+    let near = out([vec![by_the_thief], on_top].concat());
+    let far = out(detour(base, OTHER, 40, 160));
+    let ways = [50, 51].map(|new| join(base, OWNER, new, false));
+    let both = [near.clone(), far.clone()].concat();
+    let orders = [vec![&far, &near], vec![&near, &far], vec![&both]];
+    let mut kept = Vec::new();
+    for order in orders {
+        let directory = profile();
+        let mut store = create(directory.path(), &history).unwrap();
+        store.append(&ways).unwrap();
+        for told in order {
+            store.append_with(&[], told, &[]).unwrap();
+        }
+        // Everybody shows everything again.
+        store.append_with(&[], &both, &[]).unwrap();
+        assert!(!trusts(&store, THIEF));
+        assert!(store.revisions().unwrap().contains(far.last().unwrap()));
+        kept.push(state(&store));
+    }
+    assert!(kept.iter().all(|state| *state == kept[0]));
+}
+
 /// Another member has built its removal of the thief on one for which its signer has no room any more. That one stays with
 /// it, since it is needed there. Otherwise a member could undo the removal by another one by filling its own room.
 #[test]
