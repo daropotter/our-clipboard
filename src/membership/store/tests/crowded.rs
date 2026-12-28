@@ -200,14 +200,18 @@ impl World {
                 );
             } else if shown.contains(removal) && !old.kept.contains(removal) {
                 let (by, at) = whole.approver(*removal).unwrap();
-                // It counts for the membership in which it was signed.
-                let admission = whole.admission(at, &by);
-                let is_same = |at: &&Place| whole.admission(at.head, &by) == admission;
-                let history: BTreeSet<RevisionId> = whole.lineage(new.head).collect();
+                // It counts for the memberships of that time. Whoever was paired again since then is not out.
+                let is_same = |place: &Place, device| {
+                    whole.admission(place.head, device) == whole.admission(at, device)
+                };
+                // It needs the most room if the device stops where it was.
+                let history: BTreeSet<RevisionId> = whole.lineage(old.head).collect();
                 let way = whole
                     .lineage(*removal)
                     .take_while(|id| !history.contains(id));
-                if [old, new].iter().all(is_same)
+                if is_same(old, &by)
+                    && is_same(new, &by)
+                    && is_same(new, &gone)
                     && trusted.iter().all(|all| all.contains(&by))
                     && way.count() <= self.room
                 {
