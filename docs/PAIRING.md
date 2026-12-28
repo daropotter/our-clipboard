@@ -63,8 +63,6 @@ fingerprint and one device label.
 - The computer which added the device tells the other members when it next runs
   [`client run --group`](CLIENT.md#group-session-experimental) at the same time as they do. They
   accept the new device without a question, and connect to it. Until then they refuse it.
-  **If the new computer replaces the old one, first let the old one meet the others, then remove it.** Otherwise they
-  never hear of the removal, and go on trusting the old one.
 - **Add devices on one computer at a time**, on one whose member list is up to date: run its group
   client together with the others first. If two members add devices without knowing of each other's
   change, the group splits. Members on different sides then share no text
@@ -124,7 +122,7 @@ our-clipboard client run --group ...
 `DEVICE` is the full fingerprint from `group show`, or a label if only one member has it. If this computer has
 changed the list but cannot go on to its own version, the members of that version count as well, which
 `group show` does not list. The fingerprint always works. The command shows the exact member list which
-results and who is new, and asks. It takes out nobody else. It needs no connection and nobody else's approval.
+results, and asks. It takes out nobody else. It needs no connection and nobody else's approval.
 So it also works for a computer which is lost or switched off.
 
 - **From this moment this computer has no connection to the removed device.** It sends it no text, applies
@@ -132,15 +130,6 @@ So it also works for a computer which is lost or switched off.
 - **The other members do the same as soon as they have heard of it**, which happens when they next connect to
   a member which knows it. Until then they trust the removed device. A running client ends its
   links to it at once, also while a long text is on its way.
-- **A member which does not know this computer yet hears of none of its removals**, also if the removed device has let
-  this one in through another device. It refuses this one, and goes on trusting the removed one. The command warns if the
-  removed device has let this one in itself. If this computer has met the others since then, answer yes. Otherwise answer
-  no, and let the old one meet the others first. Only if it cannot:
-  1. Remove it on one of them **instead of here**. Two removals of the same device split the group.
-  2. Look at `group show` there. If it lists this computer, all is well once the members have met.
-  3. If not, this computer still trusts the removed device and stays cut off. Stop its client. Delete the directory
-     `membership` and the file `membership.state` in its [profile directory](CLIENT.md), **on this computer only**, and
-     keep everything else. Then pair it again with that member.
 - **What was sent before cannot be recalled.** That includes a text which was already handed to a connection, and
   everything the device has stored: its key, the member list and its history.
 - **A removed device which was away learns it when it comes back**, from any running member. Its client then says
@@ -167,10 +156,10 @@ So it also works for a computer which is lost or switched off.
   would come to. If somebody else would be lost, it starts from an earlier version, and leaves the later changes
   behind. It does the same if the removed device was trusted here and would leave a device which it has let in. A member
   which had already followed those changes is then on the other side of a split, which only a new group ends.
-- **A device which others have let in only in the own version of the list is not trusted here yet.** The command marks
-  it as `NEW` when it would come in. It can be taken out only there, and a device which it has let in stays in that
-  version: remove that one as well. If it cannot be removed there without losing somebody, the command names the
-  member which has let it in. If you do not trust that one either, remove it: then both are left behind.
+- **A device which others have let in only in the own version of the list is not trusted here yet.** It can be taken out
+  only there, and a device which it has let in stays in that version: remove that one as well. If it cannot be
+  removed there without losing somebody, the command names the member which has let it in. If you do not trust that
+  one either, remove it: then both are left behind.
 - **If another member has removed the second one**, the list does not go on, since two changes by members
   follow it now. Both devices are out, the others still share text, and further devices can be removed.
 - **Once a device knows of two versions of the list, it can add nobody**, also after a removal has settled which
@@ -282,9 +271,6 @@ before the computer goes on to that version:
 The computer can then trust the removed device again when it goes on, and give it text. All known ways to bring this
 about need a modified program with a key which was a member with the right to change the list. A removal in the list which
 a computer follows is not affected, nor is one of a device which that list names.
-
-**Let all computers meet soon after a removal, and then look at `group show` on each of them.** Where the device is still
-trusted, remove it again. If the computers do not agree any more after that, only a new group helps.
 
 ## Limits
 

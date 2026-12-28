@@ -235,8 +235,6 @@ pub(crate) struct Removal {
     pub revisions: Vec<Revision>,
     /// Whom this device trusts once it follows the removal.
     pub trusted: BTreeSet<[u8; 32]>,
-    /// Who is trusted then, or at once, and is not trusted now. Others have added them.
-    pub new: BTreeSet<[u8; 32]>,
 }
 
 /// Takes `target` out of the list. Other versions of the list are no reason to refuse it: it is the common way to
@@ -297,7 +295,6 @@ pub(crate) fn removal(
                 parent,
                 revisions,
                 trusted,
-                new,
             });
         }
     }
