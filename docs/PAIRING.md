@@ -76,6 +76,9 @@ fingerprint and one device label.
 - Unless a device was added with `--manage-members no`, it will be able to add and remove members
   itself, and the others will accept that without being asked.
 - Rights cannot be changed, and a device cannot leave yet. A member can [remove it](#removing-a-device).
+- After 928 changes a group takes no more devices. What is left of the 1,024 which a list can have is for
+  removing every other member. All members have to follow the same
+  rule, so one which runs an older build and adds a device after that is on its own.
 - Two groups cannot be merged; a device in a group cannot join another one.
 
 ## From an approved pair to a group
@@ -154,9 +157,6 @@ So it also works for a computer which is lost or switched off.
 - **Once a device knows of two versions of the list, it can add nobody**, also after a removal has settled which
   one it follows. If the group needs another device after that, or a removed one again, it has to be a new
   group: go on as [below](#if-a-group-cannot-go-on).
-- After 928 changes a group takes no more devices. What is left of the 1,024 which a list can have is for
-  removing every other member. All members have to follow the same
-  rule, so one which runs an older build and adds a device after that is on its own.
 
 ## If a group cannot go on
 
