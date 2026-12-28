@@ -169,8 +169,9 @@ So it also works for a computer which is lost or switched off.
   which had already followed those changes is then on the other side of a split, which only a new group ends.
 - **A device which others have let in only in the own version of the list is not trusted here yet.** The command marks
   it as `NEW` when it would come in. It can be taken out only there, and a device which it has let in stays in that
-  version: remove that one as well. If it cannot be removed there without losing somebody, the command names the
-  member which has let it in. If you do not trust that one either, remove it: then both are left behind.
+  version. The command says so at the `NEW` line of that one: remove it as well. If a device cannot be removed there
+  without losing somebody, the command names the member which has let it in. If you do not trust that one either,
+  remove it: then both are left behind.
 - **If another member has removed the second one**, the list does not go on, since two changes by members
   follow it now. Both devices are out, the others still share text, and further devices can be removed.
 - **Once a device knows of two versions of the list, it can add nobody**, also after a removal has settled which

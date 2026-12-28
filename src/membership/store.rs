@@ -1328,6 +1328,29 @@ impl MembershipStore {
         Ok(by)
     }
 
+    /// Whether `by` has let `key` in, directly or through others, on the way from the followed list to `at`. Unlike in
+    /// [`Self::let_in_by`], `by` can be a device which the followed list does not have.
+    #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+    pub(crate) fn has_let_in(
+        &self,
+        by: &[u8; 32],
+        mut at: RevisionId,
+        key: &[u8; 32],
+    ) -> Result<bool, StoreError> {
+        let chain = self.chain()?;
+        let mut key = *key;
+        while let Some(admission) = chain.admission(at, &key)
+            && !chain.is_ancestor(admission, self.head)
+            && let Some(approver) = chain.approver(admission)
+        {
+            (key, at) = approver;
+            if key == *by {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// What another device at this head needs to apply the removals from other branches which are in
     /// force here: them and the revisions which lead to them. If this device stands where the history
     /// splits, also everything which follows there, so that both judge the same ways on: one of them can turn

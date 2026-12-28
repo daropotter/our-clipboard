@@ -239,9 +239,13 @@ const REMOVAL: &str = "The removed device gets no more text from this device, an
 
 const NOT_KNOWN_YET: &str = "\nThat device has let this one in. If this device has met the other members since then, that does not matter. Otherwise they may not know it yet: they then do not hear of the removal, and go on trusting the removed device. In that case answer no, and let the removed device meet the others first. Only if it cannot, remove it on one of them INSTEAD of here. If 'group show' there does not list this device, this one still trusts the removed device and stays cut off. Then stop its client, delete two things in its profile directory, the directory 'membership' and the file 'membership.state', on this computer only, and pair it again with that member.";
 const NEW_HERE: &str = "\nNEW: not trusted here now, but at once or when this device goes on to this list. Others have added:";
+/// Only if the removed one is not trusted here yet. Otherwise such a device does not come in.
+const BY_THE_REMOVED: &str = ", let in by the removed device: remove this one as well";
 
 /// The removal counts here, but it is in no version of the list which all others could follow.
 const STOPPED: &str = "The device is out here, although the list above still names it: other changes of the same list are known, so this device cannot go on to the new one. If they were signed by another device of the same owner, remove that one as well, on this same computer: removed on another one, the list does not go on. If that has happened already, see 'Removing a device' in docs/PAIRING.md. If none of this is the case, the group has split, and only a new group ends that.";
+/// The same if the followed list does not name it.
+const STOPPED_BEFORE_IT: &str = "The member list above does not name the device. It is taken out in another version of the list, to which this device cannot go on yet: other changes of the same list are known, and 'group show' says who has signed them. See 'A removal which does not count yet' in docs/PAIRING.md.";
 const REMOVED_ALREADY: &str = "That device was removed already, so it is out here; see 'group show'. The list still names it, because other changes of the same list are known.";
 
 fn remove(
@@ -258,7 +262,7 @@ fn remove(
             return Err("A join is pending in this profile; see 'group show'.");
         }
     };
-    let (revisions, shown) = {
+    let (target, revisions, shown) = {
         let chain = store.chain().map_err(|e| e.message())?;
         let list = |at: Result<RevisionId, StoreError>| {
             let body = at.map(|at| chain.revision(at)).map_err(|e| e.message())?;
@@ -325,6 +329,10 @@ fn remove(
             let fingerprint = DeviceId::from_public_key(key).fingerprint();
             let label = label_anywhere(key).unwrap_or_default();
             write!(new, "\n  {fingerprint} {label:?}").expect("String write cannot fail");
+            let by_target = store.has_let_in(&target, removal.parent, key);
+            if by_target.map_err(|e| e.message())? {
+                new.push_str(BY_THE_REMOVED);
+            }
         }
         let mut shown = format!(
             "Remove {fingerprint} {label_here:?}{}\n\nGroup {:?} after this change (it had {} members before):\n{}\n{}{}{new}\n{REMOVAL}",
@@ -342,7 +350,7 @@ fn remove(
         if body.members.len() > 1 && let_in_by.is_some_and(|(by, _)| by == target) {
             shown.push_str(NOT_KNOWN_YET);
         }
-        (removal.revisions, shown)
+        (target, removal.revisions, shown)
     };
     if !confirm(&shown, "Remove the device, with EXACTLY this result?") {
         return Err("Nothing was changed.");
@@ -351,14 +359,24 @@ fn remove(
     let new = last.body().id().map_err(|e| e.message())?;
     let is_empty = last.body().members.len() == 1;
     store.append(&revisions).map_err(|e| e.message())?;
-    let followed = store.head().map_err(|e| e.message())? == new;
+    let head = store.head().map_err(|e| e.message())?;
+    let followed = head == new;
+    let is_listed = {
+        let chain = store.chain().map_err(|e| e.message())?;
+        let list = chain.revision(head);
+        list.is_some_and(|list| list.members.iter().any(|member| member.key == target))
+    };
     // The list which is followed can have members which the new one does not have.
     let trusted = store.trusted_members().map_err(|e| e.message())?;
     let is_last = is_empty && trusted.iter().all(|key| *key == own);
     let text = describe(&LocalGroup::Member(store), &own).map_err(|e| e.message())?;
     let mut done = format!("Device removed.\n{text}\n");
     if !followed {
-        done += STOPPED;
+        done += if is_listed {
+            STOPPED
+        } else {
+            STOPPED_BEFORE_IT
+        };
         done.push('\n');
     }
     done += if is_last {
