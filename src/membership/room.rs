@@ -34,11 +34,20 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_BRANCH_REVISIONS: usize = 64;
 /// How many histories the rooms for removals have altogether, one for each member of a usual group.
 const HISTORIES: usize = MAX_GROUP_DEVICES;
-/// More than a store can ever hold, in histories. The own one and that of all former members need one each. The
-/// rooms of `n` members need [`HISTORIES`] and `(n + 1) * MAX_BRANCH_REVISIONS` changes. The removals which stay in
-/// any case were accepted into rooms: the one which came as number k of them had at least k members beside
-/// it, so they need at most `HISTORIES * (1 + 1/6 + 1/7 + .. + 1/32)` histories.
-pub(super) const MAX_STORED_HISTORIES: usize = 24;
+/// More than a store can ever hold, in histories: `there_is_more_space_than_a_store_can_need` adds it up.
+///
+/// - The own history needs one.
+/// - `n` members and all former ones together have `n + 1` rooms. Each of them has [`most_for_removals`] and
+///   [`MAX_BRANCH_REVISIONS`] changes.
+/// - Each removal which stays in any case was in one of these rooms before, together with all changes on which it builds.
+///   It needs a history at most. **It stays without a room only as long as its device is listed.** Once that one is not,
+///   for example because the own history has removed it as well, the removal needs a room again or is dropped. So take the
+///   last time when it was in a room. All those for which that was earlier are about devices which are listed ever since,
+///   so there were at least as many members as such removals, and the rooms were as much smaller. Several which had
+///   their last room at the same time were no more than all rooms could hold then.
+///
+/// Nothing beyond that is written, or the next start would refuse all.
+pub(super) const MAX_STORED_HISTORIES: usize = 28;
 
 /// Most changes which a member can have kept for the devices which it has removed, if the followed list has so
 /// many members.
@@ -218,5 +227,41 @@ pub(super) fn keep(
     match refused.is_empty() {
         true => Ok(kept),
         false => Err(refused),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::chain::MAX_JOIN_HEIGHT, *};
+
+    /// All that a member of a list of `members` can have kept, or all former members together.
+    fn room(members: usize) -> usize {
+        most_for_removals(members) + MAX_BRANCH_REVISIONS
+    }
+    /// The sum in the text at [`MAX_STORED_HISTORIES`], for the worst order in which anybody can fill the rooms.
+    #[test]
+    fn there_is_more_space_than_a_store_can_need() {
+        // After the last join each change takes out a member.
+        let history = MAX_JOIN_HEIGHT as usize + MAX_MEMBERS;
+        // The most which so many removals need that stay in any case.
+        let mut most = vec![0];
+        for count in 1..=MAX_MEMBERS {
+            // The last ones had their room at the same time, when the `earlier` ones were about listed devices.
+            let options = (0..count).flat_map(|earlier| {
+                let before = most[earlier];
+                (earlier.max(1)..=MAX_MEMBERS).map(move |members| {
+                    let each = (count - earlier) * room(members).min(history);
+                    before + each.min((members + 1) * room(members))
+                })
+            });
+            most.push(options.max().unwrap());
+        }
+        let all = (1..=MAX_MEMBERS).flat_map(|members| {
+            let rooms = (members + 1) * room(members);
+            (0..=members).map(move |removals| (removals, rooms))
+        });
+        let needed = all.map(|(removals, rooms)| history + most[removals] + rooms);
+        let histories = needed.max().unwrap().div_ceil(MAX_CHAIN_REVISIONS);
+        assert_eq!(histories, MAX_STORED_HISTORIES);
     }
 }
