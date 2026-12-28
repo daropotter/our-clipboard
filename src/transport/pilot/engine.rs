@@ -206,7 +206,7 @@ fn settings(
     let context = context.unwrap_or(link::Context {
         group: pair_group(own.key, peer.key),
         membership: pair_membership,
-        revoked: 0,
+        removal_generation: 0,
     });
     Ok(Settings {
         group: context.group,
@@ -456,9 +456,9 @@ impl Peers {
     /// trusted there and was told of every removal in force. A pair has no membership.
     fn current(&self, link: &Link) -> bool {
         self.roster.as_ref().is_none_or(|roster| {
-            let standing = (roster.standing.head, roster.standing.revoked);
+            let standing = (roster.standing.head, roster.standing.removal_generation);
             link.context
-                .is_some_and(|context| (context.membership, context.revoked) == standing)
+                .is_some_and(|context| (context.membership, context.removal_generation) == standing)
                 && roster.standing.peers.contains(&link.peer.key)
         })
     }
@@ -473,7 +473,8 @@ impl Peers {
             return Ok(None);
         };
         let known = &roster.standing;
-        let same = (standing.head, standing.revoked) == (known.head, known.revoked);
+        let same =
+            (standing.head, standing.removal_generation) == (known.head, known.removal_generation);
         roster.standing = standing;
         if same {
             return Ok(None);
