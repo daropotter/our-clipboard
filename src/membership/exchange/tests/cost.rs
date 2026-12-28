@@ -67,3 +67,38 @@ fn the_largest_message_is_judged_in_few_steps() {
             .contains(&key(GONE))
     );
 }
+
+/// Nothing of what a removed device shows is stored, so it could do this again on every connection.
+#[test]
+fn a_removed_device_causes_little_work_each_time() {
+    const LOST: u8 = 3;
+    let _serial = serial();
+    let known = with(pair(), |head| join(head, OWNER, LOST, true));
+    let known = with(known, |head| join(head, OWNER, GONE, true));
+    let early = known.last().unwrap();
+    let removal = remove(early, OWNER, LOST);
+    let history = [&known[..], std::slice::from_ref(&removal)].concat();
+    let mut device = Device::new(OWNER, &history);
+    let line = detour(early, PEER, 6, 600);
+    device.store().append(&line).unwrap();
+    let far = (line.last().unwrap(), GONE);
+    let [first, beside] = stops_and_removals(&removal, far, 3 * MAX_CHAIN_REVISIONS);
+    let script = [
+        hello(LOST, early).to_wire(),
+        batch(&first),
+        batch(&beside),
+        in_force_message(&[]),
+        message(TOLD),
+    ]
+    .concat();
+    let before = device.store().revisions().unwrap().len();
+    let (keys, all) = ((&key(OWNER), &key(LOST)), Contents::WithRemovals);
+    for _ in 0..2 {
+        let (said, _) = steps::at_most(2 * FEW_STEPS, || {
+            let input = &mut &script[..];
+            dismiss(device.shared(), keys, &removal, all, input, &mut Vec::new())
+        });
+        assert_eq!(said, Ok(Answer::Nothing));
+        assert_eq!(device.store().revisions().unwrap().len(), before);
+    }
+}
