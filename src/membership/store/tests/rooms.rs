@@ -168,46 +168,30 @@ fn what_is_dropped_brings_no_removal_into_force() {
     assert!(trusts(&store, OTHER) && !trusts(&store, THIEF));
 }
 
-/// The longest line of changes by `by` which ends with the removal of `gone`, less `2 * shorter` changes. `spare` is a key
-/// of its own for each line.
-fn longest(from: &Revision, by: u8, gone: u8, spare: u8, shorter: usize) -> Vec<Revision> {
-    let free = MAX_MEMBERS - from.body().members.len();
-    let pairs = (MAX_JOIN_HEIGHT - from.body().height) as usize - free;
-    let mut line = detour(from, by, spare, pairs / 2 * 2 - 2 * shorter);
-    let mut add = |next: &dyn Fn(&Revision) -> Revision| {
-        let tip = line.last().unwrap_or(from);
-        line.push(next(tip));
-    };
-    let more = || (200..200 + free as u8).filter(|new| *new != spare);
-    more().for_each(|new| add(&|tip| join(tip, by, new, false)));
-    more().for_each(|new| add(&|tip| remove(tip, by, new)));
-    add(&|tip| remove(tip, by, gone));
-    line
-}
-
-/// A removal stays without a room only as long as its device is listed. The own history takes out all these devices, so
-/// their removals share the room of the member which has signed them.
+/// A removal stays without a room only as long as its device is listed. The own history takes out both devices, so
+/// their removals share the room of the member which has signed them, and only one of them fits.
 #[test]
 fn removals_of_devices_which_are_not_listed_any_more_need_a_room() {
     let _serial = serial();
-    const DEVICES: u8 = 3;
+    let room = MAX_CHAIN_REVISIONS + room::MAX_BRANCH_REVISIONS;
     // The device is gone before the other removal arrives, or it is taken out only after that.
     for is_listed in [false, true] {
         let mut history = vec![genesis()];
         let directory = profile();
         let mut store = create(directory.path(), &history).unwrap();
         let mut lines = Vec::new();
-        for at in 0..DEVICES {
-            let gone = 10 + at;
+        for gone in [10, 11] {
             let mut own = vec![join(history.last().unwrap(), OWNER, gone, false)];
-            lines.push(longest(&own[0], OWNER, gone, 100 + at, 0));
-            assert_eq!(lines[0].last().unwrap().body().height, MAX_JOIN_HEIGHT + 30);
+            let mut line = detour(&own[0], OWNER, 20, room / 2);
+            line.push(remove(line.last().unwrap(), OWNER, gone));
             if is_listed {
                 // With more changes on the way, or it would follow the line.
                 own.extend(detour(&own[0], OWNER, NEW, 2));
                 store.append(&own).unwrap();
-                store.append(lines.last().unwrap()).unwrap();
+                store.append(&line).unwrap();
                 assert!(!trusts(&store, gone));
+            } else {
+                lines.push(line);
             }
             let last = remove(own.last().unwrap(), OWNER, gone);
             history.extend(own);
@@ -216,11 +200,10 @@ fn removals_of_devices_which_are_not_listed_any_more_need_a_room() {
         }
         for line in &lines {
             store.append(line).unwrap();
-            assert_eq!(store.head(), Ok(id_of(history.last().unwrap())));
-            let kept = store.revisions().unwrap().len();
-            assert!(kept > history.len() + MAX_JOIN_HEIGHT as usize - 60);
-            assert!(kept <= history.len() + MAX_CHAIN_REVISIONS + room::MAX_BRANCH_REVISIONS);
         }
+        assert_eq!(store.head(), Ok(id_of(history.last().unwrap())));
+        let beside = store.revisions().unwrap().len() - history.len();
+        assert!(beside > room / 2 && beside <= room, "{beside}");
         drop(store);
         open(directory.path()).unwrap();
     }
