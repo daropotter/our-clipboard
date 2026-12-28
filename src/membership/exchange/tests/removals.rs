@@ -1110,6 +1110,7 @@ fn a_device_stays_out_when_a_removal_before_its_own_has_no_room() {
             batch(&drawn.on),
             batch(&drawn.ways.concat()),
             in_force_message(&in_force),
+            notices_message(&[]),
         ]
         .concat();
         let own = introduction(Drawn::DEVICE);
