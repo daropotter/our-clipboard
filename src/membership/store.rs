@@ -1128,9 +1128,25 @@ impl MembershipStore {
     /// removals come first, and then the nearest ones.
     pub fn beside(&self) -> Result<Vec<&Revision>, StoreError> {
         let chain = self.chain()?;
-        let history: BTreeSet<RevisionId> = chain.lineage(self.head).collect();
         let known: BTreeMap<RevisionId, &Revision> =
             (self.revisions.iter().map(|known| (id_of(known), known))).collect();
+        let (shown, _) = self.told(&chain, MAX_TOLD_REMOVALS);
+        Ok(shown.iter().map(|id| known[id]).collect())
+    }
+
+    /// The removals from other branches which are in force here for this list, to be told with [`Self::beside`].
+    pub(super) fn in_force(&self) -> Result<Vec<RevisionId>, StoreError> {
+        Ok(self.told(&self.chain()?, MAX_TOLD_REMOVALS).1)
+    }
+
+    /// What is told with at most `most` changes, and at most so many removals which are in force. If there are more, all
+    /// those which are shown are named. The other device would count one which is not named after those which are, and
+    /// one of these can be the removal of its signer.
+    fn told(&self, chain: &Chain<'_>, most: usize) -> (BTreeSet<RevisionId>, Vec<RevisionId>) {
+        let history: BTreeSet<RevisionId> = chain.lineage(self.head).collect();
+        let sizes: BTreeMap<RevisionId, usize> = (self.revisions.iter())
+            .map(|known| (id_of(known), known.to_wire().len()))
+            .collect();
         let to = |id| chain.lineage(id).take_while(|id| !history.contains(id));
         let removals = self.revoked.removals.iter().copied();
         let is_own = |id| chain.approver(id).is_some_and(|(by, _)| by == self.owner);
@@ -1139,32 +1155,24 @@ impl MembershipStore {
             .map(|id| (!is_own(id), to(id).count(), id))
             .collect();
         removals.sort();
-        let follows = self.following(&chain, self.head);
-        let mut wanted: BTreeSet<RevisionId> = BTreeSet::new();
+        let mut in_force: Vec<RevisionId> = removals.into_iter().map(|(_, _, id)| id).collect();
+        let follows = self.following(chain, self.head);
+        let mut shown: BTreeSet<RevisionId> = BTreeSet::new();
         let mut size = 0;
-        for change in removals.into_iter().map(|(_, _, id)| id).chain(follows) {
-            let new: Vec<RevisionId> = to(change).take_while(|id| !wanted.contains(id)).collect();
-            let needed: usize = new.iter().map(|id| known[id].to_wire().len()).sum();
-            if wanted.len() + new.len() <= MAX_BESIDE_HISTORIES * MAX_CHAIN_REVISIONS
+        for change in in_force.iter().copied().chain(follows) {
+            let new: Vec<RevisionId> = to(change).take_while(|id| !shown.contains(id)).collect();
+            let needed: usize = new.iter().map(|id| sizes[id]).sum();
+            if shown.len() + new.len() <= most
                 && size + needed <= MAX_BESIDE_HISTORIES * MAX_CHAIN_BYTES
             {
                 size += needed;
-                wanted.extend(new);
+                shown.extend(new);
             }
         }
-        Ok(wanted.iter().map(|id| known[id]).collect())
-    }
-
-    /// The removals from other branches which are in force here for this list, to be told with [`Self::beside`].
-    pub(super) fn in_force(&self) -> Result<Vec<RevisionId>, StoreError> {
-        let chain = self.chain()?;
-        let removals = self.revoked.removals.iter().copied();
-        let mut told: Vec<RevisionId> = removals
-            .filter(|id| chain.ends_at(self.head, *id))
-            .collect();
-        told.sort_by_key(|id| !chain.approver(*id).is_some_and(|(by, _)| by == self.owner));
-        told.truncate(MAX_TOLD_REMOVALS);
-        Ok(told)
+        // This keeps the order otherwise.
+        in_force.sort_by_key(|id| !shown.contains(id));
+        in_force.truncate(most);
+        (shown, in_force)
     }
 
     /// The history of this device's head, oldest first. Other branches are left out.
