@@ -25,9 +25,13 @@
 //! keep, keep the same.
 //!
 //! **There is always room for the own removal**, since it can follow the followed list directly. With as many members
-//! as this version lets in, [`MAX_GROUP_DEVICES`], there is also room for every removal by another member, wherever
+//! as this version lets in, [`MAX_GROUP_DEVICES`], there is also room for a removal by another member, wherever
 //! that one stands: a whole history fits in. Only a modified program can make a longer list. Then the rooms are
 //! smaller, and a removal which lies further away from the followed list than that is not accepted.
+//!
+//! **One member can still sign removals of several devices which do not fit into its room together**, with a modified
+//! program. Those which were accepted stay, and one which arrives too late is refused. So two devices which have heard of
+//! them in another order trust different devices, and share nothing.
 use super::{
     chain::{Chain, MAX_CHAIN_REVISIONS, Revoked},
     *,
