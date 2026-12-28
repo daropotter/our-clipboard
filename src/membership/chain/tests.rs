@@ -909,3 +909,78 @@ fn a_change_carries_no_notices_without_need() {
         assert_eq!(verdict(remove_body(head, 1, 4), count), in_removal);
     }
 }
+
+/// [`Chain::revoke`] as it is meant, without anything remembered.
+fn revoke_slowly(chain: &Chain<'_>, from: RevisionId, to: RevisionId, before: &Revoked) -> Revoked {
+    let mut revoked = before.clone();
+    for removal in chain.ids().filter(|id| chain.removed(*id).is_some()) {
+        let (signer, parent) = chain.approver(removal).unwrap();
+        let admission = chain.admission(parent, &signer).unwrap();
+        let earlier = chain.revision(from).unwrap().height;
+        let at = match chain.revision(admission).unwrap().height > earlier {
+            true => admission,
+            false => from,
+        };
+        if chain.ends_at(to, removal)
+            && chain.is_ancestor(admission, to)
+            && chain.admission(at, &signer) == Some(admission)
+            && !chain.is_out(at, &signer, before, Some(removal))
+        {
+            revoked.removals.insert(removal);
+        }
+    }
+    revoked
+}
+/// On random trees, from each place to those after it, with what was in force there.
+#[test]
+fn what_is_remembered_changes_no_removal() {
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    let mut below = |bound: usize| random.below(bound as u64) as usize;
+    let (mut moved, mut grown) = (0, 0);
+    for _ in 0..60 {
+        let mut set = vec![genesis()];
+        for new in [2, 3, 4] {
+            set.push(join(set.last().unwrap(), 1, new, BOTH));
+        }
+        while set.len() < 36 {
+            let parent = &set[set.len() - 1 - below(set.len().min(7))];
+            let is_listed = |seed: &u8| find(parent.body(), &key(*seed)).is_some();
+            let listed: Vec<u8> = (1..=7).filter(is_listed).collect();
+            let (by, who) = (listed[below(listed.len())], 1 + below(7) as u8);
+            if by == who {
+                continue;
+            }
+            let next = match is_listed(&who) {
+                true => remove(parent, by, who),
+                false => join(parent, by, who, BOTH),
+            };
+            if !set.contains(&next) {
+                set.push(next);
+            }
+        }
+        let chain = Chain::evaluate(group(), &set, ANY).unwrap();
+        for head in chain.heads.clone() {
+            let mut way: Vec<RevisionId> = chain.lineage(head).collect();
+            way.reverse();
+            let (mut from, mut before) = (way[0], Revoked::default());
+            for to in way {
+                let revoked = chain.revoke(from, to, &before);
+                assert_eq!(revoked, revoke_slowly(&chain, from, to, &before));
+                moved += 1;
+                grown += usize::from(revoked.len() > before.len());
+                if below(3) > 0 {
+                    (from, before) = (to, revoked);
+                }
+                // Somebody leaves, and names a head which is known here or not.
+                let gone = key(1 + below(7) as u8);
+                if below(4) == 0
+                    && let Some(admission) = chain.admission(from, &gone)
+                {
+                    let last = (below(4) > 0).then(|| id(&set[below(set.len())]));
+                    before.left.insert(admission, last);
+                }
+            }
+        }
+    }
+    assert!(moved > 1_000 && grown > 300, "{moved} {grown}");
+}

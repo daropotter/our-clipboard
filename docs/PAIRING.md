@@ -131,10 +131,14 @@ So it also works for a computer which is lost or switched off.
 - **The other members do the same as soon as they have heard of it**, which happens when they next connect to
   a member which knows it. Until then they trust the removed device. A running client ends its
   links to it at once, also while a long text is on its way.
-- **A member which does not know this computer yet does not hear of the removal.** That happens if the removed device has
-  let this computer in, and has not met the others since: they refuse this one, and go on trusting the removed one. The
-  command warns if the device has let this one in. First let the old one meet the others, then remove it; or
-  remove it on one of them.
+- **A member which does not know this computer yet hears of none of its removals**, also if the removed device has let
+  this one in through another device. It refuses this one, and goes on trusting the removed one. The command warns if the
+  removed device has let this one in itself. If this computer has met the others since then, answer yes. Otherwise answer
+  no, and let the old one meet the others first. Only if it cannot:
+  1. Remove it on one of them **instead of here**. Two removals of the same device split the group.
+  2. Look at `group show` there. If it lists this computer, all is well once the members have met.
+  3. If not, this computer still trusts the removed device and stays cut off. Stop its client, use
+     [`group leave`](#leaving-a-group) on it, and pair it again with that member.
 - **What was sent before cannot be recalled.** That includes a text which was already handed to a connection, and
   everything the device has stored: its key, the member list and its history.
 - **A removed device which was away learns it when it comes back**, from any running member, within a minute or
