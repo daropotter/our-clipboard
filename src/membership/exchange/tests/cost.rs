@@ -2,7 +2,7 @@
 use super::*;
 use crate::membership::{
     chain::steps,
-    store::tests::rooms::{FEW_STEPS, detour, numbered, stops},
+    store::tests::rooms::{Cascade, FEW_STEPS, Signers, detour, numbered, stops},
 };
 
 /// A member which is removed on another branch.
@@ -102,5 +102,38 @@ fn a_removed_device_causes_little_work_each_time() {
         });
         assert_eq!(said, Ok(Answer::Nothing));
         assert_eq!(device.store().revisions().unwrap().len(), before);
+    }
+}
+
+/// A message must not make a device judge it again for each of its places, and not when it comes once more either.
+#[test]
+fn removals_without_room_are_refused_in_few_steps() {
+    let _serial = serial();
+    let cases = [
+        // All of one member are refused at once.
+        (100, Signers::Members(1), 0),
+        // At each place one of another member is refused, until that has happened too often.
+        (60, Signers::Members(20), 0),
+        (60, Signers::Members(5), 18),
+        (60, Signers::Leaving(20), 0),
+    ];
+    for (places, signers, idle) in cases {
+        let Cascade {
+            history,
+            far,
+            beside,
+        } = Cascade::new(places, signers, idle, 2 * MAX_CHAIN_REVISIONS);
+        let mut device = Device::new(Cascade::DEVICE, &history);
+        // The peer says that it stands where this device does.
+        let claimed = (id(history.last().unwrap()), &[][..]);
+        for _ in 0..2 {
+            let work = || device.store().append_claimed((&far, &beside, &[]), claimed);
+            steps::at_most(FEW_STEPS, work).0.unwrap();
+        }
+        // It follows the history all the same, and has taken the removals for which there is room.
+        let height = device.store().history().unwrap().len();
+        assert!(height > history.len(), "{signers:?}");
+        let trusted = device.store().trusted_members().unwrap();
+        assert!(!trusted.contains(&key(PEER)), "{signers:?}");
     }
 }
