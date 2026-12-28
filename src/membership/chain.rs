@@ -130,8 +130,9 @@ impl Rejection {
     }
 }
 
-/// Which removals outside its own history a device has applied. It only grows, so whoever was put out
-/// stays out, also when the device which has signed that is removed later, or is paired again after that.
+/// Which removals outside its own history a device has applied. Whoever was put out stays out, also when the device
+/// which has signed that is removed later, or is paired again after that. A removal is only dropped from here if
+/// another one says the same: see [`super::room`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Revoked {
     /// Applied removals. All of them are among the revisions.
