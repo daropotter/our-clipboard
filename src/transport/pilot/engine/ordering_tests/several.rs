@@ -934,6 +934,70 @@ fn a_copy_made_during_a_rest_does_not_reach_a_device_which_is_out_since() {
     }
 }
 
+/// Another member has said so much that its earlier removal gives way to its new one. Somebody else has signed the same
+/// as the earlier one, so that device stays out.
+#[test]
+fn a_removal_which_replaces_another_one_updates_channels_although_the_count_is_unchanged() {
+    use members::rooms::detour;
+
+    let _serial = members::serial();
+    let Mode::Group(history) = members_up_to(4) else {
+        unreachable!()
+    };
+    let base = history.last().unwrap();
+    let far = |new, gone, count| {
+        let mut line = detour(base, 2, new, count);
+        line.push(members::remove(line.last().unwrap(), 2, gone));
+        line
+    };
+    // One room has no space for both.
+    let (earlier, new) = (far(40, 3, 926), far(41, 4, 170));
+    // Two ways on, so the device stays where it is.
+    let ways = [50, 51].map(|seed| members::join(base, 1, seed, false));
+
+    let directory = members::profile();
+    let mut store = members::create(directory.path(), &history).unwrap();
+    store.append(&ways).unwrap();
+    store.append(&earlier).unwrap();
+    store.append(&[members::remove(base, 1, 3)]).unwrap();
+    let before = store.revoked().unwrap().clone();
+    let head = store.head().unwrap();
+    let trusted = store.trusted_members().unwrap();
+    assert!(!trusted.contains(&members::key(3)) && trusted.contains(&members::key(4)));
+    let identity = Arc::new(DeviceIdentity::from_test_seed(1));
+    let member = Arc::new(Member::new(identity, store).unwrap());
+    let mut roster = Roster::new(member.clone(), None).unwrap();
+    let mut channels = Vec::new();
+    roster.fill(&mut channels, 0);
+    let mut peers = Peers {
+        channels,
+        roster: Some(roster),
+    };
+    assert!(peers.at(&members::key(4)).is_some());
+
+    append(&member, &new);
+    let standing = member.standing().unwrap();
+    let store = member.unmoved(&standing).unwrap().unwrap();
+    assert_eq!(store.head().unwrap(), head);
+    let after = store.revoked().unwrap();
+    assert_eq!((before.len(), after.len()), (2, 2));
+    assert!(before != *after);
+    assert!(!standing.peers.contains(&members::key(3)));
+    assert!(!standing.peers.contains(&members::key(4)));
+    drop(store);
+
+    let closed = peers.follow(0, &mut Reporter::new(None)).unwrap().unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].key, members::key(4));
+    assert!(peers.at(&members::key(4)).is_none());
+    assert!(peers.at(&members::key(2)).is_some());
+
+    // A peer which still has the earlier one offers it again. That changes nothing, so no link is renewed for it.
+    append(&member, &earlier);
+    assert!(member.unmoved(&standing).unwrap().is_some());
+    assert!(peers.follow(0, &mut Reporter::new(None)).unwrap().is_none());
+}
+
 /// The connection may be lost at any time after the session last looked at it.
 #[test]
 fn a_held_event_is_not_applied_once_its_connection_has_ended() {
