@@ -76,6 +76,9 @@ fingerprint and one device label.
 - Unless a device was added with `--manage-members no`, it will be able to add and remove members
   itself, and the others will accept that without being asked.
 - Rights cannot be changed, members cannot be removed, and a device cannot leave yet.
+- After 928 changes a group takes no more devices. What is left of the 1,024 which a list can have is for
+  removing every other member. All members have to follow the same
+  rule, so one which runs an older build and adds a device after that is on its own.
 - Two groups cannot be merged; a device in a group cannot join another one.
 
 ## From an approved pair to a group
@@ -108,16 +111,23 @@ Both show the exact member list, and both users approve it, as in step 3 above. 
 
 ## If a group cannot go on
 
-An earlier version could put a removal in force without keeping it, if it knew too many versions of the
-list. This version keeps every removal which is in force. If the stored list of a computer has one which
-was not kept, every command says that an earlier version has removed a device without room to keep the
-removal, and changes nothing: without that removal the device would be trusted again. The group needs to
-be founded again:
+Every command says so in two cases, and changes nothing. The data is not damaged.
+
+- **An earlier version has removed a device without room to keep the removal.** It could do that if it knew too many
+  versions of the list. This version keeps every removal which is in force. It cannot go on without that one: the
+  device would be trusted again.
+- **An earlier version accepted a change which is not allowed any more.** An update can add a rule for changes of the
+  list: no device is added after 928 changes, a join carries no leave notice, and a removal at most one. Normal use
+  never broke these rules, but a member with a modified program could. The change cannot be left out either: a device
+  which was removed after it could be trusted again.
+
+The group shares nothing any more on this computer, and it needs a new one:
 
 1. Stop the client. Delete two things in the [profile directory](CLIENT.md): the directory
    `membership` and the file `membership.state`. **Keep everything else**, above all the identity.
-2. Do the same on the other computers of the group. None of them is told.
-3. Create a new group, and pair the devices again, without the one which was removed.
+2. Do the same on the other computers of the group. None of them is told. One which still runs an earlier
+   version goes on trusting the others.
+3. Create a new group, and pair the devices again, without one which was removed.
 
 ## If a join is interrupted
 
