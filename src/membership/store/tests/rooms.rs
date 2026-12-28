@@ -18,7 +18,7 @@ fn start() -> Vec<Revision> {
     history
 }
 /// `count` changes in a line. They let in a device and take it out again.
-fn detour(from: &Revision, by: u8, new: u8, count: usize) -> Vec<Revision> {
+pub(crate) fn detour(from: &Revision, by: u8, new: u8, count: usize) -> Vec<Revision> {
     let mut line: Vec<Revision> = Vec::new();
     for at in 0..count {
         let tip = line.last().unwrap_or(from);

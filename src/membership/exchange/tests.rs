@@ -4,6 +4,7 @@ use crate::membership::store::tests::{
 };
 use std::{io, sync::mpsc, thread};
 
+mod cost;
 mod order;
 mod removals;
 
