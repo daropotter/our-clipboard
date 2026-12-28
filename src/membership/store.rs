@@ -183,8 +183,7 @@ pub struct MembershipStore {
     revoked: Revoked,
     /// Counts all which was ever stored, also what was dropped since this store was opened.
     entries: usize,
-    /// The same for [`Self::revoked`].
-    applied: usize,
+    removal_generation: u64,
     poisoned: bool,
 }
 
@@ -852,11 +851,11 @@ impl MembershipStore {
             owner,
             group,
             entries: revisions.len(),
-            applied: 0,
             revisions,
             ids,
             head,
             revoked: Revoked::default(),
+            removal_generation: 0,
             poisoned: false,
         })
     }
@@ -906,11 +905,11 @@ impl MembershipStore {
             owner,
             group: saved.group,
             entries: saved.revisions.len() + saved.revoked.len(),
-            applied: saved.revoked.len(),
             revisions: saved.revisions,
             ids: saved.ids,
             head: saved.head,
             revoked: saved.revoked,
+            removal_generation: 0,
             poisoned: false,
         })
     }
@@ -1015,11 +1014,13 @@ impl MembershipStore {
             StoreError::Storage
         })?;
         self.entries += added.len() + applied;
-        self.applied += applied;
         self.revisions = all;
         (self.revisions).retain(|revision| kept.contains(&id_of(revision)));
         self.ids = kept;
         self.head = head;
+        if self.revoked != revoked {
+            self.removal_generation += 1;
+        }
         self.revoked = revoked;
         #[cfg(test)]
         self.assert_it_opens_again();
@@ -1074,10 +1075,11 @@ impl MembershipStore {
         Ok(self.entries)
     }
 
-    /// The same for the removals on other branches which are in force.
-    pub fn applied(&self) -> Result<usize, StoreError> {
+    /// Changes whenever the applied removals of this open store change, even if their count stays
+    /// the same. Connections using the store cannot outlive this handle.
+    pub(crate) fn removal_generation(&self) -> Result<u64, StoreError> {
         self.healthy()?;
-        Ok(self.applied)
+        Ok(self.removal_generation)
     }
 
     /// The removals on other branches which have taken effect here.

@@ -28,8 +28,8 @@ fn code(error: Error) -> u8 {
 pub(super) struct Context {
     pub group: [u8; 32],
     pub membership: [u8; 32],
-    /// See [`crate::membership::exchange::Agreement`].
-    pub revoked: usize,
+    /// The local store's removal generation at the end of the membership exchange.
+    pub removal_generation: u64,
 }
 /// Bounds the membership exchange, which can carry a whole history.
 const MEET_LIMIT: Duration = Duration::from_secs(60);
