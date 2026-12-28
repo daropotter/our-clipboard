@@ -320,13 +320,15 @@ pub(crate) struct Removal {
 /// once and nobody could remove it any more. The removal counts from the moment when it is stored, also if
 /// the device still cannot follow any of them after that.
 ///
-/// **Nobody else gets lost, and nobody comes in whom the target has let in.** The place is the latest of
-/// [`MembershipStore::places_to_remove`] of which that is true. What others have changed on top of the own changes
+/// **Nobody else gets lost, and nobody comes in whom a target which is trusted here has let in.** The place is the
+/// latest of [`MembershipStore::places_to_remove`] of which that is true. What others have changed on top of the own changes
 /// can wait for this removal: a key which the target has let in there could then take out this device, or
 /// others, also on a device which hears of both together. This is not guessed from the changes, but tried, with what
 /// the store would do. The last place is the followed list, where it is always true: the store has [`super::room`] for
 /// the removal, so that stands beside all other ways on. This device can then go on to it or to none, and it
 /// trusts whom it trusts now, without the target.
+///
+/// A target which is not trusted here can only be taken out of the own version. Whom it has let in there stays in it.
 ///
 /// An earlier version still lists whom this device has removed since, so these are taken out there again.
 ///
