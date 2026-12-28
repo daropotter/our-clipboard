@@ -493,6 +493,20 @@ pub(super) fn check_change(body: &RevisionBody, parent: &RevisionBody) -> Result
     super::chain::judge(body, parent, POLICY).map(|_| ())
 }
 
+/// Whether the next start will accept so many and so large revisions.
+fn fits<'a>(revisions: impl Iterator<Item = &'a Revision>) -> bool {
+    let (mut count, mut size) = (0, 0);
+    for revision in revisions {
+        count += 1;
+        size += revision.to_wire().len();
+    }
+    #[cfg(test)]
+    let histories = tests::stored_histories();
+    #[cfg(not(test))]
+    let histories = MAX_STORED_HISTORIES;
+    count <= histories * MAX_CHAIN_REVISIONS && size <= histories * MAX_CHAIN_BYTES
+}
+
 struct Saved {
     group: GroupId,
     revisions: Vec<Revision>,
@@ -1055,6 +1069,13 @@ impl MembershipStore {
         } = place;
         if kept == self.ids && head == self.head && revoked == self.revoked {
             return Ok(());
+        }
+        // The rooms never need that much, but whoever is wrong about that must not end up with a store which does not open.
+        if !fits(
+            all.iter()
+                .filter(|revision| kept.contains(&id_of(revision))),
+        ) {
+            return Err(StoreError::Full);
         }
         let stored = self.revisions.len();
         let is_kept = |revision: &&Revision| kept.contains(&id_of(revision));
