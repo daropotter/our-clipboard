@@ -348,14 +348,13 @@ fn lock(store: &Mutex<MembershipStore>) -> Result<MutexGuard<'_, MembershipStore
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Place {
     head: RevisionId,
-    /// How many removals from other branches are in force. They only ever become more.
-    revoked: usize,
+    removal_generation: u64,
 }
 impl Place {
     fn of(store: &MembershipStore) -> Result<Self> {
         Ok(Self {
             head: store.head()?,
-            revoked: store.revoked()?.len(),
+            removal_generation: store.removal_generation()?,
         })
     }
 }
@@ -385,8 +384,9 @@ pub enum Contents {
 pub struct Agreement {
     pub hello: GroupHello,
     pub head: RevisionId,
-    /// How many [`Revoked`] this device has. If there are more later, the peer does not know them.
+    /// How many [`Revoked`] this device has.
     pub revoked: usize,
+    pub(crate) removal_generation: u64,
 }
 
 /// [`meet_with`] as in the first two versions.
@@ -534,6 +534,7 @@ fn agree(
         hello: peer,
         head,
         revoked: store.revoked()?.len(),
+        removal_generation: place.removal_generation,
     })
 }
 

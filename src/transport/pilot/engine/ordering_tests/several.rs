@@ -879,6 +879,57 @@ fn a_removal_on_another_branch_stops_text_at_once_and_renews_the_other_links() {
     });
 }
 
+#[test]
+fn a_removal_kept_later_updates_channels_even_when_the_count_is_unchanged() {
+    use crate::membership::store::StoreError;
+
+    let _serial = members::serial();
+    let Mode::Group(history) = members_up_to(3) else {
+        unreachable!()
+    };
+    let base = history.last().unwrap();
+    let removed = members::remove(base, 1, 3);
+    let paired = members::join(&removed, 1, 3, true);
+    let ours = members::join(&paired, 1, 4, false);
+    let removal = members::remove(&paired, 2, 3);
+    let mut batch = vec![removed.clone(), paired.clone(), removal.clone()];
+    batch.extend((10..18).map(|seed| members::join(&history[0], 1, seed, false)));
+
+    let directory = members::profile();
+    let mut store = members::create(directory.path(), &history).unwrap();
+    assert_eq!(store.append(&batch), Err(StoreError::TooManyBranches));
+    store.append(&[removed, paired, ours]).unwrap();
+    assert!(store.trusted_members().unwrap().contains(&members::key(3)));
+    let count = store.revoked().unwrap().len();
+    let head = store.head().unwrap();
+    assert_eq!(store.revoked().unwrap().unkept.len(), 1);
+    let identity = Arc::new(DeviceIdentity::from_test_seed(1));
+    let member = Arc::new(Member::new(identity, store).unwrap());
+    let mut roster = Roster::new(member.clone(), None).unwrap();
+    let mut channels = Vec::new();
+    roster.fill(&mut channels, 0);
+    let mut peers = Peers {
+        channels,
+        roster: Some(roster),
+    };
+    assert!(peers.at(&members::key(3)).is_some());
+
+    append(&member, &[removal]);
+    let standing = member.standing().unwrap();
+    let store = member.unmoved(&standing).unwrap().unwrap();
+    assert_eq!(store.head().unwrap(), head);
+    assert_eq!(store.revoked().unwrap().len(), count);
+    assert!(store.revoked().unwrap().unkept.is_empty());
+    assert!(!standing.peers.contains(&members::key(3)));
+    drop(store);
+
+    let closed = peers.follow(0, &mut Reporter::new(None)).unwrap().unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].key, members::key(3));
+    assert!(peers.at(&members::key(3)).is_none());
+    assert!(peers.at(&members::key(2)).is_some());
+}
+
 /// The connection may be lost at any time after the session last looked at it.
 #[test]
 fn a_held_event_is_not_applied_once_its_connection_has_ended() {

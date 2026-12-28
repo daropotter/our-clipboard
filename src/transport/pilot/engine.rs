@@ -206,7 +206,7 @@ fn settings(
     let context = context.unwrap_or(link::Context {
         group: pair_group(own.key, peer.key),
         membership: pair_membership,
-        revoked: 0,
+        removal_generation: 0,
     });
     Ok(Settings {
         group: context.group,
@@ -256,8 +256,10 @@ fn open_clipboard(o: &Config) -> Result<Box<dyn NativeSession>> {
     if let Some(fake) = ordering_tests::fake_clipboard() {
         return Ok(fake);
     }
-    // Not even a test which fails halfway touches the clipboard of the computer it runs on.
-    if cfg!(test) {
+    // Not even a test which fails halfway touches the clipboard of the computer it runs on. Only
+    // one for a disposable Windows runner does, which has to ask for it.
+    #[cfg(test)]
+    if !ordering_tests::uses_system_clipboard() {
         eprintln!("[{}] This test has no clipboard.", o.role);
         return Err(Error::Worker);
     }
@@ -455,9 +457,9 @@ impl Peers {
     /// trusted there and was told of every removal in force. A pair has no membership.
     fn current(&self, link: &Link) -> bool {
         self.roster.as_ref().is_none_or(|roster| {
-            let standing = (roster.standing.head, roster.standing.revoked);
+            let standing = (roster.standing.head, roster.standing.removal_generation);
             link.context
-                .is_some_and(|context| (context.membership, context.revoked) == standing)
+                .is_some_and(|context| (context.membership, context.removal_generation) == standing)
                 && roster.standing.peers.contains(&link.peer.key)
         })
     }
@@ -472,7 +474,8 @@ impl Peers {
             return Ok(None);
         };
         let known = &roster.standing;
-        let same = (standing.head, standing.revoked) == (known.head, known.revoked);
+        let same =
+            (standing.head, standing.removal_generation) == (known.head, known.removal_generation);
         roster.follow(standing)?;
         if same {
             return Ok(None);

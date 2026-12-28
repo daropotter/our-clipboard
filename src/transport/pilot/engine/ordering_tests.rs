@@ -69,6 +69,9 @@ thread_local! {
     static SAMPLE_LIFETIME_MS: Cell<Option<u64>> = const { Cell::new(None) };
     static CUTS: RefCell<Cuts> = RefCell::default();
     static STEPS_TTL: Cell<u32> = const { Cell::new(TTL) };
+    /// See [`Gate::System`].
+    #[cfg(windows)]
+    static SYSTEM_CLIPBOARD: Cell<bool> = const { Cell::new(false) };
 }
 /// The members which a device cannot reach at the moment.
 type Cuts = Arc<Mutex<std::collections::BTreeSet<[u8; 32]>>>;
@@ -99,6 +102,13 @@ pub(super) fn fake_clipboard() -> Option<Box<dyn NativeSession>> {
         fake.opened.store(true, Ordering::Relaxed);
         Box::new(fake) as Box<dyn NativeSession>
     })
+}
+/// Whether the session on this thread is one with [`Gate::System`]. Never on other systems.
+pub(super) fn uses_system_clipboard() -> bool {
+    #[cfg(windows)]
+    return SYSTEM_CLIPBOARD.get();
+    #[cfg(not(windows))]
+    false
 }
 struct Fake {
     copies: Receiver<&'static str>,
@@ -456,7 +466,7 @@ impl Device {
                     FAKE.set(Some(fake));
                 }
                 #[cfg(windows)]
-                Gate::System => {}
+                Gate::System => SYSTEM_CLIPBOARD.set(true),
             }
             SAMPLE_LIFETIME_MS.set(how.sample_lifetime_ms);
             let mut status = Reporter::new(Some(status));
@@ -694,7 +704,7 @@ impl Peer {
                 let context = Context {
                     group: members::group().0,
                     membership: head.0,
-                    revoked: 0,
+                    removal_generation: 0,
                 };
                 let hello = Hello {
                     peer: PublicPeer {
@@ -1093,7 +1103,7 @@ fn text_sent_before_the_update_ends_the_connection_unread() {
     let context = Context {
         group: members::group().0,
         membership: store.head().unwrap().0,
-        revoked: 0,
+        removal_generation: 0,
     };
     let peer = process(1).public();
     let settings = Settings {

@@ -422,7 +422,7 @@ fn a_removal_which_is_kept_later_does_not_speak_against_what_it_builds_on() {
         }
         assert_eq!(store.head(), Ok(id_of(&removal)));
         assert!(store.revoked().unwrap().unkept.is_empty());
-        // Whom the remover has accepted can pair the device again.
+        // The removal is in the own history now, so it already acts through the member list.
         let back = join(&removal, SPARE, THIEF, false);
         store.append(std::slice::from_ref(&back)).unwrap();
         drop(store);
@@ -887,20 +887,29 @@ fn gone(chain: &Chain<'_>, removal: RevisionId) -> [u8; 32] {
     let mut gone = before.difference(&after).copied();
     gone.next().unwrap()
 }
-/// Whether whoever is removed there owes its place at `at` to nobody but itself. This walks forward from the
-/// common past and notes whom it has let in, while the store follows the approvals back.
+/// Whether whoever is removed there owes its place at `at` to its ended membership. This walks forward
+/// from the start and notes which pairings depend on that membership.
 fn is_on_its_own(chain: &Chain<'_>, removal: RevisionId, at: RevisionId) -> bool {
     let theirs: BTreeSet<RevisionId> = chain.lineage(removal).collect();
-    let own = chain.lineage(at).take_while(|id| !theirs.contains(id));
-    let mut own: Vec<RevisionId> = own.collect();
-    own.reverse();
+    let own: Vec<RevisionId> = chain.lineage(at).collect();
+    if own.contains(&removal) {
+        return false;
+    }
     let gone = gone(chain, removal);
-    let mut owing = BTreeSet::from([gone]);
-    for change in own {
-        let signers = &chain.revision(change).unwrap().signers;
-        let before = listed(chain, parent(chain, change));
+    let mut owing = BTreeSet::new();
+    for change in own.into_iter().rev() {
+        let body = chain.revision(change).unwrap();
+        let before = body
+            .parents
+            .first()
+            .map_or_else(BTreeSet::new, |parent| listed(chain, *parent));
         for new in listed(chain, change).difference(&before) {
-            if signers.iter().any(|by| by != new && owing.contains(by)) {
+            if (*new == gone && theirs.contains(&change))
+                || body
+                    .signers
+                    .iter()
+                    .any(|by| by != new && owing.contains(by))
+            {
                 owing.insert(*new);
             } else {
                 owing.remove(new);
