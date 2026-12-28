@@ -301,7 +301,10 @@ It stores each removal together with whether it has applied it, because the orde
   which are kept take at most 96 MiB.
 - **While the removal is on another branch, a new pairing needs an independent approver**: a member
   which does not owe its membership, directly or through other pairings, to the membership that was
-  removed. Where the removal is in the device's own history, that history already decides who is a member.
+  removed. A removal in the device's own history acts only through that list. But if another member has removed
+  the same device as well, on another version, that second removal still needs an independent approver. If the
+  founder was removed twice, there is none, since every member owes its membership to it: only a new group
+  brings that device back.
 - **A change by a removed device is not followed** where its removal is known. It is kept as another version
   and reported as a conflict, because nobody can tell whether it was made before the removal. If another
   way on is left, the device takes that one. An honest change which the removed device had made just
