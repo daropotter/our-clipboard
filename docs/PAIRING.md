@@ -137,9 +137,8 @@ So it also works for a computer which is lost or switched off.
   no, and let the old one meet the others first. Only if it cannot:
   1. Remove it on one of them **instead of here**. Two removals of the same device split the group.
   2. Look at `group show` there. If it lists this computer, all is well once the members have met.
-  3. If not, this computer still trusts the removed device and stays cut off. Stop its client. Delete the directory
-     `membership` and the file `membership.state` in its [profile directory](CLIENT.md), **on this computer only**, and
-     keep everything else. Then pair it again with that member.
+  3. If not, this computer still trusts the removed device and stays cut off. Stop its client, use
+     [`group leave`](#leaving-a-group) on it, and pair it again with that member.
 - **What was sent before cannot be recalled.** That includes a text which was already handed to a connection, and
   everything the device has stored: its key, the member list and its history.
 - **A removed device which was away learns it when it comes back**, from any running member. Its client then says
