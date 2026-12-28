@@ -166,13 +166,12 @@ pub(super) fn keep(
         .collect();
     accepted.sort();
     let mut settled = BTreeSet::new();
+    // The removals which have a place, with all on which they build.
+    let mut placed = BTreeSet::new();
     for (_, _, removal, gone) in accepted {
         if settled.insert(*gone) {
-            kept.extend(
-                chain
-                    .lineage(*removal)
-                    .take_while(|id| all.contains_key(id)),
-            );
+            let path = chain.lineage(*removal);
+            placed.extend(path.take_while(|id| all.contains_key(id)));
         }
     }
     let mut owners: BTreeMap<Owner, Vec<RevisionId>> = BTreeMap::new();
@@ -193,6 +192,7 @@ pub(super) fn keep(
             }
         }
         settled.extend(gone_by_it);
+        placed.extend(&room.0);
         // Those of devices which are only in another version of the list. The own one has to stay, or the device would
         // come in when this one goes on to that version.
         let mut others: Vec<(usize, RevisionId)> = (changes.iter())
@@ -214,8 +214,11 @@ pub(super) fn keep(
         }
         kept.extend(room.0);
     }
+    kept.extend(&placed);
+    // One on which another one builds needs no room of its own. Without it that one would be lost as well, and somebody
+    // could come back who is out.
     let without_room = |(_, removal, gone): &(usize, RevisionId, [u8; 32])| {
-        (!settled.contains(gone)).then_some(*removal)
+        (!settled.contains(gone) && !placed.contains(removal)).then_some(*removal)
     };
     let refused: BTreeSet<RevisionId> = removals.iter().filter_map(without_room).collect();
     match refused.is_empty() {
