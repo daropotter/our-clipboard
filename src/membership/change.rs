@@ -4,7 +4,7 @@
 //! parent revision, the new device and the values of the pairing. The body received from the other
 //! device only has to be equal, so there is no field which one side chose and the other missed.
 use super::{
-    chain::{Rejection, Status},
+    chain::{MAX_JOIN_HEIGHT, Rejection, Status},
     store::{MembershipStore, StoreError, check_join},
     *,
 };
@@ -139,8 +139,7 @@ impl JoinOffer {
             head,
             rights,
             members: body.members.iter().map(|member| member.key).collect(),
-            full: body.members.len() >= MAX_MEMBERS
-                || store.revisions()?.len() >= chain::MAX_CHAIN_REVISIONS,
+            full: body.members.len() >= MAX_MEMBERS || body.height >= MAX_JOIN_HEIGHT,
         })
     }
     /// Refuses new devices from `limit` members on. An interrupted join can still be finished.

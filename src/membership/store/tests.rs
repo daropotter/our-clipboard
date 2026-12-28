@@ -5,7 +5,7 @@ use std::{cell::Cell, sync::MutexGuard};
 
 mod removals;
 mod returns;
-mod rooms;
+pub(crate) mod rooms;
 
 const HELPER_PROFILE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_PROFILE";
 const HELPER_MODE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_MODE";
@@ -81,6 +81,7 @@ fn child(parent: &Revision, kind: RevisionKind) -> RevisionBody {
         height: body.height + 1,
         parents: vec![id_of(parent)],
         entropy: None,
+        leave_notices: vec![],
         signers: vec![],
         ..body.clone()
     }

@@ -249,10 +249,15 @@ fn a_removal_of_somebody_else_is_kept_only_as_a_revision() {
 /// Turns the store into one of the second version, with these removals which it has not kept: whom each takes out,
 /// the last kept revision which its signer knew, and which one it is.
 fn second_version(directory: &Path, unkept: &[([u8; 32], RevisionId, RevisionId)]) {
-    let store = open(directory).unwrap();
-    let digest = second_digest_of(store.head, &store.ids, &store.revoked);
-    drop(store);
     let connection = Connection::open(database(directory)).unwrap();
+    let head: [u8; 32] = connection
+        .query_row("SELECT head FROM local", [], |row| row.get(0))
+        .unwrap();
+    let ids = read_ids(&connection, "SELECT id FROM revisions").unwrap();
+    let revoked = Revoked {
+        removals: read_ids(&connection, "SELECT id FROM removals").unwrap(),
+    };
+    let digest = second_digest_of(RevisionId(head), &ids, &revoked);
     connection
         .execute_batch(
             "CREATE TABLE unkept (
@@ -344,6 +349,111 @@ fn a_store_of_the_first_version_keeps_the_removals_in_force() {
     drop(store);
     first_version(directory.path());
     assert!(trusts(&open(directory.path()).unwrap(), LOST));
+}
+
+/// Stores what no store takes any more, as an earlier version did. The last one is the head then.
+fn force(directory: &Path, refused: &[Revision], version: i64) {
+    let connection = Connection::open(database(directory)).unwrap();
+    for revision in refused {
+        connection
+            .execute(
+                "INSERT INTO revisions VALUES (?1,?2)",
+                params![id_of(revision).0, revision.to_wire()],
+            )
+            .unwrap();
+    }
+    let head = id_of(refused.last().unwrap());
+    let ids = read_ids(&connection, "SELECT id FROM revisions").unwrap();
+    connection
+        .execute(
+            "UPDATE local SET head=?1,digest=?2",
+            params![head.0, digest_of(head, &ids, &Revoked::default())],
+        )
+        .unwrap();
+    match version {
+        1 => first_version(directory),
+        2 => second_version(directory, &[]),
+        _ => assert_eq!(version, SCHEMA_VERSION),
+    }
+}
+
+/// A member with a modified program had signed it, and the version of that time had nothing against it. That is no
+/// damage. The group cannot go on, and a new one can be made after its two files were deleted.
+#[test]
+fn a_change_which_only_the_present_rules_refuse_is_not_called_damage() {
+    use crate::membership::{chain::MAX_JOIN_HEIGHT, pending::LocalGroup};
+    let _serial = serial();
+    let history = start();
+    let base = history.last().unwrap();
+    let notice = |seed: u8| LeaveNotice {
+        group: group(),
+        device: key(seed),
+        admitted_at: id_of(base),
+        last_head: id_of(base),
+        signature: [1; 64],
+    };
+    let with_notices = |revision: Revision, count: usize| {
+        let mut body = revision.body().clone();
+        body.leave_notices = [notice(LOST), notice(FRIEND)][..count].to_vec();
+        body.leave_notices.sort_by_key(|notice| notice.device);
+        sign(body)
+    };
+    let mut long = history.clone();
+    while (long.last().unwrap().body().height) < MAX_JOIN_HEIGHT {
+        let last = long.last().unwrap();
+        let next = match long.len() % 2 {
+            0 => join(last, OWNER, 9, false),
+            _ => remove(last, OWNER, 9),
+        };
+        long.push(next);
+    }
+    let late = join(long.last().unwrap(), OWNER, NEW, false);
+    for (history, refused) in [
+        (&history, with_notices(join(base, OTHER, NEW, false), 1)),
+        (&history, with_notices(remove(base, OTHER, LOST), 2)),
+        (&long, late),
+    ] {
+        // What builds on it makes no difference.
+        let next = remove(&refused, OWNER, FRIEND);
+        for refused in [&[refused.clone()][..], &[refused.clone(), next]] {
+            for version in [1, 2, SCHEMA_VERSION] {
+                let directory = profile();
+                drop(create(directory.path(), history).unwrap());
+                force(directory.path(), refused, version);
+                let path = directory.path();
+                let before = std::fs::read(database(path)).unwrap();
+                assert_eq!(open_error(path), E::NotAllowedAnyMore);
+                let group = LocalGroup::open(path, key(OWNER));
+                assert!(matches!(group, Err(E::NotAllowedAnyMore)));
+                assert_eq!(std::fs::read(database(path)).unwrap(), before);
+
+                std::fs::remove_dir_all(path.join(DIRECTORY)).unwrap();
+                std::fs::remove_file(path.join(RECORD)).unwrap();
+                assert_eq!(open_error(path), E::NotInitialized);
+                drop(create(path, &history[..1]).unwrap());
+                open(path).unwrap();
+            }
+        }
+    }
+
+    // Whatever else is wrong with it is still damage.
+    let refused = with_notices(join(base, OTHER, NEW, false), 1);
+    let not_allowed = join(base, LOST, NEW, false);
+    for (stored, statement) in [
+        (vec![&refused], "UPDATE local SET digest=zeroblob(32)"),
+        (vec![&refused], "DELETE FROM revisions WHERE rowid=1"),
+        (vec![&not_allowed], ""),
+        (vec![&not_allowed, &refused], ""),
+    ] {
+        for version in [1, 2, SCHEMA_VERSION] {
+            let directory = profile();
+            drop(create(directory.path(), &history).unwrap());
+            let stored: Vec<_> = stored.iter().map(|r| (*r).clone()).collect();
+            force(directory.path(), &stored, version);
+            sql(directory.path(), statement);
+            assert_eq!(open_error(directory.path()), E::InvalidState);
+        }
+    }
 }
 
 /// The store has the format which was in use before this one.
