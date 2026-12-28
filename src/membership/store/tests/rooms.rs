@@ -129,7 +129,7 @@ fn a_full_room_brings_nobody_back() {
 }
 
 /// Another member has built its removal of the thief on one for which its signer has no room any more. That one stays with
-/// it, since it is needed there. Otherwise a member could bring somebody back by filling its own room.
+/// it, since it is needed there. Otherwise a member could undo the removal by another one by filling its own room.
 #[test]
 fn a_removal_without_room_takes_none_with_it_which_builds_on_it() {
     let _serial = serial();
