@@ -243,6 +243,10 @@ devices of the list which this device follows, and [the next section](#a-removal
   device of that list which is out, one removal stays in any case. Only a modified program can make a list of more than five devices.
   Then a removal which another member has made very many changes away from the common list (over 850 with
   6 devices, over 160 with 32) is not accepted. The same removal made on this computer always is.
+- **A member with a modified program can still split the group with removals.** If it signs those of several devices, with
+  more than 1,024 changes altogether, not all of them fit. A computer keeps those which it has accepted, and refuses the
+  others. Computers which have heard of them in another order then trust different devices, and share nothing with
+  each other (`membership_conflict`).
 - **While the removal is on another branch, a new pairing needs an independent approver**: a member
   which does not owe its membership, directly or through other pairings, to the membership that was
   removed. Where the removal is in the device's own history, that history already decides who is a member.
