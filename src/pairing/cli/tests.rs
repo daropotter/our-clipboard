@@ -207,3 +207,39 @@ fn a_delay_is_reported_in_seconds_only() {
     );
     assert_eq!(delay_note(LimitError::Storage), None);
 }
+
+#[test]
+fn only_a_yes_after_the_question_confirms_a_change() {
+    for (before, after, confirmed) in [
+        (&["yes"][..], &["no"][..], false),
+        (&[], &["YES"], true),
+        (&["yes"], &["maybe", "yes"], true),
+        (&[], &["", "cancel", "yes"], false),
+        (&["cancel"], &["yes"], false),
+        // The input ends.
+        (&["yes"], &[], false),
+    ] {
+        let (mut terminal, sender) = typed(before);
+        let answers = after.to_vec();
+        let answer = thread::spawn({
+            let answers: Vec<_> = answers.iter().map(|line| line.to_string()).collect();
+            move || {
+                // After the pause which the question waits for.
+                thread::sleep(QUIET * 10);
+                for line in answers {
+                    let _ = sender.send(Some(Zeroizing::new(line.into_bytes())));
+                }
+                let _ = sender.send(None);
+            }
+        });
+        assert_eq!(
+            terminal.confirm("the change", "Really?"),
+            confirmed,
+            "{after:?}"
+        );
+        answer.join().unwrap();
+        let shown = String::from_utf8(terminal.notes).unwrap();
+        assert!(shown.starts_with("the change\nReally? Type yes or no"));
+        assert!(terminal.screen.is_empty());
+    }
+}

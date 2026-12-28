@@ -1,11 +1,11 @@
-//! The changes a device can propose today: founding a group and adding one device to it.
+//! The changes a device can propose today: founding a group, adding one device to it and removing one.
 //!
 //! Both devices of a pairing build the body of a join **themselves**, with [`join_body`], from the
 //! parent revision, the new device and the values of the pairing. The body received from the other
 //! device only has to be equal, so there is no field which one side chose and the other missed.
 use super::{
-    chain::{Rejection, Status},
-    store::{MembershipStore, StoreError, check_join},
+    chain::{MAX_JOIN_HEIGHT, Rejection, Status},
+    store::{MembershipStore, StoreError, check_change},
     *,
 };
 use std::collections::BTreeSet;
@@ -29,6 +29,8 @@ pub enum ChangeError {
     RandomUnavailable,
     /// The membership history has forked; a person has to resolve that first.
     Conflict,
+    /// A device cannot remove itself.
+    OwnDevice,
     /// This device may not make the change at its own head.
     Refused(Rejection),
     Store(StoreError),
@@ -41,8 +43,12 @@ impl ChangeError {
             }
             Self::RandomUnavailable => "Secure random numbers are unavailable.",
             Self::Conflict => "The group has conflicting membership changes; nobody can be added.",
+            Self::OwnDevice => "This is this device itself, which only another member can remove.",
             Self::Refused(Rejection::SignerLacksRight) => {
                 "This device may not manage members of its group."
+            }
+            Self::Refused(Rejection::SignerNotAMember) => {
+                "This device is not a member of its group any more."
             }
             Self::Refused(rejection) => rejection.message(),
             Self::Store(error) => error.message(),
@@ -140,8 +146,7 @@ impl JoinOffer {
             head,
             rights,
             members: body.members.iter().map(|member| member.key).collect(),
-            full: body.members.len() >= MAX_MEMBERS
-                || store.revisions()?.len() >= chain::MAX_CHAIN_REVISIONS,
+            full: body.members.len() >= MAX_MEMBERS || body.height >= MAX_JOIN_HEIGHT,
         })
     }
     /// Refuses new devices from `limit` members on. An interrupted join can still be finished.
@@ -205,6 +210,60 @@ pub(crate) fn join_body(
     // Also refuses a device which is already in the list, and a list which is too long.
     body.validate()
         .map_err(|_| ChangeError::Refused(Rejection::WrongMemberChange))?;
-    check_join(&body, parent).map_err(ChangeError::Refused)?;
+    check_change(&body, parent).map_err(ChangeError::Refused)?;
     Ok(body)
+}
+
+/// The body which takes `target` out of the list at [`MembershipStore::own_tip`]. Other versions of the list
+/// are no reason to refuse it: it is the common way to make all members agree on who is out. So `target` may
+/// also be one which another version has already put out here.
+///
+/// Nor is it one that this device stands before several of them. Otherwise a member could show two changes at
+/// once and nobody could remove it any more. The removal counts from the moment when it is stored, also if
+/// the device still cannot follow any of them after that.
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+pub(crate) fn removal(
+    store: &MembershipStore,
+    own: [u8; 32],
+    target: [u8; 32],
+) -> Result<RevisionBody, ChangeError> {
+    if target == own {
+        return Err(ChangeError::OwnDevice);
+    }
+    if !store.trusted_members()?.contains(&own) {
+        return Err(ChangeError::Refused(Rejection::SignerNotAMember));
+    }
+    let chain = store.chain()?;
+    let tip = store.own_tip(&own)?;
+    let parent = chain.revision(tip).ok_or(StoreError::InvalidState)?;
+    let mut members = parent.members.clone();
+    members.retain(|member| member.key != target);
+    let body = RevisionBody {
+        kind: RevisionKind::Remove,
+        group: Some(store.group()),
+        height: parent.height.saturating_add(1),
+        parents: vec![tip],
+        entropy: None,
+        pairing_request: [0; 16],
+        pairing_binding: [0; 32],
+        name: parent.name.clone(),
+        aliases: parent.aliases.clone(),
+        members,
+        leave_notices: vec![],
+        signers: vec![own],
+    };
+    body.validate()
+        .map_err(|_| ChangeError::Refused(Rejection::WrongMemberChange))?;
+    check_change(&body, parent).map_err(ChangeError::Refused)?;
+    Ok(body)
+}
+/// Signs a change which needs no other device.
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+pub(crate) fn sign_alone(
+    body: RevisionBody,
+    identity: &DeviceIdentity,
+) -> Result<Revision, ChangeError> {
+    body.sign(identity)
+        .and_then(|signature| Revision::assemble(body, vec![signature]))
+        .map_err(|_| ChangeError::Refused(Rejection::WrongSigners))
 }
