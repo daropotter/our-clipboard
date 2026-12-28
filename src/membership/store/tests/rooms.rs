@@ -18,7 +18,7 @@ fn start() -> Vec<Revision> {
     history
 }
 /// `count` changes in a line. They let in a device and take it out again.
-fn detour(from: &Revision, by: u8, new: u8, count: usize) -> Vec<Revision> {
+pub(crate) fn detour(from: &Revision, by: u8, new: u8, count: usize) -> Vec<Revision> {
     let mut line: Vec<Revision> = Vec::new();
     for at in 0..count {
         let tip = line.last().unwrap_or(from);
@@ -245,6 +245,58 @@ pub(crate) enum Differ {
     /// In a notice, and the device has come back on another branch, so that none of them ends that membership.
     BesideReturn,
 }
+/// The same removal with another notice each time, which nobody has signed.
+pub(crate) fn numbered(parent: &Revision, by: u8, gone: u8, number: usize) -> Revision {
+    let mut named = [0; 32];
+    named[..8].copy_from_slice(&(number as u64).to_be_bytes());
+    let mut removal = remove(parent, by, gone).body().clone();
+    removal.leave_notices = vec![LeaveNotice {
+        group: group(),
+        device: key(gone),
+        admitted_at: RevisionId(named),
+        last_head: RevisionId(named),
+        signature: [0; 64],
+    }];
+    sign(removal)
+}
+/// A line by `by` on which each device stops at each of these. A new key is let in which shows another way on, so
+/// nobody can go on before it is taken out again, and that counts only from there. Three changes for each stop.
+pub(crate) fn stops(from: &Revision, by: u8, numbers: std::ops::Range<u32>) -> Vec<Revision> {
+    let signed = |body: RevisionBody, signers: &[&DeviceIdentity]| {
+        let mut signers = signers.to_vec();
+        signers.sort_by_key(|signer| signer.public_key());
+        let signatures = |body: &RevisionBody| {
+            let all = signers.iter().map(|signer| body.sign(signer).unwrap());
+            all.collect()
+        };
+        let keys = signers.iter().map(|signer| signer.public_key()).collect();
+        let body = RevisionBody {
+            signers: keys,
+            ..body
+        };
+        Revision::assemble(body.clone(), signatures(&body)).unwrap()
+    };
+    let joined = |parent: &Revision, by: &DeviceIdentity, new: &DeviceIdentity| {
+        let mut body = child(parent, RevisionKind::Join);
+        body.members.push(Member {
+            key: new.public_key(),
+            ..member(1, true)
+        });
+        body.members.sort_by_key(|member| member.key);
+        signed(body, &[by, new])
+    };
+    let by = device(by);
+    let mut all: Vec<Revision> = Vec::new();
+    for number in numbers {
+        let new = DeviceIdentity::from_test_number(number);
+        let came = joined(all.last().unwrap_or(from), &by, &new);
+        let mut gone = child(&came, RevisionKind::Remove);
+        gone.members.retain(|member| member.key != new.public_key());
+        let other_way = joined(&came, &new, &device(SPARE));
+        all.extend([other_way, came, signed(gone, &[&by])]);
+    }
+    all
+}
 /// As many removals of `gone` by `by` as fit into one message with many changes which `gone` has signed.
 pub(crate) fn full_room(base: &Revision, by: u8, gone: u8, differ: Differ) -> Vec<Revision> {
     let parts = if differ == Differ::InParent { 3 } else { 2 };
@@ -261,19 +313,10 @@ pub(crate) fn full_room(base: &Revision, by: u8, gone: u8, differ: Differ) -> Ve
     }
     .clone();
     for number in 0..count {
-        let mut removal = remove(&tip, by, gone).body().clone();
-        if differ != Differ::InParent {
-            let mut named = [0; 32];
-            named[..8].copy_from_slice(&(number as u64).to_be_bytes());
-            removal.leave_notices = vec![LeaveNotice {
-                group: group(),
-                device: key(gone),
-                admitted_at: RevisionId(named),
-                last_head: RevisionId(named),
-                signature: [0; 64],
-            }];
-        }
-        all.push(sign(removal));
+        all.push(match differ {
+            Differ::InParent => remove(&tip, by, gone),
+            _ => numbered(&tip, by, gone, number),
+        });
         if differ == Differ::InParent {
             tip = match number % 2 {
                 0 => join(&tip, by, 41, false),
@@ -284,7 +327,8 @@ pub(crate) fn full_room(base: &Revision, by: u8, gone: u8, differ: Differ) -> Ve
     }
     all
 }
-/// More than [`full_room`] ever needs, and far less than if each removal were compared with each change by a walk.
+/// More than anything here needs, and far less than if each removal were compared with each change by a walk, or judged
+/// from the start wherever a device stops.
 pub(crate) const FEW_STEPS: u64 = 30_000_000;
 /// Two keys of one owner fill a room with removals of one by the other. That must not keep a device busy.
 #[test]
@@ -314,6 +358,34 @@ fn a_room_full_of_removals_is_judged_in_few_steps() {
         drop(store);
         let (opened, _) = chain::steps::at_most(FEW_STEPS, || open(directory.path()));
         opened.unwrap();
+    }
+}
+
+/// A device stops very many times on its way, and judges very many removals each time, which are far away from it.
+#[test]
+fn many_removals_are_judged_at_many_stops_in_few_steps() {
+    let _serial = serial();
+    let mut history = start();
+    let early = history.last().unwrap().clone();
+    // The removals are on another branch.
+    history.extend(detour(&early, OWNER, NEW, 2));
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    let line = detour(&early, THIEF, 40, 900);
+    store.append(&line).unwrap();
+    let mut head = history.last().unwrap().clone();
+    for turn in 0..2 {
+        let first = 220 * turn as u32;
+        let mut changes = stops(&head, THIEF, first..first + 220);
+        head = changes.last().unwrap().clone();
+        let more = MAX_CHAIN_REVISIONS - changes.len();
+        let removals =
+            (0..more).map(|n| numbered(line.last().unwrap(), THIEF, FRIEND, turn * more + n));
+        changes.extend(removals);
+        let (done, _) = chain::steps::at_most(FEW_STEPS, || store.append(&changes));
+        done.unwrap();
+        assert_eq!(store.head(), Ok(id_of(&head)));
+        assert!(!trusts(&store, FRIEND));
     }
 }
 

@@ -106,6 +106,13 @@ impl DeviceIdentity {
     pub(crate) fn from_test_seed(byte: u8) -> Self {
         Self::from_seed(&[byte; 32]).unwrap()
     }
+    /// One of very many.
+    #[cfg(test)]
+    pub(crate) fn from_test_number(number: u32) -> Self {
+        let mut seed = [0; 32];
+        seed[..4].copy_from_slice(&number.to_be_bytes());
+        Self::from_seed(&seed).unwrap()
+    }
     fn from_seed(seed: &[u8; 32]) -> Result<Self, IdentityError> {
         Ed25519KeyPair::from_seed_unchecked(seed)
             .map(|key| Self { key })
