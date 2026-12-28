@@ -746,6 +746,79 @@ fn the_question_names_the_label_of_the_list_and_who_is_new() {
     assert_eq!(refused, Err("Nothing was changed."));
 }
 
+/// Device 20 is only in the own version of the list, where device 2 has let it in, and it has let in 21, and that one
+/// 22. They stay there when 20 goes, so the question marks them, and nobody else.
+#[test]
+fn whom_a_device_which_is_not_trusted_yet_has_let_in_is_marked() {
+    let _serial = members::serial();
+    let mut history = vec![members::genesis()];
+    for (new, manages) in [(2, true), (3, true), (6, false)] {
+        history.push(members::join(history.last().unwrap(), 1, new, manages));
+    }
+    let base = history.last().unwrap();
+    let directory = group_of(&history);
+    let (path, own) = (directory.path(), members::key(1));
+    let of = |seed| DeviceId::from_public_key(&members::key(seed)).fingerprint();
+    let open = || MembershipStore::open(path, own).unwrap();
+    let trusts = |seeds: &[u8]| {
+        let expected = seeds.iter().map(|seed| members::key(*seed)).collect();
+        open().trusted_members().unwrap() == expected
+    };
+    // The lines about who is new, for each device whether it is marked.
+    let marked = |text: &str| {
+        let (_, new) = text.split_once(NEW_HERE).unwrap_or_default();
+        let is_marked = |seed| {
+            let line = new.lines().find(|line| line.contains(&of(seed)))?;
+            Some(line.ends_with(BY_THE_REMOVED))
+        };
+        [20, 21, 22, 23].map(is_marked)
+    };
+    let ways = [70, 71].map(|new| members::join(base, 3, new, false));
+    open().append(&ways).unwrap();
+    // The list above names device 6, and later it does not name device 20.
+    let done = remove(path, &device(1), &of(6), |_, _| true).unwrap();
+    assert!(
+        done.contains(STOPPED) && !done.contains(STOPPED_BEFORE_IT),
+        "{done}"
+    );
+    let mut more = vec![members::remove(base, 1, 6)];
+    for (by, new) in [(2, 20), (20, 21), (21, 22), (2, 23)] {
+        more.push(members::join(more.last().unwrap(), by, new, true));
+    }
+    open().append(&more).unwrap();
+    assert!(trusts(&[1, 2, 3]));
+
+    // Without device 3 this device would go on to its own version, but that one has let in nobody there.
+    let refused = remove(path, &device(1), &of(3), |text, _| {
+        assert_eq!(marked(text), [Some(false); 4], "{text}");
+        false
+    });
+    assert_eq!(refused, Err("Nothing was changed."));
+    // Whom a trusted one has let in does not come in, so there is nothing to mark.
+    let refused = remove(path, &device(1), &of(2), |text, _| {
+        assert_eq!(marked(text), [None; 4], "{text}");
+        false
+    });
+    assert_eq!(refused, Err("Nothing was changed."));
+
+    let done = remove(path, &device(1), &of(20), |text, _| {
+        let expected = [None, Some(true), Some(true), Some(false)];
+        assert_eq!(marked(text), expected, "{text}");
+        true
+    })
+    .unwrap();
+    assert!(
+        done.contains(STOPPED_BEFORE_IT) && !done.contains(STOPPED),
+        "{done}"
+    );
+    // The advice works.
+    for seed in [21, 22] {
+        remove(path, &device(1), &of(seed), |_, _| true).unwrap();
+    }
+    remove(path, &device(1), &of(3), |_, _| true).unwrap();
+    assert!(trusts(&[1, 2, 23]));
+}
+
 /// Device 2 has shown many changes, and the new key of device 3 has taken out this device or an honest one on the own
 /// version. Whichever of the two is removed first, nobody else is lost, and the others learn of both removals.
 #[test]

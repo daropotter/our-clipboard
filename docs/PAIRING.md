@@ -164,12 +164,14 @@ So it also works for a computer which is lost or switched off.
   group has split.
 - **Others can have changed the own version of the list since.** A key which the removed device has let in there could
   take out this computer or other members as soon as this one goes on. So the command first tries what the removal
-  would come to. If somebody else would be lost, or a device would come in which the removed one has let in, it
-  starts from an earlier version, and leaves the later changes behind. A member which had already followed those is
-  then on the other side of a split, which only a new group ends.
+  would come to. If somebody else would be lost, it starts from an earlier version, and leaves the later changes
+  behind. It does the same if the removed device was trusted here and would leave a device which it has let in. A member
+  which had already followed those changes is then on the other side of a split, which only a new group ends.
 - **A device which others have let in only in the own version of the list is not trusted here yet.** The command marks
-  it as `NEW` when it would come in. If it cannot be removed there without losing somebody, the command names the
-  member which has let it in. If you do not trust that one either, remove it: then both are left behind.
+  it as `NEW` when it would come in. It can be taken out only there, and a device which it has let in stays in that
+  version. The command says so at the `NEW` line of that one: remove it as well. If a device cannot be removed there
+  without losing somebody, the command names the member which has let it in. If you do not trust that one either,
+  remove it: then both are left behind.
 - **If another member has removed the second one**, the list does not go on, since two changes by members
   follow it now. Both devices are out, the others still share text, and further devices can be removed.
 - **Once a device knows of two versions of the list, it can add nobody**, also after a removal has settled which
