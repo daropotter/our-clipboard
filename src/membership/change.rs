@@ -251,7 +251,8 @@ pub(crate) struct Removal {
 /// others, also on a device which hears of both together. This is not guessed from the changes, but tried, with what
 /// the store would do. The last place is the followed list, where it is always true: the store has [`super::room`] for
 /// the removal, so that stands beside all other ways on. This device can then go on to it or to none, and it
-/// trusts whom it trusts now, without the target.
+/// trusts whom it trusts now, without the target. What it could follow after that does not stop its own removal: see
+/// `lets_back_in` in the store.
 ///
 /// A target which is not trusted here can only be taken out of the own version. Whom it has let in there stays in it.
 ///
@@ -272,10 +273,16 @@ pub(crate) fn removal(
         return Err(ChangeError::Refused(Rejection::SignerNotAMember));
     }
     let before = store.trusted_members()?;
+    let mut lets_back_in = false;
     for parent in store.places_to_remove(&own, &target)? {
         let revisions = removal_at(store, parent, identity, target)?;
         // One which there is no room for would not count, and nobody would hear of it.
-        let Some(after) = store.trusted_after(&revisions)? else {
+        let after = store.trusted_after(&revisions);
+        if after == Err(StoreError::LetsBackIn) {
+            lets_back_in = true;
+            continue;
+        }
+        let Some(after) = after? else {
             continue;
         };
         let is_good = |trusted: &BTreeSet<[u8; 32]>| {
@@ -298,7 +305,10 @@ pub(crate) fn removal(
             });
         }
     }
-    // It is a member of the own version only.
+    // Then it is still trusted, or it is a member of the own version only.
+    if lets_back_in {
+        return Err(StoreError::LetsBackIn.into());
+    }
     let by = store.let_in_by(store.own_tip(&own)?, &target)?;
     Err(by.map_or(ChangeError::OutAlready, ChangeError::LetInBy))
 }

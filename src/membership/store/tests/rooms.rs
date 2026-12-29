@@ -834,3 +834,65 @@ fn numbers_say_the_same_as_walks() {
     }
     assert!(ended.iter().all(|count| *count > 1_000), "{ended:?}");
 }
+
+/// Signs the removal of `gone` as the program does, and stores it. Returns the place which it was signed for.
+pub(super) fn takes_out(store: &mut MembershipStore, gone: u8) -> RevisionId {
+    let removal = change::removal(store, &device(OWNER), key(gone)).unwrap();
+    store.append(&removal.revisions).unwrap();
+    assert!(!trusts(store, gone));
+    removal.parent
+}
+
+/// Another key of the thief has shown a change by the thief, which only a removal by a former member rules out. When
+/// the next one is a former member as well, there is no room for that removal. A message which brings this about is
+/// refused, but the user must be able to remove a hostile member all the same.
+#[test]
+fn what_others_could_follow_next_does_not_stop_an_own_removal() {
+    let _serial = serial();
+    let key_of_thief = 5;
+    let mut history = vec![genesis()];
+    for new in [OTHER, THIEF, SPARE] {
+        history.push(join(history.last().unwrap(), OWNER, new, true));
+    }
+    let base = history.last().unwrap().clone();
+    history.push(join(&base, THIEF, key_of_thief, true));
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    let mut by_other = detour(&base, OTHER, 30, 2);
+    by_other.push(remove(&by_other[1], OTHER, THIEF));
+    store.append_with(&[], &by_other).unwrap();
+    // As much as there is room for.
+    let first = join(&base, SPARE, 24, false);
+    let mut full: Vec<_> = (1..MAX_CHAIN_REVISIONS)
+        .map(|number| numbered(&first, SPARE, 24, number))
+        .collect();
+    full.extend((100..170).map(|new| join(&base, SPARE, new, false)));
+    full.push(first);
+    store.append_with(&[], &full).unwrap();
+    for gone in [THIEF, SPARE] {
+        history.push(remove(history.last().unwrap(), OWNER, gone));
+    }
+    let tip = join(history.last().unwrap(), key_of_thief, FRIEND, true);
+    history.push(tip.clone());
+    store.append(&history).unwrap();
+    let ways = [25, 26].map(|new| join(&tip, FRIEND, new, false));
+    store.append_with(&[], &ways).unwrap();
+
+    takes_out(&mut store, OTHER);
+    assert_eq!(store.head(), Ok(id_of(&tip)));
+    let own = remove(&tip, OWNER, OTHER);
+    let back = join(&own, key_of_thief, THIEF, true);
+    let by_thief = join(&back, THIEF, 40, true);
+    let shown = [back, by_thief, join(&own, key_of_thief, 41, true)];
+    store.append_with(&[], &shown).unwrap();
+    assert!(!trusts(&store, THIEF) && trusts(&store, FRIEND));
+    assert_eq!(takes_out(&mut store, FRIEND), id_of(&own));
+    assert!(!store.ids.contains(&id_of(&by_other[2])));
+    for _ in 0..2 {
+        assert!(!trusts(&store, THIEF) && trusts(&store, key_of_thief));
+        drop(store);
+        store = open(directory.path()).unwrap();
+    }
+    takes_out(&mut store, key_of_thief);
+    assert_eq!(store.trusted_members(), Ok(BTreeSet::from([key(OWNER)])));
+}
