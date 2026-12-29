@@ -718,7 +718,7 @@ impl<'a> Chain<'a> {
     }
 
     /// The devices which were removed and are not trusted at `at`, the latest first, each with the
-    /// removal which has ended its last membership.
+    /// removal which has ended its last membership. One whose removal could not be kept is left out.
     pub(super) fn dismissed(
         &self,
         at: RevisionId,
