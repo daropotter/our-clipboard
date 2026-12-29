@@ -3,7 +3,12 @@ use super::*;
 use crate::membership::{
     chain::Rejection,
     change,
-    store::tests::{device, leaves, removals::Random, rooms::Drawn},
+    room::{Rule, tests::without_rules},
+    store::tests::{
+        device, leaves,
+        removals::Random,
+        rooms::{Drawn, detour, is_refused_without},
+    },
 };
 
 /// The members of [`Fork::history`] beside the two devices which meet. `LOST` is removed by `FRIEND`.
@@ -1344,15 +1349,15 @@ fn a_device_stays_out_when_a_removal_before_its_own_has_no_room() {
             notices_message(&[]),
         ]
         .concat();
-        let own = introduction(Drawn::DEVICE);
-        let _ = meet_with(
-            device.shared(),
-            &key(Drawn::HOSTILE),
-            own,
-            Contents::WithRemovals,
-            &mut &script[..],
-            &mut Vec::new(),
-        );
+        let meet = |device: &Device| {
+            let (own, all) = (introduction(Drawn::DEVICE), Contents::WithRemovals);
+            let (peer, input) = (key(Drawn::HOSTILE), &mut &script[..]);
+            meet_with(device.shared(), &peer, own, all, input, &mut Vec::new())
+        };
+        let said = without_rules(&[Rule::BeforeAccepted], || meet(&device));
+        assert_eq!(said, Err(ExchangeError::Conflict));
+        assert_eq!(device.stored_head(), before);
+        let _ = meet(&device);
         assert_ne!(device.stored_head(), before, "it has not taken the message");
         // The removed device stands where both ways begin.
         let history = [&drawn.history[..], &drawn.on].concat();
@@ -1360,5 +1365,57 @@ fn a_device_stays_out_when_a_removal_before_its_own_has_no_room() {
         let (here, there) = run_with(Contents::WithRemovals, &mut device, &mut lost);
         assert!(here.is_err() && there.is_err());
         assert!(!device.trusts(LOST));
+    }
+}
+
+/// The lost device has made 110 changes before an honest member, who has left since, removed it. A new member has not heard
+/// of that. It has followed one more change by the lost device, and then removed it as well. Each of the two removals builds on
+/// such a change, so only both together say that none of them has an effect. The former members have more to say than there
+/// is room for.
+#[test]
+fn a_device_stays_out_if_every_removal_of_it_builds_on_a_change_by_it() {
+    let (former, spare, second, helper) = (PEER, 6, 7, 8);
+    let _serial = serial();
+    let mut base = pair();
+    for new in [LOST, spare, second] {
+        base = with(base, |at| join(at, OWNER, new, true));
+    }
+    let at = base.last().unwrap();
+    let mut far = detour(at, LOST, 20, 110);
+    far.push(remove(far.last().unwrap(), former, LOST));
+    let mut full = detour(at, spare, 21, 919);
+    full.push(remove(full.last().unwrap(), spare, second));
+    let mut history = [&base[..], &detour(at, OWNER, 30, 2)].concat();
+    let mut owner = Device::new(OWNER, &history);
+    for beside in [&far, &full] {
+        owner.store().append_with(&[], beside, &[]).unwrap();
+    }
+    for gone in [spare, former] {
+        history = with(history, |at| remove(at, OWNER, gone));
+    }
+    history = with(history, |at| join(at, OWNER, FRIEND, true));
+    owner.store().append(&history).unwrap();
+    let head = owner.stored_head();
+    assert_eq!(trusted_by(&mut owner), [OWNER, FRIEND]);
+
+    let let_in = join(history.last().unwrap(), LOST, helper, true);
+    let removal = remove(&let_in, FRIEND, LOST);
+    let back = join(&removal, helper, LOST, true);
+    let mut friend = Device::new(FRIEND, &history);
+    friend.learns(&[&let_in, &removal]);
+    let shown = [let_in.clone(), removal.clone()];
+    is_refused_without(&[Rule::OneMore], owner.store(), |store| {
+        store.append(&shown)
+    });
+    owner.store().append(&shown).unwrap();
+    let whole = [&history[..], &[let_in, removal, back]].concat();
+    let [mut new_key, mut lost] = [helper, LOST].map(|seed| Device::new(seed, &whole));
+    for other in [&mut friend, &mut new_key, &mut lost] {
+        let (here, _) = run_with(Contents::WithRemovals, &mut owner, other);
+        assert!(here.is_err());
+        assert_eq!(owner.stored_head(), head);
+        assert_eq!(trusted_by(&mut owner), [OWNER, FRIEND]);
+        let in_force = &owner.store().revoked().unwrap().removals;
+        assert!(in_force.contains(&id(far.last().unwrap())));
     }
 }

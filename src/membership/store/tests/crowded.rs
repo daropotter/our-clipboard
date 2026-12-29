@@ -1,7 +1,7 @@
 //! Random messages to a device whose rooms are nearly full, with rooms which are small enough for that.
 use super::{
     removals::Random,
-    rooms::{Drawn, FRIEND, OTHER, SPARE, THIEF, detour},
+    rooms::{Drawn, FRIEND, OTHER, SPARE, THIEF, detour, numbered},
     *,
 };
 use crate::membership::room::tests::SMALL;
@@ -45,6 +45,50 @@ fn beside_one_which_is_not_listed() -> World {
         room: 8,
     }
 }
+/// Device 5 stands where 6 was removed, and 4 can change the list, whom 6 has let in. These two and the thief have shown
+/// so much that no room is left for a removal of 6 where 2, 3 and 4 are former members. An honest one, which 2 has
+/// signed, comes at the same time. It has no room there either, but there is one where 2 is still a member.
+fn beside_former_members(fill: usize) -> World {
+    let mut common = vec![genesis()];
+    for (by, new) in [(OWNER, OTHER), (OWNER, THIEF), (OWNER, 6), (6, FRIEND)] {
+        common.push(join(common.last().unwrap(), by, new, true));
+    }
+    let base = common.last().unwrap().clone();
+    let mut all = common;
+    all.push(remove(&base, OWNER, 6));
+    all.push(join(all.last().unwrap(), OWNER, 5, true));
+    let (start, at) = (all.len(), all.last().unwrap().clone());
+    let line = |by, new, count, gone| {
+        let mut line = detour(&base, by, new, count);
+        line.push(remove(line.last().unwrap(), by, gone));
+        line
+    };
+    let first = join(&base, THIEF, 24, false);
+    let many = (1..fill).map(|number| numbered(&first, THIEF, 24, number));
+    all.extend(many);
+    let back = join(&at, FRIEND, 6, true);
+    let mut last = vec![join(&back, FRIEND, 8, true)];
+    for gone in [THIEF, OTHER, FRIEND] {
+        last.push(remove(last.last().unwrap(), 8, gone));
+    }
+    all.extend([
+        first,
+        join(&at, THIEF, 21, false),
+        join(&back, 6, 23, false),
+        back,
+    ]);
+    all.extend(
+        [
+            last,
+            line(THIEF, 20, 3, OWNER),
+            line(FRIEND, 22, 6, 6),
+            line(OTHER, 30, 2, THIEF),
+        ]
+        .concat(),
+    );
+    let room = 10;
+    World { all, start, room }
+}
 impl World {
     /// With some more changes by anybody.
     fn with_more(mut self, random: &mut Random) -> Self {
@@ -81,9 +125,10 @@ fn no_message_takes_back_the_removal_of_an_honest_member() {
     let mut found = Found::default();
     for case in 1..=100 {
         let mut random = Random::new(case);
-        let world = match random.below(2) {
+        let world = match random.below(3) {
             0 => beside_one_which_is_listed(),
-            _ => beside_one_which_is_not_listed(),
+            1 => beside_one_which_is_not_listed(),
+            _ => beside_former_members(3 + random.below(4)),
         };
         let world = world.with_more(&mut random);
         SMALL.set(Some((world.room, random.below(3))));
@@ -169,6 +214,7 @@ impl World {
         assert!(new.kept.iter().all(is_complete), "{text}");
         assert!(new.revoked.removals.is_subset(&new.kept), "{text}");
         assert!(is_consistent(&stored, new.head, &new.revoked), "{text}");
+        assert!(!lets_back_in(whole, old.head, &old.revoked, new), "{text}");
         let all = successors(&stored, stored.ids());
         let next = advance(&stored, &all, new.head, &new.revoked);
         assert!(

@@ -1,13 +1,30 @@
 //! What is kept beside the followed list, if somebody has shown more than anybody keeps.
 use super::removals::{InMemory, Random, trusts};
 use super::*;
-use crate::membership::chain::MAX_JOIN_HEIGHT;
+use crate::membership::{
+    chain::MAX_JOIN_HEIGHT,
+    room::{Rule, tests::without_rules},
+};
 
 pub(super) const OTHER: u8 = 2;
 pub(super) const THIEF: u8 = 3;
 pub(super) const FRIEND: u8 = 4;
 pub(super) const SPARE: u8 = 7;
 const NEW: u8 = 9;
+
+/// If a rule of [`room::keep`] is missing, somebody would come back who is out. Then the whole message is refused, and
+/// nothing is stored.
+pub(in crate::membership) fn is_refused_without(
+    rules: &[Rule],
+    store: &mut MembershipStore,
+    message: impl FnOnce(&mut MembershipStore) -> Result<(), StoreError>,
+) {
+    let state = |store: &MembershipStore| (store.head, store.ids.clone(), store.revoked.clone());
+    let before = state(store);
+    let said = without_rules(rules, || message(store));
+    assert_eq!(said, Err(StoreError::LetsBackIn));
+    assert!(state(store) == before);
+}
 
 /// Four devices which all manage members.
 fn start() -> Vec<Revision> {
@@ -212,6 +229,10 @@ fn a_removal_without_room_takes_none_with_it_which_builds_on_it() {
     assert!(!trusts(&store, THIEF) && trusts(&store, 11));
     let only_way = remove(&signer, OTHER, FRIEND);
     let last = [near, vec![only_way]].concat();
+    let rules = [Rule::BeforePlaced, Rule::BeforeAccepted];
+    is_refused_without(&rules, &mut store, |store| {
+        store.append_with(&[], &last, &[])
+    });
     store.append_with(&[], &last, &[]).unwrap();
     assert_eq!(store.head(), Ok(id_of(&signer)));
     for _ in 0..2 {
@@ -302,6 +323,9 @@ fn a_removal_without_room_takes_none_with_it_whose_device_is_not_listed_there() 
         assert!(store.revoked().unwrap().removals.contains(&of_thief));
         let claimed = (id_of(&drawn.on[1]), &in_force[..]);
         let offered = (&drawn.on[..], &drawn.ways.concat()[..], &[][..]);
+        is_refused_without(&[Rule::BeforeAccepted], &mut store, |store| {
+            store.append_claimed(offered, claimed).map(|_| ())
+        });
         store.append_claimed(offered, claimed).unwrap();
         for _ in 0..2 {
             assert!(!trusts(&store, THIEF));
