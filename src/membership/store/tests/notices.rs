@@ -547,14 +547,18 @@ fn a_device_which_was_let_in_does_not_take_the_room_of_a_removal_by_leaving() {
 fn a_device_which_is_out_of_the_list_gets_no_room_by_leaving() {
     let _serial = serial();
     let mut history = base();
-    let known = detour(&history[2], MANAGER, 30, 5);
-    let notice = leaves(LEAVER, &history[2], &known[4]);
+    // Only the last change of these has no room any more, and it would fit into one of its own.
+    let known = detour(&history[2], MANAGER, 30, 3);
+    let more = detour(&history[2], MANAGER, 31, 2);
+    let notice = leaves(LEAVER, &history[2], &known[2]);
     history.push(remove_with(&history[2], OWNER, LEAVER, notice.clone()));
     let directory = profile();
     let mut store = of(&directory, &history);
     SMALL.set(Some((4, 0)));
-    store.append_with(&[], &known, &[notice]).unwrap();
+    let shown = [&known[..], &more].concat();
+    store.append_with(&[], &shown, &[notice]).unwrap();
     SMALL.set(None);
-    assert!(store.ids.contains(&id_of(&known[3])));
-    assert!(!store.ids.contains(&id_of(&known[4])));
+    let kept = [&known[0], &known[1], &more[0], &more[1]];
+    assert!(kept.iter().all(|change| store.ids.contains(&id_of(change))));
+    assert_eq!(store.ids.len(), history.len() + kept.len());
 }
