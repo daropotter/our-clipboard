@@ -73,7 +73,9 @@ const MAX_DISMISSED: usize = 8;
 pub(super) const MAX_BESIDE_HISTORIES: usize = 2;
 /// Most removals of which a peer says that they are in force there. All in a message can be one.
 pub(super) const MAX_TOLD_REMOVALS: usize = MAX_BESIDE_HISTORIES * MAX_CHAIN_REVISIONS;
-/// Far above what [`MAX_STORED_HISTORIES`] need; a larger file is not read.
+/// Above what [`MAX_STORED_HISTORIES`] need; a larger file is not read. This assumes that a change needs one page of 4 KiB:
+/// the largest has less than 4,000 bytes. So 176 MiB of changes make a file of about 182 MiB. Larger changes could need more
+/// than this, and the next start would refuse what was written.
 const MAX_DATABASE_BYTES: u64 = 256 * 1024 * 1024;
 /// Version 3 was never in use.
 const SCHEMA_VERSION: i64 = 4;
@@ -525,8 +527,20 @@ fn settle_down(
 /// what is said now: who is out in the followed list, and which changes are without effect that were followed now or could
 /// be next. A later pairing which counts is one for both, and a removal in force has its effect whoever has signed it.
 ///
-/// The rules of [`room::keep`] are there so that this never happens. This holds whether or not they are complete.
-fn lets_back_in(chain: &Chain<'_>, from: RevisionId, before: &Revoked, place: &Place) -> bool {
+/// If all that is new `is_own`, only whom this device would trust at once counts. What it could follow next must not keep it from
+/// removing a hostile member, or whoever has shown such a change could prevent that. The user can remove that one next.
+///
+/// The rules of [`room::keep`] prevent most of this, and here the rest is refused. **One case is left:** a removal
+/// which ends only a later membership of a listed device, one which the followed list has not reached. The device is out
+/// here for another reason, so nothing is noticed when that removal is dropped, and it can be trusted when this one goes
+/// on to that membership. See `docs/PAIRING.md`.
+fn lets_back_in(
+    chain: &Chain<'_>,
+    from: RevisionId,
+    before: &Revoked,
+    place: &Place,
+    is_own: bool,
+) -> bool {
     let (head, now) = (place.head, &place.revoked);
     let before = &before.removals;
     let lost = &Revoked {
@@ -535,12 +549,17 @@ fn lets_back_in(chain: &Chain<'_>, from: RevisionId, before: &Revoked, place: &P
     if lost.is_empty() {
         return false;
     }
+    let trusted = |revoked| chain.trusted_members(head, revoked);
+    if !trusted(now).is_subset(&trusted(lost)) {
+        return true;
+    }
+    if is_own {
+        return false;
+    }
     let successors = successors(chain, place.kept.iter().copied());
     let mut ways = following(chain, &successors, head, now);
     ways.extend(chain.lineage(head).take_while(|id| *id != from));
-    let trusted = |revoked| chain.trusted_members(head, revoked);
     (ways.iter()).any(|id| !before.contains(id) && chain.is_by_revoked(*id, lost))
-        || !trusted(now).is_subset(&trusted(lost))
 }
 
 fn judge(group: GroupId, revisions: &[Revision]) -> Result<Chain<'_>, StoreError> {
@@ -1091,7 +1110,9 @@ impl MembershipStore {
             let (from, before) = (self.head, &self.revoked.removals);
             let told = told.as_ref();
             let place = settle_down(chain.clone(), &in_history, from, before, told, MAX_ROUNDS);
-            if lets_back_in(&chain, from, &self.revoked, &place) {
+            let is_by_owner = |id| chain.approver(id).is_some_and(|(by, _)| by == self.owner);
+            let is_own = others.is_empty() && new.keys().copied().all(is_by_owner);
+            if lets_back_in(&chain, from, &self.revoked, &place, is_own) {
                 return Err(StoreError::LetsBackIn);
             }
             place

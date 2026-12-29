@@ -298,7 +298,9 @@ fn refused(error: ExchangeError) -> Failure {
         ExchangeError::NothingNew => Failure::Transport,
         ExchangeError::InvalidMessage => Failure::Protocol,
         ExchangeError::OtherDevice => Failure::PeerRejected,
-        ExchangeError::Conflict | ExchangeError::TrustDiffers => Failure::MembershipConflict,
+        ExchangeError::Conflict | ExchangeError::LetsBackIn | ExchangeError::TrustDiffers => {
+            Failure::MembershipConflict
+        }
         ExchangeError::OtherGroup
         | ExchangeError::InvalidHistory
         | ExchangeError::UnknownHead
@@ -320,6 +322,13 @@ pub(super) mod tests {
         Revision,
         store::tests::{self as members, OWNER, key, serial},
     };
+
+    #[test]
+    fn a_message_which_would_let_somebody_back_in_is_a_conflict_with_its_own_reason() {
+        let error = ExchangeError::LetsBackIn;
+        assert_eq!(refused(error), Failure::MembershipConflict);
+        assert_ne!(error.message(), ExchangeError::Conflict.message());
+    }
 
     fn history(devices: u8) -> Vec<Revision> {
         let mut history = vec![members::genesis()];
