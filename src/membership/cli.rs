@@ -528,6 +528,23 @@ fn still_to_tell(profile: &Path, own: [u8; 32]) -> Result<Option<Goodbye>, &'sta
     Ok(farewell.and_then(|farewell| farewell.goodbye))
 }
 
+/// Tells the others, and keeps each answer at once, also if this process is ended while it looks for the rest.
+pub(crate) fn tell(
+    profile: &Path,
+    identity: DeviceIdentity,
+    goodbye: &Goodbye,
+    relay: &Relay<'_>,
+    cancelled: impl FnMut() -> bool,
+) -> Result<(String, Option<&'static str>), &'static str> {
+    let own = identity.public_key();
+    let settled = |peer| {
+        // What fails here is tried again at the end, which also reports it.
+        let _ = Farewell::heard(profile, own, &goodbye.notice, &[peer]);
+    };
+    let met = goodbye.tell(&std::sync::Arc::new(identity), relay, cancelled, settled);
+    told(profile, own, &goodbye.notice, &met)
+}
+
 /// Who knows now, in words, and what is left to do, if anything.
 fn told(
     profile: &Path,
@@ -689,8 +706,7 @@ fn run_in(args: &[String], terminal: bool) -> Result<String, &'static str> {
                     );
                 }
                 let cancelled = || asked.as_mut().is_some_and(|terminal| terminal.cancelled());
-                let met = goodbye.tell(&std::sync::Arc::new(identity), &relay, cancelled);
-                told(&profile, own, &goodbye.notice, &met)?
+                tell(&profile, identity, &goodbye, &relay, cancelled)?
             }
         };
         let shown = format!("{before}\n{after}");

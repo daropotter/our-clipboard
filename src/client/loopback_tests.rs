@@ -580,7 +580,7 @@ fn a_device_which_has_left_hears_from_each_running_member_that_it_knows() {
     let ends = relay.ends();
     let goodbye = left.goodbye.unwrap();
     let tell = || {
-        let mut met = goodbye.tell(&identity, &ends, || false);
+        let mut met = goodbye.tell(&identity, &ends, || false, |_| {});
         met.told.sort();
         let mut both = vec![members::key(1), members::key(2)];
         both.sort();
@@ -651,7 +651,7 @@ fn only_a_member_which_says_so_has_been_told_that_a_device_has_left() {
                     }
                 }
             });
-            goodbye.tell(&identity, &ends, cancelled)
+            goodbye.tell(&identity, &ends, cancelled, |_| {})
         });
         let older = [vec![members::key(1)], vec![]][version as usize - 2].clone();
         let expected = Met {
@@ -687,7 +687,7 @@ fn a_device_which_leaves_learns_that_members_have_removed_it() {
     let mut met = left
         .goodbye
         .unwrap()
-        .tell(&identity, &relay.ends(), || false);
+        .tell(&identity, &relay.ends(), || false, |_| {});
     met.removed.sort();
     let mut removed = vec![members::key(1), members::key(2)];
     removed.sort();
@@ -699,6 +699,45 @@ fn a_device_which_leaves_learns_that_members_have_removed_it() {
     assert!(began.elapsed() < WAIT, "it went on looking");
     a.pause("stop a");
     b.pause("stop b");
+}
+
+/// The command can be ended while it still looks for somebody else. Whoever has answered may not say it again before
+/// its client is started again, so the answer has to be in the file by then.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn an_answer_is_kept_while_the_others_are_still_looked_for() {
+    use crate::{
+        identity::DeviceIdentity,
+        membership::{
+            cli,
+            farewell::{self, Farewell},
+        },
+    };
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let known = history(&[&|head| members::join(head, 1, 3, false)]);
+    let gone = members::remove(known.last().unwrap(), 1, 3);
+    let removed = [&known[..], std::slice::from_ref(&gone)].concat();
+    // Device 2 never comes. Device 1 takes the notice, or has removed the device already.
+    for (at_member, name) in [(&known, "takes it"), (&removed, "has removed it")] {
+        let (member, leaver) = (Profile::new(1, at_member), Profile::new(3, &known));
+        let (path, own) = (leaver.1.path(), members::key(3));
+        let identity = DeviceIdentity::from_test_seed(3);
+        let left = farewell::leave(path, leaver.open(), &identity).unwrap();
+        let goodbye = left.goodbye.unwrap();
+        let client = Client::member(&relay, name, 1, &member);
+        let (until, mut in_time) = (Instant::now() + WAIT / 2, false);
+        // It is asked again and again as long as the search goes on.
+        let cancelled = || {
+            let farewell = Farewell::load(path, own).unwrap().unwrap();
+            in_time |= farewell.goodbye.unwrap().peers == [members::key(2)];
+            in_time || Instant::now() > until
+        };
+        let (_, rest) = cli::tell(path, identity, &goodbye, &relay.ends(), cancelled).unwrap();
+        assert!(in_time, "{name}: the answer was not kept");
+        assert!(rest.is_some());
+        client.pause(name);
+    }
 }
 
 /// Otherwise it looks as if only the members were away.
@@ -739,11 +778,12 @@ fn a_device_which_leaves_learns_that_the_relay_is_the_problem() {
     ] {
         let began = Instant::now();
         let mut was_cancelled = false;
-        let met = goodbye.tell(&identity, &ends, || {
+        let cancelled = || {
             let limit = if ends_early { WAIT / 2 } else { WAIT / 6 };
             was_cancelled = began.elapsed() > limit;
             was_cancelled
-        });
+        };
+        let met = goodbye.tell(&identity, &ends, cancelled, |_| {});
         let expected = Met {
             trouble,
             ..Met::default()
@@ -771,7 +811,7 @@ fn two_devices_which_leave_at_the_same_time_have_told_nobody() {
                 let identity = Arc::new(DeviceIdentity::from_test_seed(seed));
                 let left = farewell::leave(profile.1.path(), profile.open(), &identity).unwrap();
                 let goodbye = left.goodbye.unwrap();
-                let met = goodbye.tell(&identity, &relay.ends(), || Instant::now() > until);
+                let met = goodbye.tell(&identity, &relay.ends(), || Instant::now() > until, |_| {});
                 assert_eq!(met, farewell::Met::default());
             });
         }
