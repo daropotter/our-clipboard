@@ -42,7 +42,8 @@
 //!
 //! **A device can also have only something to tell**, as in [`dismiss`] and
 //! [`say_goodbye`]. It takes the same turns, but the last message says so instead of naming a head. The other one then answers whether it has stored that and it
-//! is in force. Only this answer counts: another device which only tells gives none.
+//! is in force. Another device which only tells gives no answer. But if it hears that the peer has left, and that
+//! membership was over there already, its last message says that instead.
 //!
 //! **Nothing is taken from the peer's word.** Received revisions go through
 //! [`MembershipStore::append`], which judges them with all it already holds and commits them to
@@ -61,8 +62,8 @@
 //!
 //! The caller sets the time limit, by making the streams fail when it has passed.
 use super::{
-    chain::{self, Chain, HeadRelation, MAX_CHAIN_BYTES, MAX_CHAIN_REVISIONS, Revoked},
-    store::{MAX_BESIDE_HISTORIES, MAX_TOLD_REMOVALS, MembershipStore, POLICY, StoreError},
+    chain::{Chain, HeadRelation, MAX_CHAIN_BYTES, MAX_CHAIN_REVISIONS, Revoked},
+    store::{MAX_BESIDE_HISTORIES, MAX_TOLD_REMOVALS, MembershipStore, StoreError},
     *,
 };
 use crate::events::SessionId;
@@ -92,6 +93,9 @@ const IN_FORCE: u8 = 7;
 const TOLD: u8 = 5;
 /// The answer to that, with whether it was stored and is in force.
 const ANSWER: u8 = 6;
+/// In place of [`TOLD`], to a device which has left: that membership was over here before, with whether its notice
+/// was known.
+const OVER: u8 = 8;
 const TRUSTED_DOMAIN: &[u8] = b"our-clipboard/trusted-members/v1\0";
 
 /// Why the two devices did not agree. Carries no name, key, identifier or content.
@@ -713,7 +717,7 @@ pub enum Answer {
     Refused,
     /// It has judged it, and it changes nothing: that membership was over, and there is a later one.
     NoEffect,
-    /// It takes no notice any more, because it has removed the device which wants to tell that it has left.
+    /// It takes no notice, because it has ended the same membership by a removal before.
     Removed,
     /// It does not count as told, because it only tells as well or was the one to learn something.
     Nothing,
@@ -760,7 +764,7 @@ pub fn dismiss(
     };
     let shown: Vec<&Revision> = before.iter().chain([removal]).collect();
     let said = (contents, &shown[..], None);
-    let learn = |told: &Told| learn(store, (own, peer), told);
+    let learn = |told: &Told| learn(store, (own, peer), told, Some(removal));
     tell(&hello, peer, said, learn, input, output)
 }
 
@@ -778,34 +782,39 @@ pub fn acknowledge(
         let admission = chain.revision(notice.admitted_at);
         admission.ok_or(StoreError::InvalidState)?.height
     };
-    let learn = |told: &Told| learn(store, (own, peer), told);
+    let learn = |told: &Told| learn(store, (own, peer), told, None);
     tell_of(notice, height, (own, peer), learn, input, output)
 }
 
-/// What a device which only tells takes from the peer: see [`dismiss`].
+/// What a device which only tells takes from the peer: see [`dismiss`]. `removal` is what it shows, if that is one.
 fn learn(
     store: &Mutex<MembershipStore>,
     (own, peer): (&[u8; 32], &[u8; 32]),
     told: &Told,
-) -> Result<bool> {
+    removal: Option<&Revision>,
+) -> Result<Heard> {
     let news = |trusted: &BTreeSet<_>| trusted.contains(peer) || !trusted.contains(own);
     let offered = (&told.history[..], &told.beside[..], &told.notices[..]);
     let claimed = Some((told.head, &told.in_force[..]));
-    let learned = lock(store)?.append_claimed_if(offered, claimed, news);
-    match learned.map_err(ExchangeError::from) {
+    let mut store = lock(store)?;
+    match (store.append_claimed_if(offered, claimed, news)).map_err(ExchangeError::from) {
+        Ok(true) => return Ok(Heard::Settled),
         // Whatever is wrong with it is no reason not to tell the device.
-        Err(ExchangeError::InvalidHistory) => Ok(false),
-        learned => learned,
+        Ok(false) | Err(ExchangeError::InvalidHistory) => {}
+        Err(error) => return Err(error),
     }
+    let over = over(&store, peer, &told.notices, removal)?;
+    Ok(over.map_or(Heard::Nothing, |by_notice| Heard::Over { by_notice }))
 }
 
 /// A device which has left tells a member so, in the messages of [`meet_with`]. It presents itself at its own
 /// admission, of `height`, which every member knows that still lists it. What the member says is not
 /// stored.
 ///
-/// A member which has removed this device in the meantime only tells it that: see [`dismiss`]. It will never
-/// say that it knows the notice, but it does not need it either. This is its own word about itself, so
-/// nothing of it is taken for what other members think.
+/// A member which has removed this device in the meantime does not store the notice: see [`dismiss`]. If its removal
+/// has ended this same membership, it says so, and does not need the notice. This device has no history any more to
+/// find that out by itself. It is the word of the member about itself, so nothing of it is taken for what other members
+/// think.
 pub fn say_goodbye(
     notice: &LeaveNotice,
     height: u64,
@@ -814,43 +823,57 @@ pub fn say_goodbye(
     output: &mut impl Write,
 ) -> Result<Answer> {
     let ends = (&notice.device, peer);
-    let mut is_out = false;
-    let look = |told: &Told| {
-        is_out = takes_out(notice, height, &told.history);
-        Ok(false)
-    };
-    let answer = tell_of(notice, height, ends, look, input, output)?;
-    Ok(match answer {
-        Answer::Nothing if is_out => Answer::Removed,
-        answer => answer,
-    })
+    tell_of(notice, height, ends, |_| Ok(Heard::Nothing), input, output)
 }
 
-/// Whether one of these removals ends the membership which the notice is about. A removal which is not later than
-/// that, by `height`, has ended an earlier one: then the member has only not heard of the new pairing yet.
-///
-/// It has to follow the rules for a change of the list which it follows. That list is the word of the peer as well:
-/// a device which has left has no history to check it with. A member which shows an invented one takes only itself off
-/// the devices to tell, as it could by saying that it knows.
-fn takes_out(notice: &LeaveNotice, height: u64, history: &[Revision]) -> bool {
-    history.iter().any(|removal| {
-        let body = removal.body();
-        body.group == Some(notice.group)
-            && body.height > height
-            && history.iter().any(|before| {
-                (before.body().id()).is_ok_and(|id| body.parents == [id])
-                    && chain::judge(body, before.body(), POLICY) == Ok(Some(notice.device))
-                    && before.verify_signatures().is_ok()
-            })
-            && removal.verify_signatures().is_ok()
-    })
+/// What a device which only tells makes of what the peer has said.
+enum Heard {
+    /// It settles what there was to tell. So this end just hangs up, before the peer can take its claimed head for a
+    /// real one.
+    Settled,
+    /// The peer has left, and the membership which its notice is about was over here already: because the notice was
+    /// known, or if not, because of a removal.
+    Over {
+        by_notice: bool,
+    },
+    Nothing,
+}
+/// Whether one of these notices is about a membership of `peer` which was over here before, by a notice, or by the
+/// `removal` which it is shown now. That is asked in the history which this device has: heights say nothing about
+/// two branches. If it does not know that membership, it could still trust it later, so it has to be told again.
+fn over(
+    store: &MembershipStore,
+    peer: &[u8; 32],
+    notices: &[LeaveNotice],
+    removal: Option<&Revision>,
+) -> Result<Option<bool>> {
+    let (chain, head, revoked) = (store.chain()?, store.head()?, store.revoked()?);
+    let removal = removal.and_then(|removal| removal.body().id().ok());
+    // Something can have come in since it was chosen.
+    let removal = removal.filter(|removal| {
+        let is_known = revoked.removals.contains(removal) || chain.is_ancestor(*removal, head);
+        is_known && chain.removed(*removal) == Some(*peer)
+    });
+    for notice in notices.iter().filter(|notice| notice.device == *peer) {
+        let at = notice.admitted_at;
+        if notice.verify(store.group()).is_err() || !chain.admits(at, peer) {
+            continue;
+        }
+        if store.is_over(notice)? {
+            return Ok(Some(true));
+        }
+        if removal.is_some_and(|removal| chain.ends_at(at, removal)) {
+            return Ok(Some(false));
+        }
+    }
+    Ok(None)
 }
 
 fn tell_of(
     notice: &LeaveNotice,
     height: u64,
     (own, peer): (&[u8; 32], &[u8; 32]),
-    learn: impl FnOnce(&Told) -> Result<bool>,
+    learn: impl FnOnce(&Told) -> Result<Heard>,
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> Result<Answer> {
@@ -870,15 +893,15 @@ fn tell_of(
 }
 
 /// One end of [`meet_with`] for a device which only has something to say. It agrees to nothing. `learn` gets
-/// what the peer says, and tells whether that settles it. Then this end just hangs up, before the peer
-/// can take its claimed head for a real one.
+/// what the peer says, and tells what follows from that.
 ///
-/// If both only tell, that settles something in one case: both show the same notice, so both know it.
+/// If both only tell, that settles something in two cases: both show the same notice, so both know it, or the one
+/// hears that the other has left, and that is over here already.
 fn tell(
     hello: &GroupHello,
     peer: &[u8; 32],
     (contents, revisions, notice): (Contents, &[&Revision], Option<&LeaveNotice>),
-    learn: impl FnOnce(&Told) -> Result<bool>,
+    learn: impl FnOnce(&Told) -> Result<Heard>,
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> Result<Answer> {
@@ -892,6 +915,7 @@ fn tell(
     }
     let with_removals = contents == Contents::WithRemovals;
     let mut same_notice = false;
+    let mut last = message(if with_removals { TOLD } else { HEAD });
     if theirs.head != hello.head || with_removals {
         let mut shown = revisions_message(revisions.iter().copied());
         if with_removals {
@@ -907,8 +931,13 @@ fn tell(
             Err(ExchangeError::RefusedByPeer) => return Ok(Answer::Refused),
             told => {
                 let told = told?;
-                if learn(&told)? {
-                    return Ok(Answer::Nothing);
+                match learn(&told)? {
+                    Heard::Settled => return Ok(Answer::Nothing),
+                    Heard::Over { by_notice } if with_removals => {
+                        last = message(OVER);
+                        last.push(u8::from(by_notice));
+                    }
+                    Heard::Over { .. } | Heard::Nothing => {}
                 }
                 same_notice = notice.is_some_and(|notice| told.notices.contains(notice));
             }
@@ -917,20 +946,22 @@ fn tell(
             send(output, &shown)?;
         }
     }
-    let mut last = message(if with_removals { TOLD } else { HEAD });
     if !with_removals {
         last.extend(hello.head.0);
     }
     // A refusal may come before this.
     let _ = send(output, &last);
-    let kind = match expect_one_of(input, [HEAD, TOLD]) {
+    let kind = match expect_one_of(input, [HEAD, TOLD, OVER]) {
         Err(ExchangeError::RefusedByPeer) => return Ok(Answer::Refused),
         kind => kind?,
     };
-    if kind == TOLD {
-        return Ok(match same_notice {
-            true => Answer::Stored,
-            false => Answer::Nothing,
+    if kind != HEAD {
+        let is_known = kind == OVER && take(input)? == [1];
+        return Ok(match kind {
+            _ if same_notice || is_known => Answer::Stored,
+            // It is nothing that a device can hear which has not left.
+            OVER if notice.is_some() => Answer::Removed,
+            _ => Answer::Nothing,
         });
     }
     let head = RevisionId(take(input)?);

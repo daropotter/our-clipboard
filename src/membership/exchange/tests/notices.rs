@@ -33,6 +33,29 @@ fn goodbye(member: &mut Device, notice: &LeaveNotice) -> (Result<Answer>, Result
     })
 }
 
+/// The device which has left meets the owner, which does not take part but has something to tell itself.
+fn goodbye_to_one_which_tells(
+    notice: &LeaveNotice,
+    height: u64,
+    tells: impl FnOnce(
+        (&[u8; 32], &[u8; 32]),
+        &mut io::PipeReader,
+        &mut io::PipeWriter,
+    ) -> Result<Answer>,
+) -> (Result<Answer>, Result<Answer>) {
+    let (mut from_owner, mut to_leaver) = io::pipe().unwrap();
+    let (mut from_leaver, mut to_owner) = io::pipe().unwrap();
+    thread::scope(|scope| {
+        let leaver = scope.spawn(move || {
+            say_goodbye(notice, height, &key(OWNER), &mut from_owner, &mut to_owner)
+        });
+        let ends = (&key(OWNER), &key(LEAVER));
+        let answer = tells(ends, &mut from_leaver, &mut to_leaver);
+        drop((from_leaver, to_leaver));
+        (leaver.join().unwrap(), answer)
+    })
+}
+
 #[test]
 fn a_device_which_has_left_tells_a_member_and_that_one_all_others() {
     let _serial = serial();
@@ -137,90 +160,140 @@ fn a_false_notice_ends_the_exchange_and_too_many_are_not_read() {
 
 /// Two devices which leave at the same time, or one which leaves and one which wants to tell it of its
 /// removal. Neither keeps the notice, so nobody was told. But the one which leaves learns that the other one does
-/// not list it any more, unless that removal has only ended an earlier membership.
+/// not list it any more.
 #[test]
 fn a_device_which_only_tells_is_no_member_which_was_told() {
     let _serial = serial();
     let history = history();
     let last = &history[2];
-    let gone = remove(last, OWNER, LEAVER);
-    let owner = Device::new(OWNER, &[&history[..], std::slice::from_ref(&gone)].concat());
+    let gone = &remove(last, OWNER, LEAVER);
+    let owner = Device::new(OWNER, &[&history[..], std::slice::from_ref(gone)].concat());
     let [ours, theirs] =
         [(LEAVER, 2), (OWNER, 0)].map(|(seed, at)| leaves(seed, &history[at], last));
-    // Whether the owner leaves as well, and the height of the last admission which the leaver knows of.
-    for (owner_leaves, admitted, learned) in [
-        (true, 2, Answer::Nothing),
-        (false, 2, Answer::Removed),
-        (false, 3, Answer::Nothing),
-        (false, 7, Answer::Nothing),
+    let both_leave = goodbye_to_one_which_tells(&ours, 2, |(_, peer), input, output| {
+        say_goodbye(&theirs, 0, peer, input, output)
+    });
+    assert_eq!(both_leave, (Ok(Answer::Nothing), Ok(Answer::Nothing)));
+    let removed = goodbye_to_one_which_tells(&ours, 2, |ends, input, output| {
+        let all = Contents::WithRemovals;
+        dismiss(owner.shared(), ends, gone, all, input, output)
+    });
+    assert_eq!(removed, (Ok(Answer::Removed), Ok(Answer::Nothing)));
+    assert!(
+        owner
+            .shared()
+            .lock()
+            .unwrap()
+            .farewells()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The history has split. The owner has removed the device further up on its own branch than where it was paired again on
+/// the other one. That removal does not end the new membership, except if a device has approved it which the removed one
+/// had let in. If the owner does not know the pairing, it could still trust the device when it learns of it.
+#[test]
+fn a_removal_on_another_branch_is_not_taken_for_one_of_this_membership() {
+    let _serial = serial();
+    let helper = 8;
+    let history = with(pair(), |head| join(head, OWNER, LEAVER, true));
+    let history = with(history, |head| join(head, LEAVER, helper, true));
+    let base = history.last().unwrap();
+    let mut own = vec![join(base, OWNER, 5, false)];
+    own.push(remove(&own[0], OWNER, 5));
+    own.push(join(&own[1], OWNER, 6, false));
+    own.push(remove(&own[2], OWNER, LEAVER));
+    let gone = own.last().unwrap();
+    let [by_member, by_helper] = [PEER, helper].map(|by| {
+        let out = remove(base, PEER, LEAVER);
+        let back = join(&out, by, LEAVER, true);
+        assert!(back.body().height < gone.body().height);
+        [out, back]
+    });
+    for (known, admitted, learned) in [
+        (&[][..], &history[2], Answer::Removed),
+        (&[], &by_member[1], Answer::Nothing),
+        (&by_member, &by_member[1], Answer::Nothing),
+        (&[], &by_helper[1], Answer::Nothing),
+        (&by_helper, &by_helper[1], Answer::Removed),
     ] {
-        let (mut from_owner, mut to_leaver) = io::pipe().unwrap();
-        let (mut from_leaver, mut to_owner) = io::pipe().unwrap();
-        let (ours, theirs, gone, store) = (&ours, &theirs, &gone, owner.shared());
-        let answers = thread::scope(|scope| {
-            let leaver = scope.spawn(move || {
-                say_goodbye(ours, admitted, &key(OWNER), &mut from_owner, &mut to_owner)
-            });
-            let (peer, input, output) = (key(LEAVER), &mut from_leaver, &mut to_leaver);
-            let answer = if owner_leaves {
-                say_goodbye(theirs, 0, &peer, input, output)
-            } else {
-                let (all, ends) = (Contents::WithRemovals, (&key(OWNER), &peer));
-                dismiss(store, ends, gone, all, input, output)
-            };
-            drop((from_leaver, to_leaver));
-            [leaver.join().unwrap(), answer]
+        let mut owner = Device::new(OWNER, &[&history[..], &own].concat());
+        owner.store().append_with(&[], known, &[]).unwrap();
+        let notice = leaves(LEAVER, admitted, admitted);
+        let height = admitted.body().height;
+        let answers = goodbye_to_one_which_tells(&notice, height, |ends, input, output| {
+            let all = Contents::WithRemovals;
+            dismiss(owner.shared(), ends, gone, all, input, output)
         });
-        assert_eq!(answers, [Ok(learned), Ok(Answer::Nothing)]);
+        assert_eq!(answers, (Ok(learned), Ok(Answer::Nothing)));
     }
 }
 
-/// What the peer shows is only its own word, but it has to be a removal of this device from this membership.
+/// The device was paired again on both branches of a split history, and has left each time. The owner wants to tell it that
+/// it knows the notice about the highest of these pairings, but the device can have left another one last.
 #[test]
-fn only_a_later_removal_of_the_device_itself_takes_it_out() {
+fn a_member_which_knows_several_notices_says_so_for_each_of_them() {
+    let _serial = serial();
     let history = history();
-    let notice = notice(&history);
+    let last = &history[2];
+    let near = remove(last, PEER, LEAVER);
+    let near = [near.clone(), join(&near, PEER, LEAVER, false)];
+    let mut far = vec![join(last, OWNER, 5, false)];
+    far.push(remove(&far[0], OWNER, LEAVER));
+    far.push(join(&far[1], OWNER, LEAVER, false));
+    let mut owner = Device::new(OWNER, &history);
+    let pairings = [last, &near[1], &far[2]];
+    let notices = pairings.map(|at| leaves(LEAVER, at, at));
+    let beside = [&near[..], &far].concat();
+    owner.store().append_with(&[], &beside, &notices).unwrap();
+    let chosen = owner.store().farewells().unwrap()[0].clone();
+    assert_eq!(chosen, notices[2]);
+    for (notice, admitted) in notices.iter().zip(pairings) {
+        let height = admitted.body().height;
+        let (said, _) = goodbye_to_one_which_tells(notice, height, |ends, input, output| {
+            acknowledge(owner.shared(), ends, &chosen, input, output)
+        });
+        assert_eq!(said, Ok(Answer::Stored));
+    }
+}
+
+/// Only the device itself can say that it has left, and only for itself.
+#[test]
+fn a_removed_device_hears_that_its_membership_was_over_only_if_it_has_left() {
+    let _serial = serial();
+    let history = history();
     let last = &history[2];
     let gone = remove(last, OWNER, LEAVER);
-    let other = remove(last, OWNER, PEER);
-    let next = remove(&gone, OWNER, PEER);
-    let mut forged = gone.to_wire();
-    *forged.last_mut().unwrap() ^= 1;
-    let forged = Revision::from_wire(&forged).unwrap();
-    let out = |shown: &[&Revision]| {
-        let shown: Vec<_> = shown.iter().map(|revision| (*revision).clone()).collect();
-        takes_out(&notice, 2, &shown)
-    };
-    assert!(out(&[last, &gone]));
-    assert!(out(&[last, &gone, &next]));
-    // The change before is what shows that the device was in the list.
-    assert!(!out(&[]) && !out(&[last]) && !out(&[&gone]));
-    assert!(!out(&[last, &other]) && !out(&[&gone, &next]));
-    assert!(!out(&[last, &forged]));
-
-    // The signer has to be a member which may remove others, and nothing else may change.
-    let base = join(&join(last, OWNER, 5, false), OWNER, 6, true);
-    let good = remove(&base, 6, LEAVER);
-    assert!(out(&[&base, &good]));
-    assert!(!out(&[&base, &remove(&base, 5, LEAVER)]));
-    assert!(!out(&[&base, &remove(&base, 7, LEAVER)]));
-    assert!(!out(&[&base, &remove(&base, LEAVER, LEAVER)]));
-    let altered = |change: &dyn Fn(&mut RevisionBody)| {
-        let mut body = good.body().clone();
-        change(&mut body);
-        out(&[&base, &sign(body)])
-    };
-    assert!(altered(&|_| {}));
-    assert!(!altered(&|body| body
-        .members
-        .retain(|member| member.key != key(5))));
-    assert!(!altered(&|body| body.members[0].rights.may_add ^= true));
-    assert!(!altered(&|body| body.height += 1));
-    assert!(!altered(&|body| body.kind = RevisionKind::Join));
-    // Nor may the list before be forged, which gives the right.
-    let mut wire = base.to_wire();
-    *wire.last_mut().unwrap() ^= 1;
-    assert!(!out(&[&Revision::from_wire(&wire).unwrap(), &good]));
+    let owner = Device::new(OWNER, &[&history[..], std::slice::from_ref(&gone)].concat());
+    let good = notice(&history);
+    let mut forged = good.clone();
+    forged.signature[0] ^= 1;
+    let by_another = leaves(PEER, &history[1], last);
+    let over = [&message(OVER)[..], &[0]].concat();
+    for (notices, end) in [
+        (vec![&good], &over),
+        (vec![&by_another, &good], &over),
+        (vec![&forged], &message(TOLD)),
+        (vec![&by_another], &message(TOLD)),
+        (vec![], &message(TOLD)),
+    ] {
+        // It says the same itself, but has nothing to hear.
+        let script = [
+            hello(LEAVER, last).to_wire(),
+            batch(&[]),
+            batch(&[]),
+            in_force_message(&[]),
+            notices_message(&notices),
+            over.clone(),
+        ]
+        .concat();
+        let (ends, mut sent) = ((&key(OWNER), &key(LEAVER)), Vec::new());
+        let (all, input) = (Contents::WithRemovals, &mut &script[..]);
+        let answer = dismiss(owner.shared(), ends, &gone, all, input, &mut sent);
+        assert_eq!(answer, Ok(Answer::Nothing));
+        assert!(sent.ends_with(end));
+    }
 }
 
 /// The member knows that the device was paired again, after it had left.

@@ -203,7 +203,8 @@ the same identity. It can also come back to this one, by a new pairing.
   well, when it next looks for this device. If the members meet each other, nothing depends on this command.
 - **A member which has removed this device already need not be told.** The command says so when it meets that
   member, and does not look for it again. The others stay on the list, since they may not know of the
-  removal yet.
+  removal yet. So does a member which has only removed the device from another version of the list, and does not know
+  that it was paired again: it could still trust the new pairing later.
 - Two devices which leave at the same time cannot tell each other anything, and neither counts as told. A member
   which has left the group, or is never switched on again, never says that it knows, so `group notify` goes
   on ending with an error. Nothing more is needed for a member which has left.
@@ -214,7 +215,7 @@ the same identity. It can also come back to this one, by a new pairing.
 - **Use `group remove` on a member if the computer was lost or is given away**, also if it has left. The notice names
   the last member list which the device knew. If it had changed the list shortly before and the members do not know
   that change, they cannot tell which of its changes came before it left. What its key signs can then still count,
-  until the device is out of the list.
+  until the device is out of the list. `group show` says so only then.
 - **Such a notice can also split the group.** If only some members know the last change which the device had made,
   and its notice names an older one, the members which hear the notice first do not accept that change. They
   share nothing with those which already follow it, also after the device is removed. Only a new group ends that.
