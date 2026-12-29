@@ -20,9 +20,13 @@
 //! **A removal on another branch is applied once and stays applied**, also when the device which has
 //! signed it is removed later. [`Chain::revoke`] says which ones are applied. They are written in the
 //! transaction which stores their revisions, since the revisions alone would not tell it any more.
-//! If a removal cannot be kept because there are too many branches or revisions already, the
-//! change is refused like any other, but whom it removes is still written down. This only takes trust
-//! away, so it needs no evidence later.
+//!
+//! **There is always room for the next removal of a listed device**, since each member can use up only its own: see
+//! [`super::room`].
+//! What exceeds that is dropped, also when it was kept before.
+//!
+//! **What a peer tells counts here in the order in which it counts there**: see [`settle`]. So no member can bring
+//! something to the others which it has ruled out for itself.
 //!
 //! **Not converging:** two devices at the same head can differ in whom they trust, if one of them had
 //! a removal before that of its signer, and the other one after it. The second one cannot tell it
@@ -40,9 +44,10 @@
 //! this store.
 use super::{
     chain::{
-        Chain, ChainError, ChainPolicy, JoinGrants, MAX_CHAIN_BYTES, MAX_UNKEPT, Rejection,
-        Revoked, Status, Unkept,
+        Chain, ChainError, ChainPolicy, JoinGrants, MAX_CHAIN_BYTES, MAX_CHAIN_REVISIONS,
+        Rejection, Revoked, Status,
     },
+    room::{self, Keeps, MAX_STORED_HISTORIES},
     *,
 };
 use crate::freshness::{self, StateError};
@@ -62,27 +67,23 @@ pub(crate) mod tests;
 pub(crate) const POLICY: ChainPolicy = ChainPolicy {
     join_grants: JoinGrants::HeldByApprover,
 };
-/// Most competing heads kept. One of them is the place of this device, also while that is not a head,
-/// because something follows it which this device does not follow. Otherwise its own next change would find
-/// no room.
-pub const MAX_STORED_HEADS: usize = 8;
-/// Most revisions kept outside the history of this device's head.
-pub const MAX_BRANCH_REVISIONS: usize = 64;
 /// How many removed devices are still told that they are.
 const MAX_DISMISSED: usize = 8;
-const MAX_REVISIONS: usize = super::chain::MAX_CHAIN_REVISIONS;
-/// Far above what a full chain needs; a larger file is not read.
-const MAX_DATABASE_BYTES: u64 = 16 * 1024 * 1024;
-const SCHEMA_VERSION: i64 = 2;
-/// Without the applied removals. Such a store is brought to the present version when it is opened.
+/// Most histories which are taken as what stands beside that of a peer.
+pub(super) const MAX_BESIDE_HISTORIES: usize = 2;
+/// Most removals of which a peer says that they are in force there. All in a message can be one.
+pub(super) const MAX_TOLD_REMOVALS: usize = MAX_BESIDE_HISTORIES * MAX_CHAIN_REVISIONS;
+/// Above what [`MAX_STORED_HISTORIES`] need; a larger file is not read. This assumes that a change needs one page of 4 KiB:
+/// the largest has less than 4,000 bytes. So 176 MiB of changes make a file of about 182 MiB. Larger changes could need more
+/// than this, and the next start would refuse what was written.
+const MAX_DATABASE_BYTES: u64 = 256 * 1024 * 1024;
+/// Version 3 was never in use.
+const SCHEMA_VERSION: i64 = 4;
+/// Without the applied removals. Such a store is brought to the present version when it is opened, like the next one.
 const FIRST_SCHEMA_VERSION: i64 = 1;
-/// Those of version 2.
-const REVOKED_TABLES: &str = "CREATE TABLE removals (id BLOB PRIMARY KEY NOT NULL);
-    CREATE TABLE unkept (
-        gone BLOB NOT NULL, known BLOB NOT NULL, removal BLOB NOT NULL,
-        PRIMARY KEY (gone, known, removal)
-    );
-    PRAGMA user_version=2;";
+/// It could hold removals which are in force but not among the revisions: see [`StoreError::RemovalNotKept`].
+const SECOND_SCHEMA_VERSION: i64 = 2;
+const REMOVALS_TABLE: &str = "CREATE TABLE removals (id BLOB PRIMARY KEY NOT NULL);";
 pub(crate) const DIRECTORY: &str = "membership";
 const DATABASE: &str = "membership.sqlite3";
 const LOCK: &str = "membership.lock";
@@ -91,7 +92,8 @@ const RECORD_MAGIC: &[u8; 4] = b"OCMS";
 const RECORD_VERSION: u8 = 1;
 const RECORD_BYTES: usize = 4 + 1 + 32 + 32;
 const FIRST_DIGEST_DOMAIN: &[u8] = b"our-clipboard/membership-store/v1\0";
-const DIGEST_DOMAIN: &[u8] = b"our-clipboard/membership-store/v2\0";
+const SECOND_DIGEST_DOMAIN: &[u8] = b"our-clipboard/membership-store/v2\0";
+const DIGEST_DOMAIN: &[u8] = b"our-clipboard/membership-store/v4\0";
 
 /// Carries no name, key, identifier or path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +109,9 @@ pub enum StoreError {
     /// Stored data is corrupt or inconsistent.
     InvalidState,
     UnsupportedVersion,
+    /// An earlier version has applied a removal without keeping it. This one cannot do that, and without the removal
+    /// the device would be trusted again.
+    RemovalNotKept,
     /// The stored data is intact, but an earlier version has accepted a change which the rules do not allow
     /// any more. This device can neither follow it nor leave it out: what builds on it can be a removal.
     NotAllowedAnyMore,
@@ -120,11 +125,10 @@ pub enum StoreError {
     Rejected(Rejection),
     /// A revision follows one which is neither stored nor offered; nothing was stored.
     MissingParents,
-    /// The revision or size limit of one group is reached. No revision was stored, but whom a
-    /// removal among them takes out is not trusted any more.
+    /// More revisions were offered at once than a history can have.
     Full,
-    /// The same for the limit on competing branches.
-    TooManyBranches,
+    /// There is not enough room to store these changes without losing the effect of an earlier removal. Nothing was stored.
+    LetsBackIn,
     Storage,
     /// An earlier commit failed, so what is on disk is unknown until the store is reopened.
     Poisoned,
@@ -145,6 +149,9 @@ impl StoreError {
             Self::UnsupportedVersion => {
                 "Group membership data has an unsupported version; it was not changed."
             }
+            Self::RemovalNotKept => {
+                "An earlier version has removed a device from this group without room to keep the removal. This version cannot go on with that: the device would be trusted again. Nothing was changed. The group has to be founded again; see 'If a group cannot go on' in docs/PAIRING.md."
+            }
             Self::NotAllowedAnyMore => {
                 "An earlier version of this application accepted a change of this group which is not allowed any more, so the group cannot go on. The data is not damaged, but it needs a new group; see 'If a group cannot go on' in docs/PAIRING.md."
             }
@@ -153,8 +160,10 @@ impl StoreError {
             Self::Forked => "The offered group history is forked.",
             Self::Rejected(rejection) => rejection.message(),
             Self::MissingParents => "Membership history is incomplete; earlier changes are needed.",
-            Self::Full => "The group membership history is full.",
-            Self::TooManyBranches => "Too many conflicting membership changes to keep.",
+            Self::Full => "The offered group history has too many changes.",
+            Self::LetsBackIn => {
+                "There is no room for these changes of the group without trusting a removed device again. Nothing was changed."
+            }
             Self::Storage => "Group membership data could not be read or committed.",
             Self::Poisoned => {
                 "Group membership is unavailable after a storage failure; reopen before continuing."
@@ -176,11 +185,14 @@ impl From<StateError> for StoreError {
 pub struct MembershipStore {
     connection: Connection,
     _lock: File,
+    owner: [u8; 32],
     group: GroupId,
     revisions: Vec<Revision>,
     ids: BTreeSet<RevisionId>,
     head: RevisionId,
     revoked: Revoked,
+    /// Counts all which was ever stored, also what was dropped since this store was opened.
+    entries: usize,
     removal_generation: u64,
     poisoned: bool,
 }
@@ -303,7 +315,17 @@ fn first_digest_of(head: RevisionId, ids: &BTreeSet<RevisionId>) -> [u8; 32] {
     }
     hash(FIRST_DIGEST_DOMAIN, &content)
 }
+/// The same for a store of the second version without removals which it has not kept.
+fn second_digest_of(head: RevisionId, ids: &BTreeSet<RevisionId>, revoked: &Revoked) -> [u8; 32] {
+    let mut content = digest_content(head, ids, revoked);
+    content.extend(0u64.to_be_bytes());
+    hash(SECOND_DIGEST_DOMAIN, &content)
+}
+/// What a store has to hold together, so that nothing of it can get lost unnoticed.
 fn digest_of(head: RevisionId, ids: &BTreeSet<RevisionId>, revoked: &Revoked) -> [u8; 32] {
+    hash(DIGEST_DOMAIN, &digest_content(head, ids, revoked))
+}
+fn digest_content(head: RevisionId, ids: &BTreeSet<RevisionId>, revoked: &Revoked) -> Vec<u8> {
     let mut content = head.0.to_vec();
     for set in [ids, &revoked.removals] {
         content.extend((set.len() as u64).to_be_bytes());
@@ -311,13 +333,7 @@ fn digest_of(head: RevisionId, ids: &BTreeSet<RevisionId>, revoked: &Revoked) ->
             content.extend(id.0);
         }
     }
-    content.extend((revoked.unkept.len() as u64).to_be_bytes());
-    for unkept in &revoked.unkept {
-        content.extend(unkept.gone);
-        content.extend(unkept.known.0);
-        content.extend(unkept.removal.0);
-    }
-    hash(DIGEST_DOMAIN, &content)
+    content
 }
 
 fn id_of(revision: &Revision) -> RevisionId {
@@ -329,25 +345,53 @@ fn id_of(revision: &Revision) -> RevisionId {
 
 /// The revisions which follow each revision directly.
 type Successors = BTreeMap<RevisionId, Vec<RevisionId>>;
-fn successors(revisions: &[Revision]) -> Successors {
+/// Those among `ids`.
+fn successors(chain: &Chain<'_>, ids: impl Iterator<Item = RevisionId>) -> Successors {
     let mut successors = Successors::new();
-    for revision in revisions {
-        for parent in &revision.body().parents {
-            successors.entry(*parent).or_default().push(id_of(revision));
+    for id in ids {
+        if let Some(parent) = chain.parent(id) {
+            successors.entry(parent).or_default().push(id);
         }
     }
     successors
+}
+
+/// The revisions which follow this one directly. Not what a device has signed which is out here: that is no
+/// way on for anybody who knows it.
+fn ways_on(
+    chain: &Chain<'_>,
+    successors: &Successors,
+    from: RevisionId,
+    revoked: &Revoked,
+) -> Vec<RevisionId> {
+    let next = successors.get(&from).into_iter().flatten().copied();
+    next.filter(|next| !chain.is_by_revoked(*next, revoked))
+        .collect()
+}
+/// Everything which follows this one on such ways, the nearest first.
+fn following(
+    chain: &Chain<'_>,
+    successors: &Successors,
+    from: RevisionId,
+    revoked: &Revoked,
+) -> Vec<RevisionId> {
+    let mut follows = ways_on(chain, successors, from, revoked);
+    let mut at = 0;
+    while let Some(from) = follows.get(at) {
+        follows.extend(ways_on(chain, successors, *from, revoked));
+        at += 1;
+    }
+    follows
 }
 
 /// Follows the history from `head` for as long as there is only one way on. A change by a device which is
 /// out is no way.
 fn advance(
     chain: &Chain<'_>,
-    revisions: &[Revision],
+    successors: &Successors,
     mut head: RevisionId,
     revoked: &Revoked,
 ) -> RevisionId {
-    let successors = successors(revisions);
     let next = |head| {
         let following = successors.get(&head)?;
         let mut ways = (following.iter()).filter(|next| !chain.is_by_revoked(**next, revoked));
@@ -359,31 +403,50 @@ fn advance(
     head
 }
 
-/// Where a device at `head` stands once it knows all of `chain` and keeps `kept` of it, and what is revoked
-/// then.
+/// Where a device at `head` stands once it knows all of `chain`, and what is revoked then. `before` is what was in force.
 ///
 /// It first follows what those could sign whom it has trusted until now, and then applies the removals. So a
 /// change which arrives together with the removal of its signer still counts, like one which came
 /// just before. If somebody is out after that, only one of two ways may be left, so it looks again.
 ///
-/// The first `in_history` of `kept` are the history which it follows before the removals and all others are
-/// looked at. What a peer says beside its history must not look like a second way on, nor like the only
-/// one if a removal which comes with it says that it is none.
+/// `history` is what it follows before the removals and all others are looked at. What a peer says beside its
+/// history must not look like a second way on, nor like the only one if a removal which comes with it
+/// says that it is none.
+///
+/// **What a peer has shown counts in the order in which it counts for the peer**, if that is `told`: first its
+/// history and the removals which are in force there, and then the rest, as if that came in a second message. A
+/// removal which has no effect there can be in the message only because others build on it. If all counted at
+/// once, a member could bring its own removal to the others, which it has ruled out long ago by
+/// removing its signer.
 fn settle(
     chain: &Chain<'_>,
-    (kept, in_history): (&[Revision], usize),
+    history: &BTreeSet<RevisionId>,
     head: RevisionId,
-    before: &Revoked,
+    before: &BTreeSet<RevisionId>,
+    told: Option<&BTreeSet<RevisionId>>,
 ) -> (RevisionId, Revoked) {
-    let ids: BTreeSet<RevisionId> = kept.iter().map(id_of).collect();
-    let before = &chain.as_kept(before, &ids);
-    // As it can be written down, because the next start has nothing else to judge by.
-    let revoke = |at| chain.as_kept(&chain.revoke(head, at, before), &ids);
-    let mut at = advance(chain, &kept[..in_history], head, before);
-    let mut revoked = revoke(at);
+    let is_known = |id: &RevisionId| chain.revision(*id).is_some();
+    let before = &Revoked {
+        removals: before.iter().copied().filter(is_known).collect(),
+    };
+    let known = history.iter().copied().filter(is_known);
+    let mut at = advance(chain, &successors(chain, known), head, before);
+    let first_stop = at;
+    let judge = |to| match told {
+        None => chain.revoke(head, to, before),
+        Some(told) => {
+            let revoked = chain.revoke_of(head, to, before, |id| told.contains(id));
+            // As far as this device follows the history of the peer, that comes first as well.
+            let mut way = chain.lineage(to);
+            let start = way.find(|id| *id == first_stop || told.contains(id));
+            chain.revoke(start.unwrap_or(first_stop), to, &revoked)
+        }
+    };
+    let mut revoked = judge(at);
+    let all = successors(chain, chain.ids());
     loop {
-        let next = advance(chain, kept, at, &revoked);
-        let now = revoke(next);
+        let next = advance(chain, &all, at, &revoked);
+        let now = judge(next);
         if next == at && now == revoked {
             return (at, revoked);
         }
@@ -391,8 +454,123 @@ fn settle(
     }
 }
 
+/// Where a device stands, and all it keeps.
+struct Place {
+    head: RevisionId,
+    revoked: Revoked,
+    kept: BTreeSet<RevisionId>,
+}
+/// How often one message can make a device judge it again. The members of an ordinary group never cause that.
+const MAX_ROUNDS: usize = 3;
+/// [`settle`] for a device which keeps only that for which there is [`room`]. A removal for which there is none is
+/// not accepted, as if it had never arrived: all is judged once more without it.
+///
+/// That happens at most `rounds` times. Several members which have said too much, or one with several keys, could
+/// otherwise have one removal refused at each place on the way. After that a removal without room is only not kept.
+/// This device still follows the history, and nothing else is lost by that.
+fn settle_down(
+    mut chain: Chain<'_>,
+    history: &BTreeSet<RevisionId>,
+    from: RevisionId,
+    before: &BTreeSet<RevisionId>,
+    told: Option<&BTreeSet<RevisionId>>,
+    mut rounds: usize,
+) -> Place {
+    let mut place = loop {
+        let (head, revoked) = settle(&chain, history, from, before, told);
+        let Keeps { mut kept, refused } = room::keep(&chain, head, &revoked, before);
+        if !refused.is_empty() {
+            let without: BTreeSet<RevisionId> = (chain.ids())
+                .filter(|id| chain.lineage(*id).all(|id| !refused.contains(&id)))
+                .collect();
+            if rounds > 0 {
+                rounds -= 1;
+                chain = chain.only(|id| without.contains(&id));
+                continue;
+            }
+            // It can be near enough to be kept as one of the other changes, and would be in force then.
+            kept.retain(|id| without.contains(id));
+        }
+        break Place {
+            head,
+            revoked,
+            kept,
+        };
+    };
+    // The next start has nothing to judge by but what is kept. Little of what is dropped can matter for that, but if
+    // it does, this device has to go on from there at once.
+    loop {
+        chain = chain.only(|id| place.kept.contains(&id));
+        let in_force = &place.revoked.removals;
+        let (head, revoked) = settle(&chain, &place.kept, place.head, in_force, None);
+        // All of them are accepted already, so none is refused.
+        let Keeps { kept, .. } = room::keep(&chain, head, &revoked, &revoked.removals);
+        let next = Place {
+            head,
+            kept,
+            revoked,
+        };
+        let is_settled = next.head == place.head
+            && next.kept.len() == place.kept.len()
+            && (next.revoked.removals.iter()).all(|id| in_force.contains(id));
+        place = next;
+        if is_settled {
+            return place;
+        }
+    }
+}
+
+/// Whether somebody who was out for a device at `from`, with `before` in force, is not out any more at `place`, only
+/// because a removal was dropped for lack of [`room`]. `chain` is everything which was judged.
+///
+/// Those which are still in force say the same as before. So this compares only what the lost ones say with
+/// what is said now: who is out in the followed list, and which changes are without effect that were followed now or could
+/// be next. A later pairing which counts is one for both, and a removal in force has its effect whoever has signed it.
+///
+/// If all that is new `is_own`, only whom this device would trust at once counts. What it could follow next must not keep it from
+/// removing a hostile member, or whoever has shown such a change could prevent that. The user can remove that one next.
+///
+/// The rules of [`room::keep`] prevent most of this, and here the rest is refused. **One case is left:** a removal
+/// which ends only a later membership of a listed device, one which the followed list has not reached. The device is out
+/// here for another reason, so nothing is noticed when that removal is dropped, and it can be trusted when this one goes
+/// on to that membership. See `docs/PAIRING.md`.
+fn lets_back_in(
+    chain: &Chain<'_>,
+    from: RevisionId,
+    before: &Revoked,
+    place: &Place,
+    is_own: bool,
+) -> bool {
+    let (head, now) = (place.head, &place.revoked);
+    let before = &before.removals;
+    let lost = &Revoked {
+        removals: before.difference(&now.removals).copied().collect(),
+    };
+    if lost.is_empty() {
+        return false;
+    }
+    let trusted = |revoked| chain.trusted_members(head, revoked);
+    if !trusted(now).is_subset(&trusted(lost)) {
+        return true;
+    }
+    if is_own {
+        return false;
+    }
+    let successors = successors(chain, place.kept.iter().copied());
+    let mut ways = following(chain, &successors, head, now);
+    ways.extend(chain.lineage(head).take_while(|id| *id != from));
+    (ways.iter()).any(|id| !before.contains(id) && chain.is_by_revoked(*id, lost))
+}
+
 fn judge(group: GroupId, revisions: &[Revision]) -> Result<Chain<'_>, StoreError> {
-    Chain::evaluate(group, revisions, POLICY).map_err(|error| match error {
+    judge_histories(MAX_STORED_HISTORIES, group, revisions)
+}
+fn judge_histories(
+    histories: usize,
+    group: GroupId,
+    revisions: &[Revision],
+) -> Result<Chain<'_>, StoreError> {
+    Chain::evaluate_histories(histories, group, revisions, POLICY).map_err(|error| match error {
         ChainError::TooManyRevisions | ChainError::TooLarge => StoreError::Full,
     })
 }
@@ -402,33 +580,18 @@ pub(super) fn check_change(body: &RevisionBody, parent: &RevisionBody) -> Result
     super::chain::judge(body, parent, POLICY).map(|_| ())
 }
 
-/// How many other versions end in `kept`, for a device at `head`.
-fn other_heads(kept: &[Revision], head: RevisionId) -> usize {
-    let followed = successors(kept);
-    let ids = kept.iter().map(id_of);
-    ids.filter(|id| *id != head && !followed.contains_key(id))
-        .count()
-}
-
-/// Why these cannot all be kept by a device at `head`, if they are too many. `most_others` is for
-/// [`other_heads`].
-fn no_room(
-    chain: &Chain<'_>,
-    kept: &[Revision],
-    head: RevisionId,
-    most_others: usize,
-) -> Option<StoreError> {
-    let size: usize = kept.iter().map(|revision| revision.to_wire().len()).sum();
-    if kept.len() > MAX_REVISIONS || size > MAX_CHAIN_BYTES {
-        return Some(StoreError::Full);
+/// Whether the next start will accept so many and so large revisions.
+fn fits<'a>(revisions: impl Iterator<Item = &'a Revision>) -> bool {
+    let (mut count, mut size) = (0, 0);
+    for revision in revisions {
+        count += 1;
+        size += revision.to_wire().len();
     }
-    let own = chain
-        .revision(head)
-        .and_then(|body| usize::try_from(body.height).ok())
-        .map_or(0, |height| height + 1);
-    let fits = other_heads(kept, head) <= most_others
-        && kept.len().saturating_sub(own) <= MAX_BRANCH_REVISIONS;
-    (!fits).then_some(StoreError::TooManyBranches)
+    #[cfg(test)]
+    let histories = tests::stored_histories();
+    #[cfg(not(test))]
+    let histories = MAX_STORED_HISTORIES;
+    count <= histories * MAX_CHAIN_REVISIONS && size <= histories * MAX_CHAIN_BYTES
 }
 
 struct Saved {
@@ -448,56 +611,23 @@ fn read_ids(connection: &Connection, sql: &str) -> Result<BTreeSet<RevisionId>, 
         .map_err(corrupt)?;
     let mut ids = BTreeSet::new();
     for id in rows {
-        if ids.len() == MAX_REVISIONS || !ids.insert(id.map_err(corrupt)?) {
+        if ids.len() == MAX_STORED_HISTORIES * MAX_CHAIN_REVISIONS
+            || !ids.insert(id.map_err(corrupt)?)
+        {
             return Err(StoreError::InvalidState);
         }
     }
     Ok(ids)
 }
 
-/// Those of the removals which were not kept.
-fn read_unkept(connection: &Connection) -> Result<BTreeSet<Unkept>, StoreError> {
-    let corrupt = |_| StoreError::InvalidState;
-    let sql = "SELECT gone,known,removal FROM unkept";
-    let mut statement = connection.prepare(sql).map_err(corrupt)?;
-    let read = |row: &rusqlite::Row<'_>| {
-        Ok(Unkept {
-            gone: row.get(0)?,
-            known: RevisionId(row.get(1)?),
-            removal: RevisionId(row.get(2)?),
-        })
-    };
-    let rows = statement.query_map([], read).map_err(corrupt)?;
-    let mut unkept = BTreeSet::new();
-    for row in rows {
-        let most = MAX_REVISIONS * MAX_MEMBERS + MAX_UNKEPT;
-        if unkept.len() == most || !unkept.insert(row.map_err(corrupt)?) {
-            return Err(StoreError::InvalidState);
-        }
-    }
-    Ok(unkept)
-}
-
-/// Whether these can be the applied removals of a device at `head`: each one is a stored removal, or says who
-/// was a member where in the own history, and none which has to be applied is missing. One can be in the
-/// own history, if that is the only way which was left on. It has no other effect there than its own.
+/// Whether these can be the applied removals of a device at `head`: each one is a stored removal, and none which
+/// has to be applied is missing. One can be in the own history, if that is the only way which was left on. It
+/// has no other effect there than its own.
 fn is_consistent(chain: &Chain<'_>, head: RevisionId, revoked: &Revoked) -> bool {
-    let is_removal = |id| {
-        chain
-            .revision(id)
-            .is_some_and(|body| body.kind == RevisionKind::Remove)
-    };
-    // Not always at that revision itself: that can be an earlier removal of the same device.
-    let was_member = |id, key: &[u8; 32]| {
-        (chain.revision(id)).is_some_and(|body| body.members.iter().any(|m| m.key == *key))
-    };
-    revoked.removals.iter().all(|id| is_removal(*id))
-        && revoked.unkept.iter().all(|unkept| {
-            let is_kept =
-                unkept.removal != unkept.known && chain.revision(unkept.removal).is_some();
-            let mut before = chain.lineage(unkept.known);
-            !is_kept && before.any(|id| was_member(id, &unkept.gone))
-        })
+    revoked
+        .removals
+        .iter()
+        .all(|id| chain.removed(*id).is_some())
         && chain.revoke(head, head, revoked) == *revoked
 }
 
@@ -527,7 +657,7 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
         return Err(StoreError::InvalidState);
     }
     let version = number(connection, "PRAGMA user_version")?;
-    if ![FIRST_SCHEMA_VERSION, SCHEMA_VERSION].contains(&version) {
+    if ![FIRST_SCHEMA_VERSION, SECOND_SCHEMA_VERSION, SCHEMA_VERSION].contains(&version) {
         return Err(StoreError::UnsupportedVersion);
     }
     let (saved_owner, group, head, digest): ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) = connection
@@ -556,9 +686,9 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
             .and_then(|value| Ok(value.as_blob()?))
             .map_err(corrupt)?;
         size += wire.len();
-        if revisions.len() == MAX_REVISIONS
+        if revisions.len() == MAX_STORED_HISTORIES * MAX_CHAIN_REVISIONS
             || wire.len() > MAX_REVISION_BYTES
-            || size > MAX_CHAIN_BYTES
+            || size > MAX_STORED_HISTORIES * MAX_CHAIN_BYTES
         {
             return Err(StoreError::InvalidState);
         }
@@ -577,11 +707,14 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
         FIRST_SCHEMA_VERSION => Revoked::default(),
         _ => Revoked {
             removals: read_ids(connection, "SELECT id FROM removals")?,
-            unkept: read_unkept(connection)?,
         },
     };
+    if version == SECOND_SCHEMA_VERSION && number(connection, "SELECT count(*) FROM unkept")? > 0 {
+        return Err(StoreError::RemovalNotKept);
+    }
     let expected = match version {
         FIRST_SCHEMA_VERSION => first_digest_of(head, &ids),
+        SECOND_SCHEMA_VERSION => second_digest_of(head, &ids, &known),
         _ => digest_of(head, &ids, &known),
     };
     if digest != expected || !ids.contains(&head) {
@@ -596,35 +729,54 @@ fn load(connection: &Connection, owner: &[u8; 32]) -> Result<Saved, StoreError> 
             false => StoreError::InvalidState,
         });
     }
-    // An earlier version has kept no place for the own next change.
-    if no_room(&chain, &revisions, head, MAX_STORED_HEADS).is_some()
-        || (version != FIRST_SCHEMA_VERSION && !is_consistent(&chain, head, &known))
-        || advance(&chain, &revisions, head, &known) != head
+    let all = successors(&chain, chain.ids());
+    if (version != FIRST_SCHEMA_VERSION && !is_consistent(&chain, head, &known))
+        || advance(&chain, &all, head, &known) != head
     {
         return Err(StoreError::InvalidState);
     }
-    let (head, revoked) = match version {
-        // What that version applied, except for the memberships which a removal or its signer does not mean.
-        FIRST_SCHEMA_VERSION => settle(&chain, (&revisions, revisions.len()), head, &known),
-        _ => (head, known),
-    };
-    drop(chain);
+    if version == SCHEMA_VERSION {
+        drop(chain);
+        return Ok(Saved {
+            group,
+            revisions,
+            ids,
+            head,
+            revoked: known,
+            version,
+        });
+    }
+    // The first version has written down no removals. It applied them, except that a removal means only the
+    // memberships of its device and of its signer which it knew. The second one has kept less than there is room for.
+    let place = settle_down(chain, &ids, head, &known.removals, None, usize::MAX);
+    revisions.retain(|revision| place.kept.contains(&id_of(revision)));
     Ok(Saved {
         group,
         revisions,
-        ids,
-        head,
-        revoked,
+        ids: place.kept,
+        head: place.head,
+        revoked: place.revoked,
         version,
     })
+}
+
+/// What storing some revisions comes to.
+struct Outcome {
+    /// The stored ones and then the new ones.
+    all: Vec<Revision>,
+    place: Place,
+    trusted: BTreeSet<[u8; 32]>,
+    /// The height of the head which a peer claims, if all this justifies it.
+    claimed: Option<u64>,
 }
 
 /// The first copy with valid signatures of every revision not already in `known`.
 fn unknown<'a>(
     offered: &'a [Revision],
     known: &BTreeSet<RevisionId>,
+    histories: usize,
 ) -> Result<BTreeMap<RevisionId, &'a Revision>, StoreError> {
-    if offered.len() > MAX_REVISIONS {
+    if offered.len() > histories * MAX_CHAIN_REVISIONS {
         return Err(StoreError::Full);
     }
     let mut good = BTreeMap::new();
@@ -669,29 +821,26 @@ fn require_accepted<'a>(
     }
 }
 
-/// `added` are the new ones among `ids`.
-fn insert(
+/// `added` are the new ones among `ids`, and `dropped` those which are none of them any more.
+fn write(
     connection: &Connection,
-    added: &[Revision],
+    (added, dropped): (&[&Revision], &[RevisionId]),
     head: RevisionId,
     ids: &BTreeSet<RevisionId>,
     revoked: &Revoked,
 ) -> rusqlite::Result<()> {
+    for id in dropped {
+        connection.execute("DELETE FROM revisions WHERE id=?1", params![id.0])?;
+    }
     for revision in added {
         connection.execute(
             "INSERT INTO revisions VALUES (?1,?2)",
             params![id_of(revision).0, revision.to_wire()],
         )?;
     }
+    connection.execute("DELETE FROM removals", [])?;
     for id in &revoked.removals {
-        connection.execute("INSERT OR IGNORE INTO removals VALUES (?1)", params![id.0])?;
-    }
-    connection.execute("DELETE FROM unkept", [])?;
-    for unkept in &revoked.unkept {
-        connection.execute(
-            "INSERT INTO unkept VALUES (?1,?2,?3)",
-            params![unkept.gone, unkept.known.0, unkept.removal.0],
-        )?;
+        connection.execute("INSERT INTO removals VALUES (?1)", params![id.0])?;
     }
     connection.execute(
         "UPDATE local SET head=?1,digest=?2 WHERE id=1",
@@ -700,11 +849,26 @@ fn insert(
     Ok(())
 }
 
-/// Brings a store of the first version to the present one, in one transaction.
+/// Brings a store of an earlier version to the present one, in one transaction.
 fn migrate(connection: &mut Connection, saved: &Saved) -> rusqlite::Result<()> {
+    let stored = read_ids(connection, "SELECT id FROM revisions");
+    let stored = stored.map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let dropped: Vec<RevisionId> = stored.difference(&saved.ids).copied().collect();
     let transaction = connection.transaction()?;
-    transaction.execute_batch(REVOKED_TABLES)?;
-    insert(&transaction, &[], saved.head, &saved.ids, &saved.revoked)?;
+    transaction.execute_batch(match saved.version {
+        FIRST_SCHEMA_VERSION => REMOVALS_TABLE,
+        // Nothing is in it: see `load`.
+        _ => "DROP TABLE unkept;",
+    })?;
+    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    let changed = (&[][..], &dropped[..]);
+    write(
+        &transaction,
+        changed,
+        saved.head,
+        &saved.ids,
+        &saved.revoked,
+    )?;
     crash_point();
     transaction.commit()
 }
@@ -720,7 +884,7 @@ impl MembershipStore {
         history: &[Revision],
     ) -> Result<Self, StoreError> {
         // Judge first, so that a refused history leaves no file behind.
-        let new = unknown(history, &BTreeSet::new())?;
+        let new = unknown(history, &BTreeSet::new(), 1)?;
         let ids: BTreeSet<RevisionId> = new.keys().copied().collect();
         let revisions: Vec<Revision> = new.into_values().cloned().collect();
         let chain = judge(group, &revisions)?;
@@ -767,12 +931,14 @@ impl MembershipStore {
                 );
                 CREATE TABLE revisions (id BLOB PRIMARY KEY NOT NULL, wire BLOB NOT NULL);",
             )?;
-            transaction.execute_batch(REVOKED_TABLES)?;
+            transaction.execute_batch(REMOVALS_TABLE)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.execute(
                 "INSERT INTO local VALUES (1,?1,?2,?3,?3)",
                 params![owner, group.0, head.0],
             )?;
-            insert(&transaction, &revisions, head, &ids, &Revoked::default())?;
+            let added: Vec<&Revision> = revisions.iter().collect();
+            write(&transaction, (&added, &[]), head, &ids, &Revoked::default())?;
             transaction.commit()
         })();
         created.map_err(|_| StoreError::Storage)?;
@@ -782,7 +948,9 @@ impl MembershipStore {
         Ok(Self {
             connection,
             _lock: lock,
+            owner,
             group,
+            entries: revisions.len(),
             revisions,
             ids,
             head,
@@ -834,7 +1002,9 @@ impl MembershipStore {
         Ok(Self {
             connection,
             _lock: lock,
+            owner,
             group: saved.group,
+            entries: saved.revisions.len() + saved.revoked.len(),
             revisions: saved.revisions,
             ids: saved.ids,
             head: saved.head,
@@ -845,8 +1015,8 @@ impl MembershipStore {
     }
 
     /// Stores revisions, in any order, if every one is accepted together with those already
-    /// stored; otherwise nothing changes, except as [`StoreError::Full`] says. Revisions already
-    /// stored are ignored. The head moves as far as the history allows without choosing between
+    /// stored; otherwise nothing changes. Revisions already stored are ignored, and those for which there is no
+    /// [`room`] are not kept. The head moves as far as the history allows without choosing between
     /// branches.
     pub fn append(&mut self, offered: &[Revision]) -> Result<(), StoreError> {
         self.append_with(offered, &[])
@@ -856,84 +1026,159 @@ impl MembershipStore {
     /// on which its removals from other branches rest. What the removals do is judged along the whole way
     /// of the head: see [`settle`].
     ///
-    /// If there is no room for those beside it, that is no reason to refuse the history. Then only that is
-    /// kept, together with whom the removals take out.
+    /// All of them are judged together, and only then something may be dropped.
     pub fn append_with(
         &mut self,
         history: &[Revision],
         beside: &[Revision],
     ) -> Result<(), StoreError> {
-        self.append_if(history, beside, |_| true).map(|_| ())
+        let outcome = self.outcome((history, beside), None)?;
+        self.commit(outcome)
+    }
+    /// The same for a peer which claims to stand at `claimed`, with these removals in force. They say only
+    /// in which order all this counts here: see [`settle`]. Returns the height of that revision if it is
+    /// accepted together with all these, also if it is not kept.
+    pub(super) fn append_claimed(
+        &mut self,
+        offered: (&[Revision], &[Revision]),
+        claimed: (RevisionId, &[RevisionId]),
+    ) -> Result<Option<u64>, StoreError> {
+        let outcome = self.outcome(offered, Some(claimed))?;
+        let height = outcome.claimed;
+        self.commit(outcome)?;
+        Ok(height)
     }
 
-    /// The same, but only if `accept` agrees with whom this device would trust then. Otherwise nothing is
-    /// stored, and this is false.
+    /// [`Self::append_with`], but only if `accept` agrees with whom this device would trust then. Otherwise
+    /// nothing is stored, and this is false.
     pub fn append_if(
         &mut self,
-        history: &[Revision],
-        beside: &[Revision],
+        offered: (&[Revision], &[Revision]),
         accept: impl FnOnce(&BTreeSet<[u8; 32]>) -> bool,
     ) -> Result<bool, StoreError> {
-        self.healthy()?;
-        let new = unknown(history, &self.ids)?;
-        let known = self.ids.iter().chain(new.keys()).copied().collect();
-        let others = unknown(beside, &known)?;
-        if new.is_empty() && others.is_empty() {
-            return Ok(accept(&self.trusted_members()?));
+        self.append_claimed_if(offered, None, accept)
+    }
+    /// The same with what a peer claims: see [`Self::append_claimed`].
+    pub(super) fn append_claimed_if(
+        &mut self,
+        offered: (&[Revision], &[Revision]),
+        claimed: Option<(RevisionId, &[RevisionId])>,
+        accept: impl FnOnce(&BTreeSet<[u8; 32]>) -> bool,
+    ) -> Result<bool, StoreError> {
+        let outcome = self.outcome(offered, claimed)?;
+        if !accept(&outcome.trusted) {
+            return Ok(false);
         }
-        let stored = self.revisions.len();
+        self.commit(outcome)?;
+        Ok(true)
+    }
+
+    /// What [`Self::append_with`] does with these. Changes nothing.
+    fn outcome(
+        &self,
+        (history, beside): (&[Revision], &[Revision]),
+        claimed: Option<(RevisionId, &[RevisionId])>,
+    ) -> Result<Outcome, StoreError> {
+        self.healthy()?;
+        let new = unknown(history, &self.ids, 1)?;
+        let in_history: BTreeSet<RevisionId> = self.ids.iter().chain(new.keys()).copied().collect();
+        let others = unknown(beside, &in_history, MAX_BESIDE_HISTORIES)?;
         let mut all = self.revisions.clone();
         all.extend(new.values().map(|revision| (*revision).clone()));
-        let in_history = all.len();
         all.extend(others.values().map(|revision| (*revision).clone()));
-        // The stored ones, a history and what is beside it are each within the limits of one history.
-        let chain =
-            Chain::evaluate_histories(3, self.group, &all, POLICY).map_err(|_| StoreError::Full)?;
+        let histories = MAX_STORED_HISTORIES + 1 + MAX_BESIDE_HISTORIES;
+        let chain = judge_histories(histories, self.group, &all)?;
         require_accepted(&chain, new.keys().chain(others.keys()))?;
-        // The history can be kept alone, so nothing in it may follow only what is beside it.
+        // It is followed before all others, so nothing in it may follow only what is beside it.
         let mut parents = new.values().flat_map(|revision| &revision.body().parents);
         if parents.any(|parent| others.contains_key(parent)) {
             return Err(StoreError::MissingParents);
         }
-        let settled = |kept: usize| {
-            let kept = (&all[..kept], kept.min(in_history));
-            settle(&chain, kept, self.head, &self.revoked)
-        };
-        // So a store which already has one too many goes on as long as they do not become more.
-        let most_others = other_heads(&self.revisions, self.head).max(MAX_STORED_HEADS - 1);
-        let too_many = |kept: usize| no_room(&chain, &all[..kept], settled(kept).0, most_others);
-        // Everything, or the history alone, or nothing but whom the removals take out.
-        let (kept, refused) = if too_many(all.len()).is_none() {
-            (all.len(), None)
-        } else {
-            match too_many(in_history) {
-                None => (in_history, None),
-                refused => (stored, refused),
+        // The history of its head, and the removals from other branches which are in force there.
+        let told: Option<BTreeSet<RevisionId>> = claimed.map(|(head, removals)| {
+            let removals = removals.iter().copied();
+            chain.lineage(head).chain(removals).collect()
+        });
+        let claimed = claimed.and_then(|(id, _)| Some(chain.revision(id)?.height));
+        let place = if new.is_empty() && others.is_empty() {
+            Place {
+                head: self.head,
+                revoked: self.revoked.clone(),
+                kept: self.ids.clone(),
             }
+        } else {
+            let (from, before) = (self.head, &self.revoked.removals);
+            let told = told.as_ref();
+            let place = settle_down(chain.clone(), &in_history, from, before, told, MAX_ROUNDS);
+            let is_by_owner = |id| chain.approver(id).is_some_and(|(by, _)| by == self.owner);
+            let is_own = others.is_empty() && new.keys().copied().all(is_by_owner);
+            if lets_back_in(&chain, from, &self.revoked, &place, is_own) {
+                return Err(StoreError::LetsBackIn);
+            }
+            place
         };
-        let (head, revoked) = settled(kept);
-        if !accept(&chain.trusted_members(head, &revoked)) {
-            return Ok(false);
-        }
+        let trusted = chain.trusted_members(place.head, &place.revoked);
         drop(chain);
-        if kept > stored || head != self.head || revoked != self.revoked {
-            self.commit(&all[stored..kept], head, revoked)?;
-        }
-        refused.map_or(Ok(true), Err)
+        Ok(Outcome {
+            all,
+            place,
+            trusted,
+            claimed,
+        })
     }
 
-    /// Stores `added`, which have been judged, with where they lead.
-    fn commit(
-        &mut self,
-        added: &[Revision],
-        head: RevisionId,
-        revoked: Revoked,
-    ) -> Result<(), StoreError> {
-        let mut ids = self.ids.clone();
-        ids.extend(added.iter().map(id_of));
+    /// Whom this device will trust after it has stored this removal: at once, and when it follows the removal
+    /// itself. The second one can take longer, if other ways on are known, and then the changes on which the
+    /// removal builds have their effect here as well. None if there is no [`room`] for it. Changes nothing.
+    #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+    pub(crate) fn trusted_after(
+        &self,
+        removal: &[Revision],
+    ) -> Result<Option<[BTreeSet<[u8; 32]>; 2]>, StoreError> {
+        let outcome = self.outcome((removal, &[]), None)?;
+        let Outcome {
+            all,
+            trusted,
+            place,
+            ..
+        } = outcome;
+        let last = removal.last().map(id_of).ok_or(StoreError::InvalidState)?;
+        if !place.kept.contains(&last) {
+            return Ok(None);
+        }
+        let chain = judge_histories(MAX_STORED_HISTORIES + 1, self.group, &all)?;
+        let revoked = chain.revoke(self.head, last, &self.revoked);
+        let there = chain.trusted_members(last, &revoked);
+        drop(chain);
+        Ok(Some([trusted, there]))
+    }
+
+    /// Stores what was judged, if it changes anything.
+    fn commit(&mut self, outcome: Outcome) -> Result<(), StoreError> {
+        let Outcome { all, place, .. } = outcome;
+        let Place {
+            head,
+            revoked,
+            kept,
+        } = place;
+        if kept == self.ids && head == self.head && revoked == self.revoked {
+            return Ok(());
+        }
+        // The rooms never need that much, but whoever is wrong about that must not end up with a store which does not open.
+        if !fits(
+            all.iter()
+                .filter(|revision| kept.contains(&id_of(revision))),
+        ) {
+            return Err(StoreError::Full);
+        }
+        let stored = self.revisions.len();
+        let is_kept = |revision: &&Revision| kept.contains(&id_of(revision));
+        let added: Vec<&Revision> = all[stored..].iter().filter(is_kept).collect();
+        let dropped: Vec<RevisionId> = self.ids.difference(&kept).copied().collect();
+        let applied = revoked.removals.difference(&self.revoked.removals).count();
         let committed = (|| {
             let transaction = self.connection.transaction()?;
-            insert(&transaction, added, head, &ids, &revoked)?;
+            write(&transaction, (&added, &dropped), head, &kept, &revoked)?;
             crash_point();
             transaction.commit()
         })();
@@ -942,8 +1187,10 @@ impl MembershipStore {
             self.poisoned = true;
             StoreError::Storage
         })?;
-        self.revisions.extend_from_slice(added);
-        self.ids = ids;
+        self.entries += added.len() + applied;
+        self.revisions = all;
+        (self.revisions).retain(|revision| kept.contains(&id_of(revision)));
+        self.ids = kept;
         self.head = head;
         if self.revoked != revoked {
             self.removal_generation += 1;
@@ -995,10 +1242,11 @@ impl MembershipStore {
         Ok(&self.revisions)
     }
 
-    /// The number of stored revisions and applied removal records.
+    /// Grows with everything that is stored, so it tells whether there is something new since this store was
+    /// opened.
     pub fn entries(&self) -> Result<usize, StoreError> {
         self.healthy()?;
-        Ok(self.revisions.len() + self.revoked.len())
+        Ok(self.entries)
     }
 
     /// Changes whenever the applied removals of this open store change, even if their count stays
@@ -1029,24 +1277,16 @@ impl MembershipStore {
             .collect())
     }
 
-    /// The revisions which follow this one directly. Not what a device has signed which is out here: that is no
-    /// way on for anybody who knows it.
-    fn ways_on(
-        &self,
-        chain: &Chain<'_>,
-        successors: &Successors,
-        from: RevisionId,
-    ) -> Vec<RevisionId> {
-        let next = successors.get(&from).into_iter().flatten().copied();
-        next.filter(|next| !chain.is_by_revoked(*next, &self.revoked))
-            .collect()
-    }
-
     /// Whoever has signed the changes among which this device does not choose, so that it stays before them.
     #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
     pub(crate) fn undecided_by(&self) -> Result<BTreeSet<[u8; 32]>, StoreError> {
         let chain = self.chain()?;
-        let ways = self.ways_on(&chain, &successors(&self.revisions), self.head);
+        let ways = ways_on(
+            &chain,
+            &successors(&chain, chain.ids()),
+            self.head,
+            &self.revoked,
+        );
         let signers = ways.into_iter().filter_map(|way| chain.approver(way));
         Ok(signers.map(|(key, _)| key).collect())
     }
@@ -1055,45 +1295,159 @@ impl MembershipStore {
     /// unless this device stands before several ways on and one of them is a change of its own. A second
     /// one beside that would only be one more way, and the device could never go on.
     pub(crate) fn own_tip(&self, own: &[u8; 32]) -> Result<RevisionId, StoreError> {
-        let (chain, successors) = (self.chain()?, successors(&self.revisions));
+        let chain = self.chain()?;
+        let successors = successors(&chain, chain.ids());
         let is_own =
             |change: &RevisionId| chain.approver(*change).is_some_and(|(by, _)| by == *own);
         let mut tip = self.head;
         loop {
-            let ways = self.ways_on(&chain, &successors, tip);
+            let ways = ways_on(&chain, &successors, tip, &self.revoked);
             let mut ours = ways.into_iter().filter(is_own);
             let (Some(next), None) = (ours.next(), ours.next()) else {
                 return Ok(tip);
             };
-            tip = advance(&chain, &self.revisions, next, &self.revoked);
+            tip = advance(&chain, &successors, next, &self.revoked);
         }
+    }
+
+    /// The members of the followed list which can still be removed: those whom no removal in force has put out.
+    #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+    pub(crate) fn removable_members(&self) -> Result<BTreeSet<[u8; 32]>, StoreError> {
+        self.trusted_members()
+    }
+
+    /// The versions of the list from which `own`, this device, could take `target` out, the latest first: those to
+    /// which the own changes lead, the own changes, and at last the head. After one of them others can have changed
+    /// the list, and those who are members only there count for nothing at the head: a new key of the
+    /// target's owner could take out the target there, or this device, or anybody else. So an earlier version
+    /// can be the better one. The head always is good enough: see [`super::change::removal`].
+    ///
+    /// For a target which is out here already there is only [`Self::own_tip`]. Otherwise a removal which another
+    /// member has made there as well would be made a second time beside it, and the group would split.
+    #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+    pub(crate) fn places_to_remove(
+        &self,
+        own: &[u8; 32],
+        target: &[u8; 32],
+    ) -> Result<Vec<RevisionId>, StoreError> {
+        if !self.removable_members()?.contains(target) {
+            return Ok(vec![self.own_tip(own)?]);
+        }
+        let chain = self.chain()?;
+        let successors = successors(&chain, chain.ids());
+        let height = |at: RevisionId| chain.revision(at).map(|body| body.height);
+        let has_both = |at: &RevisionId| {
+            let members = chain.revision(*at).map_or(&[][..], |body| &body.members);
+            let has = |key: &[u8; 32]| members.iter().any(|member| member.key == *key);
+            has(own) && has(target)
+        };
+        let mut places: Vec<RevisionId> = following(&chain, &successors, self.head, &self.revoked)
+            .into_iter()
+            .filter(|change| chain.approver(*change).is_some_and(|(by, _)| by == *own))
+            .flat_map(|change| [advance(&chain, &successors, change, &self.revoked), change])
+            .chain([self.head])
+            .filter(has_both)
+            .collect();
+        places.sort_by_key(|at| (std::cmp::Reverse(height(*at)), *at));
+        places.dedup();
+        Ok(places)
+    }
+
+    /// Whom `own`, this device, has removed, but who is still a member of this version of the list. Nobody whom
+    /// only others have removed: that would be an own removal then, and count for those who do not trust that
+    /// member any more.
+    #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+    pub(crate) fn taken_out_elsewhere(
+        &self,
+        at: RevisionId,
+        own: &[u8; 32],
+    ) -> Result<BTreeSet<[u8; 32]>, StoreError> {
+        let chain = self.chain()?;
+        let removals = self.revoked.removals.iter().copied();
+        Ok(removals
+            .filter(|removal| chain.approver(*removal).is_some_and(|(by, _)| by == *own))
+            .filter(|removal| chain.ends_at(at, *removal))
+            .filter_map(|removal| chain.removed(removal))
+            .collect())
+    }
+
+    /// The member of the followed list which has let `key` in, directly or through others, in the version of the list
+    /// at `at`. None if it was in the followed list before, or is in neither.
+    #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+    pub(crate) fn let_in_by(
+        &self,
+        mut at: RevisionId,
+        key: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>, StoreError> {
+        let chain = self.chain()?;
+        let mut key = *key;
+        let mut by = None;
+        while let Some(admission) = chain.admission(at, &key)
+            && !chain.is_ancestor(admission, self.head)
+            && let Some(approver) = chain.approver(admission)
+        {
+            (key, at) = approver;
+            by = Some(key);
+        }
+        Ok(by)
     }
 
     /// What another device at this head needs to apply the removals from other branches which are in
     /// force here: them and the revisions which lead to them. If this device stands where the history
     /// splits, also everything which follows there, so that both judge the same ways on: one of them can turn
-    /// out to be none, and then the next split decides how far they go. These are at most
-    /// [`MAX_BRANCH_REVISIONS`]. Not what a device has signed which is out here, nor what follows that: it is no
-    /// way on for anybody who knows it.
+    /// out to be none, and then the next split decides how far they go. Not what a device has signed which is
+    /// out here, nor what follows that: it is no way on for anybody who knows it.
+    ///
+    /// If that is more than fits into a message, which takes several members that have filled their [`room`], the own
+    /// removals come first, and then the nearest ones.
     pub fn beside(&self) -> Result<Vec<&Revision>, StoreError> {
         let chain = self.chain()?;
+        let known: BTreeMap<RevisionId, &Revision> =
+            (self.revisions.iter().map(|known| (id_of(known), known))).collect();
+        let (shown, _) = self.told(&chain, MAX_TOLD_REMOVALS);
+        Ok(shown.iter().map(|id| known[id]).collect())
+    }
+
+    /// The removals from other branches which are in force here for this list, to be told with [`Self::beside`].
+    pub(super) fn in_force(&self) -> Result<Vec<RevisionId>, StoreError> {
+        Ok(self.told(&self.chain()?, MAX_TOLD_REMOVALS).1)
+    }
+
+    /// What is told with at most `most` changes, and at most so many removals which are in force. If there are more, all
+    /// those which are shown are named. The other device would count one which is not named after those which are, and
+    /// one of these can be the removal of its signer.
+    fn told(&self, chain: &Chain<'_>, most: usize) -> (BTreeSet<RevisionId>, Vec<RevisionId>) {
         let history: BTreeSet<RevisionId> = chain.lineage(self.head).collect();
-        let successors = successors(&self.revisions);
-        let ways_on = |from| self.ways_on(&chain, &successors, from);
-        let mut follows = ways_on(self.head);
-        let mut at = 0;
-        while let Some(from) = follows.get(at) {
-            follows.extend(ways_on(*from));
-            at += 1;
-        }
-        let removals = self.revoked.removals.iter().copied();
-        let wanted: BTreeSet<RevisionId> = removals
-            .filter(|id| chain.ends_at(self.head, *id))
-            .flat_map(|id| chain.lineage(id).take_while(|id| !history.contains(id)))
-            .chain(follows)
+        let sizes: BTreeMap<RevisionId, usize> = (self.revisions.iter())
+            .map(|known| (id_of(known), known.to_wire().len()))
             .collect();
-        let of_them = |revision: &&Revision| wanted.contains(&id_of(revision));
-        Ok(self.revisions.iter().filter(of_them).collect())
+        let to = |id| chain.lineage(id).take_while(|id| !history.contains(id));
+        let removals = self.revoked.removals.iter().copied();
+        let is_own = |id| chain.approver(id).is_some_and(|(by, _)| by == self.owner);
+        let mut removals: Vec<(bool, usize, RevisionId)> = removals
+            .filter(|id| chain.ends_at(self.head, *id))
+            .map(|id| (!is_own(id), to(id).count(), id))
+            .collect();
+        removals.sort();
+        let mut in_force: Vec<RevisionId> = removals.into_iter().map(|(_, _, id)| id).collect();
+        let all = successors(chain, chain.ids());
+        let follows = following(chain, &all, self.head, &self.revoked);
+        let mut shown: BTreeSet<RevisionId> = BTreeSet::new();
+        let mut size = 0;
+        for change in in_force.iter().copied().chain(follows) {
+            let new: Vec<RevisionId> = to(change).take_while(|id| !shown.contains(id)).collect();
+            let needed: usize = new.iter().map(|id| sizes[id]).sum();
+            if shown.len() + new.len() <= most
+                && size + needed <= MAX_BESIDE_HISTORIES * MAX_CHAIN_BYTES
+            {
+                size += needed;
+                shown.extend(new);
+            }
+        }
+        // This keeps the order otherwise.
+        in_force.sort_by_key(|id| !shown.contains(id));
+        in_force.truncate(most);
+        (shown, in_force)
     }
 
     /// The history of this device's head, oldest first. Other branches are left out.

@@ -64,7 +64,13 @@ fn shown(
     claimed: Option<&Revision>,
 ) -> ExchangeError {
     let claimed = claimed.or(history.last()).unwrap();
-    let script = [hello(by, claimed).to_wire(), batch(history), batch(beside)].concat();
+    let script = [
+        hello(by, claimed).to_wire(),
+        batch(history),
+        batch(beside),
+        in_force_message(&[]),
+    ]
+    .concat();
     let (from, all) = (introduction(member.seed), Contents::WithRemovals);
     let (input, output) = (&mut &script[..], &mut vec![]);
     meet_with(member.shared(), &key(by), from, all, input, output).unwrap_err()
@@ -131,6 +137,7 @@ fn nothing_is_sent_while_the_store_is_locked() {
         hello(OWNER, &story.removal).to_wire(),
         batch(&shown),
         batch(&[]),
+        in_force_message(&[]),
         message(TOLD),
     ]
     .concat();
@@ -146,6 +153,7 @@ fn nothing_is_sent_while_the_store_is_locked() {
         hello(LOST, last).to_wire(),
         batch(&[]),
         batch(&[]),
+        in_force_message(&[]),
         message(TOLD),
     ]
     .concat();
@@ -296,7 +304,14 @@ fn whoever_tells_shows_only_the_removal_and_the_change_before() {
     // The lost device claims everything it could to get more.
     let mut claim = hello(LOST, &later);
     claim.height = 0;
-    let script = [claim.to_wire(), batch(&known), batch(&[]), message(REFUSED)].concat();
+    let script = [
+        claim.to_wire(),
+        batch(&known),
+        batch(&[]),
+        in_force_message(&[]),
+        message(REFUSED),
+    ]
+    .concat();
     let mut sent = Vec::new();
     let all = Contents::WithRemovals;
     let answer = dismiss(
@@ -316,10 +331,11 @@ fn whoever_tells_shows_only_the_removal_and_the_change_before() {
     );
     assert_eq!(said.from.watermark, 0);
     assert_eq!(
-        receive_revisions(&mut sent),
+        receive_revisions(&mut sent, 1),
         Ok(vec![known.last().unwrap().clone(), removal.clone()])
     );
-    assert_eq!(receive_revisions(&mut sent), Ok(vec![]));
+    assert_eq!(receive_revisions(&mut sent, 1), Ok(vec![]));
+    assert_eq!(receive_in_force(&mut sent), Ok(vec![]));
     assert_eq!(sent, message(TOLD));
 
     // Not to another device or group.
@@ -330,7 +346,13 @@ fn whoever_tells_shows_only_the_removal_and_the_change_before() {
         (elsewhere, ExchangeError::OtherGroup),
     ] {
         let mut sent = Vec::new();
-        let script = [wrong.to_wire(), batch(&known), batch(&[])].concat();
+        let script = [
+            wrong.to_wire(),
+            batch(&known),
+            batch(&[]),
+            in_force_message(&[]),
+        ]
+        .concat();
         let result = dismiss(
             owner.shared(),
             ends,

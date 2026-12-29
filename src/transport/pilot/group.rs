@@ -37,7 +37,7 @@ pub(super) struct Member {
 pub(super) struct Standing {
     pub head: [u8; 32],
     /// See [`MembershipStore::entries`]. A removal on another branch takes trust away without moving
-    /// the head, and one which finds no room is stored without its revision.
+    /// the head.
     entries: usize,
     pub removal_generation: u64,
     /// Whom this device may connect to. Empty if it may connect to nobody, for example because it
@@ -298,7 +298,9 @@ fn refused(error: ExchangeError) -> Failure {
         ExchangeError::NothingNew => Failure::Transport,
         ExchangeError::InvalidMessage => Failure::Protocol,
         ExchangeError::OtherDevice => Failure::PeerRejected,
-        ExchangeError::Conflict | ExchangeError::TrustDiffers => Failure::MembershipConflict,
+        ExchangeError::Conflict | ExchangeError::LetsBackIn | ExchangeError::TrustDiffers => {
+            Failure::MembershipConflict
+        }
         ExchangeError::OtherGroup
         | ExchangeError::InvalidHistory
         | ExchangeError::UnknownHead
@@ -306,10 +308,7 @@ fn refused(error: ExchangeError) -> Failure {
         | ExchangeError::Removed
         | ExchangeError::PeerNotAMember
         | ExchangeError::RefusedByPeer
-        // The peer's revisions do not fit beside the stored ones.
-        | ExchangeError::Store(StoreError::Full | StoreError::TooManyBranches) => {
-            Failure::MembershipRefused
-        }
+        | ExchangeError::Store(StoreError::Full) => Failure::MembershipRefused,
         ExchangeError::Store(_) => Failure::Local,
     };
     eprintln!("GROUP MEMBERSHIP: {}", error.message());
@@ -323,6 +322,13 @@ pub(super) mod tests {
         Revision,
         store::tests::{self as members, OWNER, key, serial},
     };
+
+    #[test]
+    fn a_message_which_would_let_somebody_back_in_is_a_conflict_with_its_own_reason() {
+        let error = ExchangeError::LetsBackIn;
+        assert_eq!(refused(error), Failure::MembershipConflict);
+        assert_ne!(error.message(), ExchangeError::Conflict.message());
+    }
 
     fn history(devices: u8) -> Vec<Revision> {
         let mut history = vec![members::genesis()];

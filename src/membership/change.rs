@@ -31,6 +31,12 @@ pub enum ChangeError {
     Conflict,
     /// A device cannot remove itself.
     OwnDevice,
+    /// The device was removed already. To repeat that in the own version would let a change there take effect
+    /// which takes out somebody else.
+    OutAlready,
+    /// The device is not trusted here, but it is in the own version of the list, where it has taken out another member.
+    /// To remove it there would let that take effect. This one has let it in.
+    LetInBy([u8; 32]),
     /// This device may not make the change at its own head.
     Refused(Rejection),
     Store(StoreError),
@@ -44,6 +50,12 @@ impl ChangeError {
             Self::RandomUnavailable => "Secure random numbers are unavailable.",
             Self::Conflict => "The group has conflicting membership changes; nobody can be added.",
             Self::OwnDevice => "This is this device itself, which only another member can remove.",
+            Self::OutAlready => {
+                "That device was removed already, so it is out here; see 'group show'. Nothing was changed."
+            }
+            Self::LetInBy(_) => {
+                "That device is not in the list which this device follows, so it is not trusted here. A change which it has signed would take effect with its removal."
+            }
             Self::Refused(Rejection::SignerLacksRight) => {
                 "This device may not manage members of its group."
             }
@@ -123,8 +135,7 @@ impl JoinOffer {
             return Err(ChangeError::Conflict);
         }
         let body = chain.revision(head).ok_or(StoreError::InvalidState)?;
-        // The new device would trust everybody in the list. It could not be told of a removal which had no
-        // room here. An ordinary one in the list itself settles that.
+        // The new device would trust everybody in the list.
         if store.trusted_members()?.len() != body.members.len() {
             return Err(ChangeError::Conflict);
         }
@@ -214,35 +225,137 @@ pub(crate) fn join_body(
     Ok(body)
 }
 
-/// The body which takes `target` out of the list at [`MembershipStore::own_tip`]. Other versions of the list
-/// are no reason to refuse it: it is the common way to make all members agree on who is out. So `target` may
-/// also be one which another version has already put out here.
+/// A removal which this device can store, and what it comes to.
+#[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct Removal {
+    /// The version of the list from which the target is taken out.
+    pub parent: RevisionId,
+    /// The last one, after those for others which are out here already. Never empty.
+    pub revisions: Vec<Revision>,
+    /// Whom this device trusts once it follows the removal.
+    pub trusted: BTreeSet<[u8; 32]>,
+}
+
+/// Takes `target` out of the list. Other versions of the list are no reason to refuse it: it is the common way to
+/// make all members agree on who is out. So `target` may also be one which another version has already put out
+/// here.
 ///
 /// Nor is it one that this device stands before several of them. Otherwise a member could show two changes at
 /// once and nobody could remove it any more. The removal counts from the moment when it is stored, also if
 /// the device still cannot follow any of them after that.
+///
+/// **Nobody else gets lost, and nobody comes in whom a target which is trusted here has let in.** The place is the
+/// latest of [`MembershipStore::places_to_remove`] of which that is true. What others have changed on top of the own changes
+/// can wait for this removal: a key which the target has let in there could then take out this device, or
+/// others, also on a device which hears of both together. This is not guessed from the changes, but tried, with what
+/// the store would do. The last place is the followed list, where it is always true: the store has [`super::room`] for
+/// the removal, so that stands beside all other ways on. This device can then go on to it or to none, and it
+/// trusts whom it trusts now, without the target. What it could follow after that does not stop its own removal: see
+/// `lets_back_in` in the store.
+///
+/// A target which is not trusted here can only be taken out of the own version. Whom it has let in there stays in it.
+///
+/// An earlier version still lists whom this device has removed since, so these are taken out there again.
+///
+/// Nothing is stored by that, although the removal is signed already.
 #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
 pub(crate) fn removal(
     store: &MembershipStore,
-    own: [u8; 32],
+    identity: &DeviceIdentity,
     target: [u8; 32],
-) -> Result<RevisionBody, ChangeError> {
+) -> Result<Removal, ChangeError> {
+    let own = identity.public_key();
     if target == own {
         return Err(ChangeError::OwnDevice);
     }
     if !store.trusted_members()?.contains(&own) {
         return Err(ChangeError::Refused(Rejection::SignerNotAMember));
     }
+    let before = store.trusted_members()?;
+    let mut lets_back_in = false;
+    for parent in store.places_to_remove(&own, &target)? {
+        let revisions = removal_at(store, parent, identity, target)?;
+        // One which there is no room for would not count, and nobody would hear of it.
+        let after = store.trusted_after(&revisions);
+        if after == Err(StoreError::LetsBackIn) {
+            lets_back_in = true;
+            continue;
+        }
+        let Some(after) = after? else {
+            continue;
+        };
+        let is_good = |trusted: &BTreeSet<[u8; 32]>| {
+            let stays = |key: &[u8; 32]| *key == target || trusted.contains(key);
+            before.iter().all(stays) && !trusted.contains(&target)
+        };
+        let [at_once, trusted] = &after;
+        let new = at_once.union(trusted).copied();
+        let new: BTreeSet<[u8; 32]> = new.filter(|key| !before.contains(key)).collect();
+        let mut is_good = after.iter().all(is_good);
+        for key in &new {
+            is_good &= store.let_in_by(parent, key)? != Some(target);
+        }
+        if is_good {
+            let [_, trusted] = after;
+            return Ok(Removal {
+                parent,
+                revisions,
+                trusted,
+            });
+        }
+    }
+    // Then it is still trusted, or it is a member of the own version only.
+    if lets_back_in {
+        return Err(StoreError::LetsBackIn.into());
+    }
+    let by = store.let_in_by(store.own_tip(&own)?, &target)?;
+    Err(by.map_or(ChangeError::OutAlready, ChangeError::LetInBy))
+}
+
+/// The signed changes which take `target` out of the list at `parent`: the last one, after those for whoever was
+/// removed by this device and is still listed there.
+fn removal_at(
+    store: &MembershipStore,
+    parent: RevisionId,
+    identity: &DeviceIdentity,
+    target: [u8; 32],
+) -> Result<Vec<Revision>, ChangeError> {
+    let own = identity.public_key();
     let chain = store.chain()?;
-    let tip = store.own_tip(&own)?;
-    let parent = chain.revision(tip).ok_or(StoreError::InvalidState)?;
+    let mut body = chain
+        .revision(parent)
+        .cloned()
+        .ok_or(StoreError::InvalidState)?;
+    let mut revisions = Vec::new();
+    for gone in store.taken_out_elsewhere(parent, &own)? {
+        if gone != target && body.members.iter().any(|member| member.key == gone) {
+            body = without(store.group(), &body, own, gone)?;
+            revisions.push(sign_alone(body.clone(), identity)?);
+        }
+    }
+    let last = without(store.group(), &body, own, target)?;
+    revisions.push(sign_alone(last, identity)?);
+    Ok(revisions)
+}
+
+/// The body which takes `target` out after `parent`.
+fn without(
+    group: GroupId,
+    parent: &RevisionBody,
+    own: [u8; 32],
+    target: [u8; 32],
+) -> Result<RevisionBody, ChangeError> {
     let mut members = parent.members.clone();
     members.retain(|member| member.key != target);
+    let parent_id = parent
+        .id()
+        .map_err(|_| ChangeError::Store(StoreError::InvalidState))?;
     let body = RevisionBody {
         kind: RevisionKind::Remove,
-        group: Some(store.group()),
+        group: Some(group),
         height: parent.height.saturating_add(1),
-        parents: vec![tip],
+        parents: vec![parent_id],
         entropy: None,
         pairing_request: [0; 16],
         pairing_binding: [0; 32],

@@ -69,13 +69,17 @@ fingerprint and one device label.
   (`membership_conflict`), and there is no command to repair that yet.
 - **A removal counts on the other side of such a split as well**, if the device which has signed it is
   trusted there when the removal arrives. It then stays in force, also when that device is removed
-  later: whoever was removed comes back only by a new pairing. What a device signs after it was
+  later: whoever was removed comes back only by a new pairing. There is
+  [one gap](#a-removal-which-does-not-count-yet). What a device signs after it was
   removed has no effect where that is known: nobody follows a change of the list which it has approved.
   `group show` names the members which are out for this reason. See [who trusts whom after a split](#who-trusts-whom-after-a-split).
 - `group show` prints what **this** computer has stored. It does not ask the other one.
 - Unless a device was added with `--manage-members no`, it will be able to add and remove members
   itself, and the others will accept that without being asked.
 - Rights cannot be changed, and a device cannot leave yet. A member can [remove it](#removing-a-device).
+- After 928 changes a group takes no more devices. What is left of the 1,024 which a list can have is for
+  removing every other member. All members have to follow the same
+  rule, so one which runs an older build and adds a device after that is on its own.
 - Two groups cannot be merged; a device in a group cannot join another one.
 
 ## From an approved pair to a group
@@ -115,8 +119,10 @@ our-clipboard group remove DEVICE
 our-clipboard client run --group ...
 ```
 
-`DEVICE` is the full fingerprint from `group show`, or a label if only one member has it. The command
-shows the exact member list which results, and asks. It needs no connection and nobody else's approval.
+`DEVICE` is the full fingerprint from `group show`, or a label if only one member has it. If this computer has
+changed the list but cannot go on to its own version, the members of that version count as well, which
+`group show` does not list. The fingerprint always works. The command shows the exact member list which
+results, and asks. It takes out nobody else. It needs no connection and nobody else's approval.
 So it also works for a computer which is lost or switched off.
 
 - **From this moment this computer has no connection to the removed device.** It sends it no text, applies
@@ -132,32 +138,46 @@ So it also works for a computer which is lost or switched off.
   it cannot check the way there; it then says so at each start, and its own list stays as it is.
   A group of which only one device is left has no client which could tell it.
 - If the device was paired again and the member had not heard of that, it is the member which learns it.
-- The device returns only by a new pairing.
+- The device returns only by a new pairing, apart from [one gap](#a-removal-which-does-not-count-yet). Any member
+  which is still trusted and may add devices can do that. **So look through `group show` after removing a lost or
+  hostile device, and also remove every other device of the same owner.** Otherwise that one can bring it back.
 - If two members change the list without knowing of each other's change, the group splits, as when two members
-  [add devices](#what-joining-means). A removal still counts on both sides.
+  [add devices](#what-joining-means). A removal still counts on both sides. That also happens if two members remove
+  the same device before their computers have met. **So remove it on one computer**, and let the others meet that one.
 - No device can remove itself, and one which may not manage members can remove nobody.
 - **No member can prevent its removal by changing the list as well.** If more than one change of the same list is
   known, nobody chooses between them, and this device stays at that list. The removal counts nevertheless,
-  here and on every member which hears of it. `group remove` then says that the list still names the device, and
+  here and on every member which hears of it, unless that one
+  [refuses the message](#who-trusts-whom-after-a-split). `group remove` then says that the list still names the device, and
   `group show` who has signed the other changes. If that was another device of the same owner, remove that
   one as well, **on this same computer**: then the list goes on. If the changes are by members which you trust, the
   group has split.
+- **Others can have changed the own version of the list since.** A key which the removed device has let in there could
+  take out this computer or other members as soon as this one goes on. So the command first tries what the removal
+  would come to. If somebody else would be lost, it starts from an earlier version, and leaves the later changes
+  behind. It does the same if the removed device was trusted here and would leave a device which it has let in. A member
+  which had already followed those changes is then on the other side of a split, which only a new group ends.
+- **A device which others have let in only in the own version of the list is not trusted here yet.** It can be taken out
+  only there, and a device which it has let in stays in that version: remove that one as well. If it cannot be
+  removed there without losing somebody, the command names the member which has let it in. If you do not trust that
+  one either, remove it: then both are left behind.
 - **If another member has removed the second one**, the list does not go on, since two changes by members
   follow it now. Both devices are out, the others still share text, and further devices can be removed.
 - **Once a device knows of two versions of the list, it can add nobody**, also after a removal has settled which
   one it follows. If the group needs another device after that, or a removed one again, it has to be a new
   group: go on as [below](#if-a-group-cannot-go-on).
-- After 928 changes a group takes no more devices. What is left of the 1,024 which a computer keeps is for
-  removing every other member and for other versions of the list. All members have to follow the same
-  rule, so one which runs an older build and adds a device after that is on its own.
 
 ## If a group cannot go on
 
-An update can add a rule for changes of the list: no device is added after 928 changes, a join
-carries no leave notice, and a removal at most one. Normal use never broke these rules. A member with a
-modified program could, and an earlier version accepted that. Every command then says that an earlier version
-accepted a change which is not allowed any more. The data is not damaged. The change cannot be left
-out either: a device which was removed after it could be trusted again.
+Every command says so in two cases, and changes nothing. The data is not damaged.
+
+- **An earlier version has removed a device without room to keep the removal.** It could do that if it knew too many
+  versions of the list. This version keeps every removal which is in force. It cannot go on without that one: the
+  device would be trusted again.
+- **An earlier version accepted a change which is not allowed any more.** An update can add a rule for changes of the
+  list: no device is added after 928 changes, a join carries no leave notice, and a removal at most one. Normal use
+  never broke these rules, but a member with a modified program could. The change cannot be left out either: a device
+  which was removed after it could be trusted again.
 
 The group shares nothing any more on this computer, and it needs a new one:
 
@@ -165,7 +185,7 @@ The group shares nothing any more on this computer, and it needs a new one:
    `membership` and the file `membership.state`. **Keep everything else**, above all the identity.
 2. Do the same on the other computers of the group. None of them is told. One which still runs an earlier
    version goes on trusting the others.
-3. Create a new group, and pair the devices again.
+3. Create a new group, and pair the devices again, without one which was removed.
 
 ## If a join is interrupted
 
@@ -193,19 +213,38 @@ does not take this one again, and the place in the group stays occupied, until a
 ## Who trusts whom after a split
 
 A device keeps to its own side of a split, but a removal on the other side can still take away its trust.
-It stores each removal together with whether it has applied it, because the order cannot be told later:
+It stores each removal together with whether it has applied it, because the order cannot be told later. The table is about
+devices of the list which this device follows, and [the next section](#a-removal-which-does-not-count-yet) about all others:
 
 | This device learns | The removed device |
 | --- | --- |
 | of the removal, and later that the one who signed it was removed | stays out, also if that one is paired again |
 | of both in one step | is out |
+| of both in one step, from a member which had heard of the removal too late | stays a member here as well |
 | of the removal after it knew that the one who signed it was removed | stays a member here |
 | of the removal after the removed device was removed here as well and paired again | stays a member; the removal meant its earlier membership |
 | of the removal after the removed device has let itself in again, with another key of its own | is out |
 | of the removal only after the one who signed it was removed and paired again | stays a member here; the removal was signed in a membership which had ended |
 
-- A removal which finds no room, because there are too many versions of the list already, is not
-  kept, but still applied. What else the other device has to say counts as usual.
+- **Nobody can use up the room for a removal.** Any member which may manage members can sign as many
+  versions of the list as it likes. A computer keeps up to 64 such changes for each member, and beside
+  them the removals which that member has made, with all changes on which they build. Changes by a
+  device which is not in the followed list count for the member which has let it in. What does not fit
+  is dropped, as if it had never been shown. It takes nothing from the other members of that list. For each
+  device of that list which is out, one removal stays in any case, and a second one if the first one builds on a change by
+  that device. If a computer sees that somebody could come back all the same because a removal finds no room any more, it
+  refuses the whole message and stores nothing of it (`membership_conflict`). It does not see
+  [one rare case](#a-removal-which-does-not-count-yet). Only a modified program can make a list of more than five devices.
+  Then a removal which another member has made very many changes away from the common list (over 850 with
+  6 devices, over 160 with 32) is not accepted. The same removal made on this computer always is.
+- **A refused message can hold the removal of the very member which has filled the rooms.** This computer then goes on trusting
+  that member, and the message comes again at each meeting. Look at `group show` on the other computer, the one whose
+  message is refused, and remove there whoever is named under `STOPPED here`. **Do not repeat the removal on this computer**:
+  it works here, but then the group has split.
+- **A member with a modified program can still split the group with removals.** If it signs those of several devices, with
+  more than 1,024 changes altogether, not all of them fit. A computer keeps those which it has accepted, and refuses the
+  others, with all other new removals signed by the same device for which there is no room. Computers which have heard of
+  them in another order then trust different devices, and share nothing with each other (`membership_conflict`).
 - **While the removal is on another branch, a new pairing needs an independent approver**: a member
   which does not owe its membership, directly or through other pairings, to the membership that was
   removed. Where the removal is in the device's own history, that history already decides who is a member.
@@ -215,15 +254,42 @@ It stores each removal together with whether it has applied it, because the orde
   before stays behind in the same way, with everything that builds on it: whoever had followed it before
   hearing of the removal is on the other side of a split then.
 - **A device which the removed one had added in time stays a member**, also if it is only another key of the
-  same owner. It cannot override the removal on another branch. Look at the list after a removal, and
-  remove such a device as well.
+  same owner. It cannot override the removal while that is on another branch, but it is a member like any other: once the
+  removal is in the list, it can pair the removed one again if it has the right to add devices. **Whoever removes
+  a lost or hostile device has to look through `group show` and also remove every other device of the same
+  owner. Otherwise that one can bring it back.**
 - **Two devices with the same member list can therefore trust different devices**, if one had heard of a
   removal in time and the other one had not. Nobody can tell afterwards which of the two is right. They
   then share nothing with each other (`membership_conflict`), because the one would pass on the text of the
   other to the device in question. Each goes on with the members which agree with it.
 - A member list which was stored by an earlier version of this application is converted when it is first
   opened. The removals which are in force at that moment stay so. The earlier version then
-  refuses to open it.
+  refuses to open it. There is one
+  exception: see [If a group cannot go on](#if-a-group-cannot-go-on).
+
+### A removal which does not count yet
+
+A computer which knows two ways on from its list stays before them. If it then hears of the removal of a device which
+is only in another version of the list, it keeps that removal, but the removal does not count yet. **It can lose its effect**
+before the computer goes on to that version:
+
+- if a member with a modified program has signed more than about 60 changes, because the removal may then be dropped,
+- or if the device which has signed the removal is removed itself in the version which counts first.
+
+The computer can then trust the removed device again when it goes on, and give it text. All known ways to bring this
+about need a modified program with a key which was a member with the right to change the list. A removal in the list which
+a computer follows is not affected. Nor is one of a device which that list names, with one exception.
+
+**The exception is a removal which ends only a later membership of such a device**, one which the followed list has not
+reached: the device was removed, paired again, and removed again. If the computer knows the first removal as well, the
+device is out for that reason, and the second one can be dropped for lack of room without being noticed. When
+the computer goes on to the new pairing, it trusts the device until it next meets a member which knows the second removal.
+The only known way needs a list of six devices, made with a modified program, two keys of the thief, and a new
+pairing of the device before it was lost.
+
+**A device which has left the followed list can come back in a similar way.** The list says that it is out, but a removal
+by another member on another branch can then be dropped for lack of room. That one would also have ruled out a new
+pairing by a key which the device had let in. So remove every other device of the same owner as well.
 
 ## Limits
 

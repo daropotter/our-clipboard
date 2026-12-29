@@ -3,8 +3,10 @@ use crate::freshness::STATE_TEST_LOCK;
 use StoreError as E;
 use std::{cell::Cell, sync::MutexGuard};
 
+mod crowded;
 mod removals;
 mod returns;
+pub(crate) mod rooms;
 
 const HELPER_PROFILE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_PROFILE";
 const HELPER_MODE: &str = "OUR_CLIPBOARD_TEST_MEMBERSHIP_MODE";
@@ -35,7 +37,7 @@ pub(crate) const OWNER: u8 = 1;
 pub(crate) fn sign(body: RevisionBody) -> Revision {
     // Deriving a key takes longer than signing with it.
     static SEEDS: std::sync::LazyLock<BTreeMap<[u8; 32], u8>> =
-        std::sync::LazyLock::new(|| (1..=100).map(|seed| (key(seed), seed)).collect());
+        std::sync::LazyLock::new(|| (1..=255).map(|seed| (key(seed), seed)).collect());
     let signatures = body
         .signers
         .iter()
@@ -293,71 +295,40 @@ fn the_head_stops_where_two_successors_arrive_together() {
 }
 
 #[test]
-fn branch_limits_and_the_chain_limit_are_enforced() {
+fn only_so_many_changes_beside_the_history_are_kept_for_one_member() {
     let _serial = serial();
     let (directory, history) = populated();
     let mut store = open(directory.path()).unwrap();
-    // Seven other branches beside the own head.
-    let others: Vec<_> = (10..17)
-        .map(|new| join(&history[0], OWNER, new, false))
+    let elsewhere = |new| join(&history[0], OWNER, new, false);
+    let others: Vec<_> = (10..10 + room::MAX_BRANCH_REVISIONS as u8)
+        .map(elsewhere)
         .collect();
     store.append(&others).unwrap();
-    assert_eq!(
-        store.append(&[join(&history[0], OWNER, 30, false)]),
-        Err(E::TooManyBranches)
-    );
-    // Extending one of them up to the revision limit of the branches is allowed, not past it.
-    let mut tip = others[0].clone();
-    let mut extension = Vec::new();
-    for round in 0..MAX_BRANCH_REVISIONS - others.len() {
-        tip = if round % 2 == 0 {
-            join(&tip, OWNER, 20, false)
-        } else {
-            remove(&tip, OWNER, 20)
-        };
-        extension.push(tip.clone());
-    }
-    store.append(&extension).unwrap();
-    let saved = state(&store);
-    assert_eq!(
-        store.append(&[join(&tip, OWNER, 21, false)]),
-        Err(E::TooManyBranches)
-    );
-    assert_eq!(state(&store), saved);
-    // The own branch is not a side branch.
+    let everything = history.len() + others.len();
+    assert_eq!(store.revisions().unwrap().len(), everything);
+    // Further ones are no error, but change nothing about how many there are. Which ones stay does not depend on
+    // what came first.
+    let more: Vec<_> = (100..110).map(elsewhere).collect();
+    store.append(&more).unwrap();
+    let kept = state(&store);
+    assert_eq!(kept.1.len(), everything);
+    let elsewhere = profile();
+    let mut other = create(elsewhere.path(), &history).unwrap();
+    other.append(&more).unwrap();
+    other.append(&others).unwrap();
+    assert_eq!(state(&other), kept);
+    // Nor does one which follows one of them.
+    let after = join(&others[0], OWNER, 20, false);
+    store.append(&[others[0].clone(), after]).unwrap();
+    assert_eq!(state(&store), kept);
+    // The own history is not beside itself.
     store.append(&[remove(&history[2], OWNER, 3)]).unwrap();
+    assert_eq!(store.revisions().unwrap().len(), everything + 1);
     drop(store);
-    open(directory.path()).unwrap();
-
-    let many = vec![history[0].clone(); MAX_REVISIONS + 1];
     let mut store = open(directory.path()).unwrap();
+
+    let many = vec![history[0].clone(); MAX_CHAIN_REVISIONS + 1];
     assert_eq!(store.append(&many), Err(E::Full));
-}
-
-/// Stands in for a full history; building a real one is the chain's test, and slow. The real history stays
-/// as it is, with every parent of what is offered next. Only copies of its first revision follow. So nothing
-/// is missing, and the number alone is the reason to refuse. Returns the real history.
-fn fill(store: &mut MembershipStore) -> Vec<Revision> {
-    let real = store.revisions.clone();
-    let copies = std::iter::repeat_n(real[0].clone(), MAX_REVISIONS - real.len());
-    store.revisions.extend(copies);
-    assert!(store.revisions.starts_with(&real) && store.revisions.len() == MAX_REVISIONS);
-    assert!(store.chain().unwrap().missing().is_empty());
-    real
-}
-
-#[test]
-fn a_full_history_takes_nothing_more() {
-    let _serial = serial();
-    let (directory, history) = populated();
-    let mut store = open(directory.path()).unwrap();
-    fill(&mut store);
-    assert_eq!(store.append(&[remove(&history[2], OWNER, 3)]), Err(E::Full));
-    drop(store);
-    assert_eq!(
-        open(directory.path()).unwrap().head(),
-        Ok(id_of(&history[2]))
-    );
 }
 
 #[test]
@@ -413,6 +384,14 @@ pub(super) fn crash_point() {
             left.checked_sub(1).unwrap_or_else(|| std::process::abort()),
         ));
     }
+}
+
+thread_local! {
+    /// How much this thread writes, in histories. What is read stays the same.
+    static STORED_HISTORIES: Cell<usize> = const { Cell::new(MAX_STORED_HISTORIES) };
+}
+pub(super) fn stored_histories() -> usize {
+    STORED_HISTORIES.get()
 }
 
 /// Does nothing unless started by [`helper`].
@@ -550,7 +529,9 @@ fn a_damaged_record_is_refused() {
 fn damaged_rows_and_unknown_versions_are_refused() {
     let _serial = serial();
     for (statement, error) in [
+        // Never in use.
         ("PRAGMA user_version=3", E::UnsupportedVersion),
+        ("PRAGMA user_version=5", E::UnsupportedVersion),
         ("PRAGMA user_version=0", E::UnsupportedVersion),
         ("DROP TABLE local", E::InvalidState),
         ("DROP TABLE revisions", E::InvalidState),
