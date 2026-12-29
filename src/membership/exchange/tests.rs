@@ -575,3 +575,41 @@ impl Write for Announced {
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 }
+
+/// A member shows one batch of a single line after the other. The first one is allowed at most, so that a device
+/// which has taken it can still show its whole history to the others.
+#[test]
+fn no_member_can_make_the_history_too_long_for_the_others() {
+    let _serial = serial();
+    let base = with(pair(), |head| join(head, OWNER, 4, true));
+    // As large as it can be, with notices which nobody needs.
+    let padded = |revision: Revision| {
+        let mut body = revision.body().clone();
+        body.leave_notices = largest(&base[1]).body().leave_notices.clone();
+        sign(body)
+    };
+    let refused = Err(ExchangeError::InvalidHistory);
+    for (count, is_padded, results) in [
+        (900, false, [Ok(()), refused]),
+        (440, true, [refused, refused]),
+    ] {
+        let mut a = Device::new(OWNER, &base);
+        let mut tip = base[2].clone();
+        for expected in results {
+            let mut line = Vec::new();
+            for at in 0..count {
+                let next = match at % 2 {
+                    0 => join(&tip, PEER, 3, false),
+                    _ => remove(&tip, PEER, 3),
+                };
+                tip = if is_padded { padded(next) } else { next };
+                line.push(tip.clone());
+            }
+            let script = [hello(PEER, &tip).to_wire(), batch(&line), at(id(&tip))].concat();
+            assert_eq!(a.against(PEER, &script).0.map(|_| ()), expected);
+            let mut other = Device::new(4, &base);
+            let (one, two) = run(&mut a, &mut other);
+            assert_eq!(one.unwrap(), two.unwrap());
+        }
+    }
+}

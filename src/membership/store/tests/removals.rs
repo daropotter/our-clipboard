@@ -556,6 +556,22 @@ fn a_crash_leaves_a_removal_with_its_effect_or_not_at_all() {
     }
 }
 
+/// Also if everybody is trusted everywhere: the other side could not learn of the new device.
+#[test]
+fn nobody_can_be_added_while_the_history_is_split() {
+    let _serial = serial();
+    let fork = fork();
+    let directory = profile();
+    let mut store = create(directory.path(), &fork.history).unwrap();
+    let offer = |store: &_| JoinOffer::new(store, key(OWNER), NO_RIGHTS).map(|_| ());
+    store.append(std::slice::from_ref(&fork.ours)).unwrap();
+    assert_eq!(offer(&store), Ok(()));
+    let base = fork.history.last().unwrap();
+    store.append(&[join(base, OWNER, 9, false)]).unwrap();
+    assert!(store.revoked().unwrap().is_empty());
+    assert_eq!(offer(&store), Err(ChangeError::Conflict));
+}
+
 /// No room for a branch is no reason to go on trusting whom it removes.
 #[test]
 fn a_removal_takes_effect_although_there_is_no_room_for_it() {

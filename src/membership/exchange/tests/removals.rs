@@ -452,6 +452,33 @@ fn a_device_is_removed_although_the_history_splits_after_the_common_list() {
     }
 }
 
+/// The removal leaves only one way on from the split, and one of the devices did not know that way. It is told
+/// all of it at once, so that both stand at the same change afterwards.
+#[test]
+fn a_split_which_a_removal_settles_is_over_after_one_meeting() {
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let removal = remove(history.last().unwrap(), FRIEND, LOST);
+    let history = with(history, |head| join(head, OWNER, 5, false));
+    let base = history.last().unwrap();
+    let by_lost = join(base, LOST, 6, false);
+    let way_on = join(base, OWNER, 7, false);
+    let further = join(&way_on, OWNER, 8, false);
+    for knows_more in [0, 1] {
+        let mut devices = [OWNER, PEER].map(|seed| Device::new(seed, &history));
+        let both = [by_lost.clone(), way_on.clone(), further.clone()];
+        devices[knows_more].store().append(&both).unwrap();
+        devices[1 - knows_more].learns(&[&removal]);
+        let [a, b] = &mut devices;
+        let (at_a, at_b) = run_with(Contents::WithRemovals, a, b);
+        assert!(at_a.is_ok() && at_b.is_ok());
+        assert_eq!(a.stored_head(), id(&further));
+        assert_eq!(b.stored_head(), id(&further));
+        assert!(!a.trusts(LOST) && !b.trusts(LOST));
+    }
+}
+
 /// Two keys of one owner have each shown a change with one more device. Where the second one is removed decides
 /// whether the list goes on. The devices of that owner are out in any case, and those new ones never get in.
 #[test]
@@ -510,5 +537,79 @@ fn the_second_key_has_to_be_removed_on_the_same_device() {
             let offer = change::JoinOffer::new(device.store(), key(seed), rights);
             assert_eq!(offer.err(), Some(change::ChangeError::Conflict));
         }
+    }
+}
+
+/// Only what takes the target or this device out is left behind. A change by an honest member is built on, or the
+/// two would never agree again.
+#[test]
+fn a_second_removal_follows_what_an_honest_member_has_added_to_the_first_one() {
+    const SPARE: u8 = 9;
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, LOST, SPARE, true));
+    let history = with(history, |head| join(head, OWNER, FRIEND, true));
+    let base = history.last().unwrap();
+    let ways = [(LOST, 20), (SPARE, 21)].map(|(by, new)| join(base, by, new, false));
+    let [mut owner, mut friend] = [OWNER, FRIEND].map(|seed| Device::new(seed, &history));
+    owner.store().append(&ways).unwrap();
+    assert!(!removes(&mut owner, LOST));
+    // The friend hears of the removal only, and adds a device.
+    let own = owner.store().own_tip(&key(OWNER)).unwrap();
+    let known = owner.store().revisions().unwrap();
+    let removal = known.iter().find(|r| id(r) == own).unwrap().clone();
+    let added = join(&removal, FRIEND, 30, false);
+    friend.learns(&[&removal, &added]);
+    // They stand at different heads until the second key is out.
+    let _ = run_with(Contents::WithRemovals, &mut owner, &mut friend);
+    assert_eq!(owner.store().own_tip(&key(OWNER)), Ok(id(&added)));
+    assert!(removes(&mut owner, SPARE));
+    assert!(meet_all(&mut owner, &mut friend));
+    assert_eq!(owner.stored_head(), friend.stored_head());
+    for device in [&mut owner, &mut friend] {
+        let trusted = device.store().trusted_members().unwrap();
+        assert_eq!(trusted, [OWNER, PEER, FRIEND, 30].map(key).into());
+    }
+}
+
+/// The usual way back: everybody follows the removal, and then any trusted member with the right pairs the device
+/// again. That can also be one which the removed device had let in.
+#[test]
+fn any_trusted_member_can_pair_a_removed_device_again() {
+    let _serial = serial();
+    let history = with(pair(), |head| join(head, OWNER, LOST, true));
+    let history = with(history, |head| join(head, LOST, FRIEND, true));
+    let removal = remove(history.last().unwrap(), OWNER, LOST);
+    for approver in [OWNER, PEER, FRIEND] {
+        let mut devices = [OWNER, PEER, FRIEND].map(|seed| Device::new(seed, &history));
+        let all_meet = |devices: &mut [Device; 3]| {
+            for (one, other) in [(0, 1), (0, 2), (1, 2), (0, 1), (0, 2)] {
+                let [a, b] = devices.get_disjoint_mut([one, other]).unwrap();
+                assert!(meet_all(a, b));
+            }
+        };
+        devices[0].learns(&[&removal]);
+        all_meet(&mut devices);
+        assert!(devices.iter_mut().all(|device| !device.trusts(LOST)));
+        let back = join(&removal, approver, LOST, false);
+        for device in &mut devices {
+            if device.seed == approver {
+                device.learns(&[&back]);
+            }
+        }
+        all_meet(&mut devices);
+        for device in &mut devices {
+            assert_eq!(device.stored_head(), id(&back));
+            assert!(
+                [OWNER, PEER, FRIEND, LOST]
+                    .iter()
+                    .all(|seed| device.trusts(*seed))
+            );
+        }
+        let mut lost = Device::new(
+            LOST,
+            &with(with(history.clone(), |_| removal.clone()), |_| back.clone()),
+        );
+        assert!(meet_all(&mut devices[0], &mut lost));
     }
 }
