@@ -150,7 +150,24 @@ pub(crate) fn describe(local: &LocalGroup, own: &[u8; 32]) -> Result<String, Sto
         body.height,
         member_lines(&body.members, own, None),
     );
-    text.push_str(&removed_elsewhere(&body.members, &trusted));
+    let left: Vec<_> = store.departed()?;
+    let others: Vec<Member> = (body.members.iter())
+        .filter(|member| left.iter().all(|notice| notice.device != member.key))
+        .cloned()
+        .collect();
+    text.push_str(&removed_elsewhere(&others, &trusted));
+    if !left.is_empty() {
+        let ends = &store.revoked()?.left;
+        let is_last_known = |notice: &&LeaveNotice| {
+            let last = ends.get(&notice.admitted_at);
+            last.is_some_and(Option::is_some)
+        };
+        let is_clear = left.iter().all(is_last_known);
+        write!(text, "\n{}", departures(left)).expect("String write cannot fail");
+        if !is_clear {
+            write!(text, "\n{STILL_COUNTS}").expect("String write cannot fail");
+        }
+    }
     text.push_str(&undecided(store, &body.members, own)?);
     Ok(text)
 }
@@ -178,6 +195,18 @@ fn undecided(
         }
     }
     Ok(text)
+}
+/// Only if one of them has named a last change which is not known here: see [`super::chain::Revoked::left`]. If it is, nothing
+/// that the device has signed later counts.
+const STILL_COUNTS: &str = "Until then a change of the list which its key signs can still count. If that computer was lost or given away, take it out now with 'group remove'.";
+/// Who has left, and that the next change says so in the list.
+pub(crate) fn departures<'a>(notices: impl IntoIterator<Item = &'a LeaveNotice>) -> String {
+    let mut text = "LEFT the group; the next change takes it out of the list as well:".to_owned();
+    for notice in notices {
+        let fingerprint = DeviceId::from_public_key(&notice.device).fingerprint();
+        write!(text, "\n  {fingerprint}").expect("String write cannot fail");
+    }
+    text
 }
 /// Who is out although this list names it.
 fn removed_elsewhere(members: &[Member], trusted: &BTreeSet<[u8; 32]>) -> String {
@@ -306,7 +335,8 @@ fn remove(
         })?;
         // It can have members which the followed list does not have yet.
         let parent = list(Ok(removal.parent))?;
-        let body = (removal.revisions.last()).ok_or(StoreError::InvalidState.message())?;
+        let (body, before) =
+            (removal.revisions.split_last()).ok_or(StoreError::InvalidState.message())?;
         let body = body.body();
         let label = |members: &[Member], key: &[u8; 32]| {
             let member = members.iter().find(|member| member.key == *key);
@@ -343,6 +373,13 @@ fn remove(
             member_lines(&body.members, &own, None),
             removed_elsewhere(&body.members, &removal.trusted),
         );
+        let left = before.iter();
+        let mut left = left
+            .flat_map(|revision| &revision.body().leave_notices)
+            .peekable();
+        if left.peek().is_some() {
+            shown.push_str(&format!("\n{}", departures(left)));
+        }
         // Only the one which has let this device in could have told the others about it.
         let followed = store.head().map_err(|e| e.message())?;
         let admission = chain.admission(followed, &own);

@@ -18,6 +18,16 @@ fn put_text(bytes: &mut Vec<u8>, text: &str) {
     bytes.extend(text.as_bytes());
 }
 
+pub(super) fn encode_notice(notice: &LeaveNotice) -> Vec<u8> {
+    let mut bytes = NOTICE_MAGIC.to_vec();
+    bytes.extend(notice.group.0);
+    bytes.extend(notice.device);
+    bytes.extend(notice.admitted_at.0);
+    bytes.extend(notice.last_head.0);
+    bytes.extend(notice.signature);
+    bytes
+}
+
 /// The caller has validated the body.
 pub(super) fn encode(body: &RevisionBody) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -46,12 +56,7 @@ pub(super) fn encode(body: &RevisionBody) -> Vec<u8> {
     }
     put_count(&mut bytes, body.leave_notices.len());
     for notice in &body.leave_notices {
-        bytes.extend(NOTICE_MAGIC);
-        bytes.extend(notice.group.0);
-        bytes.extend(notice.device);
-        bytes.extend(notice.admitted_at.0);
-        bytes.extend(notice.last_head.0);
-        bytes.extend(notice.signature);
+        bytes.extend(encode_notice(notice));
     }
     put_count(&mut bytes, body.signers.len());
     for signer in &body.signers {
@@ -115,6 +120,19 @@ impl<'a> Reader<'a> {
     }
 }
 
+fn parse_notice(reader: &mut Reader<'_>) -> Result<LeaveNotice, MembershipError> {
+    if reader.take::<5>()? != *NOTICE_MAGIC {
+        return Err(MembershipError::InvalidEncoding);
+    }
+    Ok(LeaveNotice {
+        group: GroupId(reader.take()?),
+        device: reader.take()?,
+        admitted_at: RevisionId(reader.take()?),
+        last_head: RevisionId(reader.take()?),
+        signature: reader.take()?,
+    })
+}
+
 fn parse(reader: &mut Reader<'_>) -> Result<RevisionBody, MembershipError> {
     if reader.take::<4>()? != *MAGIC {
         return Err(MembershipError::InvalidEncoding);
@@ -139,18 +157,7 @@ fn parse(reader: &mut Reader<'_>) -> Result<RevisionBody, MembershipError> {
             label: r.text(MAX_LABEL_BYTES)?,
         })
     })?;
-    let leave_notices = reader.list(MAX_LEAVE_NOTICES, |r| {
-        if r.take::<5>()? != *NOTICE_MAGIC {
-            return Err(MembershipError::InvalidEncoding);
-        }
-        Ok(LeaveNotice {
-            group: GroupId(r.take()?),
-            device: r.take()?,
-            admitted_at: RevisionId(r.take()?),
-            last_head: RevisionId(r.take()?),
-            signature: r.take()?,
-        })
-    })?;
+    let leave_notices = reader.list(MAX_LEAVE_NOTICES, parse_notice)?;
     let signers = reader.list(MAX_SIGNERS, |r| r.take())?;
     let body = RevisionBody {
         kind,
@@ -209,4 +216,12 @@ pub(super) fn decode_signed(
     reader.finish()?;
     require_canonical(&body, &bytes[..body_end])?;
     Ok((body, signatures))
+}
+
+/// Every field has a fixed length, so there is only one encoding.
+pub(super) fn decode_notice(bytes: &[u8]) -> Result<LeaveNotice, MembershipError> {
+    let mut reader = start(bytes)?;
+    let notice = parse_notice(&mut reader)?;
+    reader.finish()?;
+    Ok(notice)
 }

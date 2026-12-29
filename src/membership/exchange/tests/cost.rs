@@ -42,6 +42,7 @@ fn the_largest_message_is_judged_in_few_steps() {
         batch(&first),
         batch(&beside),
         in_force_message(&[]),
+        notices_message(&[]),
     ]
     .concat();
     let (own, all) = (introduction(OWNER), Contents::WithRemovals);
@@ -88,6 +89,7 @@ fn a_removed_device_causes_little_work_each_time() {
         batch(&first),
         batch(&beside),
         in_force_message(&[]),
+        notices_message(&[]),
         message(TOLD),
     ]
     .concat();
@@ -119,7 +121,7 @@ fn removals_without_room_are_refused_in_few_steps() {
         // The peer says that it stands where this device does.
         let claimed = (id(history.last().unwrap()), &[][..]);
         for _ in 0..2 {
-            let work = || device.store().append_claimed((&far, &beside), claimed);
+            let work = || device.store().append_claimed((&far, &beside, &[]), claimed);
             steps::at_most(FEW_STEPS, work).0.unwrap();
         }
         // It follows the history all the same, and has taken the removals for which there is room.

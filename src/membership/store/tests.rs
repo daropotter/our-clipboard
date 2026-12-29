@@ -4,6 +4,7 @@ use StoreError as E;
 use std::{cell::Cell, sync::MutexGuard};
 
 mod crowded;
+mod notices;
 mod removals;
 mod returns;
 pub(crate) mod rooms;
@@ -93,6 +94,18 @@ pub(crate) fn join(parent: &Revision, by: u8, new: u8, manages: bool) -> Revisio
     body.members.sort_by_key(|member| member.key);
     body.signers = vec![key(by), key(new)];
     body.signers.sort();
+    sign(body)
+}
+/// The notice of a device which was added at `admitted` and knows `head`.
+pub(crate) fn leaves(gone: u8, admitted: &Revision, head: &Revision) -> LeaveNotice {
+    LeaveNotice::sign(&device(gone), group(), id_of(admitted), id_of(head))
+}
+/// [`remove`] which carries this notice.
+pub(crate) fn remove_with(parent: &Revision, by: u8, gone: u8, notice: LeaveNotice) -> Revision {
+    let mut body = child(parent, RevisionKind::Remove);
+    body.members.retain(|member| member.key != key(gone));
+    body.signers = vec![key(by)];
+    body.leave_notices = vec![notice];
     sign(body)
 }
 pub(crate) fn remove(parent: &Revision, by: u8, gone: u8) -> Revision {
@@ -531,7 +544,7 @@ fn damaged_rows_and_unknown_versions_are_refused() {
     for (statement, error) in [
         // Never in use.
         ("PRAGMA user_version=3", E::UnsupportedVersion),
-        ("PRAGMA user_version=5", E::UnsupportedVersion),
+        ("PRAGMA user_version=6", E::UnsupportedVersion),
         ("PRAGMA user_version=0", E::UnsupportedVersion),
         ("DROP TABLE local", E::InvalidState),
         ("DROP TABLE revisions", E::InvalidState),

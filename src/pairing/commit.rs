@@ -42,7 +42,7 @@ use crate::{
     membership::{
         GroupId, MAX_REVISION_BYTES, Member, Revision, RevisionBody, RevisionId, RevisionKind,
         chain::{Chain, MAX_CHAIN_BYTES, MAX_CHAIN_REVISIONS, Status},
-        change::{ChangeError, JoinOffer, commitment, join_body},
+        change::{ChangeError, JoinOffer, commitment, join_body, sign_alone},
         pending::PendingJoin,
         store::{self, MembershipStore, StoreError},
     },
@@ -580,7 +580,11 @@ impl<'a> Commit<'a> {
             return Err(CommitFailure::InvalidMessage);
         };
         let own_key = self.identity.public_key();
-        let history = self.history()?;
+        if self.store()?.head()? != offer.stored_head {
+            return Err(CommitFailure::HeadChanged);
+        }
+        let mut history = self.history()?;
+        history.extend(self.departures(&offer)?);
         let parent = history
             .last()
             .filter(|parent| id_of(parent) == offer.head)
@@ -602,6 +606,14 @@ impl<'a> Commit<'a> {
             approved: false,
             signature: None,
         })
+    }
+
+    /// The removals of those who have left. The new device sees them before they are stored here, and
+    /// they grant nothing.
+    fn departures(&self, offer: &JoinOffer) -> Result<Vec<Revision>, CommitFailure> {
+        (offer.departures.iter())
+            .map(|body| sign_alone(body.clone(), self.identity).map_err(CommitFailure::Change))
+            .collect()
     }
 
     /// Commits as soon as this device's user has approved and the other device has signed.
@@ -631,12 +643,14 @@ impl<'a> Commit<'a> {
             .collect();
         let revision =
             Revision::assemble(body, signatures).map_err(|_| CommitFailure::InvalidMessage)?;
+        let mut changes = self.departures(&offer)?;
+        changes.push(revision.clone());
         let store = self.store()?;
-        if store.head()? != offer.head {
+        if store.head()? != offer.stored_head {
             return Err(CommitFailure::HeadChanged);
         }
         crash_point();
-        store.append(std::slice::from_ref(&revision))?;
+        store.append(&changes)?;
         crash_point();
         self.send(Message::Complete(&revision.to_wire()));
         self.until = now + ANSWER_LIMIT;

@@ -172,10 +172,10 @@ fn the_same_one_of_two_removals_is_kept_in_every_order() {
         let mut store = create(directory.path(), &history).unwrap();
         store.append(&ways).unwrap();
         for told in order {
-            store.append_with(&[], told).unwrap();
+            store.append_with(&[], told, &[]).unwrap();
         }
         // Everybody shows everything again.
-        store.append_with(&[], &both).unwrap();
+        store.append_with(&[], &both, &[]).unwrap();
         assert!(!trusts(&store, THIEF));
         assert!(store.revisions().unwrap().contains(far.last().unwrap()));
         kept.push(state(&store));
@@ -205,7 +205,7 @@ fn a_removal_without_room_takes_none_with_it_which_builds_on_it() {
     let mut store = create(directory.path(), &history).unwrap();
     let ways = [50, 51].map(|new| join(base, OWNER, new, false));
     store.append(&ways).unwrap();
-    store.append_with(&[], &[near, far].concat()).unwrap();
+    store.append_with(&[], &[near, far].concat(), &[]).unwrap();
     assert_eq!(store.head(), Ok(id_of(base)));
     for _ in 0..2 {
         assert!(!trusts(&store, THIEF));
@@ -230,8 +230,10 @@ fn a_removal_without_room_takes_none_with_it_which_builds_on_it() {
     let only_way = remove(&signer, OTHER, FRIEND);
     let last = [near, vec![only_way]].concat();
     let rules = [Rule::BeforePlaced, Rule::BeforeAccepted];
-    is_refused_without(&rules, &mut store, |store| store.append_with(&[], &last));
-    store.append_with(&[], &last).unwrap();
+    is_refused_without(&rules, &mut store, |store| {
+        store.append_with(&[], &last, &[])
+    });
+    store.append_with(&[], &last, &[]).unwrap();
     assert_eq!(store.head(), Ok(id_of(&signer)));
     for _ in 0..2 {
         assert!(!trusts(&store, THIEF));
@@ -315,12 +317,12 @@ fn a_removal_without_room_takes_none_with_it_whose_device_is_not_listed_there() 
         let mut store =
             MembershipStore::initialize(directory.path(), own, group(), &drawn.history).unwrap();
         for part in drawn.accepted.chunks(MAX_CHAIN_REVISIONS) {
-            store.append_with(&[], part).unwrap();
+            store.append_with(&[], part, &[]).unwrap();
         }
         assert!(!trusts(&store, THIEF));
         assert!(store.revoked().unwrap().removals.contains(&of_thief));
         let claimed = (id_of(&drawn.on[1]), &in_force[..]);
-        let offered = (&drawn.on[..], &drawn.ways.concat()[..]);
+        let offered = (&drawn.on[..], &drawn.ways.concat()[..], &[][..]);
         is_refused_without(&[Rule::BeforeAccepted], &mut store, |store| {
             store.append_claimed(offered, claimed).map(|_| ())
         });
@@ -421,7 +423,7 @@ fn the_own_removal_is_told_before_those_of_others() {
     let own = far(OWNER, 42, THIEF, 710);
     let directory = profile();
     let mut store = create(directory.path(), &history).unwrap();
-    store.append_with(&[], &theirs.concat()).unwrap();
+    store.append_with(&[], &theirs.concat(), &[]).unwrap();
     store.append(&own).unwrap();
     assert_eq!(store.head(), Ok(id_of(base)));
     for gone in [SPARE, 8, THIEF] {
@@ -438,6 +440,36 @@ fn the_own_removal_is_told_before_those_of_others() {
     let in_force = store.in_force().unwrap();
     assert_eq!(in_force.len(), 3);
     assert_eq!(in_force[0], id_of(own.last().unwrap()));
+}
+
+/// The thief has left, and its notice names an own change which is further away than many others. That one stays
+/// although there is no room for so many. Without it nobody could tell that what the thief signs now is later.
+#[test]
+fn the_last_change_which_a_notice_names_is_kept() {
+    let _serial = serial();
+    let history = start();
+    let base = history.last().unwrap();
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    // It goes on nowhere.
+    let ways = [50, 51].map(|new| join(base, OWNER, new, false));
+    store.append(&ways).unwrap();
+    let first = join(base, THIEF, NEW, false);
+    let mut changes = vec![first.clone(), join(&first, THIEF, SPARE, false)];
+    let nearer = 60..61 + room::MAX_BRANCH_REVISIONS as u8;
+    changes.extend(nearer.map(|new| join(base, THIEF, new, false)));
+    let last = &changes[1];
+    let notice = leaves(THIEF, &history[2], last);
+    let notice = std::slice::from_ref(&notice);
+    store.append_with(&[], &changes, notice).unwrap();
+    assert_eq!(store.head(), Ok(id_of(base)));
+    for _ in 0..2 {
+        assert!(store.revisions().unwrap().contains(last));
+        drop(store);
+        store = open(directory.path()).unwrap();
+    }
+    store.append(&[remove(base, THIEF, OTHER)]).unwrap();
+    assert!(trusts(&store, OTHER) && !trusts(&store, THIEF));
 }
 
 /// There are more removals than a message can name. All which it shows are named, though they are neither those with the
@@ -463,8 +495,8 @@ fn every_removal_which_is_shown_is_named() {
     let directory = profile();
     let mut store = create(directory.path(), &history).unwrap();
     store.append(&ways).unwrap();
-    store.append_with(&[], &others.concat()).unwrap();
-    store.append_with(&[], &long).unwrap();
+    store.append_with(&[], &others.concat(), &[]).unwrap();
+    store.append_with(&[], &long, &[]).unwrap();
     assert_eq!(store.head(), Ok(id_of(base)));
     let chain = store.chain().unwrap();
     let all = &store.revoked().unwrap().removals;
@@ -806,7 +838,7 @@ fn what_others_could_follow_next_does_not_stop_an_own_removal() {
     let mut store = create(directory.path(), &history).unwrap();
     let mut by_other = detour(&base, OTHER, 30, 2);
     by_other.push(remove(&by_other[1], OTHER, THIEF));
-    store.append_with(&[], &by_other).unwrap();
+    store.append_with(&[], &by_other, &[]).unwrap();
     // As much as there is room for.
     let first = join(&base, SPARE, 24, false);
     let mut full: Vec<_> = (1..MAX_CHAIN_REVISIONS)
@@ -814,7 +846,7 @@ fn what_others_could_follow_next_does_not_stop_an_own_removal() {
         .collect();
     full.extend((100..170).map(|new| join(&base, SPARE, new, false)));
     full.push(first);
-    store.append_with(&[], &full).unwrap();
+    store.append_with(&[], &full, &[]).unwrap();
     for gone in [THIEF, SPARE] {
         history.push(remove(history.last().unwrap(), OWNER, gone));
     }
@@ -822,7 +854,7 @@ fn what_others_could_follow_next_does_not_stop_an_own_removal() {
     history.push(tip.clone());
     store.append(&history).unwrap();
     let ways = [25, 26].map(|new| join(&tip, FRIEND, new, false));
-    store.append_with(&[], &ways).unwrap();
+    store.append_with(&[], &ways, &[]).unwrap();
 
     takes_out(&mut store, OTHER);
     assert_eq!(store.head(), Ok(id_of(&tip)));
@@ -830,10 +862,13 @@ fn what_others_could_follow_next_does_not_stop_an_own_removal() {
     let back = join(&own, key_of_thief, THIEF, true);
     let by_thief = join(&back, THIEF, 40, true);
     let shown = [back, by_thief, join(&own, key_of_thief, 41, true)];
-    store.append_with(&[], &shown).unwrap();
+    store.append_with(&[], &shown, &[]).unwrap();
     assert!(!trusts(&store, THIEF) && trusts(&store, FRIEND));
+    // The same if it says that it leaves.
+    let said = store.append_with(&[], &[], &[leaves(FRIEND, &tip, &tip)]);
+    assert_eq!(said, Err(StoreError::LetsBackIn));
     let by_another = remove(&own, key_of_thief, FRIEND);
-    let said = store.append_with(&[], &[by_another]);
+    let said = store.append_with(&[], &[by_another], &[]);
     assert_eq!(said, Err(StoreError::LetsBackIn));
     assert_eq!(takes_out(&mut store, FRIEND), id_of(&own));
     assert!(!store.ids.contains(&id_of(&by_other[2])));

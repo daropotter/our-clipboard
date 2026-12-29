@@ -1,7 +1,7 @@
 //! More than two members: real session loops with fake clipboards, one connection for each pair
 //! of devices through a loopback relay.
 use super::*;
-use crate::transport::pilot::group::tests::append;
+use crate::transport::pilot::group::tests::{append, depart};
 use crate::wait::Changes;
 use std::{collections::BTreeMap, sync::MutexGuard};
 
@@ -877,6 +877,61 @@ fn a_removal_on_another_branch_stops_text_at_once_and_renews_the_other_links() {
         let next = steps.session.peers.channels[away].next_attempt;
         assert_eq!(next, now + 300_000);
     });
+}
+
+/// After a rest the session looks for a local copy before anything else. If a connection has stored meanwhile that
+/// device 3 is out, the copy does not go to it, whether that was before the session followed the store or after.
+#[test]
+fn a_copy_made_during_a_rest_does_not_reach_a_device_which_is_out_since() {
+    let _alone = alone();
+    let common = members_up_to(3);
+    // With one more change, so that a removal can also come from another branch.
+    let ours = next(&common, |head| members::join(head, 1, 4, false));
+    let Mode::Group(history) = &ours else {
+        unreachable!()
+    };
+    let [.., admission, last] = &history[..] else {
+        unreachable!()
+    };
+    let removal = members::remove(last, 2, 3);
+    let elsewhere = members::remove(admission, 2, 3);
+    for (how, moves) in [("removed", true), ("elsewhere", false), ("left", false)] {
+        for followed in [true, false] {
+            let sent = Steps::run_in(ours.clone(), Version::Second, |steps, _| {
+                let head = steps.session.protocol.membership();
+                match how {
+                    "removed" => append(&steps.member, std::slice::from_ref(&removal)),
+                    "elsewhere" => append(&steps.member, std::slice::from_ref(&elsewhere)),
+                    _ => depart(&steps.member, members::leaves(3, admission, last)),
+                }
+                if followed {
+                    steps.session.follow(wire::now().unwrap()).unwrap();
+                }
+                steps.local_copy("made during the rest");
+                if followed {
+                    let now = steps.session.outgoing.as_ref().unwrap().send_after;
+                    steps.session.send(now).unwrap();
+                } else {
+                    steps.pass_text();
+                    assert!(
+                        !steps.published(),
+                        "{how}: sent before the change was followed"
+                    );
+                    steps.session.follow(wire::now().unwrap()).unwrap();
+                }
+                assert!(steps.session.peers.at(&members::key(3)).is_none());
+                assert_eq!(steps.session.protocol.membership() != head, moves);
+                // It is still there for the others, unless it was made under another list.
+                assert_eq!(
+                    steps.session.outgoing.is_some(),
+                    followed || !moves,
+                    "{how}"
+                );
+            });
+            let was_sent = sent[1].iter().any(|(kind, _)| *kind == Kind::Event);
+            assert!(!was_sent, "{how}, followed before: {followed}");
+        }
+    }
 }
 
 /// Another member has said so much that its earlier removal gives way to its new one. Somebody else has signed the same

@@ -10,6 +10,9 @@
 //! 1. for each listed device which it has taken out, the removal which needs the fewest other changes, but one which builds
 //!    on a change by that device without effect only after all others, and then its other removals, each with all
 //!    changes on which it builds: [`most_for_removals`],
+//!    If a device has left and its notice names a last change, that one is there as well, or nobody could tell what the
+//!    device has signed later. It comes first if this member itself has left. For a device which was let in on another branch,
+//!    it takes what all removals have left, and only if that membership is kept,
 //! 2. its other changes, the nearest first, and then those of the devices which it has let in, up to
 //!    [`MAX_BRANCH_REVISIONS`].
 //!
@@ -157,6 +160,54 @@ fn beside(
     all
 }
 
+/// The last change which a device has known that has left.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct LastHead {
+    steps: usize,
+    id: RevisionId,
+    /// The membership which has ended, if it is not the one of the listed member to which the room belongs.
+    of_let_in: Option<RevisionId>,
+}
+/// Those beside the own history, by the room to which they belong, the nearest first. Without them all that these devices have
+/// signed later would count.
+///
+/// That matters only where the membership which has ended is listed. So for one in the own history which is not listed at
+/// `head` there is none.
+fn last_heads(
+    chain: &Chain<'_>,
+    head: RevisionId,
+    revoked: &Revoked,
+    all: &BTreeMap<RevisionId, Beside>,
+) -> BTreeMap<Owner, Vec<LastHead>> {
+    let mut heads: BTreeMap<Owner, Vec<LastHead>> = BTreeMap::new();
+    if revoked.left.is_empty() {
+        return heads;
+    }
+    let listed = chain
+        .revision(head)
+        .into_iter()
+        .flat_map(|body| &body.members);
+    let listed: BTreeMap<_, _> = listed
+        .filter_map(|member| Some((chain.admission(head, &member.key)?, member.key)))
+        .collect();
+    for (admission, last) in &revoked.left {
+        let Some((id, change)) = last.and_then(|id| Some((id, all.get(&id)?))) else {
+            continue;
+        };
+        let own = listed.get(admission).map(|key| Some(*key));
+        let let_in_by = all.get(admission).map(|admission| admission.owner);
+        if let Some(owner) = own.or(let_in_by) {
+            heads.entry(owner).or_default().push(LastHead {
+                steps: change.steps,
+                id,
+                of_let_in: own.is_none().then_some(*admission),
+            });
+        }
+    }
+    heads.values_mut().for_each(|heads| heads.sort());
+    heads
+}
+
 /// Whether [`keep`] follows this rule, which it always does outside of tests.
 fn is_on(_rule: Rule) -> bool {
     #[cfg(test)]
@@ -202,7 +253,8 @@ pub(super) fn keep(
         let refused = BTreeSet::new();
         return Keeps { kept, refused };
     }
-    let members = chain.revision(head).map_or(0, |body| body.members.len());
+    let listed = chain.revision(head).map_or(&[][..], |body| &body.members);
+    let members = listed.len();
     // A change by the device which is out, on which its removal builds, counts as older than that one. It can be
     // without effect here because of another removal, so that one has to stay.
     let without_effect: BTreeMap<RevisionId, [u8; 32]> = (all.keys())
@@ -248,9 +300,19 @@ pub(super) fn keep(
     for (id, change) in &all {
         owners.entry(change.owner).or_default().push(*id);
     }
+    let last_heads = last_heads(chain, head, revoked, &all);
+    let mut rest: BTreeMap<Owner, (Room, usize)> = BTreeMap::new();
+    // Such a device may have signed nothing of this itself. Only a listed one gets a room by that.
+    for owner in last_heads.keys() {
+        owners.entry(*owner).or_default();
+    }
     for (owner, mut changes) in owners {
         let mut room = Room::default();
         let mut most = most_for_removals(members);
+        let named = last_heads.get(&owner).into_iter().flatten();
+        for last in named.filter(|last| last.of_let_in.is_none()) {
+            most -= room.add(chain, &history, last.id, most).unwrap_or(0);
+        }
         let mut gone_by_it = BTreeSet::new();
         for (_, _, removal, gone) in &removals {
             if all[removal].owner == owner
@@ -279,11 +341,46 @@ pub(super) fn keep(
             let change = &all[id];
             (!change.is_own_word, !follows_head, change.steps, *id)
         });
-        let mut most = most_others();
+        let mut most_others = most_others();
         for change in changes {
-            most -= room.add(chain, &history, change, most).unwrap_or(0);
+            most_others -= (room.add(chain, &history, change, most_others)).unwrap_or(0);
         }
-        kept.extend(room.0);
+        kept.extend(&room.0);
+        if last_heads.contains_key(&owner) {
+            rest.insert(owner, (room, most));
+        }
+    }
+    kept.extend(&placed);
+    // Whoever was let in on another branch can use only the space left by removals, and only if
+    // its admission is kept. Keeping a last head can also keep another device's admission.
+    let mut ready = BTreeSet::new();
+    let mut waiting: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (&owner, heads) in &last_heads {
+        for last in heads {
+            let Some(admission) = last.of_let_in else {
+                continue;
+            };
+            if kept.contains(&admission) {
+                ready.insert((owner, last));
+            } else {
+                waiting.entry(admission).or_default().push((owner, last));
+            }
+        }
+    }
+    while let Some((owner, last)) = ready.pop_first() {
+        let (room, most) = rest.get_mut(&owner).expect("a room for every notice");
+        let Some(needed) = room.add(chain, &history, last.id, *most) else {
+            continue;
+        };
+        *most -= needed;
+        for id in path(last.id) {
+            if !placed.insert(id) {
+                break;
+            }
+            if let Some(heads) = waiting.remove(&id) {
+                ready.extend(heads);
+            }
+        }
     }
     kept.extend(&placed);
     // An accepted removal builds on these. One of them can have got its effect only now, while the accepted one has

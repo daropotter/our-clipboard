@@ -6,6 +6,7 @@ use std::{io, sync::mpsc, thread};
 
 mod cost;
 mod dismissal;
+mod notices;
 mod order;
 mod removals;
 

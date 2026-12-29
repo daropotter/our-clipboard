@@ -924,7 +924,7 @@ fn revoke_slowly(chain: &Chain<'_>, from: RevisionId, to: RevisionId, before: &R
         if chain.ends_at(to, removal)
             && chain.is_ancestor(admission, to)
             && chain.admission(at, &signer) == Some(admission)
-            && !chain.is_revoked(at, &signer, before)
+            && !chain.is_out(at, &signer, before, Some(removal))
         {
             revoked.removals.insert(removal);
         }
@@ -970,6 +970,14 @@ fn what_is_remembered_changes_no_removal() {
                 grown += usize::from(revoked.len() > before.len());
                 if below(3) > 0 {
                     (from, before) = (to, revoked);
+                }
+                // Somebody leaves, and names a head which is known here or not.
+                let gone = key(1 + below(7) as u8);
+                if below(4) == 0
+                    && let Some(admission) = chain.admission(from, &gone)
+                {
+                    let last = (below(4) > 0).then(|| id(&set[below(set.len())]));
+                    before.left.insert(admission, last);
                 }
             }
         }

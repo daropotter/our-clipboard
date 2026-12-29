@@ -440,14 +440,14 @@ fn a_history_with_a_gap_is_refused_whatever_comes_beside_it() {
     // With room for all of them, and for the history only.
     for more in [&others[..0], &others[..]] {
         let beside = [std::slice::from_ref(&before), more].concat();
-        let refused = store.append_with(std::slice::from_ref(&after), &beside);
+        let refused = store.append_with(std::slice::from_ref(&after), &beside, &[]);
         assert_eq!(refused, Err(E::MissingParents));
         assert_eq!(store.entries(), entries);
         // Without a gap it is kept in both cases.
         let directory = profile();
         let mut store = create(directory.path(), &history).unwrap();
         let whole = [before.clone(), after.clone()];
-        store.append_with(&whole, more).unwrap();
+        store.append_with(&whole, more, &[]).unwrap();
         assert_eq!(store.head(), Ok(id_of(&after)));
     }
 }

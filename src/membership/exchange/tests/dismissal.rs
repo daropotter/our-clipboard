@@ -1,5 +1,6 @@
 //! A removed device which comes back learns that, and nothing else.
 use super::*;
+use crate::membership::store::tests::{leaves, remove_with};
 use std::slice::from_ref;
 
 /// The removed device. Its peer is the owner, or whoever else is still a member.
@@ -69,6 +70,7 @@ fn shown(
         batch(history),
         batch(beside),
         in_force_message(&[]),
+        notices_message(&[]),
     ]
     .concat();
     let (from, all) = (introduction(member.seed), Contents::WithRemovals);
@@ -138,6 +140,7 @@ fn nothing_is_sent_while_the_store_is_locked() {
         batch(&shown),
         batch(&[]),
         in_force_message(&[]),
+        notices_message(&[]),
         message(TOLD),
     ]
     .concat();
@@ -154,6 +157,7 @@ fn nothing_is_sent_while_the_store_is_locked() {
         batch(&[]),
         batch(&[]),
         in_force_message(&[]),
+        notices_message(&[]),
         message(TOLD),
     ]
     .concat();
@@ -309,6 +313,7 @@ fn whoever_tells_shows_only_the_removal_and_the_change_before() {
         batch(&known),
         batch(&[]),
         in_force_message(&[]),
+        notices_message(&[]),
         message(REFUSED),
     ]
     .concat();
@@ -336,6 +341,7 @@ fn whoever_tells_shows_only_the_removal_and_the_change_before() {
     );
     assert_eq!(receive_revisions(&mut sent, 1), Ok(vec![]));
     assert_eq!(receive_in_force(&mut sent), Ok(vec![]));
+    assert_eq!(receive_notices(&mut sent), Ok(vec![]));
     assert_eq!(sent, message(TOLD));
 
     // Not to another device or group.
@@ -351,6 +357,7 @@ fn whoever_tells_shows_only_the_removal_and_the_change_before() {
             batch(&known),
             batch(&[]),
             in_force_message(&[]),
+            notices_message(&[]),
         ]
         .concat();
         let result = dismiss(
@@ -582,4 +589,27 @@ fn a_removal_of_an_earlier_membership_of_its_signer_does_not_say_that_either() {
     let known = (&elsewhere[3..], from_ref(&junk));
     assert_eq!(shown(&member, 4, known, None), refused);
     assert!(member.trusts(LOST) && member.trusts(4));
+}
+
+/// The lost device has removed the owner on a branch, then left by itself, and was paired again. What it did
+/// before belongs to its earlier membership.
+#[test]
+fn a_removal_by_a_device_which_has_left_and_come_back_puts_nobody_out() {
+    let _serial = serial();
+    let base = with(pair(), |head| join(head, OWNER, LOST, true));
+    let last = base.last().unwrap();
+    let notice = leaves(LOST, last, last);
+    let revenge = remove(last, LOST, OWNER);
+    let gone = with(base.clone(), |head| {
+        remove_with(head, OWNER, LOST, notice.clone())
+    });
+    let again = with(gone, |head| join(head, OWNER, LOST, true));
+    for contents in [Contents::History, Contents::WithRemovals] {
+        let friend = Device::new(PEER, &[&base[..], from_ref(&revenge)].concat());
+        let mut owner = Device::new(OWNER, &again);
+        told(&friend, &owner, &revenge, contents).1.unwrap_err();
+        assert!(owner.trusts(OWNER) && owner.trusts(LOST));
+        assert_eq!(owner.stored_head(), id(again.last().unwrap()));
+        assert!(owner.trusts(OWNER) && owner.trusts(LOST));
+    }
 }

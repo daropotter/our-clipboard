@@ -1,6 +1,10 @@
 //! What a device shows counts for the other one in the order in which it counts for the first. So it can pass on
 //! nothing which it has ruled out itself.
 use super::*;
+use crate::membership::{
+    change,
+    store::tests::{device, leaves},
+};
 
 const FRIEND: u8 = 4;
 const PLAIN: u8 = 5;
@@ -13,6 +17,13 @@ fn members() -> Vec<Revision> {
     let history = with(history, |head| join(head, OWNER, PLAIN, false));
     let history = with(history, |head| join(head, OWNER, THIEF, true));
     with(history, |head| join(head, OWNER, HELPER, true))
+}
+/// As `group remove` does it.
+fn takes_out(who: &mut Device, target: u8) {
+    let seed = who.seed;
+    let removal = change::removal(who.store(), &device(seed), key(target)).unwrap();
+    who.store().append(&removal.revisions).unwrap();
+    assert!(!who.trusts(target));
 }
 fn trusted(of: &mut Device) -> Vec<u8> {
     let trusted = of.store().trusted_members().unwrap();
@@ -33,7 +44,7 @@ fn a_member_does_not_bring_the_removal_of_itself_which_it_has_ruled_out() {
     let _serial = serial();
     let history = members();
     let base = history.last().unwrap();
-    for is_stopped in [true, false] {
+    for (is_stopped, has_left) in [(true, false), (false, false), (true, true)] {
         let [mut owner, mut peer] = [OWNER, PEER].map(|seed| Device::new(seed, &history));
         if is_stopped {
             // Other changes of the list, so that it goes on nowhere.
@@ -42,21 +53,61 @@ fn a_member_does_not_bring_the_removal_of_itself_which_it_has_ruled_out() {
             let own = join(base, FRIEND, 72, false);
             owner.store().append(&[own]).unwrap();
         }
-        let first = remove(base, OWNER, THIEF);
-        owner.store().append(std::slice::from_ref(&first)).unwrap();
+        if has_left {
+            let last = join(base, THIEF, 73, false);
+            let notice = leaves(THIEF, &history[4], &last);
+            owner.store().append(&[last]).unwrap();
+            for device in [&mut owner, &mut peer] {
+                let notice = std::slice::from_ref(&notice);
+                device.store().depart(notice).unwrap();
+            }
+        }
+        takes_out(&mut owner, THIEF);
         let ruled_out = remove(base, THIEF, OWNER);
         let builds_on_it = remove(&ruled_out, HELPER, PLAIN);
         let both = [ruled_out, builds_on_it];
-        owner.store().append_with(&[], &both).unwrap();
+        owner.store().append_with(&[], &both, &[]).unwrap();
         assert_eq!(trusted(&mut owner), [OWNER, PEER, FRIEND, HELPER]);
-        let second = remove(&first, OWNER, HELPER);
-        owner.store().append(&[second]).unwrap();
+        takes_out(&mut owner, HELPER);
         agree(&mut owner, &mut peer);
         for device in [&mut owner, &mut peer] {
             let trusted = trusted(device);
             assert!(trusted.starts_with(&[OWNER, PEER, FRIEND]), "{trusted:?}");
             assert!(!trusted.contains(&THIEF) && !trusted.contains(&HELPER));
         }
+    }
+}
+
+/// A notice says that some ways are none. The friend must not go on by that before it has looked at the other changes
+/// and removals in the same message.
+#[test]
+fn a_notice_does_not_come_before_the_changes_which_are_told_with_it() {
+    let _serial = serial();
+    let history = members();
+    let base = history.last().unwrap();
+    let [mut owner, mut peer, mut friend] =
+        [OWNER, PEER, FRIEND].map(|seed| Device::new(seed, &history));
+    let ways = [70, 71].map(|new| join(base, THIEF, new, false));
+    for device in [&mut owner, &mut peer, &mut friend] {
+        device.store().append(&ways).unwrap();
+    }
+    takes_out(&mut friend, HELPER);
+    let own = friend.store().own_tip(&key(FRIEND)).unwrap();
+    let known = friend.store().revisions().unwrap();
+    let own = known.iter().find(|known| id(known) == own).unwrap();
+    // On the version of the friend there is a trap for the owner.
+    let new_key = join(own, THIEF, 22, true);
+    let trap = remove(&new_key, 22, OWNER);
+    friend.store().append(&[new_key.clone(), trap]).unwrap();
+    takes_out(&mut owner, PLAIN);
+    agree(&mut owner, &mut peer);
+    takes_out(&mut peer, THIEF);
+    let notice = leaves(THIEF, &history[4], &new_key);
+    owner.store().depart(&[notice]).unwrap();
+    agree(&mut owner, &mut peer);
+    agree(&mut peer, &mut friend);
+    for device in [&mut peer, &mut friend] {
+        assert_eq!(trusted(device), [OWNER, PEER, FRIEND]);
     }
 }
 

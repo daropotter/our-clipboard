@@ -180,6 +180,11 @@ impl World {
                 let told: BTreeSet<RevisionId> = (whole.lineage(claimed[0]))
                     .chain(named.filter(|id| whole.removed(*id).is_some()))
                     .collect();
+                let none = Notices::new();
+                let told = Order {
+                    in_force: told,
+                    known: &none,
+                };
                 let told = (random.below(2) == 0).then_some(&told);
                 let with =
                     |all: &BTreeSet<RevisionId>, new: &[RevisionId]| -> BTreeSet<RevisionId> {
@@ -191,7 +196,7 @@ impl World {
                 let chain = whole.clone().only(|id| shown.contains(&id));
                 let before = &place.revoked.removals;
                 let rounds = 1 + random.below(MAX_ROUNDS);
-                let next = settle_down(chain, &history, place.head, before, told, rounds);
+                let next = settle_down(chain, &history, place.head, before, &none, told, rounds);
                 let text = format!("case {case}, device {device}");
                 self.check(&whole, (&place, &shown, &next), &honest, &text, found);
                 place = next;
@@ -282,7 +287,15 @@ fn a_refused_removal_is_not_kept_as_another_change() {
     let (head, before) = (id_of(base), BTreeSet::new());
     SMALL.set(Some((4, 1)));
     for rounds in [0, MAX_ROUNDS] {
-        let place = settle_down(chain.clone(), &known, head, &before, None, rounds);
+        let place = settle_down(
+            chain.clone(),
+            &known,
+            head,
+            &before,
+            &Notices::new(),
+            None,
+            rounds,
+        );
         assert_eq!(place.head, head);
         assert_eq!(place.revoked.removals, BTreeSet::from([first]));
         assert!(place.kept.contains(&first) && !place.kept.contains(&next));
@@ -311,6 +324,7 @@ fn a_way_on_which_was_none_is_noticed_before_anybody_follows_it() {
             removals: (removals.iter().map(|removal| id_of(removal)))
                 .chain(is_in_force.then(|| id_of(&by_thief)))
                 .collect(),
+            ..Revoked::default()
         };
         let place = Place {
             head: id_of(&base),
@@ -372,11 +386,11 @@ fn a_key_of_the_thief_can_be_removed_in_a_crowded_store() {
     let mut store = create(directory.path(), &history[..start]).unwrap();
     SMALL.set(Some((6, 2)));
     for beside in [&by_other, &full] {
-        store.append_with(&[], beside).unwrap();
+        store.append_with(&[], beside, &[]).unwrap();
     }
     store.append(&history).unwrap();
     for beside in [first, next] {
-        store.append_with(&[], &beside).unwrap();
+        store.append_with(&[], &beside, &[]).unwrap();
     }
     // Not at an earlier place.
     assert_eq!(takes_out(&mut store, key_of_thief), id_of(&own));
@@ -409,7 +423,7 @@ fn an_own_removal_goes_where_it_brings_nobody_back() {
     let mut store = create(directory.path(), &history).unwrap();
     let removals = [line(OTHER, 30, 6, THIEF), line(SPARE, 31, 4, sixth)];
     for part in [&ways[..], &removals.concat()] {
-        store.append_with(&[], part).unwrap();
+        store.append_with(&[], part, &[]).unwrap();
     }
     let last = remove(&own, helper, OTHER);
     store.append(&[own.clone(), last]).unwrap();
@@ -461,17 +475,17 @@ fn a_removal_of_a_later_membership_can_be_lost() {
     SMALL.set(Some((10, 3)));
     let ways = [first, join(base, sixth, 21, false)];
     for beside in [&ways[..], &later] {
-        store.append_with(&[], beside).unwrap();
+        store.append_with(&[], beside, &[]).unwrap();
     }
     assert!(store.revoked.removals.contains(&second));
-    store.append_with(&[], &nearer).unwrap();
+    store.append_with(&[], &nearer, &[]).unwrap();
     assert!(!store.ids.contains(&second));
     assert!(store.head == id_of(base) && !trusts(&store, THIEF));
     let only_way = remove(&paired, FRIEND, sixth);
-    store.append_with(&[], &[only_way]).unwrap();
+    store.append_with(&[], &[only_way], &[]).unwrap();
     assert!(store.head == id_of(&paired) && trusts(&store, THIEF));
     // The next member which knows it puts that right.
-    store.append_with(&[], &later).unwrap();
+    store.append_with(&[], &later, &[]).unwrap();
     assert!(!trusts(&store, THIEF));
     SMALL.set(None);
 }
