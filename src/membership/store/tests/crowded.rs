@@ -296,3 +296,41 @@ fn a_refused_removal_is_not_kept_as_another_change() {
     }
     SMALL.set(None);
 }
+
+/// This device stands before a change by the thief, on which one of two removals of the thief builds. Without the other
+/// one that change is a way on. It matters only if it does not have its effect already.
+#[test]
+fn a_way_on_which_was_none_is_noticed_before_anybody_follows_it() {
+    let mut all = vec![genesis()];
+    for new in [OTHER, THIEF, FRIEND, SPARE] {
+        all.push(join(all.last().unwrap(), OWNER, new, true));
+    }
+    let base = all.last().unwrap().clone();
+    let first = remove(&base, FRIEND, THIEF);
+    for (by_thief, is_in_force) in [
+        (join(&base, THIEF, 9, true), false),
+        (remove(&base, THIEF, SPARE), true),
+    ] {
+        let second = remove(&by_thief, OTHER, THIEF);
+        let all = [&all[..], &[first.clone(), by_thief.clone(), second.clone()]].concat();
+        let chain = judge(group(), &all).unwrap();
+        let in_force = |removals: &[&Revision]| Revoked {
+            removals: (removals.iter().map(|removal| id_of(removal)))
+                .chain(is_in_force.then(|| id_of(&by_thief)))
+                .collect(),
+            ..Revoked::default()
+        };
+        let place = Place {
+            head: id_of(&base),
+            revoked: in_force(&[&second]),
+            kept: chain.ids().filter(|id| *id != id_of(&first)).collect(),
+        };
+        assert!(
+            !chain
+                .trusted_members(place.head, &place.revoked)
+                .contains(&key(THIEF))
+        );
+        let is_noticed = lets_back_in(&chain, place.head, &in_force(&[&first, &second]), &place);
+        assert_eq!(is_noticed, !is_in_force);
+    }
+}
