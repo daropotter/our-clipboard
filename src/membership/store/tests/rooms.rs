@@ -813,61 +813,66 @@ fn many_removals_are_judged_at_many_stops_in_few_steps() {
     }
 }
 
-/// The numbers of the tree against walks over it, on random trees, also after some of the changes were left out.
+/// Signs the removal of `gone` as the program does, and stores it. Returns the place which it was signed for.
+pub(super) fn takes_out(store: &mut MembershipStore, gone: u8) -> RevisionId {
+    let removal = change::removal(store, &device(OWNER), key(gone)).unwrap();
+    store.append(&removal.revisions).unwrap();
+    assert!(!trusts(store, gone));
+    removal.parent
+}
+
+/// Another key of the thief has shown a change by the thief, which only a removal by a former member rules out. When
+/// the next one is a former member as well, there is no room for that removal. A message which brings this about is
+/// refused, but the user must be able to remove a hostile member all the same.
 #[test]
-fn numbers_say_the_same_as_walks() {
-    let mut ended = [0; 2];
-    for case in 1..=60 {
-        let mut random = Random::new(case);
-        let mut all = start();
-        while all.len() < 45 {
-            let parent = &all[all.len() - 1 - random.below(all.len().min(6))];
-            let listed = |seed: u8| parent.body().members.iter().any(|m| m.key == key(seed));
-            let signers: Vec<u8> = (1..=8).filter(|seed| listed(*seed)).collect();
-            let by = signers[random.below(signers.len())];
-            let who = 1 + random.below(8) as u8;
-            if who == by {
-                continue;
-            }
-            let next = match listed(who) {
-                true => remove(parent, by, who),
-                false => join(parent, by, who, true),
-            };
-            if !all.contains(&next) {
-                all.push(next);
-            }
-        }
-        let whole = judge(group(), &all).unwrap();
-        let left_out = id_of(&all[all.len() / 2]);
-        let part = (whole.clone()).only(|id| whole.lineage(id).all(|id| id != left_out));
-        for chain in [&whole, &part] {
-            let ids: Vec<RevisionId> = chain.ids().collect();
-            for (one, other) in ids
-                .iter()
-                .flat_map(|one| ids.iter().map(move |other| (*one, *other)))
-            {
-                let is_before = chain.lineage(other).any(|id| id == one);
-                assert_eq!(chain.is_ancestor(one, other), is_before);
-                // Whether the removal ends a membership on which the one at `other` depends.
-                let Some(gone) = chain.removed(one) else {
-                    assert!(!chain.ends_at(other, one));
-                    continue;
-                };
-                let known: BTreeSet<RevisionId> = chain.lineage(one).collect();
-                let (mut by, mut at, mut ends) = (gone, other, false);
-                while let Some(admission) = chain.admission(at, &by) {
-                    ends |= by == gone && known.contains(&admission);
-                    let Some(approved) = chain.approver(admission) else {
-                        break;
-                    };
-                    (by, at) = approved;
-                }
-                assert_eq!(chain.ends_at(other, one), ends && !is_before);
-                ended[usize::from(ends)] += 1;
-            }
-        }
+fn what_others_could_follow_next_does_not_stop_an_own_removal() {
+    let _serial = serial();
+    let key_of_thief = 5;
+    let mut history = vec![genesis()];
+    for new in [OTHER, THIEF, SPARE] {
+        history.push(join(history.last().unwrap(), OWNER, new, true));
     }
-    assert!(ended.iter().all(|count| *count > 1_000), "{ended:?}");
+    let base = history.last().unwrap().clone();
+    history.push(join(&base, THIEF, key_of_thief, true));
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    let mut by_other = detour(&base, OTHER, 30, 2);
+    by_other.push(remove(&by_other[1], OTHER, THIEF));
+    store.append_with(&[], &by_other, &[]).unwrap();
+    // As much as there is room for.
+    let first = join(&base, SPARE, 24, false);
+    let mut full: Vec<_> = (1..MAX_CHAIN_REVISIONS)
+        .map(|number| numbered(&first, SPARE, 24, number))
+        .collect();
+    full.extend((100..170).map(|new| join(&base, SPARE, new, false)));
+    full.push(first);
+    store.append_with(&[], &full, &[]).unwrap();
+    for gone in [THIEF, SPARE] {
+        history.push(remove(history.last().unwrap(), OWNER, gone));
+    }
+    let tip = join(history.last().unwrap(), key_of_thief, FRIEND, true);
+    history.push(tip.clone());
+    store.append(&history).unwrap();
+    let ways = [25, 26].map(|new| join(&tip, FRIEND, new, false));
+    store.append_with(&[], &ways, &[]).unwrap();
+
+    takes_out(&mut store, OTHER);
+    assert_eq!(store.head(), Ok(id_of(&tip)));
+    let own = remove(&tip, OWNER, OTHER);
+    let back = join(&own, key_of_thief, THIEF, true);
+    let by_thief = join(&back, THIEF, 40, true);
+    let shown = [back, by_thief, join(&own, key_of_thief, 41, true)];
+    store.append_with(&[], &shown, &[]).unwrap();
+    assert!(!trusts(&store, THIEF) && trusts(&store, FRIEND));
+    assert_eq!(takes_out(&mut store, FRIEND), id_of(&own));
+    assert!(!store.ids.contains(&id_of(&by_other[2])));
+    for _ in 0..2 {
+        assert!(!trusts(&store, THIEF) && trusts(&store, key_of_thief));
+        drop(store);
+        store = open(directory.path()).unwrap();
+    }
+    takes_out(&mut store, key_of_thief);
+    assert_eq!(store.trusted_members(), Ok(BTreeSet::from([key(OWNER)])));
 }
 
 /// The largest name and labels, and as many notices as the rules let through, although they mean nothing.
@@ -993,4 +998,61 @@ fn a_device_is_offered_as_long_as_a_join_would_be_accepted() {
     assert!(!full(&store));
     store.append(std::slice::from_ref(&last)).unwrap();
     assert!(full(&store));
+}
+
+/// The numbers of the tree against walks over it, on random trees, also after some of the changes were left out.
+#[test]
+fn numbers_say_the_same_as_walks() {
+    let mut ended = [0; 2];
+    for case in 1..=60 {
+        let mut random = Random::new(case);
+        let mut all = start();
+        while all.len() < 45 {
+            let parent = &all[all.len() - 1 - random.below(all.len().min(6))];
+            let listed = |seed: u8| parent.body().members.iter().any(|m| m.key == key(seed));
+            let signers: Vec<u8> = (1..=8).filter(|seed| listed(*seed)).collect();
+            let by = signers[random.below(signers.len())];
+            let who = 1 + random.below(8) as u8;
+            if who == by {
+                continue;
+            }
+            let next = match listed(who) {
+                true => remove(parent, by, who),
+                false => join(parent, by, who, true),
+            };
+            if !all.contains(&next) {
+                all.push(next);
+            }
+        }
+        let whole = judge(group(), &all).unwrap();
+        let left_out = id_of(&all[all.len() / 2]);
+        let part = (whole.clone()).only(|id| whole.lineage(id).all(|id| id != left_out));
+        for chain in [&whole, &part] {
+            let ids: Vec<RevisionId> = chain.ids().collect();
+            for (one, other) in ids
+                .iter()
+                .flat_map(|one| ids.iter().map(move |other| (*one, *other)))
+            {
+                let is_before = chain.lineage(other).any(|id| id == one);
+                assert_eq!(chain.is_ancestor(one, other), is_before);
+                // Whether the removal ends a membership on which the one at `other` depends.
+                let Some(gone) = chain.removed(one) else {
+                    assert!(!chain.ends_at(other, one));
+                    continue;
+                };
+                let known: BTreeSet<RevisionId> = chain.lineage(one).collect();
+                let (mut by, mut at, mut ends) = (gone, other, false);
+                while let Some(admission) = chain.admission(at, &by) {
+                    ends |= by == gone && known.contains(&admission);
+                    let Some(approved) = chain.approver(admission) else {
+                        break;
+                    };
+                    (by, at) = approved;
+                }
+                assert_eq!(chain.ends_at(other, one), ends && !is_before);
+                ended[usize::from(ends)] += 1;
+            }
+        }
+    }
+    assert!(ended.iter().all(|count| *count > 1_000), "{ended:?}");
 }

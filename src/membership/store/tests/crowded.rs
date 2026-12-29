@@ -1,10 +1,13 @@
 //! Random messages to a device whose rooms are nearly full, with rooms which are small enough for that.
 use super::{
-    removals::Random,
-    rooms::{Drawn, FRIEND, OTHER, SPARE, THIEF, detour, numbered},
+    removals::{Random, trusts},
+    rooms::{Drawn, FRIEND, OTHER, SPARE, THIEF, detour, numbered, takes_out},
     *,
 };
-use crate::membership::room::tests::SMALL;
+use crate::membership::room::{
+    Rule,
+    tests::{SMALL, without_rules},
+};
 
 /// Changes of one group. The device has the first `start` of them, a line, and hears of the others.
 struct World {
@@ -214,7 +217,10 @@ impl World {
         assert!(new.kept.iter().all(is_complete), "{text}");
         assert!(new.revoked.removals.is_subset(&new.kept), "{text}");
         assert!(is_consistent(&stored, new.head, &new.revoked), "{text}");
-        assert!(!lets_back_in(whole, old.head, &old.revoked, new), "{text}");
+        assert!(
+            !lets_back_in(whole, old.head, &old.revoked, new, false),
+            "{text}"
+        );
         let all = successors(&stored, stored.ids());
         let next = advance(&stored, &all, new.head, &new.revoked);
         assert!(
@@ -330,7 +336,154 @@ fn a_way_on_which_was_none_is_noticed_before_anybody_follows_it() {
                 .trusted_members(place.head, &place.revoked)
                 .contains(&key(THIEF))
         );
-        let is_noticed = lets_back_in(&chain, place.head, &in_force(&[&first, &second]), &place);
+        let is_noticed = lets_back_in(
+            &chain,
+            place.head,
+            &in_force(&[&first, &second]),
+            &place,
+            false,
+        );
         assert_eq!(is_noticed, !is_in_force);
     }
+}
+
+/// Found with random messages, and then made as small as it can be. When this device removes the key which the thief has
+/// let in, a removal of the thief by a former member loses its last place. Then a change by the thief, whom two
+/// others have let in again, would be a way on.
+#[test]
+fn a_key_of_the_thief_can_be_removed_in_a_crowded_store() {
+    let _serial = serial();
+    let (key_of_thief, sixth) = (5, 6);
+    let mut history = vec![genesis()];
+    for new in [OTHER, THIEF, SPARE] {
+        history.push(join(history.last().unwrap(), OWNER, new, true));
+    }
+    let base = history.last().unwrap().clone();
+    history.push(join(&base, THIEF, key_of_thief, true));
+    let start = history.len();
+    for gone in [THIEF, SPARE] {
+        history.push(remove(history.last().unwrap(), OWNER, gone));
+    }
+    history.push(join(history.last().unwrap(), key_of_thief, FRIEND, true));
+    history.push(join(history.last().unwrap(), OWNER, sixth, true));
+    let tip = history.last().unwrap();
+    let mut by_other = detour(&base, OTHER, 30, 2);
+    by_other.push(remove(&by_other[1], OTHER, THIEF));
+    let mut full = vec![join(&base, SPARE, 24, false)];
+    for number in 0..4 {
+        full.push(numbered(&full[0], SPARE, 24, number));
+    }
+    let without = remove(tip, FRIEND, OTHER);
+    let back = [key_of_thief, FRIEND].map(|by| join(&without, by, THIEF, true));
+    let first = [without, back[0].clone(), remove(tip, key_of_thief, OTHER)];
+    let next = [
+        back[1].clone(),
+        remove(&back[1], THIEF, FRIEND),
+        remove(&back[0], OWNER, sixth),
+    ];
+    let directory = profile();
+    let mut store = create(directory.path(), &history[..start]).unwrap();
+    SMALL.set(Some((6, 2)));
+    for beside in [&by_other, &full] {
+        store.append_with(&[], beside, &[]).unwrap();
+    }
+    store.append(&history).unwrap();
+    for beside in [first, next] {
+        store.append_with(&[], &beside, &[]).unwrap();
+    }
+    takes_out(&mut store, key_of_thief);
+    SMALL.set(None);
+    let trusted = BTreeSet::from([key(OWNER), key(FRIEND)]);
+    assert_eq!(store.trusted_members(), Ok(trusted));
+}
+
+/// The rules of [`room::keep`] prevent this, so one of them is switched off. In the latest own version there is no room
+/// for a removal by a former member, and the thief would come back. That is not so one change earlier, where the
+/// former member is still listed, so the own removal goes there. If there is no such place at all, the user is told why.
+#[test]
+fn an_own_removal_goes_where_it_brings_nobody_back() {
+    let _serial = serial();
+    let (helper, sixth) = (5, 6);
+    let mut history = vec![genesis()];
+    for new in [OTHER, THIEF, FRIEND, helper, sixth, SPARE] {
+        history.push(join(history.last().unwrap(), OWNER, new, true));
+    }
+    let base = history.last().unwrap();
+    let line = |by, new, count, gone| {
+        let mut line = detour(base, by, new, count);
+        line.push(remove(line.last().unwrap(), by, gone));
+        line
+    };
+    let ways = [25, 26].map(|new| join(base, FRIEND, new, false));
+    let own = remove(base, OWNER, SPARE);
+    SMALL.set(Some((10, 4)));
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    let removals = [line(OTHER, 30, 6, THIEF), line(SPARE, 31, 4, sixth)];
+    for part in [&ways[..], &removals.concat()] {
+        store.append_with(&[], part, &[]).unwrap();
+    }
+    let last = remove(&own, helper, OTHER);
+    store.append(&[own.clone(), last]).unwrap();
+    assert_eq!(store.head(), Ok(id_of(base)));
+    let trusts_only = |store: &MembershipStore, seeds: &[u8]| {
+        let expected: BTreeSet<_> = seeds.iter().map(|seed| key(*seed)).collect();
+        assert_eq!(store.trusted_members(), Ok(expected));
+    };
+    trusts_only(&store, &[OWNER, FRIEND, helper]);
+    without_rules(&[Rule::OneForEach], || {
+        // Then the one by the former member has no room anywhere.
+        SMALL.set(Some((4, 2)));
+        let removal = change::removal(&store, &device(OWNER), key(FRIEND));
+        let expected = change::ChangeError::Store(StoreError::LetsBackIn);
+        assert_eq!(removal.map(|_| ()), Err(expected));
+        SMALL.set(Some((10, 4)));
+        assert_eq!(takes_out(&mut store, FRIEND), id_of(&own));
+    });
+    trusts_only(&store, &[OWNER, helper]);
+    SMALL.set(None);
+}
+
+/// A known limit: see `lets_back_in` and `docs/PAIRING.md`. The thief was removed, paired again before it was lost, and
+/// removed again. This device has accepted both removals, but still stands before the first one. That one says that
+/// the thief is out, so nobody notices when there is no room for the second one any more.
+#[test]
+fn a_removal_of_a_later_membership_can_be_lost() {
+    let _serial = serial();
+    let (key_of_thief, sixth) = (SPARE, 6);
+    let mut history = vec![genesis()];
+    for new in [OTHER, THIEF, FRIEND, sixth, key_of_thief] {
+        history.push(join(history.last().unwrap(), OWNER, new, true));
+    }
+    let base = history.last().unwrap();
+    let first = remove(base, OTHER, THIEF);
+    // Another line on which the same member has removed the thief once more.
+    let mut nearer = vec![join(&first, key_of_thief, THIEF, true)];
+    nearer.extend(detour(&nearer[0], key_of_thief, 24, 2));
+    nearer.push(remove(&nearer[2], OTHER, THIEF));
+    let mut later = vec![remove(&first, FRIEND, key_of_thief)];
+    later.push(join(&later[0], FRIEND, THIEF, true));
+    let paired = later[1].clone();
+    later.extend(detour(&paired, THIEF, 25, 4));
+    later.push(remove(&later[5], OTHER, THIEF));
+    let second = id_of(&later[6]);
+
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    SMALL.set(Some((10, 3)));
+    let ways = [first, join(base, sixth, 21, false)];
+    for beside in [&ways[..], &later] {
+        store.append_with(&[], beside, &[]).unwrap();
+    }
+    assert!(store.revoked.removals.contains(&second));
+    store.append_with(&[], &nearer, &[]).unwrap();
+    assert!(!store.ids.contains(&second));
+    assert!(store.head == id_of(base) && !trusts(&store, THIEF));
+    let only_way = remove(&paired, FRIEND, sixth);
+    store.append_with(&[], &[only_way], &[]).unwrap();
+    assert!(store.head == id_of(&paired) && trusts(&store, THIEF));
+    // The next member which knows it puts that right.
+    store.append_with(&[], &later, &[]).unwrap();
+    assert!(!trusts(&store, THIEF));
+    SMALL.set(None);
 }

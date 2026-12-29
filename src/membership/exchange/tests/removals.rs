@@ -1352,10 +1352,14 @@ fn a_device_stays_out_when_a_removal_before_its_own_has_no_room() {
         let meet = |device: &Device| {
             let (own, all) = (introduction(Drawn::DEVICE), Contents::WithRemovals);
             let (peer, input) = (key(Drawn::HOSTILE), &mut &script[..]);
-            meet_with(device.shared(), &peer, own, all, input, &mut Vec::new())
+            let mut sent = Vec::new();
+            let said = meet_with(device.shared(), &peer, own, all, input, &mut sent);
+            (said, sent)
         };
-        let said = without_rules(&[Rule::BeforeAccepted], || meet(&device));
-        assert_eq!(said, Err(ExchangeError::Conflict));
+        let (said, sent) = without_rules(&[Rule::BeforeAccepted], || meet(&device));
+        assert_eq!(said, Err(ExchangeError::LetsBackIn));
+        // The user has to act on the other device, so that one must not take it for a broken connection.
+        assert!(sent.ends_with(&message(REFUSED)));
         assert_eq!(device.stored_head(), before);
         let _ = meet(&device);
         assert_ne!(device.stored_head(), before, "it has not taken the message");

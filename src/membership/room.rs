@@ -15,12 +15,14 @@
 //!
 //! Beside that, for each listed device which is out, one accepted removal which says so stays in any case. If that one
 //! builds on a change by the device, it cannot say that this change is without effect. Then one more stays, which does
-//! not build on it. If something accepted is lost all the same, the message which causes that is refused as a whole:
-//! see `lets_back_in` in the store.
+//! not build on it. If somebody would come back all the same, the message which causes that is refused as a whole: see
+//! `lets_back_in` in the store, also for the one case which it does not notice. There an accepted removal ends only a
+//! later membership of the device, one which the followed list has not reached. Another one says already that the device
+//! is out, so that one stays, and this one needs a room.
 //!
 //! **That is not so for a device which is only in another version of the list.** Its removal has only a place in the room of
 //! a member, and if somebody has signed it who was let in there as well, it is one of the other changes. If this device goes on to that version later, it can trust the device again:
-//! see `a_removal_which_does_not_count_yet_can_lose_its_effect`, and `docs/PAIRING.md` for what users can do.
+//! see `docs/PAIRING.md` for what users can do.
 //!
 //! **What is dropped was only the word of a member which has said too much**, or of a device which it has let in. That is
 //! as if it had never been shown, which nobody can prevent. The order depends on nothing but the changes and the followed list, and leaving
@@ -165,6 +167,8 @@ fn is_on(_rule: Rule) -> bool {
 /// The rules without which an accepted removal can be lost. A test can switch them off, to see that the store notices.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rule {
+    /// One accepted removal stays for each listed device which is out.
+    OneForEach,
     /// One more removal stays if the first one builds on a change by the device.
     OneMore,
     /// Nothing is refused on which an accepted removal builds.
@@ -224,7 +228,8 @@ pub(super) fn keep(
     let mut placed = BTreeSet::new();
     let path = |to: RevisionId| chain.lineage(to).take_while(|id| all.contains_key(id));
     for (_, _, removal, gone) in &removals {
-        if !before.contains(removal) || !settled.insert(*gone) {
+        let is_first = before.contains(removal) && settled.insert(*gone);
+        if !is_first || !is_on(Rule::OneForEach) {
             continue;
         }
         placed.extend(path(*removal));

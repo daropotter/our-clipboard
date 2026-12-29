@@ -111,6 +111,9 @@ pub enum ExchangeError {
     UnknownHead,
     /// The two histories have forked.
     Conflict,
+    /// The peer has shown what cannot be stored without trusting a removed device again: see
+    /// [`StoreError::LetsBackIn`]. Nothing of it was stored.
+    LetsBackIn,
     /// The two stand at the same head, but only one of them has applied a removal from another branch.
     TrustDiffers,
     /// This device is not, or no longer, a member.
@@ -142,6 +145,9 @@ impl ExchangeError {
             Self::InvalidHistory => "The peer's membership history breaks the group's rules.",
             Self::UnknownHead => "The peer did not show the history of its membership state.",
             Self::Conflict => "The devices have conflicting group memberships; nothing is shared.",
+            Self::LetsBackIn => {
+                "There is no room for the other device's changes of the group without trusting a removed device again. Nothing was stored. See 'group show' on that other device, and remove whoever is under 'STOPPED here' there, not here."
+            }
             Self::TrustDiffers => {
                 "The devices do not agree on who was removed; nothing is shared. Update the older one, or remove that device from the list which both have."
             }
@@ -166,8 +172,7 @@ impl From<StoreError> for ExchangeError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::Rejected(_) | StoreError::MissingParents => Self::InvalidHistory,
-            // Neither of the two can give way.
-            StoreError::LetsBackIn => Self::Conflict,
+            StoreError::LetsBackIn => Self::LetsBackIn,
             other => Self::Store(other),
         }
     }
