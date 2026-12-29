@@ -125,6 +125,8 @@ pub enum StoreError {
     MissingParents,
     /// More revisions were offered at once than a history can have.
     Full,
+    /// There is not enough room to store these changes without losing the effect of an earlier removal. Nothing was stored.
+    LetsBackIn,
     Storage,
     /// An earlier commit failed, so what is on disk is unknown until the store is reopened.
     Poisoned,
@@ -157,6 +159,9 @@ impl StoreError {
             Self::Rejected(rejection) => rejection.message(),
             Self::MissingParents => "Membership history is incomplete; earlier changes are needed.",
             Self::Full => "The offered group history has too many changes.",
+            Self::LetsBackIn => {
+                "There is no room for these changes of the group without trusting a removed device again. Nothing was changed."
+            }
             Self::Storage => "Group membership data could not be read or committed.",
             Self::Poisoned => {
                 "Group membership is unavailable after a storage failure; reopen before continuing."
@@ -349,6 +354,34 @@ fn successors(chain: &Chain<'_>, ids: impl Iterator<Item = RevisionId>) -> Succe
     successors
 }
 
+/// The revisions which follow this one directly. Not what a device has signed which is out here: that is no
+/// way on for anybody who knows it.
+fn ways_on(
+    chain: &Chain<'_>,
+    successors: &Successors,
+    from: RevisionId,
+    revoked: &Revoked,
+) -> Vec<RevisionId> {
+    let next = successors.get(&from).into_iter().flatten().copied();
+    next.filter(|next| !chain.is_by_revoked(*next, revoked))
+        .collect()
+}
+/// Everything which follows this one on such ways, the nearest first.
+fn following(
+    chain: &Chain<'_>,
+    successors: &Successors,
+    from: RevisionId,
+    revoked: &Revoked,
+) -> Vec<RevisionId> {
+    let mut follows = ways_on(chain, successors, from, revoked);
+    let mut at = 0;
+    while let Some(from) = follows.get(at) {
+        follows.extend(ways_on(chain, successors, *from, revoked));
+        at += 1;
+    }
+    follows
+}
+
 /// Follows the history from `head` for as long as there is only one way on. A change by a device which is
 /// out is no way.
 fn advance(
@@ -483,6 +516,31 @@ fn settle_down(
             return place;
         }
     }
+}
+
+/// Whether somebody who was out for a device at `from`, with `before` in force, is not out any more at `place`, only
+/// because a removal was dropped for lack of [`room`]. `chain` is everything which was judged.
+///
+/// Those which are still in force say the same as before. So this compares only what the lost ones say with
+/// what is said now: who is out in the followed list, and which changes are without effect that were followed now or could
+/// be next. A later pairing which counts is one for both, and a removal in force has its effect whoever has signed it.
+///
+/// The rules of [`room::keep`] are there so that this never happens. This holds whether or not they are complete.
+fn lets_back_in(chain: &Chain<'_>, from: RevisionId, before: &Revoked, place: &Place) -> bool {
+    let (head, now) = (place.head, &place.revoked);
+    let before = &before.removals;
+    let lost = &Revoked {
+        removals: before.difference(&now.removals).copied().collect(),
+    };
+    if lost.is_empty() {
+        return false;
+    }
+    let successors = successors(chain, place.kept.iter().copied());
+    let mut ways = following(chain, &successors, head, now);
+    ways.extend(chain.lineage(head).take_while(|id| *id != from));
+    let trusted = |revoked| chain.trusted_members(head, revoked);
+    (ways.iter()).any(|id| !before.contains(id) && chain.is_by_revoked(*id, lost))
+        || !trusted(now).is_subset(&trusted(lost))
 }
 
 fn judge(group: GroupId, revisions: &[Revision]) -> Result<Chain<'_>, StoreError> {
@@ -1032,7 +1090,11 @@ impl MembershipStore {
         } else {
             let (from, before) = (self.head, &self.revoked.removals);
             let told = told.as_ref();
-            settle_down(chain.clone(), &in_history, from, before, told, MAX_ROUNDS)
+            let place = settle_down(chain.clone(), &in_history, from, before, told, MAX_ROUNDS);
+            if lets_back_in(&chain, from, &self.revoked, &place) {
+                return Err(StoreError::LetsBackIn);
+            }
+            place
         };
         let trusted = chain.trusted_members(place.head, &place.revoked);
         drop(chain);
@@ -1194,36 +1256,16 @@ impl MembershipStore {
             .collect())
     }
 
-    /// The revisions which follow this one directly. Not what a device has signed which is out here: that is no
-    /// way on for anybody who knows it.
-    fn ways_on(
-        &self,
-        chain: &Chain<'_>,
-        successors: &Successors,
-        from: RevisionId,
-    ) -> Vec<RevisionId> {
-        let next = successors.get(&from).into_iter().flatten().copied();
-        next.filter(|next| !chain.is_by_revoked(*next, &self.revoked))
-            .collect()
-    }
-
-    /// Everything which follows this one on such ways, the nearest first.
-    fn following(&self, chain: &Chain<'_>, from: RevisionId) -> Vec<RevisionId> {
-        let successors = successors(chain, chain.ids());
-        let mut follows = self.ways_on(chain, &successors, from);
-        let mut at = 0;
-        while let Some(from) = follows.get(at) {
-            follows.extend(self.ways_on(chain, &successors, *from));
-            at += 1;
-        }
-        follows
-    }
-
     /// Whoever has signed the changes among which this device does not choose, so that it stays before them.
     #[cfg_attr(not(feature = "os-keyring"), allow(dead_code))]
     pub(crate) fn undecided_by(&self) -> Result<BTreeSet<[u8; 32]>, StoreError> {
         let chain = self.chain()?;
-        let ways = self.ways_on(&chain, &successors(&chain, chain.ids()), self.head);
+        let ways = ways_on(
+            &chain,
+            &successors(&chain, chain.ids()),
+            self.head,
+            &self.revoked,
+        );
         let signers = ways.into_iter().filter_map(|way| chain.approver(way));
         Ok(signers.map(|(key, _)| key).collect())
     }
@@ -1238,7 +1280,7 @@ impl MembershipStore {
             |change: &RevisionId| chain.approver(*change).is_some_and(|(by, _)| by == *own);
         let mut tip = self.head;
         loop {
-            let ways = self.ways_on(&chain, &successors, tip);
+            let ways = ways_on(&chain, &successors, tip, &self.revoked);
             let mut ours = ways.into_iter().filter(is_own);
             let (Some(next), None) = (ours.next(), ours.next()) else {
                 return Ok(tip);
@@ -1278,7 +1320,8 @@ impl MembershipStore {
             let has = |key: &[u8; 32]| members.iter().any(|member| member.key == *key);
             has(own) && has(target)
         };
-        let mut places: Vec<RevisionId> = (self.following(&chain, self.head).into_iter())
+        let mut places: Vec<RevisionId> = following(&chain, &successors, self.head, &self.revoked)
+            .into_iter()
             .filter(|change| chain.approver(*change).is_some_and(|(by, _)| by == *own))
             .flat_map(|change| [advance(&chain, &successors, change, &self.revoked), change])
             .chain([self.head])
@@ -1389,7 +1432,8 @@ impl MembershipStore {
             .collect();
         removals.sort();
         let mut in_force: Vec<RevisionId> = removals.into_iter().map(|(_, _, id)| id).collect();
-        let follows = self.following(chain, self.head);
+        let all = successors(chain, chain.ids());
+        let follows = following(chain, &all, self.head, &self.revoked);
         let mut shown: BTreeSet<RevisionId> = BTreeSet::new();
         let mut size = 0;
         for change in in_force.iter().copied().chain(follows) {
