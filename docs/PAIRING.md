@@ -158,7 +158,8 @@ So it also works for a computer which is lost or switched off.
 - No device can remove itself, and one which may not manage members can remove nobody.
 - **No member can prevent its removal by changing the list as well.** If more than one change of the same list is
   known, nobody chooses between them, and this device stays at that list. The removal counts nevertheless,
-  here and on every member which hears of it. `group remove` then says that the list still names the device, and
+  here and on every member which hears of it, unless that one
+  [refuses the message](#who-trusts-whom-after-a-split). `group remove` then says that the list still names the device, and
   `group show` who has signed the other changes. If that was another device of the same owner, remove that
   one as well, **on this same computer**: then the list goes on. If the changes are by members which you trust, the
   group has split.
@@ -243,10 +244,15 @@ devices of the list which this device follows, and [the next section](#a-removal
   device which is not in the followed list count for the member which has let it in. What does not fit
   is dropped, as if it had never been shown. It takes nothing from the other members of that list. For each
   device of that list which is out, one removal stays in any case, and a second one if the first one builds on a change by
-  that device. If somebody could come back all the same because a removal finds no room any more, the computer refuses
-  the whole message and stores nothing of it (`membership_conflict`). Only a modified program can make a list of more than five devices.
+  that device. If a computer sees that somebody could come back all the same because a removal finds no room any more, it
+  refuses the whole message and stores nothing of it (`membership_conflict`). It does not see
+  [one rare case](#a-removal-which-does-not-count-yet). Only a modified program can make a list of more than five devices.
   Then a removal which another member has made very many changes away from the common list (over 850 with
   6 devices, over 160 with 32) is not accepted. The same removal made on this computer always is.
+- **A refused message can hold the removal of the very member which has filled the rooms.** This computer then goes on trusting
+  that member, and the message comes again at each meeting. Look at `group show` on the other computer, the one whose
+  message is refused, and remove there whoever is named under `STOPPED here`. **Do not repeat the removal on this computer**:
+  it works here, but then the group has split.
 - **A member with a modified program can still split the group with removals.** If it signs those of several devices, with
   more than 1,024 changes altogether, not all of them fit. A computer keeps those which it has accepted, and refuses the
   others, with all other new removals signed by the same device for which there is no room. Computers which have heard of
@@ -284,7 +290,14 @@ before the computer goes on to that version:
 
 The computer can then trust the removed device again when it goes on, and give it text. All known ways to bring this
 about need a modified program with a key which was a member with the right to change the list. A removal in the list which
-a computer follows is not affected, nor is one of a device which that list names.
+a computer follows is not affected. Nor is one of a device which that list names, with one exception.
+
+**The exception is a removal which ends only a later membership of such a device**, one which the followed list has not
+reached: the device was removed, paired again, and removed again. If the computer knows the first removal as well, the
+device is out for that reason, and the second one can be dropped for lack of room without being noticed. When
+the computer goes on to the new pairing, it trusts the device until it next meets a member which knows the second removal.
+The only known way needs a list of six devices, made with a modified program, two keys of the thief, and a new
+pairing of the device before it was lost.
 
 **A device which has left the followed list can come back in a similar way.** The list says that it is out, but a removal
 by another member on another branch can then be dropped for lack of room. That one would also have ruled out a new
