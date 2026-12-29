@@ -299,13 +299,15 @@ devices of the list which this device follows, and [the next section](#a-removal
   them the removals which that member has made, with all changes on which they build. Changes by a
   device which is not in the followed list count for the member which has let it in. What does not fit
   is dropped, as if it had never been shown. It takes nothing from the other members of that list. For each
-  device of that list which is out, one removal stays in any case. Only a modified program can make a list of more than five devices.
+  device of that list which is out, one removal stays in any case, and a second one if the first one builds on a change by
+  that device. If somebody could come back all the same because a removal finds no room any more, the computer refuses
+  the whole message and stores nothing of it (`membership_conflict`). Only a modified program can make a list of more than five devices.
   Then a removal which another member has made very many changes away from the common list (over 850 with
   6 devices, over 160 with 32) is not accepted. The same removal made on this computer always is.
 - **A member with a modified program can still split the group with removals.** If it signs those of several devices, with
   more than 1,024 changes altogether, not all of them fit. A computer keeps those which it has accepted, and refuses the
-  others, with all other new removals by that member for which there is no room. Computers which have heard of them in another order then trust different devices, and share nothing with
-  each other (`membership_conflict`).
+  others, with all other new removals signed by the same device for which there is no room. Computers which have heard of
+  them in another order then trust different devices, and share nothing with each other (`membership_conflict`).
 - **While the removal is on another branch, a new pairing needs an independent approver**: a member
   which does not owe its membership, directly or through other pairings, to the membership that was
   removed. Where the removal is in the device's own history, that history already decides who is a member.
@@ -340,6 +342,10 @@ before the computer goes on to that version:
 The computer can then trust the removed device again when it goes on, and give it text. All known ways to bring this
 about need a modified program with a key which was a member with the right to change the list. A removal in the list which
 a computer follows is not affected, nor is one of a device which that list names.
+
+**A device which has left the followed list can come back in a similar way.** The list says that it is out, but a removal
+by another member on another branch can then be dropped for lack of room. That one would also have ruled out a new
+pairing by a key which the device had let in. So remove every other device of the same owner as well.
 
 **Let all computers meet soon after a removal, and then look at `group show` on each of them.** Where the device is still
 trusted, remove it again. If the computers do not agree any more after that, only a new group helps.
