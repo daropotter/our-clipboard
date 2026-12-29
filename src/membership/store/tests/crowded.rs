@@ -1,6 +1,6 @@
 //! Random messages to a device whose rooms are nearly full, with rooms which are small enough for that.
 use super::{
-    removals::Random,
+    removals::{Random, trusts},
     rooms::{Drawn, FRIEND, OTHER, SPARE, THIEF, detour, numbered, takes_out},
     *,
 };
@@ -429,5 +429,49 @@ fn an_own_removal_goes_where_it_brings_nobody_back() {
         assert_eq!(takes_out(&mut store, FRIEND), id_of(&own));
     });
     trusts_only(&store, &[OWNER, helper]);
+    SMALL.set(None);
+}
+
+/// A known limit: see `lets_back_in` and `docs/PAIRING.md`. The thief was removed, paired again before it was lost, and
+/// removed again. This device has accepted both removals, but still stands before the first one. That one says that
+/// the thief is out, so nobody notices when there is no room for the second one any more.
+#[test]
+fn a_removal_of_a_later_membership_can_be_lost() {
+    let _serial = serial();
+    let (key_of_thief, sixth) = (SPARE, 6);
+    let mut history = vec![genesis()];
+    for new in [OTHER, THIEF, FRIEND, sixth, key_of_thief] {
+        history.push(join(history.last().unwrap(), OWNER, new, true));
+    }
+    let base = history.last().unwrap();
+    let first = remove(base, OTHER, THIEF);
+    // Another line on which the same member has removed the thief once more.
+    let mut nearer = vec![join(&first, key_of_thief, THIEF, true)];
+    nearer.extend(detour(&nearer[0], key_of_thief, 24, 2));
+    nearer.push(remove(&nearer[2], OTHER, THIEF));
+    let mut later = vec![remove(&first, FRIEND, key_of_thief)];
+    later.push(join(&later[0], FRIEND, THIEF, true));
+    let paired = later[1].clone();
+    later.extend(detour(&paired, THIEF, 25, 4));
+    later.push(remove(&later[5], OTHER, THIEF));
+    let second = id_of(&later[6]);
+
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    SMALL.set(Some((10, 3)));
+    let ways = [first, join(base, sixth, 21, false)];
+    for beside in [&ways[..], &later] {
+        store.append_with(&[], beside).unwrap();
+    }
+    assert!(store.revoked.removals.contains(&second));
+    store.append_with(&[], &nearer).unwrap();
+    assert!(!store.ids.contains(&second));
+    assert!(store.head == id_of(base) && !trusts(&store, THIEF));
+    let only_way = remove(&paired, FRIEND, sixth);
+    store.append_with(&[], &[only_way]).unwrap();
+    assert!(store.head == id_of(&paired) && trusts(&store, THIEF));
+    // The next member which knows it puts that right.
+    store.append_with(&[], &later).unwrap();
+    assert!(!trusts(&store, THIEF));
     SMALL.set(None);
 }
