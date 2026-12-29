@@ -856,7 +856,7 @@ fn over(
     });
     for notice in notices.iter().filter(|notice| notice.device == *peer) {
         let at = notice.admitted_at;
-        if notice.verify(store.group()).is_err() || !chain.admits(at, peer) {
+        if notice.verify(store.group()).is_err() {
             continue;
         }
         if store.is_over(notice)? {

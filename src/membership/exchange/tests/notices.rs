@@ -269,7 +269,7 @@ fn a_removed_device_hears_that_its_membership_was_over_only_if_it_has_left() {
     let good = notice(&history);
     let mut forged = good.clone();
     forged.signature[0] ^= 1;
-    let by_another = leaves(PEER, &history[1], last);
+    let by_another = leaves(PEER, last, last);
     let over = [&message(OVER)[..], &[0]].concat();
     for (notices, end) in [
         (vec![&good], &over),
