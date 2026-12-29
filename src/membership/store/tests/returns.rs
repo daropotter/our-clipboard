@@ -391,6 +391,59 @@ fn a_change_on_which_the_removal_builds_is_no_reason_to_stay_behind() {
     assert!(!trusts(&store, THIEF));
 }
 
+/// The removed device has added another one, and all know that. On its own branch that one cannot pair it again
+/// against a removal on another branch, whether the remover had it in the list or not. Once the removal is in the
+/// own history, the member list alone decides, and nobody is removed a second time.
+#[test]
+fn who_can_pair_a_removed_device_again_depends_on_where_the_removal_is() {
+    let _serial = serial();
+    let start = start();
+    let known = join(start.last().unwrap(), THIEF, SPARE, true);
+    for remover_knew in [true, false] {
+        for approver in [SPARE, OWNER] {
+            let base = if remover_knew {
+                &known
+            } else {
+                start.last().unwrap()
+            };
+            let removal = remove(base, OTHER, THIEF);
+            let ours = line(
+                &known,
+                &[&|tip| remove(tip, OWNER, THIEF), &|tip| {
+                    join(tip, approver, THIEF, false)
+                }],
+            );
+            let directory = profile();
+            let mut store = create(directory.path(), &start).unwrap();
+            store.append(std::slice::from_ref(&known)).unwrap();
+            store.append(&ours).unwrap();
+            store.append(&[removal]).unwrap();
+            assert_eq!(store.head(), Ok(id_of(&ours[1])));
+            assert_eq!(trusts(&store, THIEF), approver == OWNER);
+            assert!(trusts(&store, SPARE));
+        }
+    }
+
+    // The removal is applied before the head can go on to it.
+    let directory = profile();
+    let mut store = create(directory.path(), &start).unwrap();
+    store.append(std::slice::from_ref(&known)).unwrap();
+    let removal = remove(&known, OWNER, THIEF);
+    let beside = join(&known, FRIEND, NEW, false);
+    store.append(&[beside, removal.clone()]).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&known)));
+    assert!(!trusts(&store, THIEF));
+    let without_friend = remove(&removal, OTHER, FRIEND);
+    let back = join(&without_friend, SPARE, THIEF, false);
+    store.append(&[without_friend, back.clone()]).unwrap();
+    assert_eq!(store.head(), Ok(id_of(&back)));
+    assert!(trusts(&store, THIEF) && !trusts(&store, FRIEND));
+    let in_force = &store.revoked().unwrap().removals;
+    assert!(in_force.contains(&id_of(&removal)));
+    drop(store);
+    assert!(trusts(&open(directory.path()).unwrap(), THIEF));
+}
+
 /// The thief has let another device in, and the removal builds on that. First there is no room for them. Once
 /// they are kept, the removal is judged by what it says, and not any more by what was written down for it.
 #[test]
