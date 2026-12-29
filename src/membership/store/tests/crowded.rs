@@ -362,10 +362,11 @@ fn a_key_of_the_thief_can_be_removed_in_a_crowded_store() {
     let without = remove(tip, FRIEND, OTHER);
     let back = [key_of_thief, FRIEND].map(|by| join(&without, by, THIEF, true));
     let first = [without, back[0].clone(), remove(tip, key_of_thief, OTHER)];
+    let own = remove(&back[0], OWNER, sixth);
     let next = [
         back[1].clone(),
         remove(&back[1], THIEF, FRIEND),
-        remove(&back[0], OWNER, sixth),
+        own.clone(),
     ];
     let directory = profile();
     let mut store = create(directory.path(), &history[..start]).unwrap();
@@ -377,7 +378,8 @@ fn a_key_of_the_thief_can_be_removed_in_a_crowded_store() {
     for beside in [first, next] {
         store.append_with(&[], &beside).unwrap();
     }
-    takes_out(&mut store, key_of_thief);
+    // Not at an earlier place.
+    assert_eq!(takes_out(&mut store, key_of_thief), id_of(&own));
     SMALL.set(None);
     let trusted = BTreeSet::from([key(OWNER), key(FRIEND)]);
     assert_eq!(store.trusted_members(), Ok(trusted));
