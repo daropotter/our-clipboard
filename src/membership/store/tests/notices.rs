@@ -541,6 +541,46 @@ fn a_device_which_was_let_in_does_not_take_the_room_of_a_removal_by_leaving() {
     assert!(!store.ids.contains(&id_of(&known[3])));
 }
 
+#[test]
+fn last_heads_keep_their_dependencies_across_rooms() {
+    let _serial = serial();
+    let mut history = base();
+    let base = history.last().unwrap();
+    let (earlier_room, later_room) = if key(OWNER) < key(MANAGER) {
+        (OWNER, MANAGER)
+    } else {
+        (MANAGER, OWNER)
+    };
+    let first = join(base, later_room, 4, false);
+    let second = join(&first, earlier_room, 5, false);
+    let last = join(&second, later_room, 6, false);
+    let notices = [
+        leaves(LEAVER, base, &first),
+        leaves(4, &first, &second),
+        leaves(5, &second, &last),
+    ];
+    history.push(join(base, OWNER, 7, false));
+    let directory = profile();
+    let mut store = of(&directory, &history);
+    // There is room for the last heads, but no ordinary room for either admission. The notice
+    // in the later room keeps the admission needed by the earlier room.
+    SMALL.set(Some((3, 0)));
+    let (admission, last_head) = (id_of(&second), id_of(&last));
+    store
+        .append_with(&[], &[first, second, last], &notices)
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(store.head(), Ok(id_of(history.last().unwrap())));
+        assert_eq!(
+            store.revoked().unwrap().left.get(&admission),
+            Some(&Some(last_head))
+        );
+        drop(store);
+        store = open(directory.path()).unwrap();
+    }
+    SMALL.set(None);
+}
+
 /// It is out of the list already, so nothing that it signs can follow that. There is no room for each device which
 /// was a member once.
 #[test]
