@@ -531,12 +531,9 @@ fn settle_down(
     told: Option<&Order<'_>>,
     mut rounds: usize,
 ) -> Place {
-    let left: Vec<_> = (notices.values())
-        .map(|notice| (notice.device, notice.last_head))
-        .collect();
     let mut place = loop {
         let (head, revoked) = settle(&chain, history, from, before, notices, told);
-        let Keeps { mut kept, refused } = room::keep(&chain, head, &revoked, before, &left);
+        let Keeps { mut kept, refused } = room::keep(&chain, head, &revoked, before);
         if !refused.is_empty() {
             let without: BTreeSet<RevisionId> = (chain.ids())
                 .filter(|id| chain.lineage(*id).all(|id| !refused.contains(&id)))
@@ -562,7 +559,7 @@ fn settle_down(
         let in_force = &place.revoked.removals;
         let (head, revoked) = settle(&chain, &place.kept, place.head, in_force, notices, None);
         // All of them are accepted already, so none is refused.
-        let Keeps { kept, .. } = room::keep(&chain, head, &revoked, &revoked.removals, &left);
+        let Keeps { kept, .. } = room::keep(&chain, head, &revoked, &revoked.removals);
         let next = Place {
             head,
             kept,
