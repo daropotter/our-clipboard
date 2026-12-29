@@ -1017,6 +1017,47 @@ fn a_device_can_be_removed_after_very_many_changes() {
     remove(directory.path(), &device(1), &fingerprint, |_, _| true).unwrap();
 }
 
+/// Then nobody can tell what its key has signed later, so the user hears of it. One such device among several is enough.
+#[test]
+fn a_change_by_a_device_which_has_left_can_count_only_if_its_last_one_is_unknown() {
+    let _serial = members::serial();
+    let mut history = vec![members::genesis()];
+    for new in 2..=4 {
+        history.push(members::join(history.last().unwrap(), 1, new, true));
+    }
+    let base = &history[3];
+    // Both have signed one more change, which is not known here. Only device 3 has named it.
+    let [by_second, by_third] = [2, 3].map(|by| members::join(base, by, 30, false));
+    let clear = members::leaves(2, &history[1], base);
+    let not_clear = members::leaves(3, &history[2], &by_third);
+    let own = members::key(1);
+    for (notices, change, can_count) in [
+        (vec![clear.clone()], by_second, false),
+        (vec![not_clear.clone()], by_third.clone(), true),
+        (vec![clear, not_clear], by_third, true),
+    ] {
+        let directory = group_of(&history);
+        let show = || {
+            let store = MembershipStore::open(directory.path(), own).unwrap();
+            describe(&LocalGroup::Member(store), &own).unwrap()
+        };
+        let mut store = MembershipStore::open(directory.path(), own).unwrap();
+        store.depart(&notices).unwrap();
+        drop(store);
+        let shown = show();
+        assert!(shown.contains("LEFT the group"));
+        assert_eq!(shown.contains(STILL_COUNTS), can_count);
+
+        let mut store = MembershipStore::open(directory.path(), own).unwrap();
+        let head = store.head();
+        store.append(&[change]).unwrap();
+        assert_eq!(store.head() != head, can_count);
+        drop(store);
+        // From then on it is known what came later.
+        assert!(!show().contains(STILL_COUNTS));
+    }
+}
+
 /// Nobody changes the list only because a device has left. The next change says it, with the notice.
 #[test]
 fn the_next_removal_also_takes_out_who_has_left() {
@@ -1037,7 +1078,7 @@ fn the_next_removal_also_takes_out_who_has_left() {
         let shown = describe(&LocalGroup::Member(store), &own).unwrap();
         let (_, left) = shown.split_once("\nLEFT the group").unwrap();
         assert!(left.contains(&fingerprint(3)) && !shown.contains("REMOVED"));
-        assert!(left.contains(STILL_COUNTS));
+        assert!(!left.contains(STILL_COUNTS));
 
         let mut question = String::new();
         let refused = remove(
