@@ -1,5 +1,6 @@
 //! Notices of devices which have left: which membership they end, and that they are kept.
-use super::*;
+use super::{rooms::detour, *};
+use crate::membership::room::tests::SMALL;
 use std::slice::from_ref;
 
 const MANAGER: u8 = 2;
@@ -461,4 +462,99 @@ fn a_notice_which_names_an_unknown_head_stops_no_change_of_its_device() {
     store.append(&[join(&not_told, MANAGER, 7, false)]).unwrap();
     assert_eq!(store.head(), Ok(id_of(&not_told)));
     assert!(!trusts(&store, MANAGER) && trusts(&store, 6));
+}
+
+/// A device has left, and its notice names a change by somebody else. Another member shows more than there is room for.
+/// If the change were dropped by that, nobody could tell what came later, and the key of the device could let somebody in.
+/// The device can also be listed only in the version to which this one goes on later.
+#[test]
+fn the_last_change_which_a_device_has_known_is_kept_beside_many_others() {
+    let _serial = serial();
+    let (friend, new) = (4, 9);
+    for is_listed in [true, false] {
+        let mut history = vec![genesis()];
+        for seed in [MANAGER, friend] {
+            history.push(join(history.last().unwrap(), OWNER, seed, true));
+        }
+        let admission = join(&history[2], OWNER, LEAVER, true);
+        if is_listed {
+            history.push(admission.clone());
+        }
+        let base = history.last().unwrap().clone();
+        let directory = profile();
+        let mut store = of(&directory, &history);
+        // This device stays before them.
+        let ways = [50, 51].map(|new| join(&base, MANAGER, new, false));
+        store.append_with(&[], &ways, &[]).unwrap();
+        if !is_listed {
+            store.append(from_ref(&admission)).unwrap();
+        }
+        let known = detour(&admission, MANAGER, 30, 3);
+        let notice = leaves(LEAVER, &admission, &known[2]);
+        store.append_with(&[], &known, &[notice]).unwrap();
+        let more = (100..170).map(|new| join(&admission, MANAGER, new, false));
+        store
+            .append_with(&[], &more.collect::<Vec<_>>(), &[])
+            .unwrap();
+        assert!(store.revisions().unwrap().len() < history.len() + 80);
+        assert_eq!(store.head(), Ok(id_of(&base)));
+        assert!(store.ids.contains(&id_of(&known[2])));
+
+        drop(store);
+        let mut store = open(directory.path()).unwrap();
+        // By a member which has not heard that the device has left.
+        let next = remove(&admission, friend, MANAGER);
+        store.append_with(&[], from_ref(&next), &[]).unwrap();
+        assert_eq!(store.head(), Ok(id_of(&next)));
+        let later = join(&next, LEAVER, new, true);
+        store.append_with(&[], &[later], &[]).unwrap();
+        assert_eq!(store.head(), Ok(id_of(&next)));
+        assert!(!trusts(&store, LEAVER) && !trusts(&store, new));
+    }
+}
+
+/// A member could otherwise lose its removals to devices which it has let in, and which name changes far away.
+#[test]
+fn a_device_which_was_let_in_does_not_take_the_room_of_a_removal_by_leaving() {
+    let _serial = serial();
+    let (friend, new) = (4, 9);
+    let mut history = vec![genesis()];
+    for seed in [MANAGER, friend] {
+        history.push(join(history.last().unwrap(), OWNER, seed, true));
+    }
+    let base = history.last().unwrap();
+    let directory = profile();
+    let mut store = of(&directory, &history);
+    let let_in = join(base, MANAGER, new, true);
+    let known = detour(&let_in, new, 30, 4);
+    let notice = leaves(new, &let_in, &known[3]);
+    let own = join(base, OWNER, 50, false);
+    let shown = [&[own, let_in][..], &known].concat();
+    SMALL.set(Some((6, 1)));
+    store.append_with(&[], &shown, &[notice]).unwrap();
+    assert!(store.ids.contains(&id_of(&known[3])));
+    let mut line = detour(base, MANAGER, 31, 2);
+    line.push(remove(&line[1], MANAGER, friend));
+    store.append_with(&[], &line, &[]).unwrap();
+    SMALL.set(None);
+    assert!(store.ids.contains(&id_of(&line[2])) && !trusts(&store, friend));
+    assert!(!store.ids.contains(&id_of(&known[3])));
+}
+
+/// It is out of the list already, so nothing that it signs can follow that. There is no room for each device which
+/// was a member once.
+#[test]
+fn a_device_which_is_out_of_the_list_gets_no_room_by_leaving() {
+    let _serial = serial();
+    let mut history = base();
+    let known = detour(&history[2], MANAGER, 30, 5);
+    let notice = leaves(LEAVER, &history[2], &known[4]);
+    history.push(remove_with(&history[2], OWNER, LEAVER, notice.clone()));
+    let directory = profile();
+    let mut store = of(&directory, &history);
+    SMALL.set(Some((4, 0)));
+    store.append_with(&[], &known, &[notice]).unwrap();
+    SMALL.set(None);
+    assert!(store.ids.contains(&id_of(&known[3])));
+    assert!(!store.ids.contains(&id_of(&known[4])));
 }
