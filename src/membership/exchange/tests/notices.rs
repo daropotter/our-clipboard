@@ -258,6 +258,77 @@ fn a_member_which_knows_several_notices_says_so_for_each_of_them() {
     }
 }
 
+/// A device which has left has put back an older copy of its list, so it takes part as a member again. One which
+/// only says that it knows the notice may have the first or the second turn there.
+#[test]
+fn a_device_which_has_left_and_takes_part_again_hears_why_it_cannot() {
+    let _serial = serial();
+    let history = history();
+    let notice = notice(&history);
+    let all = Contents::WithRemovals;
+    let longer = with(history.clone(), |head| join(head, OWNER, 5, false));
+    for (copy, first) in [(&history, false), (&longer, true)] {
+        let mut owner = Device::new(OWNER, &history);
+        owner.store().depart(std::slice::from_ref(&notice)).unwrap();
+        let mut restored = Device::new(LEAVER, copy);
+        assert!(restored.trusts(LEAVER));
+        let hellos =
+            [(LEAVER, copy), (OWNER, &history)].map(|(by, at)| hello(by, at.last().unwrap()));
+        assert_eq!(goes_first(&hellos[0], &hellos[1]), first);
+
+        let (mut from_owner, mut to_restored) = io::pipe().unwrap();
+        let (mut from_restored, mut to_owner) = io::pipe().unwrap();
+        let (at_owner, at_restored) = (owner.shared(), restored.shared());
+        let (met, answer) = thread::scope(|scope| {
+            let meets = scope.spawn(move || {
+                let own = introduction(LEAVER);
+                meet_with(
+                    at_restored,
+                    &key(OWNER),
+                    own,
+                    all,
+                    &mut from_owner,
+                    &mut to_owner,
+                )
+            });
+            let ends = (&key(OWNER), &key(LEAVER));
+            let (input, output) = (&mut from_restored, &mut to_restored);
+            let answer = acknowledge(at_owner, ends, &notice, input, output);
+            drop((from_restored, to_restored));
+            (meets.join().unwrap(), answer)
+        });
+        assert_eq!(met.unwrap_err(), ExchangeError::NotAMember);
+        assert_eq!(answer, Ok(Answer::Stored));
+        assert!(!restored.trusts(LEAVER));
+    }
+    // It reads the whole message, and says whether the notice is in force.
+    let restored = Device::new(LEAVER, &history);
+    let script = [
+        hello(OWNER, &history[2]).to_wire(),
+        batch(&[]),
+        batch(&[]),
+        in_force_message(&[]),
+        notices_message(&[&notice]),
+        [&message(OVER)[..], &[1]].concat(),
+    ]
+    .concat();
+    let (own, mut input, mut sent) = (introduction(LEAVER), &script[..], Vec::new());
+    let met = meet_with(
+        restored.shared(),
+        &key(OWNER),
+        own,
+        all,
+        &mut input,
+        &mut sent,
+    );
+    assert_eq!(
+        (met.unwrap_err(), input),
+        (ExchangeError::NotAMember, &[][..])
+    );
+    let answer = [&message(ANSWER)[..], &[1], &message(REFUSED)].concat();
+    assert!(sent.ends_with(&answer));
+}
+
 /// Only the device itself can say that it has left, and only for itself.
 #[test]
 fn a_removed_device_hears_that_its_membership_was_over_only_if_it_has_left() {

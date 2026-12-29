@@ -43,7 +43,8 @@
 //! **A device can also have only something to tell**, as in [`dismiss`] and
 //! [`say_goodbye`]. It takes the same turns, but the last message says so instead of naming a head. The other one then answers whether it has stored that and it
 //! is in force. Another device which only tells gives no answer. But if it hears that the peer has left, and that
-//! membership was over there already, its last message says that instead.
+//! membership was over there already, its last message says that instead. That is for a peer which only tells as
+//! well. One which takes part answers as to any other such message.
 //!
 //! **Nothing is taken from the peer's word.** Received revisions go through
 //! [`MembershipStore::append`], which judges them with all it already holds and commits them to
@@ -93,8 +94,9 @@ const IN_FORCE: u8 = 7;
 const TOLD: u8 = 5;
 /// The answer to that, with whether it was stored and is in force.
 const ANSWER: u8 = 6;
-/// In place of [`TOLD`], to a device which has left: that membership was over here before, with whether its notice
-/// was known.
+/// In place of [`TOLD`], to a device which has shown its notice: that membership was over here before, with whether
+/// the notice was known. A device which takes part gets it as well, if it counts itself as a member again after an
+/// older copy of its list was put back. It answers as to [`TOLD`].
 const OVER: u8 = 8;
 const TRUSTED_DOMAIN: &[u8] = b"our-clipboard/trusted-members/v1\0";
 
@@ -575,7 +577,18 @@ fn agree(
         bytes.extend(trusted);
     }
     send(output, &bytes)?;
-    if contents == Contents::WithRemovals && expect_one_of(input, [HEAD, TOLD])? == TOLD {
+    let end = match contents {
+        Contents::WithRemovals => expect_one_of(input, [HEAD, TOLD, OVER])?,
+        Contents::History => {
+            expect(input, HEAD)?;
+            HEAD
+        }
+    };
+    if end != HEAD {
+        if end == OVER {
+            // For a device which only tells. This one has stored the notice and judges it itself.
+            take::<1>(input)?;
+        }
         let (in_force, news) = {
             let store = lock_at(store, place)?;
             match goodbye {
@@ -587,8 +600,6 @@ fn agree(
             }
         };
         return Err(answer(in_force, news, output)?);
-    } else if contents == Contents::History {
-        expect(input, HEAD)?;
     }
     let peer_head = RevisionId(take(input)?);
     let peer_trusts: Option<[u8; 32]> = match contents {

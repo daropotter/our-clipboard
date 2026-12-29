@@ -311,12 +311,14 @@ enum Heard {
 }
 impl Goodbye {
     /// Looks for all members at once, until each of them has said that it knows, the time is over, the relay
-    /// refuses this device, or the user has cancelled it.
+    /// refuses this device, or the user has cancelled it. `settled` gets each member which need not be looked for
+    /// again as soon as it has said so: it may not repeat that before its client starts again.
     pub fn tell(
         &self,
         identity: &Arc<DeviceIdentity>,
         relay: &Relay<'_>,
         mut cancelled: impl FnMut() -> bool,
+        mut settled: impl FnMut([u8; 32]),
     ) -> Met {
         let (stop, joined) = (Arc::new(AtomicBool::new(false)), Arc::default());
         let until = Instant::now() + TELL_FOR;
@@ -352,10 +354,16 @@ impl Goodbye {
                     stop.store(true, Ordering::Relaxed);
                 }
                 match met.recv_timeout(Duration::from_millis(50)) {
-                    Ok(Ok((peer, Heard::Yes))) => all.told.push(peer),
+                    Ok(Ok((peer, Heard::Yes))) => {
+                        settled(peer);
+                        all.told.push(peer);
+                    }
                     Ok(Ok((peer, Heard::TooOld))) => all.older.push(peer),
                     Ok(Ok((peer, Heard::OfEarlier))) => all.later.push(peer),
-                    Ok(Ok((peer, Heard::Removed))) => all.removed.push(peer),
+                    Ok(Ok((peer, Heard::Removed))) => {
+                        settled(peer);
+                        all.removed.push(peer);
+                    }
                     // To try again cannot help. No absent member causes either of them.
                     Ok(Err(error @ (RelayError::Authentication | RelayError::Configuration))) => {
                         all.trouble = Some(error);
