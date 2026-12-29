@@ -533,7 +533,7 @@ fn settle_down(
 /// The rules of [`room::keep`] prevent most of this, and here the rest is refused. **One case is left:** a removal
 /// which ends only a later membership of a listed device, one which the followed list has not reached. The device is out
 /// here for another reason, so nothing is noticed when that removal is dropped, and it can be trusted when this one goes
-/// on to that membership. See `a_removal_of_a_later_membership_can_be_lost`.
+/// on to that membership. See `docs/PAIRING.md`.
 fn lets_back_in(
     chain: &Chain<'_>,
     from: RevisionId,

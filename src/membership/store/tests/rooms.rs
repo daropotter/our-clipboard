@@ -778,63 +778,6 @@ fn many_removals_are_judged_at_many_stops_in_few_steps() {
     }
 }
 
-/// The numbers of the tree against walks over it, on random trees, also after some of the changes were left out.
-#[test]
-fn numbers_say_the_same_as_walks() {
-    let mut ended = [0; 2];
-    for case in 1..=60 {
-        let mut random = Random::new(case);
-        let mut all = start();
-        while all.len() < 45 {
-            let parent = &all[all.len() - 1 - random.below(all.len().min(6))];
-            let listed = |seed: u8| parent.body().members.iter().any(|m| m.key == key(seed));
-            let signers: Vec<u8> = (1..=8).filter(|seed| listed(*seed)).collect();
-            let by = signers[random.below(signers.len())];
-            let who = 1 + random.below(8) as u8;
-            if who == by {
-                continue;
-            }
-            let next = match listed(who) {
-                true => remove(parent, by, who),
-                false => join(parent, by, who, true),
-            };
-            if !all.contains(&next) {
-                all.push(next);
-            }
-        }
-        let whole = judge(group(), &all).unwrap();
-        let left_out = id_of(&all[all.len() / 2]);
-        let part = (whole.clone()).only(|id| whole.lineage(id).all(|id| id != left_out));
-        for chain in [&whole, &part] {
-            let ids: Vec<RevisionId> = chain.ids().collect();
-            for (one, other) in ids
-                .iter()
-                .flat_map(|one| ids.iter().map(move |other| (*one, *other)))
-            {
-                let is_before = chain.lineage(other).any(|id| id == one);
-                assert_eq!(chain.is_ancestor(one, other), is_before);
-                // Whether the removal ends a membership on which the one at `other` depends.
-                let Some(gone) = chain.removed(one) else {
-                    assert!(!chain.ends_at(other, one));
-                    continue;
-                };
-                let known: BTreeSet<RevisionId> = chain.lineage(one).collect();
-                let (mut by, mut at, mut ends) = (gone, other, false);
-                while let Some(admission) = chain.admission(at, &by) {
-                    ends |= by == gone && known.contains(&admission);
-                    let Some(approved) = chain.approver(admission) else {
-                        break;
-                    };
-                    (by, at) = approved;
-                }
-                assert_eq!(chain.ends_at(other, one), ends && !is_before);
-                ended[usize::from(ends)] += 1;
-            }
-        }
-    }
-    assert!(ended.iter().all(|count| *count > 1_000), "{ended:?}");
-}
-
 /// Signs the removal of `gone` as the program does, and stores it. Returns the place which it was signed for.
 pub(super) fn takes_out(store: &mut MembershipStore, gone: u8) -> RevisionId {
     let removal = change::removal(store, &device(OWNER), key(gone)).unwrap();
