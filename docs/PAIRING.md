@@ -311,6 +311,9 @@ devices of the list which this device follows, and [the next section](#a-removal
   that member, and the message comes again at each meeting. Look at `group show` on the other computer, the one whose
   message is refused, and remove there whoever is named under `STOPPED here`. **Do not repeat the removal on this computer**:
   it works here, but then the group has split.
+  The word of a device which has left can be the reason for a refused message as well: it names the last change of that
+  device, and there is no room left for that one. Then too it helps to remove, on the other computer, the member which has
+  filled the rooms.
 - **A member with a modified program can still split the group with removals.** If it signs those of several devices, with
   more than 1,024 changes altogether, not all of them fit. A computer keeps those which it has accepted, and refuses the
   others, with all other new removals signed by the same device for which there is no room. Computers which have heard of
@@ -360,6 +363,14 @@ pairing of the device before it was lost.
 **A device which has left the followed list can come back in a similar way.** The list says that it is out, but a removal
 by another member on another branch can then be dropped for lack of room. That one would also have ruled out a new
 pairing by a key which the device had let in. So remove every other device of the same owner as well.
+
+**The notice of a device which has left can be lost like such a removal**, if only another version of the list names
+that device, and the member which has let it in there has signed more than about 60 other changes. When the computer
+goes on to that version, **it trusts the device**, until it meets a member which still knows the notice. If that member
+has signed over 1,000 removals instead, the computer can forget the last change which the notice names. The device then
+stays out, but what its key signs can count, also a new device which it lets in, until the device is out of the list.
+Both need a modified program. So use `group remove` for such a device on a computer whose list names it, also if
+`group show` says that it has left.
 
 **Let all computers meet soon after a removal, and then look at `group show` on each of them.** Where the device is still
 trusted, remove it again. If the computers do not agree any more after that, only a new group helps.
