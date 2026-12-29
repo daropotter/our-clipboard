@@ -864,6 +864,9 @@ fn what_others_could_follow_next_does_not_stop_an_own_removal() {
     let shown = [back, by_thief, join(&own, key_of_thief, 41, true)];
     store.append_with(&[], &shown, &[]).unwrap();
     assert!(!trusts(&store, THIEF) && trusts(&store, FRIEND));
+    let by_another = remove(&own, key_of_thief, FRIEND);
+    let said = store.append_with(&[], &[by_another], &[]);
+    assert_eq!(said, Err(StoreError::LetsBackIn));
     assert_eq!(takes_out(&mut store, FRIEND), id_of(&own));
     assert!(!store.ids.contains(&id_of(&by_other[2])));
     for _ in 0..2 {
