@@ -165,6 +165,8 @@ impl From<StoreError> for ExchangeError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::Rejected(_) | StoreError::MissingParents => Self::InvalidHistory,
+            // Neither of the two can give way.
+            StoreError::LetsBackIn => Self::Conflict,
             other => Self::Store(other),
         }
     }
