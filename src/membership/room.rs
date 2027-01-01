@@ -351,17 +351,34 @@ pub(super) fn keep(
         }
     }
     kept.extend(&placed);
-    // Whoever was let in on another branch must not take the place of a removal by the member which has let it in. Without
-    // its membership nothing that it has signed is here.
-    for (owner, (mut room, mut most)) in rest {
-        for last in &last_heads[&owner] {
-            if last
-                .of_let_in
-                .is_some_and(|admission| kept.contains(&admission))
-                && let Some(needed) = room.add(chain, &history, last.id, most)
-            {
-                most -= needed;
-                placed.extend(path(last.id));
+    // Whoever was let in on another branch can use only the space left by removals, and only if
+    // its admission is kept. Keeping a last head can also keep another device's admission.
+    let mut ready = BTreeSet::new();
+    let mut waiting: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (&owner, heads) in &last_heads {
+        for last in heads {
+            let Some(admission) = last.of_let_in else {
+                continue;
+            };
+            if kept.contains(&admission) {
+                ready.insert((owner, last));
+            } else {
+                waiting.entry(admission).or_default().push((owner, last));
+            }
+        }
+    }
+    while let Some((owner, last)) = ready.pop_first() {
+        let (room, most) = rest.get_mut(&owner).expect("a room for every notice");
+        let Some(needed) = room.add(chain, &history, last.id, *most) else {
+            continue;
+        };
+        *most -= needed;
+        for id in path(last.id) {
+            if !placed.insert(id) {
+                break;
+            }
+            if let Some(heads) = waiting.remove(&id) {
+                ready.extend(heads);
             }
         }
     }
