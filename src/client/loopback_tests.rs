@@ -414,20 +414,21 @@ fn one_conflicting_member_does_not_stop_the_other_link() {
         members::remove(head, 3, 5)
     }]);
     let profiles = [(1, &ours), (2, &ours), (3, &theirs)].map(|(seed, h)| Profile::new(seed, h));
-    let clients: Vec<_> = ["a", "b", "c"]
-        .into_iter()
-        .zip(&profiles)
-        .map(|(name, profile)| Client::member(&relay, name, profile.0, profile))
-        .collect();
-    for client in &clients[..2] {
+    let a = Client::member(&relay, "a", 1, &profiles[0]);
+    let b = Client::member(&relay, "b", 2, &profiles[1]);
+    // Let the working link become ready before it can encounter the conflicting member.
+    for client in [&a, &b] {
         client.wait("the working link", "link_state", "ready", 1);
+    }
+    let c = Client::member(&relay, "c", 3, &profiles[2]);
+    for client in [&a, &b] {
         client.wait("the other link", "link_state", "membership_conflict", 1);
         client.wait("the client", "state", "idle", 1);
         assert_eq!(client.count("state", "membership_conflict"), 0);
     }
-    clients[2].wait("alone", "state", "membership_conflict", 1);
-    assert_eq!(clients[2].count("state", "synchronizing"), 0);
-    for client in &clients {
+    c.wait("alone", "state", "membership_conflict", 1);
+    assert_eq!(c.count("state", "synchronizing"), 0);
+    for client in [&a, &b, &c] {
         let records = client.records();
         let conflicts = records
             .iter()
@@ -437,7 +438,7 @@ fn one_conflicting_member_does_not_stop_the_other_link() {
             assert!((22_500..=30_000).contains(&delay), "{delay}");
         }
     }
-    for client in clients {
+    for client in [a, b, c] {
         client.pause("stop");
     }
     for (profile, history) in profiles.iter().zip([&ours, &ours, &theirs]) {
