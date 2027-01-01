@@ -197,9 +197,8 @@ fn an_old_leave_does_not_remove_a_store_which_came_after_it() {
     let _serial = serial();
     let mut history = history();
     let profile = member(LEAVER, &history);
-    let held_up = profile.path().join("held up");
     helper(profile.path(), "leave 2", false);
-    fs::copy(file(&profile), &held_up).unwrap();
+    let held_up = farewell(&profile, LEAVER).unwrap();
     let missing = MembershipStore::open(profile.path(), key(LEAVER));
     assert_eq!(missing.as_ref().map(|_| ()), Err(&StoreError::Missing));
     assert!(open(&profile, LEAVER).is_none());
@@ -207,8 +206,8 @@ fn an_old_leave_does_not_remove_a_store_which_came_after_it() {
     history.push(members::join(&history[3], OWNER, LEAVER, false));
     let group = members::group();
     MembershipStore::initialize(profile.path(), key(LEAVER), group, &history).unwrap();
-    // The first one had read this file before.
-    fs::rename(&held_up, file(&profile)).unwrap();
+    // Restore the old farewell with the same private permissions as a real one.
+    held_up.save(profile.path()).unwrap();
 
     let settled = settle(profile.path(), key(LEAVER), missing).map(|_| ());
     assert_eq!(settled, Err(StoreError::Busy));
