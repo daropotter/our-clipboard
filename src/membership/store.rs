@@ -36,7 +36,8 @@
 //!
 //! **Not protected:** replacing the profile's membership files with an older, complete copy is not
 //! detected. The device trusts that older state until a peer shows it newer revisions. Deleting
-//! both the record and the database looks like a profile which never had a group.
+//! both the record and the database looks like a profile which never had a group. That is what leaving
+//! the group does.
 //!
 //! **A device which has left** says so itself, in a [`LeaveNotice`]. Its membership ends when that arrives,
 //! alone or inside a revision. The list stays as it is until somebody changes it for another
@@ -287,6 +288,24 @@ fn write_record(paths: &Paths, owner: &[u8; 32], group: GroupId) -> Result<(), S
         .map_err(|_| StoreError::Storage)?;
     file.persist_noclobber(&paths.record)
         .map_err(|_| StoreError::Storage)?;
+    Ok(freshness::sync(&paths.profile)?)
+}
+
+/// The record goes last, since the group could be opened again as long as the database is there.
+#[cfg(feature = "os-keyring")]
+fn erase_files(paths: &Paths) -> Result<(), StoreError> {
+    let journal = paths.directory.join(format!("{DATABASE}-journal"));
+    if private_journal(&journal)? {
+        fs::remove_file(journal).map_err(|_| StoreError::Storage)?;
+    }
+    if private_file(&paths.database)? {
+        fs::remove_file(&paths.database).map_err(|_| StoreError::Storage)?;
+    }
+    freshness::sync(&paths.directory)?;
+    crash_point();
+    if private_file(&paths.record)? {
+        fs::remove_file(&paths.record).map_err(|_| StoreError::Storage)?;
+    }
     Ok(freshness::sync(&paths.profile)?)
 }
 
@@ -1162,6 +1181,39 @@ impl MembershipStore {
         })
     }
 
+    /// Deletes the group of this profile, so that it can have another one. The clock state of the group and
+    /// everything of other groups or approved pairs stays. Only for [`super::farewell`], which finishes this
+    /// after an interruption: the record alone would say that the database was lost.
+    #[cfg(feature = "os-keyring")]
+    pub(super) fn erase(self, profile: &Path) -> Result<(), StoreError> {
+        let Self {
+            connection, _lock, ..
+        } = self;
+        // An open file cannot be deleted on Windows.
+        connection.close().map_err(|_| StoreError::Storage)?;
+        erase_files(&Paths::new(profile))
+    }
+    /// The same if the database is gone already. Another process may have finished it meanwhile. Then the
+    /// record is gone as well, and there is nothing left to do.
+    #[cfg(feature = "os-keyring")]
+    pub(super) fn erase_rest(
+        profile: &Path,
+        owner: [u8; 32],
+        group: GroupId,
+    ) -> Result<(), StoreError> {
+        let paths = Paths::new(profile);
+        let _lock = freshness::lock_file(&paths.directory, LOCK)?;
+        // It has joined a group since then. The next start judges that store as usual.
+        if private_file(&paths.database)? {
+            return Err(StoreError::Busy);
+        }
+        match read_record(&paths, &owner)? {
+            None => Ok(()),
+            Some(recorded) if recorded == group => erase_files(&paths),
+            Some(_) => Err(StoreError::Missing),
+        }
+    }
+
     /// Stores revisions, in any order, if every one is accepted together with those already
     /// stored; otherwise nothing changes. Revisions already stored are ignored, and those for which there is no
     /// [`room`] are not kept. The head moves as far as the history allows without choosing between
@@ -1490,6 +1542,25 @@ impl MembershipStore {
         Ok((removals.into_iter().take(MAX_DISMISSED))
             .filter_map(|(key, id)| Some((key, revision(id)?.clone())))
             .collect())
+    }
+
+    /// The devices which have ended their last membership by themselves, the latest first, each with
+    /// its own word for it. As many of them.
+    pub fn farewells(&self) -> Result<Vec<&LeaveNotice>, StoreError> {
+        let chain = self.chain()?;
+        let trusted = chain.trusted_members(self.head, &self.revoked);
+        let dismissed = chain.dismissed(self.head, &self.revoked);
+        let mut seen: BTreeSet<[u8; 32]> = dismissed.iter().map(|(key, _)| *key).collect();
+        seen.extend(trusted);
+        let height = |notice: &&LeaveNotice| {
+            let admission = chain.revision(notice.admitted_at);
+            std::cmp::Reverse(admission.map(|body| body.height))
+        };
+        let mut notices: Vec<&LeaveNotice> = self.notices.values().collect();
+        notices.sort_by_key(height);
+        notices.retain(|notice| seen.insert(notice.device));
+        notices.truncate(MAX_DISMISSED);
+        Ok(notices)
     }
 
     /// Whoever has signed the changes among which this device does not choose, so that it stays before them.

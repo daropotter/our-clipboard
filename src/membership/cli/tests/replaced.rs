@@ -1,9 +1,6 @@
 //! A new computer replaces the one which has let it in, before the others know it.
 use super::*;
-use crate::membership::{
-    exchange::{self, Contents, Introduction},
-    store::DIRECTORY,
-};
+use crate::membership::exchange::{self, Contents, Introduction};
 use std::{collections::BTreeMap, io, sync::Mutex, thread};
 
 /// Device 1 is the old computer, 6 the new one, and 2 and 4 are the others.
@@ -92,12 +89,6 @@ impl Computers {
         change::JoinOffer::new(&self.store(seed), members::key(seed), NO_RIGHTS).is_ok()
     }
 }
-/// The new one forgets the group.
-fn start_again(profile: &Path) {
-    std::fs::remove_dir_all(profile.join(DIRECTORY)).unwrap();
-    std::fs::remove_file(profile.join("membership.state")).unwrap();
-}
-
 /// What the question says to do if the old one cannot meet the others any more. The user cannot see on the new one
 /// whether they know it.
 #[test]
@@ -109,6 +100,7 @@ fn the_advice_for_a_replaced_computer_ends_with_all_members_agreeing() {
         for part in [
             "answer no",
             "INSTEAD of here",
+            "'group leave'",
             "pair it again with that member",
         ] {
             assert!(asked.contains(part), "{asked}");
@@ -123,7 +115,7 @@ fn the_advice_for_a_replaced_computer_ends_with_all_members_agreeing() {
             assert_eq!(all.all_meet(), [true, false, false]);
             assert!(all.trusts(NEW, &[OLD, 2, 4, NEW]));
 
-            start_again(all.0[&NEW].path());
+            leave(all.0[&NEW].path(), &device(NEW), |_, _| true).unwrap();
             assert!(all.can_add(2));
             let store = all.store(2);
             let mut known: Vec<Revision> = store.history().unwrap().into_iter().cloned().collect();

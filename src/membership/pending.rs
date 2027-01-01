@@ -135,10 +135,13 @@ pub enum LocalGroup {
     Member(MembershipStore),
 }
 impl LocalGroup {
-    /// Reads the state after any interruption. A completed join whose pending file was left behind
+    /// Reads the state after any interruption. A group which this device was leaving is left. A completed join whose pending file was left behind
     /// by a crash is only a member; the file is removed.
     pub fn open(profile: &Path, owner: [u8; 32]) -> Result<Self, StoreError> {
-        let store = match MembershipStore::open(profile, owner) {
+        let opened = MembershipStore::open(profile, owner);
+        #[cfg(feature = "os-keyring")]
+        let opened = super::farewell::settle(profile, owner, opened);
+        let store = match opened {
             Ok(store) => Some(store),
             Err(StoreError::NotInitialized) => None,
             Err(error) => return Err(error),

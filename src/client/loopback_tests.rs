@@ -63,6 +63,14 @@ impl Relay {
     fn path(&self, name: &str) -> PathBuf {
         self.directory.path().join(name)
     }
+    #[cfg(feature = "os-keyring")]
+    fn ends(&self) -> crate::membership::farewell::Relay<'_> {
+        crate::membership::farewell::Relay {
+            url: &self.url,
+            token: AccessToken::from_bytes_for_test(self.token.as_bytes()),
+            outer: outbound::relay_roots(Some(&self.path("relay.pem"))).unwrap(),
+        }
+    }
 }
 
 /// One `client run` on its own thread.
@@ -406,20 +414,21 @@ fn one_conflicting_member_does_not_stop_the_other_link() {
         members::remove(head, 3, 5)
     }]);
     let profiles = [(1, &ours), (2, &ours), (3, &theirs)].map(|(seed, h)| Profile::new(seed, h));
-    let clients: Vec<_> = ["a", "b", "c"]
-        .into_iter()
-        .zip(&profiles)
-        .map(|(name, profile)| Client::member(&relay, name, profile.0, profile))
-        .collect();
-    for client in &clients[..2] {
+    let a = Client::member(&relay, "a", 1, &profiles[0]);
+    let b = Client::member(&relay, "b", 2, &profiles[1]);
+    // Let the working link become ready before it can encounter the conflicting member.
+    for client in [&a, &b] {
         client.wait("the working link", "link_state", "ready", 1);
+    }
+    let c = Client::member(&relay, "c", 3, &profiles[2]);
+    for client in [&a, &b] {
         client.wait("the other link", "link_state", "membership_conflict", 1);
         client.wait("the client", "state", "idle", 1);
         assert_eq!(client.count("state", "membership_conflict"), 0);
     }
-    clients[2].wait("alone", "state", "membership_conflict", 1);
-    assert_eq!(clients[2].count("state", "synchronizing"), 0);
-    for client in &clients {
+    c.wait("alone", "state", "membership_conflict", 1);
+    assert_eq!(c.count("state", "synchronizing"), 0);
+    for client in [&a, &b, &c] {
         let records = client.records();
         let conflicts = records
             .iter()
@@ -429,7 +438,7 @@ fn one_conflicting_member_does_not_stop_the_other_link() {
             assert!((22_500..=30_000).contains(&delay), "{delay}");
         }
     }
-    for client in clients {
+    for client in [a, b, c] {
         client.pause("stop");
     }
     for (profile, history) in profiles.iter().zip([&ours, &ours, &theirs]) {
@@ -546,6 +555,268 @@ fn a_removed_device_which_comes_back_is_refused_and_learns_it() {
         assert_eq!(client.count("link_state", "ready"), 1);
         client.pause(name);
     }
+}
+
+/// Device 3 leaves while its own client is stopped. Whichever member it meets first tells the other one, and
+/// both end their links to it. Both say so to the device, no matter from whom they have heard it first.
+/// The list stays, since nobody has changed it.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn a_device_which_has_left_hears_from_each_running_member_that_it_knows() {
+    use crate::{identity::DeviceIdentity, membership::farewell};
+    use std::sync::Arc;
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let known = history(&[&|head| members::join(head, 1, 3, false)]);
+    let profiles = [1, 2, 3].map(|seed| Profile::new(seed, &known));
+    let [a, b, c] = [(1, "a"), (2, "b"), (3, "c")]
+        .map(|(seed, name)| Client::member(&relay, name, seed, &profiles[usize::from(seed) - 1]));
+    for client in [&a, &b, &c] {
+        client.wait("both links", "link_state", "ready", 2);
+    }
+    c.pause("stop c");
+    let identity = Arc::new(DeviceIdentity::from_test_seed(3));
+    let leaver = &profiles[2];
+    let left = farewell::leave(leaver.1.path(), leaver.open(), &identity).unwrap();
+    let ends = relay.ends();
+    let goodbye = left.goodbye.unwrap();
+    let tell = || {
+        let mut met = goodbye.tell(&identity, &ends, || false, |_| {});
+        met.told.sort();
+        let mut both = vec![members::key(1), members::key(2)];
+        both.sort();
+        assert_eq!((met.told, met.older), (both, vec![]));
+    };
+    tell();
+    for client in [&a, &b] {
+        client.wait("the link to c", "link_state", "ended", 1);
+        assert_eq!(client.count("event", "membership_updated"), 0);
+    }
+    a.pause("stop a");
+    b.pause("stop b");
+    // It is no news to anybody now. A member says so once in each run, and may have done that already in the first
+    // one, if the other member was faster.
+    let [a, b] = [(1, "a again"), (2, "b again")]
+        .map(|(seed, name)| Client::member(&relay, name, seed, &profiles[usize::from(seed) - 1]));
+    tell();
+    a.pause("stop a again");
+    b.pause("stop b again");
+    for profile in &profiles[..2] {
+        let store = profile.open();
+        assert_eq!(store.departed().unwrap().len(), 1);
+        assert_eq!(store.revisions().unwrap().len(), known.len());
+        let trusted = store.trusted_members().unwrap();
+        assert!(!trusted.contains(&members::key(3)) && trusted.len() == 2);
+    }
+}
+/// A member with the second version of the group protocol has no way to hear it. One which hangs up instead
+/// of answering may not have stored it, so it is asked again.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn only_a_member_which_says_so_has_been_told_that_a_device_has_left() {
+    use crate::{
+        identity::DeviceIdentity,
+        membership::farewell::{self, Met},
+        transport::outbound::{ApprovedPair, connect_pair},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let first = members::genesis();
+    let known = [first.clone(), members::join(&first, 1, 3, false)];
+    let profile = Profile::new(3, &known);
+    let identity = Arc::new(DeviceIdentity::from_test_seed(3));
+    let left = farewell::leave(profile.1.path(), profile.open(), &identity).unwrap();
+    let goodbye = left.goodbye.unwrap();
+    let ends = relay.ends();
+    for version in [2, 3] {
+        let member = Arc::new(DeviceIdentity::from_test_seed(1));
+        let (group, peer) = (members::group(), members::key(3));
+        let member = ApprovedPair::in_group_up_to(version, member, group, peer).unwrap();
+        let met = AtomicU32::new(0);
+        // It hangs up each time, for so long that a second attempt can follow.
+        let cancelled = || met.load(Ordering::Relaxed) == 2;
+        let told = thread::scope(|scope| {
+            scope.spawn(|| {
+                let until = Instant::now() + WAIT;
+                while !cancelled() && Instant::now() < until {
+                    let ends = relay.ends();
+                    if connect_pair(&member, ends.url, &ends.token, ends.outer).is_ok() {
+                        met.fetch_add(1, Ordering::Relaxed);
+                        if version == 2 {
+                            return;
+                        }
+                    }
+                }
+            });
+            goodbye.tell(&identity, &ends, cancelled, |_| {})
+        });
+        let older = [vec![members::key(1)], vec![]][version as usize - 2].clone();
+        let expected = Met {
+            older,
+            ..Met::default()
+        };
+        assert_eq!(told, expected);
+    }
+}
+
+/// Whether the members have removed the device before it left or after that, they do not take its notice. It learns
+/// that from them, and does not go on looking for them.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn a_device_which_leaves_learns_that_members_have_removed_it() {
+    use crate::{
+        identity::DeviceIdentity,
+        membership::farewell::{self, Met},
+    };
+    use std::sync::Arc;
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let known = history(&[&|head| members::join(head, 1, 3, false)]);
+    let gone = members::remove(known.last().unwrap(), 1, 3);
+    let all = [&known[..], std::slice::from_ref(&gone)].concat();
+    let profiles = [1, 2].map(|seed| Profile::new(seed, &all));
+    let leaver = Profile::new(3, &known);
+    let identity = Arc::new(DeviceIdentity::from_test_seed(3));
+    let left = farewell::leave(leaver.1.path(), leaver.open(), &identity).unwrap();
+    let a = Client::member(&relay, "a", 1, &profiles[0]);
+    let b = Client::member(&relay, "b", 2, &profiles[1]);
+    let began = Instant::now();
+    let mut met = left
+        .goodbye
+        .unwrap()
+        .tell(&identity, &relay.ends(), || false, |_| {});
+    met.removed.sort();
+    let mut removed = vec![members::key(1), members::key(2)];
+    removed.sort();
+    let expected = Met {
+        removed,
+        ..Met::default()
+    };
+    assert_eq!(met, expected);
+    assert!(began.elapsed() < WAIT, "it went on looking");
+    a.pause("stop a");
+    b.pause("stop b");
+}
+
+/// The command can be ended while it still looks for somebody else. Whoever has answered may not say it again before
+/// its client is started again, so the answer has to be in the file by then.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn an_answer_is_kept_while_the_others_are_still_looked_for() {
+    use crate::{
+        identity::DeviceIdentity,
+        membership::{
+            cli,
+            farewell::{self, Farewell},
+        },
+    };
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let known = history(&[&|head| members::join(head, 1, 3, false)]);
+    let gone = members::remove(known.last().unwrap(), 1, 3);
+    let removed = [&known[..], std::slice::from_ref(&gone)].concat();
+    // Device 2 never comes. Device 1 takes the notice, or has removed the device already.
+    for (at_member, name) in [(&known, "takes it"), (&removed, "has removed it")] {
+        let (member, leaver) = (Profile::new(1, at_member), Profile::new(3, &known));
+        let (path, own) = (leaver.1.path(), members::key(3));
+        let identity = DeviceIdentity::from_test_seed(3);
+        let left = farewell::leave(path, leaver.open(), &identity).unwrap();
+        let goodbye = left.goodbye.unwrap();
+        let client = Client::member(&relay, name, 1, &member);
+        let (until, mut in_time) = (Instant::now() + WAIT / 2, false);
+        // It is asked again and again as long as the search goes on.
+        let cancelled = || {
+            let farewell = Farewell::load(path, own).unwrap().unwrap();
+            in_time |= farewell.goodbye.unwrap().peers == [members::key(2)];
+            in_time || Instant::now() > until
+        };
+        let (_, rest) = cli::tell(path, identity, &goodbye, &relay.ends(), cancelled).unwrap();
+        assert!(in_time, "{name}: the answer was not kept");
+        assert!(rest.is_some());
+        client.pause(name);
+    }
+}
+
+/// Otherwise it looks as if only the members were away.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn a_device_which_leaves_learns_that_the_relay_is_the_problem() {
+    use crate::{
+        identity::DeviceIdentity,
+        membership::farewell::{self, Met},
+        transport::outbound::RelayError,
+    };
+    use std::sync::Arc;
+    let _serial = members::serial();
+    let (relay, other) = (Relay::start(), Relay::start());
+    let known = history(&[&|head| members::join(head, 1, 3, false)]);
+    let leaver = Profile::new(3, &known);
+    let identity = Arc::new(DeviceIdentity::from_test_seed(3));
+    let left = farewell::leave(leaver.1.path(), leaver.open(), &identity).unwrap();
+    let goodbye = left.goodbye.unwrap();
+    let nobody = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let nobody = format!("wss://{nobody}/our-clipboard/v1");
+
+    let mut refused = relay.ends();
+    refused.token = AccessToken::from_bytes_for_test("b".repeat(64).as_bytes());
+    let mut untrusted = relay.ends();
+    untrusted.outer = other.ends().outer;
+    let mut absent = relay.ends();
+    absent.url = &nobody;
+    for (ends, trouble, ends_early) in [
+        (refused, Some(RelayError::Authentication), true),
+        (untrusted, Some(RelayError::Authentication), true),
+        (absent, Some(RelayError::Transport), false),
+        // The members are away, which is not the fault of the relay.
+        (relay.ends(), None, false),
+    ] {
+        let began = Instant::now();
+        let mut was_cancelled = false;
+        let cancelled = || {
+            let limit = if ends_early { WAIT / 2 } else { WAIT / 6 };
+            was_cancelled = began.elapsed() > limit;
+            was_cancelled
+        };
+        let met = goodbye.tell(&identity, &ends, cancelled, |_| {});
+        let expected = Met {
+            trouble,
+            ..Met::default()
+        };
+        assert_eq!((met, was_cancelled), (expected, !ends_early));
+    }
+}
+
+/// Neither keeps the word of the other one, so both have to go on looking for a member.
+#[cfg(feature = "os-keyring")]
+#[test]
+fn two_devices_which_leave_at_the_same_time_have_told_nobody() {
+    use crate::{identity::DeviceIdentity, membership::farewell};
+    use std::sync::Arc;
+    let _serial = members::serial();
+    let relay = Relay::start();
+    let first = members::genesis();
+    let known = [first.clone(), members::join(&first, 1, 3, false)];
+    let until = Instant::now() + Duration::from_secs(6);
+    thread::scope(|scope| {
+        for seed in [1, 3] {
+            let (relay, known) = (&relay, &known);
+            scope.spawn(move || {
+                let profile = Profile::new(seed, known);
+                let identity = Arc::new(DeviceIdentity::from_test_seed(seed));
+                let left = farewell::leave(profile.1.path(), profile.open(), &identity).unwrap();
+                let goodbye = left.goodbye.unwrap();
+                let met = goodbye.tell(&identity, &relay.ends(), || Instant::now() > until, |_| {});
+                assert_eq!(met, farewell::Met::default());
+            });
+        }
+    });
 }
 
 /// The answers follow the session of a pair, and callers which break the rules change nothing.

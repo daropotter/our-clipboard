@@ -409,7 +409,7 @@ pub(crate) fn connect_pair_controlled(
     )
 }
 /// The version of the group protocol which the two members agreed on, or 0 for a pair.
-#[cfg(feature = "clipboard")]
+#[cfg(any(feature = "clipboard", feature = "os-keyring"))]
 pub(crate) fn group_version(connection: &RelayReader) -> R<u8> {
     let stream = connection.0.stream.lock();
     let stream = stream.map_err(|_| RelayError::Transport)?;

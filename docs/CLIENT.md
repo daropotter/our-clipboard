@@ -182,7 +182,9 @@ our-clipboard client run --group --replace-clipboard \
   shorter on this device.
 - Five devices use 20 relay connections in 10 rooms; a [relay](RELAY-HOSTING.md) has 32
   connections. Each running member uses one more, most of the time, while it looks for a
-  [removed device](PAIRING.md#removing-a-device) which was not told yet: the last eight, in turn. `pilot` and `pilot preflight` do not support groups.
+  [removed device](PAIRING.md#removing-a-device) which was not told yet, or for one which has
+  [left](PAIRING.md#leaving-a-group) and may not know that this member has heard of it: the last eight of
+  each, in turn. `pilot` and `pilot preflight` do not support groups.
 
 ### Versions in a group
 
@@ -664,6 +666,18 @@ replaces or removes a file which this program did not write, or which was change
 
 The client reads the relay token from the system credential store, also when the identity is in a
 [key file](PEER-TRUST.md). So a computer without such a store cannot use the start at login.
+
+If the device is no member of its group any more:
+
+- **Removed while the client runs**: it goes on, shares nothing, and says so in its log and as `membership_refused`. Each later
+  start ends with exit code 2 and the reason. That is an error and no crash, so it stays off until the next login.
+  A device which had missed other changes as well cannot store its removal. It starts each time, and
+  a running member tells it again: `membership_refused`.
+- **It has left**: `group leave` needs the client stopped. A later start ends in the same way, with "This profile has no
+  group membership."
+- `disable` ends these starts. After a new pairing they work again.
+- `group remove` and `group leave` need `client stop` first. After that the client stays off until the next login or a start by
+  hand. A removal reaches the others only while the client runs.
 
 ### Linux
 
