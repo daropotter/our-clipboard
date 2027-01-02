@@ -984,3 +984,261 @@ fn what_is_remembered_changes_no_removal() {
     }
     assert!(moved > 1_000 && grown > 300, "{moved} {grown}");
 }
+
+/// Whoever is listed may do all. Nothing of these is signed, since only the walks are looked at, and that saves much time.
+fn unsigned_start() -> RevisionBody {
+    RevisionBody {
+        members: vec![unsigned_member(1)],
+        signers: vec![[1; 32]],
+        ..genesis().body().clone()
+    }
+}
+fn unsigned_member(number: u8) -> Member {
+    Member {
+        key: [number; 32],
+        ..member(1, BOTH)
+    }
+}
+/// `by` takes `who` out if it is listed, and lets it in otherwise.
+fn unsigned_change(parent: &RevisionBody, by: u8, who: u8) -> RevisionBody {
+    let mut body = RevisionBody {
+        kind: RevisionKind::Remove,
+        group: Some(parent.group_id().unwrap()),
+        height: parent.height + 1,
+        parents: vec![parent.id().unwrap()],
+        entropy: None,
+        signers: vec![[by; 32]],
+        ..parent.clone()
+    };
+    match position(parent, &[who; 32]) {
+        Some(at) => _ = body.members.remove(at),
+        None => {
+            body.kind = RevisionKind::Join;
+            body.members.push(unsigned_member(who));
+            body.members.sort_by_key(|member| member.key);
+            body.signers.push([who; 32]);
+            body.signers.sort();
+        }
+    }
+    body
+}
+/// The same as [`Chain::evaluate`] for these, each after its parent, but without signatures.
+fn unsigned_chain(bodies: &[RevisionBody]) -> Chain<'_> {
+    let group = bodies[0].group_id().unwrap();
+    let mut chain = Chain::evaluate(group, &[], ANY).unwrap();
+    for body in bodies {
+        let parent = body.parents.first().and_then(|id| chain.revision(*id));
+        let removed = parent.map_or(Ok(None), |parent| judge(body, parent, ANY));
+        chain.accept(body.id().unwrap(), Node::new(body, removed.unwrap()));
+    }
+    chain.find_heads();
+    chain.number();
+    chain
+}
+
+/// The changes alone, with every question answered by a walk from child to parent.
+struct Walks<'a>(BTreeMap<RevisionId, &'a RevisionBody>);
+impl Walks<'_> {
+    /// The newest first.
+    fn history(&self, from: RevisionId) -> Vec<RevisionId> {
+        let parent = |id: &RevisionId| self.0[id].parents.first().copied();
+        std::iter::successors(Some(from), parent).collect()
+    }
+    fn lists(&self, at: RevisionId, key: &[u8; 32]) -> bool {
+        self.0[&at].members.iter().any(|member| member.key == *key)
+    }
+    fn admission(&self, at: RevisionId, key: &[u8; 32]) -> Option<RevisionId> {
+        let history = self.history(at).into_iter();
+        history.take_while(|id| self.lists(*id, key)).last()
+    }
+    fn first_owed(&self, at: RevisionId, key: &[u8; 32]) -> Option<RevisionId> {
+        let (mut by, mut at, mut first) = (*key, at, None);
+        while let Some(admission) = self.admission(at, &by) {
+            if by == *key {
+                first = Some(admission);
+            }
+            let body = self.0[&admission];
+            let Some(parent) = body.parents.first() else {
+                break;
+            };
+            let mut signers = body.signers.iter();
+            by = *signers.find(|key| self.lists(*parent, key)).unwrap();
+            at = *parent;
+        }
+        first
+    }
+    /// What has ended this membership. A last head which is not known here is one as well.
+    fn ends(&self, at: RevisionId, key: &[u8; 32], revoked: &Revoked) -> Vec<RevisionId> {
+        let (own, first) = (self.history(at), self.first_owed(at, key));
+        let is_end = |removal: &RevisionId| {
+            let takes_out = self.lists(self.0[removal].parents[0], key);
+            let takes_out = takes_out && !self.lists(*removal, key);
+            let knows = first.is_some_and(|first| self.history(*removal).contains(&first));
+            takes_out && knows && !own.contains(removal)
+        };
+        let left = self.admission(at, key).and_then(|id| revoked.left.get(&id));
+        let removals = revoked.removals.iter().copied().filter(is_end);
+        removals.chain(left.copied().flatten()).collect()
+    }
+}
+/// On random trees, also after some of the changes were left out.
+#[test]
+fn lookups_say_the_same_as_walks() {
+    let mut random = Random(0x2545_F491_4F6C_DD1D);
+    let mut below = |bound: usize| random.below(bound as u64) as usize;
+    let (mut again, mut later) = (0, [0; 2]);
+    for case in 0..30 {
+        let mut all = vec![unsigned_start()];
+        while all.len() < 50 {
+            let parent = &all[all.len() - 1 - below(all.len().min(4))];
+            let by = parent.members[below(parent.members.len())].key[0];
+            let who = 1 + below(5) as u8;
+            let next = (who != by).then(|| unsigned_change(parent, by, who));
+            all.extend(next.filter(|next| !all.contains(next)));
+        }
+        let walks = Walks((all.iter().map(|body| (body.id().unwrap(), body))).collect());
+        let mut chain = unsigned_chain(&all);
+        let left_out = all[10 + below(20)].id().unwrap();
+        let stays = |id| !walks.history(id).contains(&left_out);
+        for is_part in [false, true] {
+            // It still has the answers which it has remembered before.
+            if is_part {
+                chain = chain.only(stays);
+            }
+            let ids: Vec<RevisionId> = chain.ids().collect();
+            assert_eq!(ids.len() < all.len(), is_part);
+            for at in &ids {
+                let history = walks.history(*at);
+                assert!(chain.lineage(*at).eq(history.iter().copied()), "{case}");
+                for _ in 0..8 {
+                    let known = walks.history(ids[below(ids.len())]);
+                    let new = history.iter().copied().filter(|id| !known.contains(id));
+                    let found = chain.ancestors(*at, |id| known.contains(id));
+                    assert!(found.eq(new), "{case}");
+                }
+                // The last one is never a member.
+                for key in (1..=6).map(|number| [number; 32]) {
+                    let admission = walks.admission(*at, &key);
+                    let first = walks.first_owed(*at, &key);
+                    assert_eq!(chain.admission(*at, &key), admission, "{case}");
+                    assert_eq!(chain.first_owed(*at, &key), first, "{case}");
+                    again += usize::from(first != admission);
+                }
+            }
+            for _ in 0..30 {
+                let (at, key) = (ids[below(ids.len())], [1 + below(5) as u8; 32]);
+                let mut revoked = Revoked::default();
+                for id in ids.iter().filter(|id| chain.removed(**id).is_some()) {
+                    if below(6) == 0 {
+                        revoked.removals.insert(*id);
+                    }
+                }
+                if let Some(admission) = walks.admission(at, &key)
+                    && below(3) == 0
+                {
+                    // It can be one which is not here, or not any more.
+                    let last = all[below(all.len())].id().unwrap();
+                    let last = [None, Some(RevisionId([1; 32])), Some(last), Some(last)];
+                    revoked.left.insert(admission, last[below(4)]);
+                }
+                let ends = walks.ends(at, &key, &revoked);
+                let ended = chain.ended(at, &key, &revoked);
+                assert_eq!(ended.is_none(), ends.is_empty(), "{case}");
+                let Some(ended) = ended else { continue };
+                for change in &ids {
+                    let follows = |end: &RevisionId| {
+                        ids.contains(end) && walks.history(*end).contains(change)
+                    };
+                    let is_later = ends.iter().all(follows);
+                    let own = chain.accepted[change].span;
+                    let is_around = own.0 <= ended.0 && ended.1 <= own.1;
+                    assert_eq!(is_around, is_later, "{case}");
+                    later[usize::from(is_later)] += 1;
+                }
+            }
+        }
+    }
+    let is_enough = again > 300 && later.iter().all(|count| *count > 1_000);
+    assert!(is_enough, "{again} {later:?}");
+}
+
+/// No rule accepts such a change yet, so this one is put there by hand.
+#[test]
+fn a_walk_goes_over_all_parents_and_names_each_revision_once() {
+    let history = base();
+    let start = history.last().unwrap();
+    let left = join(start, 1, 5, BOTH);
+    let next = join(&left, 5, 6, BOTH);
+    let right = join(start, 1, 7, BOTH);
+    let mut both = child(&next, RevisionKind::Resolve);
+    both.height += 1;
+    both.parents = ascending(&[&next, &right]);
+    both.members.push(member(7, BOTH));
+    both.members.sort_by_key(|member| member.key);
+    both.signers = signers(&[1]);
+    let joined = both.id().unwrap();
+
+    let mut set = history.clone();
+    set.extend([left.clone(), next.clone(), right.clone()]);
+    let mut chain = evaluate(&set);
+    chain.accept(joined, Node::new(&both, None));
+    chain.find_heads();
+    assert_eq!(chain.status(), Status::Head(joined));
+
+    let before: Vec<RevisionId> = history.iter().rev().map(id).collect();
+    let mut beside = ascending(&[&left, &right]);
+    beside.reverse();
+    let expected = [&[joined, id(&next)][..], &beside, &before].concat();
+    assert_eq!(chain.lineage(joined).collect::<Vec<_>>(), expected);
+    for (known, new) in [
+        (&right, vec![joined, id(&next), id(&left)]),
+        (&next, vec![joined, id(&right)]),
+        (&left, vec![joined, id(&next), id(&right)]),
+        (start, [&[joined, id(&next)][..], &beside].concat()),
+    ] {
+        let known: BTreeSet<RevisionId> = chain.lineage(id(known)).collect();
+        let asked = RefCell::new(BTreeSet::new());
+        let is_known = |id: &RevisionId| {
+            assert!(asked.borrow_mut().insert(*id), "asked twice");
+            known.contains(id)
+        };
+        assert_eq!(chain.ancestors(joined, is_known).collect::<Vec<_>>(), new);
+        // Of those which are known only the nearest ones were looked at.
+        assert!(asked.borrow().len() <= new.len() + 2);
+    }
+
+    let admissions = [(1, &history[0]), (5, &left), (6, &next), (7, &right)];
+    for (seed, admission) in admissions {
+        assert_eq!(chain.admission(joined, &key(seed)), Some(id(admission)));
+        assert!(!chain.admits(joined, &key(seed)), "{seed}");
+    }
+    let approvers = both.parents.iter().map(|parent| (key(1), *parent));
+    assert_eq!(chain.approvers(joined), approvers.collect::<Vec<_>>());
+}
+
+/// Each device is let in by the one before it, so every membership depends on all earlier ones.
+#[test]
+fn a_long_line_of_approvals_is_followed_in_few_steps() {
+    let mut line = vec![unsigned_start()];
+    let (mut last, mut next) = (1, 2);
+    while line.len() < 900 {
+        // Once the list is full, whoever has been there for the longest time is taken out, and is paired again at once.
+        let body = unsigned_change(line.last().unwrap(), last, next);
+        if body.kind == RevisionKind::Join {
+            (last, next) = (next, 1 + next % MAX_MEMBERS as u8);
+        }
+        line.push(body);
+    }
+    let chain = unsigned_chain(&line);
+    let ids: Vec<RevisionId> = line.iter().map(|body| body.id().unwrap()).collect();
+    // About 470 memberships are followed once each, and there are about 28,000 questions.
+    steps::at_most(200_000, || {
+        for (id, body) in ids.iter().zip(&line) {
+            for Member { key, .. } in &body.members {
+                // They all have come for the first time one after the other.
+                let first = ids[usize::from(key[0]) - 1];
+                assert_eq!(chain.first_owed(*id, key), Some(first));
+            }
+        }
+    });
+}
