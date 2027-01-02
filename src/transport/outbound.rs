@@ -34,6 +34,8 @@ const SESSION_LIMIT: Duration = Duration::from_secs(3600);
 const READ_REST: Duration = Duration::from_millis(250);
 /// The same before the peers are connected, where the deadline and cancellation are looked at.
 const SETUP_REST: Duration = Duration::from_millis(100);
+/// Longest a write may make no progress on an established connection.
+const WRITE_STALL: Duration = Duration::from_secs(5);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_WAITING: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +179,8 @@ struct Network {
     socket: Arc<TcpStream>,
     deadline: Option<Instant>,
     poll: bool,
+    /// Whether a full socket is the caller's to wait for, and not this write's.
+    yields: bool,
     cancel: Option<Arc<AtomicBool>>,
     setup_finished: Option<Arc<AtomicBool>>,
     /// Told once the room join has been sent.
@@ -191,6 +195,7 @@ impl Network {
             socket,
             deadline: Some(Instant::now() + SETUP_TIMEOUT),
             poll: false,
+            yields: false,
             cancel: None,
             setup_finished: None,
             joined: None,
@@ -259,12 +264,12 @@ impl Write for Network {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         let until = self
             .effective_deadline()
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+            .unwrap_or_else(|| Instant::now() + WRITE_STALL);
         loop {
             self.check_cancel()?;
             Self::check(until)?;
             match (&*self.socket).write(b) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && !self.yields => {
                     thread::sleep(Duration::from_millis(1))
                 }
                 r => return r,
@@ -408,6 +413,28 @@ impl Secure {
     fn network(&mut self) -> R<&mut Network> {
         self.carrier().network()
     }
+    /// Takes plaintext without any input or output.
+    fn accept(&mut self, b: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::A(s) => s.conn.writer().write(b),
+            Self::B(s) => s.conn.writer().write(b),
+        }
+    }
+    /// Hands what is left to send to a socket which yields, and counts it. Unlike a flush of
+    /// rustls this never reads, so nothing arrives unnoticed by a reader which waits.
+    fn send_pending(&mut self, sent: &mut usize) -> io::Result<()> {
+        loop {
+            let wrote = match self {
+                Self::A(s) if s.conn.wants_write() => s.conn.write_tls(&mut s.sock),
+                Self::B(s) if s.conn.wants_write() => s.conn.write_tls(&mut s.sock),
+                _ => return Ok(()),
+            }?;
+            if wrote == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            *sent += wrote;
+        }
+    }
 }
 impl Read for Secure {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
@@ -437,7 +464,52 @@ struct Shared {
     socket: Arc<TcpStream>,
     /// [`READ_REST`], or longer in a test which must not depend on it.
     rest: Duration,
+    /// A direct connection, whose writes wait for a full socket without the lock. Otherwise two
+    /// ends which both write much would each keep their reader out, and neither would go on.
+    /// A room of the relay is written to as before.
+    yields: bool,
     failed: AtomicBool,
+}
+impl Shared {
+    fn stream(&self) -> io::Result<std::sync::MutexGuard<'_, Secure>> {
+        self.stream
+            .lock()
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+    /// For a socket which yields: sends all that is left, while the reader may go on. The limits
+    /// are those of [`Network::write`].
+    fn drain(&self) -> io::Result<()> {
+        let stall = || Instant::now() + WRITE_STALL;
+        let mut until = stall();
+        loop {
+            let mut sent = 0;
+            match self.stream()?.send_pending(&mut sent) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+            if sent > 0 {
+                until = stall();
+            }
+            Network::check(until)?;
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn write(&self, b: &[u8]) -> io::Result<usize> {
+        if !self.yields {
+            return self.stream()?.write(b);
+        }
+        self.drain()?;
+        let taken = self.stream()?.accept(b)?;
+        self.drain()?;
+        Ok(taken)
+    }
+    fn flush(&self) -> io::Result<()> {
+        if self.yields {
+            self.drain()
+        } else {
+            self.stream()?.flush()
+        }
+    }
 }
 pub struct RelayReader(Arc<Shared>);
 pub struct RelayWriter(Arc<Shared>);
@@ -462,17 +534,20 @@ impl Read for RelayReader {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             let result = {
-                let mut stream = self
-                    .0
-                    .stream
-                    .lock()
-                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                let mut stream = self.0.stream()?;
                 match stream.read(b) {
                     // All which had arrived is used up, so only the socket can bring more. A
                     // write of the other thread does not read from it. What is left to send has to
                     // go out first, as nobody else may come to do it. rustls 0.23 does that in the
                     // read above already; the flush does not rely on it.
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => stream.flush().and(Err(e)),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        let sent = if self.0.yields {
+                            stream.send_pending(&mut 0)
+                        } else {
+                            stream.flush()
+                        };
+                        sent.and(Err(e))
+                    }
                     result => result,
                 }
             };
@@ -498,12 +573,7 @@ impl Write for RelayWriter {
         if self.0.failed.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let r = self
-            .0
-            .stream
-            .lock()
-            .map_err(|_| io::ErrorKind::BrokenPipe)?
-            .write(&b[..b.len().min(CHUNK)]);
+        let r = self.0.write(&b[..b.len().min(CHUNK)]);
         if r.is_err() {
             self.0.failed.store(true, Ordering::Relaxed)
         }
@@ -514,12 +584,7 @@ impl Write for RelayWriter {
         if self.0.failed.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let r = self
-            .0
-            .stream
-            .lock()
-            .map_err(|_| io::ErrorKind::BrokenPipe)?
-            .flush();
+        let r = self.0.flush();
         if r.is_err() {
             self.0.failed.store(true, Ordering::Relaxed)
         }
@@ -793,8 +858,10 @@ fn share(
     guard: RelayLifetime,
     control: Option<&SetupControl>,
 ) -> R<RelayParts> {
+    let yields = matches!(secure.carrier(), Carrier::Direct(_));
     let network = secure.network()?;
     network.paired();
+    network.yields = yields;
     if let Some(c) = control {
         network.cancel = Some(c.cancel.clone());
         network.setup_finished = Some(c.finished.clone());
@@ -805,6 +872,7 @@ fn share(
         stream: Mutex::new(secure),
         socket,
         rest: READ_REST,
+        yields,
         failed: AtomicBool::new(false),
     });
     Ok((RelayReader(shared.clone()), RelayWriter(shared), guard))
@@ -904,7 +972,18 @@ fn inner_handshake(
         Handshake::A(mut conn) => {
             conn.set_buffer_limit(Some(MAX_FRAME * 2));
             while conn.is_handshaking() {
-                conn.complete_io(&mut carrier).map_err(failed)?;
+                if let Err(error) = conn.complete_io(&mut carrier) {
+                    // After a failure rustls writes one record. One read of a TCP stream can
+                    // bring more than one message of a relay, and then the client's
+                    // ChangeCipherSpec has not gone yet and is in front of its alert.
+                    if let Carrier::Direct(_) = carrier {
+                        while conn.wants_write()
+                            && conn.write_tls(&mut carrier).is_ok_and(|n| n > 0)
+                        {
+                        }
+                    }
+                    return Err(failed(error));
+                }
             }
             Secure::A(StreamOwned::new(conn, carrier))
         }
