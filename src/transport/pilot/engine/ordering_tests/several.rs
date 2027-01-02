@@ -697,8 +697,12 @@ impl Steps<'_, '_> {
                 session.receive(at).unwrap();
                 session.greet(at, wire::now().unwrap()).unwrap();
             }
-            // Only the quiet period is left.
-            if met.iter().all(|at| session.peers.channels[*at].calibrated) {
+            // Only the quiet period is left. Once this device has said that it is ready, no more time passes while the others
+            // take theirs to answer, or a test would begin long after the quiet period on a busy computer.
+            let channels = met.map(|at| &session.peers.channels[at]);
+            if channels.iter().all(|channel| channel.calibrated)
+                && !channels.iter().all(|channel| channel.sent_ready)
+            {
                 pass(100);
             }
             thread::sleep(Duration::from_millis(1));
