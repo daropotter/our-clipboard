@@ -15,6 +15,13 @@ impl Carrier {
             Self::Direct(network) => Ok(network),
         }
     }
+    /// What it has taken already and the socket has not.
+    pub(super) fn send_pending(&mut self) -> io::Result<()> {
+        match self {
+            Self::Room(stream) => stream.send_pending(),
+            Self::Direct(_) => Ok(()),
+        }
+    }
 }
 impl Read for Carrier {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
