@@ -251,10 +251,10 @@ fn a_member_which_knows_several_notices_says_so_for_each_of_them() {
     assert_eq!(chosen, notices[2]);
     for (notice, admitted) in notices.iter().zip(pairings) {
         let height = admitted.body().height;
-        let (said, _) = goodbye_to_one_which_tells(notice, height, |ends, input, output| {
+        let answers = goodbye_to_one_which_tells(notice, height, |ends, input, output| {
             acknowledge(owner.shared(), ends, &chosen, input, output)
         });
-        assert_eq!(said, Ok(Answer::Stored));
+        assert_eq!(answers, (Ok(Answer::Stored), Ok(Answer::Stored)));
     }
 }
 

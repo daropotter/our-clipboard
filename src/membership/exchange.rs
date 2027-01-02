@@ -722,7 +722,7 @@ fn puts_out(
 /// What came of telling a device something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
-    /// It has stored it, and does as it says. Or it knew that already.
+    /// It has stored it or knew it already, or it was told that its own leave notice was known.
     Stored,
     /// It has heard it, but could not store it.
     Refused,
@@ -906,8 +906,8 @@ fn tell_of(
 /// One end of [`meet_with`] for a device which only has something to say. It agrees to nothing. `learn` gets
 /// what the peer says, and tells what follows from that.
 ///
-/// If both only tell, that settles something in two cases: both show the same notice, so both know it, or the one
-/// hears that the other has left, and that is over here already.
+/// If both only tell, both can show the same notice, or one can confirm that it knows the notice which
+/// the other is still trying to deliver.
 fn tell(
     hello: &GroupHello,
     peer: &[u8; 32],
@@ -926,6 +926,7 @@ fn tell(
     }
     let with_removals = contents == Contents::WithRemovals;
     let mut same_notice = false;
+    let mut confirmed_goodbye = false;
     let mut last = message(if with_removals { TOLD } else { HEAD });
     if theirs.head != hello.head || with_removals {
         let mut shown = revisions_message(revisions.iter().copied());
@@ -947,6 +948,9 @@ fn tell(
                     Heard::Over { by_notice } if with_removals => {
                         last = message(OVER);
                         last.push(u8::from(by_notice));
+                        // The acknowledgement can show a different notice than the leaver has.
+                        // Once it knows that we have its own, there is nothing more to tell it.
+                        confirmed_goodbye = by_notice && notice.is_some();
                     }
                     Heard::Over { .. } | Heard::Nothing => {}
                 }
@@ -961,7 +965,7 @@ fn tell(
         last.extend(hello.head.0);
     }
     // A refusal may come before this.
-    let _ = send(output, &last);
+    let sent_last = send(output, &last).is_ok();
     let kind = match expect_one_of(input, [HEAD, TOLD, OVER]) {
         Err(ExchangeError::RefusedByPeer) => return Ok(Answer::Refused),
         kind => kind?,
@@ -970,6 +974,7 @@ fn tell(
         let is_known = kind == OVER && take(input)? == [1];
         return Ok(match kind {
             _ if same_notice || is_known => Answer::Stored,
+            TOLD if confirmed_goodbye && sent_last => Answer::Stored,
             // It is nothing that a device can hear which has not left.
             OVER if notice.is_some() => Answer::Removed,
             _ => Answer::Nothing,

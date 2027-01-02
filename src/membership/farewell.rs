@@ -253,7 +253,18 @@ pub(super) fn settle(
     ) {
         return opened;
     }
-    let farewell = match Farewell::load(profile, owner) {
+    let farewell = Farewell::load(profile, owner);
+    if matches!(opened, Err(StoreError::NotInitialized))
+        && matches!(farewell, Ok(Some(_)) | Err(StoreError::InvalidState))
+    {
+        // The old leave may have finished, and this device may have joined again since the open.
+        match MembershipStore::open(profile, owner) {
+            Ok(_) => return Err(StoreError::Busy),
+            Err(StoreError::NotInitialized) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let farewell = match farewell {
         Ok(Some(farewell)) => farewell,
         // Another process can have finished it since the store was opened.
         Ok(None) if matches!(opened, Err(StoreError::Missing)) => {
