@@ -62,7 +62,7 @@ devices on one computer at a time, and only while its member list is up to date.
 interrupted after you had approved it, pair the same two computers again: it is finished without
 a new code.
 
-Requires a terminal, an existing system-store identity and OUR_CLIPBOARD_RELAY_TOKEN.
+Requires a terminal, an existing device identity and OUR_CLIPBOARD_RELAY_TOKEN.
 Type 'cancel' to stop. Afterwards the experimental 'our-clipboard client run --group' synchronizes
 the clipboards of the group.";
 const POLL: Duration = Duration::from_millis(50);

@@ -11,7 +11,7 @@ use std::{
     io::{BufRead, Read},
     path::Path,
 };
-const HELP: &str = "Usage: our-clipboard peer trust --name NAME --offer FILE --room HEX --side a|b [--profile PROFILE]\n       our-clipboard peer show --name NAME [--profile PROFILE]\n       our-clipboard peer upgrade --name NAME --relay URL ...   (EXPERIMENTAL; see peer upgrade --help)\n\nTrust requires an existing system-store identity, a valid signed peer offer and independent full device-fingerprint confirmation. Side is the offer issuer's role. Saves a new immutable local peer approval; existing names are never replaced. No network connection, clipboard access, group membership or invitation authority. Upgrade makes a group of the approved pair, once both users approve its member list.";
+const HELP: &str = "Usage: our-clipboard peer trust --name NAME --offer FILE --room HEX --side a|b [--profile PROFILE]\n       our-clipboard peer show --name NAME [--profile PROFILE]\n       our-clipboard peer upgrade --name NAME --relay URL ...   (EXPERIMENTAL; see peer upgrade --help)\n\nTrust requires an existing device identity, a valid signed peer offer and independent full device-fingerprint confirmation. Side is the offer issuer's role. Saves a new immutable local peer approval; existing names are never replaced. No network connection, clipboard access, group membership or invitation authority. Upgrade makes a group of the approved pair, once both users approve its member list.";
 struct Options {
     trust: bool,
     profile: String,

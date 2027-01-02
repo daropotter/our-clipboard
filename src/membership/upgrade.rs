@@ -66,7 +66,7 @@ On the other one:
   --label LABEL             Its name in the member list, seen by all members
 
 If it was interrupted, run it again on both computers. The approvals are not changed and keep
-working. Requires a terminal, an existing system-store identity and OUR_CLIPBOARD_RELAY_TOKEN. Type
+working. Requires a terminal, an existing device identity and OUR_CLIPBOARD_RELAY_TOKEN. Type
 'cancel' to stop.";
 
 const MAGIC: &[u8; 4] = b"OCUP";
