@@ -260,7 +260,10 @@ fn output_which_was_left_behind_goes_out_before_the_reader_sleeps() {
 
 #[test]
 fn dropping_the_lifetime_ends_a_blocked_reader_and_a_blocked_writer() {
-    let ((mut ar, mut aw, ag), (_br, _bw, _bg)) = connected();
+    // Not patient: Windows does not wake a reader whose own end was shut down.
+    let (a, b) = approved(&devices());
+    let (a, b) = direct(&a, &b);
+    let ((mut ar, mut aw, ag), (_br, _bw, _bg)) = (a.unwrap(), b.unwrap());
     let (done, ended) = mpsc::sync_channel(2);
     let reader_done = done.clone();
     thread::spawn(move || reader_done.send(ar.read(&mut [0]).map(drop)));
