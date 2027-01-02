@@ -408,6 +408,15 @@ pub(crate) fn connect_pair_controlled(
         patience,
     )
 }
+/// [`connect_pair_controlled`] without a relay, over a connection which is there already.
+#[cfg(test)]
+pub(in crate::transport) fn connect_pair_direct(
+    pair: &ApprovedPair,
+    socket: TcpStream,
+    control: Option<&SetupControl>,
+) -> R<RelayParts> {
+    connect_direct(socket, pair.handshake()?, pair.protocols, control)
+}
 /// The version of the group protocol which the two members agreed on, or 0 for a pair.
 #[cfg(any(feature = "clipboard", feature = "os-keyring"))]
 pub(crate) fn group_version(connection: &RelayReader) -> R<u8> {
