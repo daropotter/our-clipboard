@@ -752,3 +752,303 @@ fn a_long_write_into_full_buffers_gets_out_while_the_reader_of_its_end_waits() {
     assert!(read == sent);
     writer.join().unwrap();
 }
+/// The way of one end to the relay, which can stop for a while as a network does.
+struct Way {
+    url: String,
+    held: Arc<AtomicBool>,
+}
+impl Way {
+    fn to(h: &Harness) -> Self {
+        let port = |url: &str| -> u16 {
+            let request = relay_request(url).unwrap();
+            request.uri().port_u16().unwrap()
+        };
+        let relay = port(&h.url);
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let own = listener.local_addr().unwrap().port();
+        let held = Arc::<AtomicBool>::default();
+        let hold = held.clone();
+        thread::spawn(move || {
+            let end = listener.accept().unwrap().0;
+            let relay = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, relay)).unwrap();
+            for (from, to) in [(&end, &relay), (&relay, &end)] {
+                let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                let hold = hold.clone();
+                thread::spawn(move || {
+                    let mut some = [0; CHUNK];
+                    while let Ok(n @ 1..) = from.read(&mut some) {
+                        while hold.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        if to.write_all(&some[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = from.shutdown(Shutdown::Both);
+                    let _ = to.shutdown(Shutdown::Both);
+                });
+            }
+        });
+        let url = h.url.replace(&relay.to_string(), &own.to_string());
+        Self { url, held }
+    }
+}
+#[test]
+fn some_megabytes_in_both_directions_at_once_arrive_unchanged() {
+    let h = Harness::new();
+    let ((ar, mut aw, ag), (br, mut bw, bg)) = patient_pair(&h);
+    let pattern = |n: u32| (0..8u32 << 20).map(|i| (i % n) as u8).collect::<Vec<_>>();
+    let (from_a, from_b) = (pattern(251), pattern(241));
+    let (x, y) = (from_a.clone(), from_b.clone());
+    let writing = [
+        thread::spawn(move || send(&mut aw, &x)),
+        thread::spawn(move || send(&mut bw, &y)),
+    ];
+    // Both writers run into full buffers before anybody reads.
+    thread::sleep(Duration::from_millis(500));
+    let (at_a, at_b) = (reading(ar, from_b.len()), reading(br, from_a.len()));
+    let (at_a, at_b) = (at_a.recv_timeout(SOON), at_b.recv_timeout(SOON));
+    drop((ag, bg));
+    assert!(at_a.unwrap().1 == from_b);
+    assert!(at_b.unwrap().1 == from_a);
+    for writer in writing {
+        writer.join().unwrap();
+    }
+}
+#[test]
+fn an_end_hears_everything_while_its_own_write_waits_for_a_full_socket() {
+    let h = Harness::new();
+    let ((mut ar, mut aw, ag), (br, mut bw, bg)) = patient_pair(&h);
+    let writer = thread::spawn(move || aw.write_all(&vec![7; 32 << 20]).is_err());
+    thread::sleep(Duration::from_millis(500));
+    for n in 0..100u8 {
+        send(&mut bw, &[n]);
+        let (reader, got) = reading(ar, 1).recv_timeout(SOON).unwrap();
+        assert_eq!(got, [n]);
+        ar = reader;
+    }
+    assert!(!writer.is_finished());
+    drop((ag, br, bg));
+    assert!(writer.join().unwrap());
+}
+/// As an older client, whose write keeps its reader out.
+#[test]
+fn the_relay_goes_on_reading_from_an_end_which_writes_before_it_reads() {
+    let h = Harness::new();
+    let ((ar, mut aw, _ag), (br, mut bw, _bg)) = patient_pair(&h);
+    let length = 12 << 20;
+    let from_b = reading(ar, length);
+    let writing = thread::spawn(move || send(&mut aw, &vec![3; length]));
+    let (done, written) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        send(&mut bw, &vec![9; length]);
+        let _ = done.send(bw);
+    });
+    let _bw = written.recv_timeout(SOON).unwrap();
+    assert!(reading(br, length).recv_timeout(SOON).unwrap().1 == vec![3; length]);
+    assert!(from_b.recv_timeout(SOON).unwrap().1 == vec![9; length]);
+    writing.join().unwrap();
+}
+#[test]
+fn the_relay_leaves_an_end_which_takes_nothing() {
+    let h = Harness::new();
+    let ((_ar, mut aw, _ag), _b) = patient_pair(&h);
+    let (done, ended) = mpsc::sync_channel(1);
+    let started = Instant::now();
+    thread::spawn(move || done.send(aw.write_all(&vec![0; 32 << 20]).is_err()));
+    assert!(ended.recv_timeout(SOON).unwrap());
+    assert!(started.elapsed() >= FORWARD_STALL);
+}
+#[test]
+fn an_end_which_takes_things_slowly_keeps_its_room() {
+    let h = Harness::new();
+    let ((_ar, mut aw, _ag), (mut br, _bw, _bg)) = patient_pair(&h);
+    // Much more than is read slowly and all buffers on the way can take.
+    let sent: Vec<u8> = (0..40 << 20).map(|n| (n % 251) as u8).collect();
+    let writing = sent.clone();
+    let started = Instant::now();
+    let writer = thread::spawn(move || {
+        send(&mut aw, &writing);
+        aw
+    });
+    let mut read = vec![0; sent.len()];
+    let mut at = 0;
+    while started.elapsed() < FORWARD_STALL + Duration::from_secs(2) {
+        // Enough for the socket to say that there is room again.
+        br.read_exact(&mut read[at..at + (1 << 20)]).unwrap();
+        at += 1 << 20;
+        thread::sleep(Duration::from_secs(1));
+    }
+    // So the relay has waited for this end all the time.
+    assert!(!writer.is_finished());
+    br.read_exact(&mut read[at..]).unwrap();
+    assert!(read == sent);
+    writer.join().unwrap();
+}
+/// A full socket, from which something arrives byte by byte.
+struct Full {
+    arrives: std::collections::VecDeque<u8>,
+    /// What it has taken, once it is not full any more.
+    taken: Option<Vec<u8>>,
+}
+impl Read for Full {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        b[0] = self.arrives.pop_front().ok_or(io::ErrorKind::WouldBlock)?;
+        Ok(1)
+    }
+}
+impl Write for Full {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let taken = self.taken.as_mut().ok_or(io::ErrorKind::WouldBlock)?;
+        taken.extend(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+#[test]
+fn the_relay_takes_the_longest_message_at_once_when_the_socket_is_full() {
+    use rustls::ConnectionCommon;
+    fn output<T>(from: &mut ConnectionCommon<T>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while from.wants_write() {
+            from.write_tls(&mut bytes).unwrap();
+        }
+        bytes
+    }
+    fn input<T>(to: &mut ConnectionCommon<T>, mut bytes: &[u8]) -> Vec<u8> {
+        let mut plain = Vec::new();
+        while !bytes.is_empty() {
+            to.read_tls(&mut bytes).unwrap();
+            to.process_new_packets().unwrap();
+            // What is missing comes later.
+            let _ = to.reader().read_to_end(&mut plain);
+        }
+        plain
+    }
+    let identity = Identity::new().unwrap();
+    let outer = outer_client_config(roots(&identity.cert).unwrap()).unwrap();
+    let tls = outer_server_config(vec![identity.cert], identity.key.into()).unwrap();
+    let mut client = client_connection(outer).unwrap();
+    let mut relay = relay_connection(tls).unwrap();
+    while client.is_handshaking() || relay.is_handshaking() {
+        input(&mut relay, &output(&mut client));
+        input(&mut client, &output(&mut relay));
+    }
+    client.writer().write_all(b"from the client").unwrap();
+    let socket = Full {
+        arrives: output(&mut client).into(),
+        taken: None,
+    };
+    let mut ws = WebSocket::from_raw_socket(
+        StreamOwned::new(relay, socket),
+        tungstenite::protocol::Role::Server,
+        Some(ws_config()),
+    );
+    let longest = vec![7; MAX_FRAME];
+    let sent = ws.send(Message::Binary(longest.clone().into()));
+    let error = sent.expect_err("the socket is full");
+    assert!(retryable(&error), "{error}");
+    // All of it goes out once there is room.
+    ws.get_mut().sock.taken = Some(Vec::new());
+    ws.flush().unwrap();
+    let taken = ws.get_mut().sock.taken.take().unwrap();
+    let frame = input(&mut client, &taken);
+    assert!(frame.ends_with(&longest) && frame.len() == MAX_FRAME + 10);
+}
+/// The first end has its own way to the relay.
+fn pair_over(h: &Harness, way: &Way) -> (RelayParts, RelayParts) {
+    let (a, b) = (RelayIdentity::generate(), RelayIdentity::generate());
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let (to_a, to_b) = (a.public_offer(), b.public_offer());
+    let end = |url, side, own, peer| {
+        let (room, outer) = (Room([7; 32]), h.outer.clone());
+        dial(url, room, side, &h.token, own, peer, outer).unwrap()
+    };
+    thread::scope(|scope| {
+        let a = scope.spawn(|| end(&way.url, Side::A, &a, &to_b));
+        let b = end(&h.url, Side::B, &b, &to_a);
+        (a.join().unwrap(), b)
+    })
+}
+#[test]
+fn nothing_is_sent_twice_after_a_write_which_took_too_long() {
+    let h = Harness::new();
+    let way = Way::to(&h);
+    let ((_ar, mut aw, ag), (mut br, _bw, _bg)) = pair_over(&h, &way);
+    way.held.store(true, Ordering::Relaxed);
+    let limit = |writer: &RelayWriter, deadline| {
+        writer.0.stream().unwrap().network().unwrap().deadline = deadline;
+    };
+    let until = Instant::now() + Duration::from_secs(2);
+    limit(&aw, Some(until));
+    let mut written = 0;
+    let mut failed = None;
+    while failed.is_none() && Instant::now() < until {
+        match aw.write(&[7; CHUNK]) {
+            Ok(n) => written += n,
+            Err(error) => failed = Some(error.kind()),
+        }
+    }
+    // The network is back. Whoever was not told of a failure goes on.
+    limit(&aw, None);
+    way.held.store(false, Ordering::Relaxed);
+    if failed.is_none() {
+        written += aw.write(&[7; CHUNK]).unwrap();
+    }
+    let (done, ended) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut all = Vec::new();
+        let end = br.read_to_end(&mut all).map_err(|e| e.kind());
+        let _ = done.send((all, end));
+    });
+    thread::sleep(Duration::from_secs(1));
+    drop(ag);
+    let (read, end) = ended.recv_timeout(SOON).unwrap();
+    // It ends like every connection, and not with a record which cannot be decrypted.
+    assert_ne!(end.err(), Some(io::ErrorKind::InvalidData));
+    assert!(read.len() <= written + CHUNK && read.iter().all(|b| *b == 7));
+    assert_eq!(failed, Some(io::ErrorKind::TimedOut));
+}
+#[test]
+fn a_network_which_is_gone_for_a_moment_costs_neither_the_link_nor_a_byte() {
+    let h = Harness::new();
+    let way = Way::to(&h);
+    let ((_ar, mut aw, _ag), (br, _bw, _bg)) = pair_over(&h, &way);
+    way.held.store(true, Ordering::Relaxed);
+    let sent: Vec<u8> = (0..16 << 20).map(|n| (n % 251) as u8).collect();
+    let writing = sent.clone();
+    let writer = thread::spawn(move || {
+        send(&mut aw, &writing);
+        aw
+    });
+    thread::sleep(Duration::from_secs(1));
+    assert!(!writer.is_finished());
+    way.held.store(false, Ordering::Relaxed);
+    assert!(reading(br, sent.len()).recv_timeout(SOON).unwrap().1 == sent);
+    writer.join().unwrap();
+}
+#[test]
+fn a_peer_which_never_comes_is_a_timeout_also_without_a_control() {
+    let h = Harness::new();
+    for side in [Side::A, Side::B] {
+        let (mut stream, _guard) = open_wss(&h.url, &h.token, h.outer.clone()).unwrap();
+        join(&mut stream, Room([side.byte() + 1; 32]), side, None).unwrap();
+        // Instead of two minutes.
+        stream.network().unwrap().deadline = Some(Instant::now() + Duration::from_millis(200));
+        let own = RelayIdentity::generate().unwrap().0;
+        let peer = RelayIdentity::generate().unwrap().public_offer().0;
+        let handshake = match side {
+            Side::A => {
+                Handshake::A(client_connection(client_config(&own, &peer).unwrap()).unwrap())
+            }
+            Side::B => {
+                Handshake::B(server_connection(server_config(&own, &peer).unwrap()).unwrap())
+            }
+        };
+        let carrier = Carrier::Room(Box::new(stream));
+        let result = inner_handshake(carrier, handshake, &[], None);
+        assert_eq!(result.err(), Some(RelayError::Timeout));
+    }
+}
