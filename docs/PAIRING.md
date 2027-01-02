@@ -142,10 +142,11 @@ So it also works for a computer which is lost or switched off.
      [`group leave`](#leaving-a-group) on it, and pair it again with that member.
 - **What was sent before cannot be recalled.** That includes a text which was already handed to a connection, and
   everything the device has stored: its key, the member list and its history.
-- **A removed device which was away learns it when it comes back**, from any running member. Its client then says
-  `membership_refused` and why. The member shows it only the change which removes it and the one before, with the lists
-  of that moment, and nothing about later changes or the session. If the device had missed even more changes,
-  it cannot check the way there; it then says so at each start, and its own list stays as it is.
+- **A removed device which was away learns it when it comes back**, from any running member, within a minute or
+  two. If several were removed, the members look for one after another, which takes longer. Its client then says
+  `membership_refused` and why. The member shows it only the change which removes it and the one before, with the
+  lists of that moment, and nothing about later changes or the session. If the device had missed even more
+  changes, it cannot check the way there; it then says so at each start, and its own list stays as it is.
   A group of which only one device is left has no client which could tell it.
 - If the device was paired again and the member had not heard of that, it is the member which learns it.
 - The device returns only by a new pairing, apart from [one gap](#a-removal-which-does-not-count-yet). Any member
@@ -154,6 +155,9 @@ So it also works for a computer which is lost or switched off.
 - If two members change the list without knowing of each other's change, the group splits, as when two members
   [add devices](#what-joining-means). A removal still counts on both sides. That also happens if two members remove
   the same device before their computers have met. **So remove it on one computer**, and let the others meet that one.
+- **A hostile device which may manage members can take out others wherever it is still trusted**, and so can the keys
+  which it has let in. Another member can also pass on such a removal without knowing of it. So remove such a device
+  soon, and let every other computer meet the one on which you did it.
 - No device can remove itself: it [leaves](#leaving-a-group). One which may not manage members can remove nobody.
 - **No member can prevent its removal by changing the list as well.** If more than one change of the same list is
   known, nobody chooses between them, and this device stays at that list. The removal counts nevertheless,
@@ -306,7 +310,8 @@ devices of the list which this device follows, and [the next section](#a-removal
   refuses the whole message and stores nothing of it (`membership_conflict`). It does not see
   [one rare case](#a-removal-which-does-not-count-yet). Only a modified program can make a list of more than five devices.
   Then a removal which another member has made very many changes away from the common list (over 850 with
-  6 devices, over 160 with 32) is not accepted. The same removal made on this computer always is.
+  6 devices, over 160 with 32) is not accepted. The same removal made on this computer always is. All changes
+  which are kept take at most 176 MiB.
 - **A refused message can hold the removal of the very member which has filled the rooms.** This computer then goes on trusting
   that member, and the message comes again at each meeting. Look at `group show` on the other computer, the one whose
   message is refused, and remove there whoever is named under `STOPPED here`. **Do not repeat the removal on this computer**:
@@ -320,7 +325,10 @@ devices of the list which this device follows, and [the next section](#a-removal
   them in another order then trust different devices, and share nothing with each other (`membership_conflict`).
 - **While the removal is on another branch, a new pairing needs an independent approver**: a member
   which does not owe its membership, directly or through other pairings, to the membership that was
-  removed. Where the removal is in the device's own history, that history already decides who is a member.
+  removed. A removal in the device's own history acts only through that list. But if another member has removed
+  the same device as well, on another version, that second removal still needs an independent approver. If the
+  founder was removed twice, there is none, since every member owes its membership to it: only a new group
+  brings that device back.
 - **A change by a removed device is not followed** where its removal is known. It is kept as another version
   and reported as a conflict, because nobody can tell whether it was made before the removal. If another
   way on is left, the device takes that one. An honest change which the removed device had made just

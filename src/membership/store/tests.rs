@@ -5,7 +5,7 @@ use std::{cell::Cell, sync::MutexGuard};
 
 mod crowded;
 mod notices;
-mod removals;
+pub(crate) mod removals;
 mod returns;
 pub(crate) mod rooms;
 
