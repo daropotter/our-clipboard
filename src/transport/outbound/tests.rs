@@ -931,3 +931,26 @@ fn a_network_which_is_gone_for_a_moment_costs_neither_the_link_nor_a_byte() {
     assert!(reading(br, sent.len()).recv_timeout(SOON).unwrap().1 == sent);
     writer.join().unwrap();
 }
+#[test]
+fn a_peer_which_never_comes_is_a_timeout_also_without_a_control() {
+    let h = Harness::new();
+    for side in [Side::A, Side::B] {
+        let (mut stream, _guard) = open_wss(&h.url, &h.token, h.outer.clone()).unwrap();
+        join(&mut stream, Room([side.byte() + 1; 32]), side, None).unwrap();
+        // Instead of two minutes.
+        stream.network().unwrap().deadline = Some(Instant::now() + Duration::from_millis(200));
+        let own = RelayIdentity::generate().unwrap().0;
+        let peer = RelayIdentity::generate().unwrap().public_offer().0;
+        let handshake = match side {
+            Side::A => {
+                Handshake::A(client_connection(client_config(&own, &peer).unwrap()).unwrap())
+            }
+            Side::B => {
+                Handshake::B(server_connection(server_config(&own, &peer).unwrap()).unwrap())
+            }
+        };
+        let carrier = Carrier::Room(Box::new(stream));
+        let result = inner_handshake(carrier, handshake, &[], None);
+        assert_eq!(result.err(), Some(RelayError::Timeout));
+    }
+}

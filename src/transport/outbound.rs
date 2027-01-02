@@ -62,7 +62,7 @@ impl RelayError {
                 "Relay TLS/access authentication failed; check the relay CA and access credential."
             }
             Self::PeerAuthentication => {
-                "Peer end-to-end TLS setup failed: offer, approved key or role mismatch, or rendezvous timeout."
+                "Peer end-to-end TLS setup failed: offer, approved key or role mismatch."
             }
             Self::Transport => "Outbound relay transport failed.",
             Self::Protocol => "Relay protocol rejected invalid data.",
@@ -331,7 +331,8 @@ fn peer_setup_error(error: io::Error) -> RelayError {
         return RelayError::PeerAuthentication;
     }
     match error.kind() {
-        io::ErrorKind::TimedOut => RelayError::Timeout,
+        // A carrier which waits for its socket says WouldBlock only at the deadline.
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => RelayError::Timeout,
         io::ErrorKind::UnexpectedEof
         | io::ErrorKind::ConnectionReset
         | io::ErrorKind::BrokenPipe
