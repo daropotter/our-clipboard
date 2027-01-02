@@ -859,6 +859,78 @@ fn the_relay_leaves_an_end_which_takes_nothing() {
     assert!(ended.recv_timeout(SOON).unwrap());
     assert!(started.elapsed() >= FORWARD_STALL);
 }
+/// A full socket, from which something arrives byte by byte.
+struct Full {
+    arrives: std::collections::VecDeque<u8>,
+    /// What it has taken, once it is not full any more.
+    taken: Option<Vec<u8>>,
+}
+impl Read for Full {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        b[0] = self.arrives.pop_front().ok_or(io::ErrorKind::WouldBlock)?;
+        Ok(1)
+    }
+}
+impl Write for Full {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let taken = self.taken.as_mut().ok_or(io::ErrorKind::WouldBlock)?;
+        taken.extend(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+#[test]
+fn the_relay_takes_the_longest_message_at_once_when_the_socket_is_full() {
+    use rustls::ConnectionCommon;
+    fn output<T>(from: &mut ConnectionCommon<T>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while from.wants_write() {
+            from.write_tls(&mut bytes).unwrap();
+        }
+        bytes
+    }
+    fn input<T>(to: &mut ConnectionCommon<T>, mut bytes: &[u8]) -> Vec<u8> {
+        let mut plain = Vec::new();
+        while !bytes.is_empty() {
+            to.read_tls(&mut bytes).unwrap();
+            to.process_new_packets().unwrap();
+            // What is missing comes later.
+            let _ = to.reader().read_to_end(&mut plain);
+        }
+        plain
+    }
+    let identity = Identity::new().unwrap();
+    let outer = outer_client_config(roots(&identity.cert).unwrap()).unwrap();
+    let tls = outer_server_config(vec![identity.cert], identity.key.into()).unwrap();
+    let mut client = client_connection(outer).unwrap();
+    let mut relay = relay_connection(tls).unwrap();
+    while client.is_handshaking() || relay.is_handshaking() {
+        input(&mut relay, &output(&mut client));
+        input(&mut client, &output(&mut relay));
+    }
+    client.writer().write_all(b"from the client").unwrap();
+    let socket = Full {
+        arrives: output(&mut client).into(),
+        taken: None,
+    };
+    let mut ws = WebSocket::from_raw_socket(
+        StreamOwned::new(relay, socket),
+        tungstenite::protocol::Role::Server,
+        Some(ws_config()),
+    );
+    let longest = vec![7; MAX_FRAME];
+    let sent = ws.send(Message::Binary(longest.clone().into()));
+    let error = sent.expect_err("the socket is full");
+    assert!(retryable(&error), "{error}");
+    // All of it goes out once there is room.
+    ws.get_mut().sock.taken = Some(Vec::new());
+    ws.flush().unwrap();
+    let taken = ws.get_mut().sock.taken.take().unwrap();
+    let frame = input(&mut client, &taken);
+    assert!(frame.ends_with(&longest) && frame.len() == MAX_FRAME + 10);
+}
 /// The first end has its own way to the relay.
 fn pair_over(h: &Harness, way: &Way) -> (RelayParts, RelayParts) {
     let (a, b) = (RelayIdentity::generate(), RelayIdentity::generate());

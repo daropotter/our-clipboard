@@ -1119,6 +1119,14 @@ impl tungstenite::handshake::server::Callback for Authorize {
         Ok(response)
     }
 }
+/// The relay's end of the TLS to a client.
+fn relay_connection(tls: Arc<ServerConfig>) -> R<ServerConnection> {
+    let mut conn = ServerConnection::new(tls).map_err(|_| RelayError::Configuration)?;
+    // It has to take the longest message with its header at once. For a part of it tungstenite would
+    // come back while the socket is full, and take that for the end of the connection.
+    conn.set_buffer_limit(Some(MAX_FRAME * 2));
+    Ok(conn)
+}
 fn handle(
     socket: TcpStream,
     tls: Arc<ServerConfig>,
@@ -1128,7 +1136,7 @@ fn handle(
     capture: Option<Arc<Mutex<Vec<u8>>>>,
 ) -> R<()> {
     let net = Network::new(socket).map_err(|_| RelayError::Transport)?;
-    let mut conn = ServerConnection::new(tls).map_err(|_| RelayError::Configuration)?;
+    let mut conn = relay_connection(tls)?;
     let mut net = net;
     while conn.is_handshaking() {
         conn.complete_io(&mut net)
