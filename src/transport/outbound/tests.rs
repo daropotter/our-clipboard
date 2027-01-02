@@ -859,6 +859,32 @@ fn the_relay_leaves_an_end_which_takes_nothing() {
     assert!(ended.recv_timeout(SOON).unwrap());
     assert!(started.elapsed() >= FORWARD_STALL);
 }
+#[test]
+fn an_end_which_takes_things_slowly_keeps_its_room() {
+    let h = Harness::new();
+    let ((_ar, mut aw, _ag), (mut br, _bw, _bg)) = patient_pair(&h);
+    // Much more than is read slowly and all buffers on the way can take.
+    let sent: Vec<u8> = (0..40 << 20).map(|n| (n % 251) as u8).collect();
+    let writing = sent.clone();
+    let started = Instant::now();
+    let writer = thread::spawn(move || {
+        send(&mut aw, &writing);
+        aw
+    });
+    let mut read = vec![0; sent.len()];
+    let mut at = 0;
+    while started.elapsed() < FORWARD_STALL + Duration::from_secs(2) {
+        // Enough for the socket to say that there is room again.
+        br.read_exact(&mut read[at..at + (1 << 20)]).unwrap();
+        at += 1 << 20;
+        thread::sleep(Duration::from_secs(1));
+    }
+    // So the relay has waited for this end all the time.
+    assert!(!writer.is_finished());
+    br.read_exact(&mut read[at..]).unwrap();
+    assert!(read == sent);
+    writer.join().unwrap();
+}
 /// A full socket, from which something arrives byte by byte.
 struct Full {
     arrives: std::collections::VecDeque<u8>,
