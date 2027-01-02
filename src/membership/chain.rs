@@ -196,6 +196,9 @@ struct Node<'a> {
     removed: Option<[u8; 32]>,
     /// When a walk over the tree comes to this revision, and when it has seen all which build on it.
     span: Span,
+    /// For each member, in the order of the list, the revision which has let it in, as its place in
+    /// [`Chain::numbered`]. An ID for each would take far more memory in a full store.
+    admissions: Vec<u32>,
 }
 impl<'a> Node<'a> {
     fn new(body: &'a RevisionBody, removed: Option<[u8; 32]>) -> Self {
@@ -203,7 +206,12 @@ impl<'a> Node<'a> {
             body,
             removed,
             span: (0, 0),
+            admissions: Vec::new(),
         }
+    }
+    /// The number of the revision which has let `key` in.
+    fn admission(&self, key: &[u8; 32]) -> Option<u32> {
+        position(self.body, key).map(|index| self.admissions[index])
     }
 }
 
@@ -217,6 +225,9 @@ fn count_step() {
 #[derive(Clone)]
 pub struct Chain<'a> {
     accepted: BTreeMap<RevisionId, Node<'a>>,
+    /// The revisions in the order in which they were accepted. It can name some which are not here any more, see
+    /// [`Self::only`], so this only says what a number means.
+    numbered: Vec<RevisionId>,
     rejected: BTreeMap<RevisionId, Rejection>,
     pending: BTreeSet<RevisionId>,
     missing: BTreeSet<RevisionId>,
@@ -224,13 +235,17 @@ pub struct Chain<'a> {
     common_ancestor: Option<RevisionId>,
     /// The answers of [`Self::signed_as`].
     signed_as: RefCell<BTreeMap<RevisionId, Option<RevisionId>>>,
+    /// The answers of [`Self::first_owed`], by the revision which has let the device in.
+    owed: RefCell<BTreeMap<RevisionId, RevisionId>>,
 }
 
+/// Where `key` is in the list.
+fn position(body: &RevisionBody, key: &[u8; 32]) -> Option<usize> {
+    let members = &body.members;
+    members.binary_search_by_key(key, |member| member.key).ok()
+}
 fn find<'a>(body: &'a RevisionBody, key: &[u8; 32]) -> Option<&'a Member> {
-    body.members
-        .binary_search_by_key(key, |member| member.key)
-        .ok()
-        .map(|index| &body.members[index])
+    position(body, key).map(|index| &body.members[index])
 }
 
 /// Members of `of` which `other` does not have.
@@ -364,12 +379,14 @@ impl<'a> Chain<'a> {
 
         let mut chain = Self {
             accepted: BTreeMap::new(),
+            numbered: Vec::new(),
             rejected: BTreeMap::new(),
             pending: BTreeSet::new(),
             missing: BTreeSet::new(),
             heads: Vec::new(),
             common_ancestor: None,
             signed_as: RefCell::default(),
+            owed: RefCell::default(),
         };
         let mut children: BTreeMap<RevisionId, Vec<RevisionId>> = BTreeMap::new();
         // Revisions with a verdict whose children still need one.
@@ -395,7 +412,7 @@ impl<'a> Chain<'a> {
                 if body.pairing_request != [0; 16] || body.pairing_binding != [0; 32] {
                     chain.rejected.insert(id, Rejection::UnexpectedPairing);
                 } else {
-                    chain.accepted.insert(id, Node::new(body, None));
+                    chain.accept(id, Node::new(body, None));
                 }
                 ready.push(id);
             } else {
@@ -413,7 +430,7 @@ impl<'a> Chain<'a> {
                     .and_then(|parent| judge(body, parent.body, policy));
                 match verdict {
                     Ok(removed) => {
-                        chain.accepted.insert(id, Node::new(body, removed));
+                        chain.accept(id, Node::new(body, removed));
                     }
                     Err(refusal) => {
                         chain.rejected.insert(id, refusal);
@@ -434,6 +451,23 @@ impl<'a> Chain<'a> {
         chain.find_heads();
         chain.number();
         Ok(chain)
+    }
+
+    /// Adds a revision which was judged. All on which it builds have to be here already. A member which was there before
+    /// keeps its membership, and any other one has it from this revision.
+    ///
+    /// This holds only as long as the parents agree about each membership. Otherwise it would take the one of the first
+    /// parent, which can have ended, so a change for which they do not agree has to bring its own.
+    fn accept(&mut self, id: RevisionId, mut node: Node<'a>) {
+        let number = self.numbered.len() as u32;
+        let admission = |member: &Member| {
+            let mut parents = node.body.parents.iter();
+            let earlier = parents.find_map(|parent| self.accepted[parent].admission(&member.key));
+            earlier.unwrap_or(number)
+        };
+        node.admissions = node.body.members.iter().map(admission).collect();
+        self.numbered.push(id);
+        self.accepted.insert(id, node);
     }
 
     /// Numbers the tree, so that [`Self::is_ancestor`] does not have to walk it. A peer chooses how far apart the
@@ -595,11 +629,9 @@ impl<'a> Chain<'a> {
     /// The revision which made `key` a member at `at`: the latest one before it which has added the
     /// device, or the genesis for the founder. None if it is not a member there.
     pub fn admission(&self, at: RevisionId, key: &[u8; 32]) -> Option<RevisionId> {
-        let is_member = |id| {
-            self.revision(id)
-                .is_some_and(|body| find(body, key).is_some())
-        };
-        self.lineage(at).take_while(|id| is_member(*id)).last()
+        count_step();
+        let number = self.accepted.get(&at)?.admission(key)?;
+        Some(self.numbered[number as usize])
     }
 
     /// The member which has approved this join or removal, and the parent in which it was one. The new device signs a
@@ -621,18 +653,25 @@ impl<'a> Chain<'a> {
     /// The first membership of `key` on which the one at `at` depends, directly or through others. Follow the
     /// approvals back even through admissions which a removal has known: the removed device may already have approved
     /// one of them. All these admissions are in one history, so whoever knows any of the device knows this one.
+    ///
+    /// It depends only on the revision which has let the device in, and is remembered for that. A line of approvals can be
+    /// as long as the history, and the question comes up for every change and every removal.
     fn first_owed(&self, at: RevisionId, key: &[u8; 32]) -> Option<RevisionId> {
-        let (mut by, mut at, mut first) = (*key, at, None);
-        while let Some(admission) = self.admission(at, &by) {
-            if by == *key {
-                first = Some(admission);
-            }
-            let Some(approved) = self.approver(admission) else {
-                break;
-            };
-            (by, at) = approved;
+        let own = self.admission(at, key)?;
+        if let Some(known) = self.owed.borrow().get(&own) {
+            return Some(*known);
         }
-        first
+        let (mut first, mut admission) = (own, own);
+        while let Some((by, parent)) = self.approver(admission)
+            && let Some(earlier) = self.admission(parent, &by)
+        {
+            admission = earlier;
+            if by == *key {
+                first = admission;
+            }
+        }
+        self.owed.borrow_mut().insert(own, first);
+        Some(first)
     }
     /// Whether this removal ends a membership at `at` which depends on `first`: see [`Self::first_owed`]. It ends the
     /// membership which its signer knew, and a later pairing counts only if it does not depend on that
