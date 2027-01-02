@@ -38,6 +38,8 @@ const SETUP_REST: Duration = Duration::from_millis(100);
 const WRITE_STALL: Duration = Duration::from_secs(5);
 /// The same in a room of the relay. A network which is gone for some seconds does not cost the link.
 const ROOM_STALL: Duration = Duration::from_secs(15);
+/// Longest the relay waits for an end which takes nothing.
+const FORWARD_STALL: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_WAITING: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1178,12 +1180,26 @@ fn handle(
     };
     forward(pending, other, capture)
 }
+/// An end which takes nothing does not keep the relay from what it sends. An older client reads only
+/// once its own write has got through.
 fn forward(mut a: Waiting, mut b: Waiting, capture: Option<Arc<Mutex<Vec<u8>>>>) -> R<()> {
+    /// `moved` is when `to` has last taken something, and how much that is in all.
     fn transfer(
         from: &mut ServerWs,
         to: &mut ServerWs,
+        moved: &mut (Instant, u64),
         capture: &Option<Arc<Mutex<Vec<u8>>>>,
     ) -> R<Option<bool>> {
+        // Only one message waits for the socket.
+        let flushed = to.flush();
+        let sent = to.get_ref().sock.sent;
+        if flushed.is_ok() || sent != moved.1 {
+            *moved = (Instant::now(), sent);
+        }
+        match flushed {
+            Err(e) if retryable(&e) && moved.0.elapsed() < FORWARD_STALL => return Ok(Some(false)),
+            result => result.map_err(|_| RelayError::Transport)?,
+        }
         match from.read() {
             Ok(Message::Binary(bytes)) => {
                 if let Some(c) = capture {
@@ -1192,8 +1208,11 @@ fn forward(mut a: Waiting, mut b: Waiting, capture: Option<Arc<Mutex<Vec<u8>>>>)
                         c.extend(bytes.as_ref());
                     }
                 }
-                to.send(Message::Binary(bytes))
-                    .map_err(|_| RelayError::Transport)?;
+                match to.send(Message::Binary(bytes)) {
+                    // It was taken all the same.
+                    Err(e) if retryable(&e) => {}
+                    result => result.map_err(|_| RelayError::Transport)?,
+                }
                 Ok(Some(true))
             }
             Ok(Message::Ping(_) | Message::Pong(_)) => Ok(Some(true)),
@@ -1202,14 +1221,17 @@ fn forward(mut a: Waiting, mut b: Waiting, capture: Option<Arc<Mutex<Vec<u8>>>>)
             _ => Err(RelayError::Protocol),
         }
     }
+    a.ws.get_mut().sock.yields = true;
+    b.ws.get_mut().sock.yields = true;
+    let (mut to_a, mut to_b) = ((Instant::now(), 0), (Instant::now(), 0));
     let until = Instant::now() + SESSION_LIMIT;
     while Instant::now() < until {
         let mut progress = false;
         for direction in 0..2 {
             let result = if direction == 0 {
-                transfer(&mut a.ws, &mut b.ws, &capture)?
+                transfer(&mut a.ws, &mut b.ws, &mut to_b, &capture)?
             } else {
-                transfer(&mut b.ws, &mut a.ws, &capture)?
+                transfer(&mut b.ws, &mut a.ws, &mut to_a, &capture)?
             };
             match result {
                 Some(p) => progress |= p,

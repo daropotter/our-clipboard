@@ -815,6 +815,50 @@ fn some_megabytes_in_both_directions_at_once_arrive_unchanged() {
         writer.join().unwrap();
     }
 }
+#[test]
+fn an_end_hears_everything_while_its_own_write_waits_for_a_full_socket() {
+    let h = Harness::new();
+    let ((mut ar, mut aw, ag), (br, mut bw, bg)) = patient_pair(&h);
+    let writer = thread::spawn(move || aw.write_all(&vec![7; 32 << 20]).is_err());
+    thread::sleep(Duration::from_millis(500));
+    for n in 0..100u8 {
+        send(&mut bw, &[n]);
+        let (reader, got) = reading(ar, 1).recv_timeout(SOON).unwrap();
+        assert_eq!(got, [n]);
+        ar = reader;
+    }
+    assert!(!writer.is_finished());
+    drop((ag, br, bg));
+    assert!(writer.join().unwrap());
+}
+/// As an older client, whose write keeps its reader out.
+#[test]
+fn the_relay_goes_on_reading_from_an_end_which_writes_before_it_reads() {
+    let h = Harness::new();
+    let ((ar, mut aw, _ag), (br, mut bw, _bg)) = patient_pair(&h);
+    let length = 12 << 20;
+    let from_b = reading(ar, length);
+    let writing = thread::spawn(move || send(&mut aw, &vec![3; length]));
+    let (done, written) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        send(&mut bw, &vec![9; length]);
+        let _ = done.send(bw);
+    });
+    let _bw = written.recv_timeout(SOON).unwrap();
+    assert!(reading(br, length).recv_timeout(SOON).unwrap().1 == vec![3; length]);
+    assert!(from_b.recv_timeout(SOON).unwrap().1 == vec![9; length]);
+    writing.join().unwrap();
+}
+#[test]
+fn the_relay_leaves_an_end_which_takes_nothing() {
+    let h = Harness::new();
+    let ((_ar, mut aw, _ag), _b) = patient_pair(&h);
+    let (done, ended) = mpsc::sync_channel(1);
+    let started = Instant::now();
+    thread::spawn(move || done.send(aw.write_all(&vec![0; 32 << 20]).is_err()));
+    assert!(ended.recv_timeout(SOON).unwrap());
+    assert!(started.elapsed() >= FORWARD_STALL);
+}
 /// The first end has its own way to the relay.
 fn pair_over(h: &Harness, way: &Way) -> (RelayParts, RelayParts) {
     let (a, b) = (RelayIdentity::generate(), RelayIdentity::generate());
