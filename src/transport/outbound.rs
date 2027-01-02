@@ -509,7 +509,8 @@ struct Shared {
     socket: Arc<TcpStream>,
     /// [`READ_REST`], or longer in a test which must not depend on it.
     rest: Duration,
-    /// [`WRITE_STALL`] or [`ROOM_STALL`].
+    /// [`WRITE_STALL`] or [`ROOM_STALL`], once the setup is finished. Until then its deadline is the
+    /// limit.
     stall: Duration,
     failed: AtomicBool,
 }
