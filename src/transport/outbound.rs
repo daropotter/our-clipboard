@@ -1,8 +1,12 @@
 //! Both endpoints connect outward to WSS; a second, pinned mutual TLS session protects content.
 use super::*;
+mod carrier;
+use carrier::Carrier;
 pub mod enroll;
 mod pair;
 mod signed_offer;
+#[cfg(test)]
+pub(in crate::transport) use pair::connect_pair_direct;
 pub use pair::{ApprovedPair, connect_pair};
 #[cfg(any(feature = "clipboard", feature = "os-keyring"))]
 pub(crate) use pair::{connect_pair_controlled, group_version};
@@ -335,6 +339,15 @@ struct ByteStream {
     bytes: Vec<u8>,
     offset: usize,
 }
+impl ByteStream {
+    /// The socket under the WebSocket and the TLS to the relay.
+    fn network(&mut self) -> R<&mut Network> {
+        match self.ws.get_mut() {
+            MaybeTlsStream::Rustls(s) => Ok(&mut s.sock),
+            _ => Err(RelayError::Configuration),
+        }
+    }
+}
 impl Read for ByteStream {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         if b.is_empty() {
@@ -375,8 +388,8 @@ impl Write for ByteStream {
     }
 }
 enum Secure {
-    A(StreamOwned<ClientConnection, ByteStream>),
-    B(StreamOwned<ServerConnection, ByteStream>),
+    A(StreamOwned<ClientConnection, Carrier>),
+    B(StreamOwned<ServerConnection, Carrier>),
 }
 impl Secure {
     /// The ALPN protocol which both ends agreed on.
@@ -386,15 +399,14 @@ impl Secure {
             Self::B(s) => s.conn.alpn_protocol(),
         }
     }
-    fn network(&mut self) -> R<&mut Network> {
-        let ws = match self {
-            Self::A(s) => &mut s.sock.ws,
-            Self::B(s) => &mut s.sock.ws,
-        };
-        match ws.get_mut() {
-            MaybeTlsStream::Rustls(s) => Ok(&mut s.sock),
-            _ => Err(RelayError::Configuration),
+    fn carrier(&mut self) -> &mut Carrier {
+        match self {
+            Self::A(s) => &mut s.sock,
+            Self::B(s) => &mut s.sock,
         }
+    }
+    fn network(&mut self) -> R<&mut Network> {
+        self.carrier().network()
     }
 }
 impl Read for Secure {
@@ -769,10 +781,18 @@ fn connect_patiently(
         Some(p) => open_wss_within(url, token, outer, control, p.tcp_wait),
         None => open_wss_controlled(url, token, outer, control),
     }?;
-    if let (Some(p), MaybeTlsStream::Rustls(s)) = (patience, opened.0.ws.get_mut()) {
-        s.sock.joined = Some(p.joined.clone());
+    if let (Some(p), Ok(network)) = (patience, opened.0.network()) {
+        network.joined = Some(p.joined.clone());
     }
-    let (mut secure, guard) = establish(opened, room, handshake, protocols, control)?;
+    let (secure, guard) = establish(opened, room, handshake, protocols, control)?;
+    share(secure, guard, control)
+}
+/// The end of every setup: from here on the connection is read and written in two parts.
+fn share(
+    mut secure: Secure,
+    guard: RelayLifetime,
+    control: Option<&SetupControl>,
+) -> R<RelayParts> {
     let network = secure.network()?;
     network.paired();
     if let Some(c) = control {
@@ -789,6 +809,26 @@ fn connect_patiently(
     });
     Ok((RelayReader(shared.clone()), RelayWriter(shared), guard))
 }
+/// The same parts over a connection to the peer itself, which is there already. Only for tests
+/// until something listens or dials.
+#[cfg(test)]
+fn connect_direct(
+    socket: TcpStream,
+    handshake: Handshake,
+    protocols: &[&[u8]],
+    control: Option<&SetupControl>,
+) -> R<RelayParts> {
+    let socket = Arc::new(socket);
+    let guard = RelayLifetime(socket.clone());
+    let mut network = Network::new(socket).map_err(|_| RelayError::Transport)?;
+    if let Some(c) = control {
+        network.cancel = Some(c.cancel.clone());
+        network.setup_finished = Some(c.finished.clone());
+        network.deadline = Some(c.until.min(Instant::now() + SETUP_TIMEOUT));
+    }
+    let secure = inner_handshake(Carrier::Direct(network), handshake, protocols, control)?;
+    share(secure, guard, control)
+}
 /// Join the room and complete the inner handshake. The setup deadline still applies to the
 /// returned stream.
 fn establish(
@@ -802,11 +842,18 @@ fn establish(
         Handshake::A(_) => Side::A,
         Handshake::B(_) => Side::B,
     };
+    join(&mut stream, room, side, control)?;
+    let carrier = Carrier::Room(Box::new(stream));
+    let secure = inner_handshake(carrier, handshake, protocols, control)?;
+    Ok((secure, guard))
+}
+/// Only a room of the relay is joined. Then the wait for the peer begins.
+fn join(stream: &mut ByteStream, room: Room, side: Side, control: Option<&SetupControl>) -> R<()> {
     // The outer setup cap can be earlier than the controller's total budget.
-    let setup_until = match stream.ws.get_ref() {
-        MaybeTlsStream::Rustls(s) => s.sock.effective_deadline(),
-        _ => None,
-    };
+    let setup_until = stream
+        .network()
+        .ok()
+        .and_then(|network| network.effective_deadline());
     let mut join = b"OCRJ\x01".to_vec();
     join.extend(room.0);
     join.push(side.byte());
@@ -822,17 +869,22 @@ fn establish(
                 RelayError::Transport
             }
         })?;
-    match stream.ws.get_mut() {
-        MaybeTlsStream::Rustls(s) => {
-            if let Some(joined) = &s.sock.joined {
-                joined.store(true, Ordering::Relaxed);
-            }
-            s.sock.deadline = Some(control.map_or(Instant::now() + PAIR_TIMEOUT, |c| {
-                c.until.min(Instant::now() + PAIR_TIMEOUT)
-            }))
-        }
-        _ => return Err(RelayError::Configuration),
+    let network = stream.network()?;
+    if let Some(joined) = &network.joined {
+        joined.store(true, Ordering::Relaxed);
     }
+    network.deadline = Some(control.map_or(Instant::now() + PAIR_TIMEOUT, |c| {
+        c.until.min(Instant::now() + PAIR_TIMEOUT)
+    }));
+    Ok(())
+}
+/// The inner TLS handshake over whatever carries it. The deadline of the carrier applies.
+fn inner_handshake(
+    mut carrier: Carrier,
+    handshake: Handshake,
+    protocols: &[&[u8]],
+    control: Option<&SetupControl>,
+) -> R<Secure> {
     let failed = |e: io::Error| {
         if e.kind() == io::ErrorKind::InvalidData
             || e.get_ref()
@@ -852,16 +904,16 @@ fn establish(
         Handshake::A(mut conn) => {
             conn.set_buffer_limit(Some(MAX_FRAME * 2));
             while conn.is_handshaking() {
-                conn.complete_io(&mut stream).map_err(failed)?;
+                conn.complete_io(&mut carrier).map_err(failed)?;
             }
-            Secure::A(StreamOwned::new(conn, stream))
+            Secure::A(StreamOwned::new(conn, carrier))
         }
         Handshake::B(mut conn) => {
             conn.set_buffer_limit(Some(MAX_FRAME * 2));
             while conn.is_handshaking() {
-                conn.complete_io(&mut stream).map_err(failed)?;
+                conn.complete_io(&mut carrier).map_err(failed)?;
             }
-            Secure::B(StreamOwned::new(conn, stream))
+            Secure::B(StreamOwned::new(conn, carrier))
         }
     };
     // TLS itself continues when one end offers no ALPN at all.
@@ -872,7 +924,7 @@ fn establish(
     if !accepted {
         return Err(RelayError::PeerAuthentication);
     }
-    Ok((secure, guard))
+    Ok(secure)
 }
 type ServerWs = WebSocket<StreamOwned<ServerConnection, Network>>;
 struct Permit(Arc<AtomicUsize>);
