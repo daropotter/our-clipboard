@@ -27,7 +27,7 @@
 use super::*;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
 };
 
 #[cfg(test)]
@@ -189,7 +189,7 @@ pub enum HeadRelation {
 /// The first and the last number of a revision in a walk over the tree.
 type Span = (u32, u32);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Node<'a> {
     body: &'a RevisionBody,
     /// The device a removal takes out.
@@ -199,11 +199,10 @@ struct Node<'a> {
 }
 impl<'a> Node<'a> {
     fn new(body: &'a RevisionBody, removed: Option<[u8; 32]>) -> Self {
-        let span = (0, 0);
         Self {
             body,
             removed,
-            span,
+            span: (0, 0),
         }
     }
 }
@@ -468,7 +467,7 @@ impl<'a> Chain<'a> {
     fn find_heads(&mut self) {
         let accepted = self.accepted.values();
         let parents: BTreeSet<RevisionId> = accepted
-            .filter_map(|node| node.body.parents.first().copied())
+            .flat_map(|node| node.body.parents.iter().copied())
             .collect();
         let ids = self.accepted.keys().copied();
         self.heads = ids.filter(|id| !parents.contains(id)).collect();
@@ -486,19 +485,46 @@ impl<'a> Chain<'a> {
     pub(super) fn ids(&self) -> impl Iterator<Item = RevisionId> + '_ {
         self.accepted.keys().copied()
     }
-    pub(super) fn parent(&self, id: RevisionId) -> Option<RevisionId> {
-        self.revision(id)?.parents.first().copied()
+    pub(super) fn parents(&self, id: RevisionId) -> &'a [RevisionId] {
+        self.revision(id).map_or(&[], |body| &body.parents)
     }
     /// The device which a removal takes out.
     pub(super) fn removed(&self, id: RevisionId) -> Option<[u8; 32]> {
         self.accepted.get(&id)?.removed
     }
 
-    /// `from` and its ancestors, newest first; nothing if `from` is not accepted.
+    /// `from` and its ancestors, the highest first; nothing if `from` is not accepted.
     pub(super) fn lineage(&self, from: RevisionId) -> impl Iterator<Item = RevisionId> + '_ {
-        std::iter::successors(self.accepted.contains_key(&from).then_some(from), |id| {
-            count_step();
-            self.accepted[id].body.parents.first().copied()
+        self.ancestors(from, |_| false)
+    }
+    /// The same without those which are known. Whatever lies before a known one has to be known as well, since this
+    /// does not look behind it. Do not end [`Self::lineage`] at the first known one instead: what comes after
+    /// that can still be new, on the way over another parent.
+    pub(super) fn ancestors<'c>(
+        &'c self,
+        from: RevisionId,
+        is_known: impl Fn(&RevisionId) -> bool + 'c,
+    ) -> impl Iterator<Item = RevisionId> + 'c {
+        // The parents are only there so that no revision has to be looked up twice.
+        let entry = |id: &RevisionId| {
+            let body = self.revision(*id)?;
+            Some((body.height, *id, &body.parents[..]))
+        };
+        let mut open: BinaryHeap<_> = entry(&from).into_iter().collect();
+        std::iter::from_fn(move || {
+            while let Some(next) = open.pop() {
+                count_step();
+                // Several which build on it have named it. All of them are higher, so they were here before.
+                while open.peek() == Some(&next) {
+                    open.pop();
+                }
+                let (_, id, parents) = next;
+                if !is_known(&id) {
+                    open.extend(parents.iter().filter_map(entry));
+                    return Some(id);
+                }
+            }
+            None
         })
     }
 
@@ -576,15 +602,20 @@ impl<'a> Chain<'a> {
         self.lineage(at).take_while(|id| is_member(*id)).last()
     }
 
-    /// The member which has approved this join or removal. The new device signs a join as well, but is no
-    /// member before it.
+    /// The member which has approved this join or removal, and the parent in which it was one. The new device signs a
+    /// join as well, but is no member before it.
     pub(super) fn approver(&self, change: RevisionId) -> Option<([u8; 32], RevisionId)> {
-        let body = self.revision(change)?;
-        let parent = *body.parents.first()?;
-        let before = self.revision(parent)?;
-        let mut signers = body.signers.iter();
-        let approver = signers.find(|key| find(before, key).is_some())?;
-        Some((*approver, parent))
+        self.approvers(change).first().copied()
+    }
+    /// The same for each parent of a change.
+    fn approvers(&self, change: RevisionId) -> Vec<([u8; 32], RevisionId)> {
+        let signers = self.revision(change).map_or(&[][..], |body| &body.signers);
+        let approver = |parent: &RevisionId| {
+            let before = self.revision(*parent)?;
+            let approver = signers.iter().find(|key| find(before, key).is_some())?;
+            Some((*approver, *parent))
+        };
+        self.parents(change).iter().filter_map(approver).collect()
     }
 
     /// The first membership of `key` on which the one at `at` depends, directly or through others. Follow the
@@ -663,8 +694,8 @@ impl<'a> Chain<'a> {
     /// whoever has signed the removal has accepted it. The same holds for one which a device had known when
     /// it left.
     pub(super) fn is_by_revoked(&self, change: RevisionId, revoked: &Revoked) -> bool {
-        self.approver(change)
-            .is_some_and(|(by, parent)| self.is_out(parent, &by, revoked, Some(change)))
+        let mut approvers = self.approvers(change).into_iter();
+        approvers.any(|(by, parent)| self.is_out(parent, &by, revoked, Some(change)))
     }
     /// Whether this removal ends the membership which its device has at `at`: see [`Self::ends`].
     pub(super) fn ends_at(&self, at: RevisionId, removal: RevisionId) -> bool {
@@ -714,7 +745,6 @@ impl<'a> Chain<'a> {
         these: impl Fn(&RevisionId) -> bool,
     ) -> Revoked {
         let history: BTreeSet<RevisionId> = self.lineage(to).collect();
-        let earlier = self.revision(from).map_or(0, |body| body.height);
         // There can be very many removals, but they are about few devices and signed by few.
         let mut stands: BTreeMap<_, (Option<RevisionId>, Option<Span>)> = BTreeMap::new();
         let mut could_remove = |removal: RevisionId| {
@@ -726,9 +756,9 @@ impl<'a> Chain<'a> {
                 return false;
             }
             // Where this membership is on that way for the first time, if it is.
-            let at = match self.accepted[&admission].body.height > earlier {
-                true => admission,
-                false => from,
+            let at = match self.is_ancestor(admission, from) {
+                true => from,
+                false => admission,
             };
             let (stands, ended) = *stands
                 .entry((at, signer))
@@ -804,8 +834,8 @@ impl<'a> Chain<'a> {
     /// Whether `at` has made `key` a member: the only kind of revision which a notice can end.
     pub(super) fn admits(&self, at: RevisionId, key: &[u8; 32]) -> bool {
         self.revision(at).is_some_and(|body| {
-            let earlier = body.parents.first().and_then(|id| self.revision(*id));
-            find(body, key).is_some() && earlier.is_none_or(|before| find(before, key).is_none())
+            let mut earlier = body.parents.iter().filter_map(|id| self.revision(*id));
+            find(body, key).is_some() && earlier.all(|before| find(before, key).is_none())
         })
     }
 

@@ -813,6 +813,40 @@ fn many_removals_are_judged_at_many_stops_in_few_steps() {
     }
 }
 
+/// Two keys let each other in and take each other out, and say each time that they have known the end of that line. All these
+/// notices keep the same line, which must not be walked again for each of them.
+#[test]
+fn many_notices_which_name_one_change_are_judged_in_few_steps() {
+    let _serial = serial();
+    let history = start();
+    let base = history.last().unwrap();
+    let directory = profile();
+    let mut store = create(directory.path(), &history).unwrap();
+    // They keep the device where it is.
+    let ways = [50, 51].map(|new| join(base, OWNER, new, false));
+    store.append(&ways).unwrap();
+    let (mut here, mut next) = (40, 41);
+    let mut line = vec![join(base, THIEF, here, true)];
+    let mut came = vec![(here, line[0].clone())];
+    while line.len() < 150 {
+        line.push(join(line.last().unwrap(), here, next, true));
+        came.push((next, line.last().unwrap().clone()));
+        line.push(remove(line.last().unwrap(), next, here));
+        (here, next) = (next, here);
+    }
+    let last = line.last().unwrap();
+    let notices: Vec<LeaveNotice> = (came.iter())
+        .map(|(gone, admitted)| leaves(*gone, admitted, last))
+        .collect();
+    store.append_with(&[], &line, &notices[..1]).unwrap();
+    // A walk for each of them would take more than 25,000.
+    let (done, _) = chain::steps::at_most(12_000, || store.depart(&notices[1..]));
+    done.unwrap();
+    let left = &store.revoked().unwrap().left;
+    assert_eq!(left.len(), notices.len());
+    assert!(left.values().all(|known| *known == Some(id_of(last))));
+}
+
 /// Signs the removal of `gone` as the program does, and stores it. Returns the place which it was signed for.
 pub(super) fn takes_out(store: &mut MembershipStore, gone: u8) -> RevisionId {
     let removal = change::removal(store, &device(OWNER), key(gone)).unwrap();

@@ -757,7 +757,7 @@ fn whatever_a_removed_device_signs_it_stays_out_until_an_independent_member_adds
             let chain = judge(group(), &device.revisions).unwrap();
 
             // Nobody who was out has moved the head, unless its removal builds on that change.
-            for change in chain.lineage(device.head).take_while(|id| *id != before) {
+            for change in chain.ancestors(device.head, |id| chain.is_ancestor(*id, before)) {
                 let from = parent(&chain, change);
                 let signers = &chain.revision(change).unwrap().signers;
                 for removal in applied.iter() {
