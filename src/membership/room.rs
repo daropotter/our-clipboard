@@ -112,8 +112,7 @@ impl Room {
         change: RevisionId,
         most: usize,
     ) -> Option<usize> {
-        let path = chain.lineage(change);
-        let path = path.take_while(|id| !history.contains(id) && !self.0.contains(id));
+        let path = chain.ancestors(change, |id| history.contains(id) || self.0.contains(id));
         let path: Vec<RevisionId> = path.take(most.saturating_add(1)).collect();
         if path.len() > most {
             return None;
@@ -262,8 +261,7 @@ pub(super) fn keep(
         .filter_map(|id| Some((*id, chain.approver(*id)?.0)))
         .collect();
     let speaks_for_it = |removal: RevisionId, gone: &[u8; 32]| {
-        let path = chain.lineage(removal);
-        let mut path = path.take_while(|id| all.contains_key(id));
+        let mut path = chain.ancestors(removal, |id| !all.contains_key(id));
         path.any(|id| without_effect.get(&id) == Some(gone))
     };
     // Those which still matter here, with whom they take out. This order is used for all places, so that they keep the same
@@ -277,7 +275,7 @@ pub(super) fn keep(
     let mut settled = BTreeSet::new();
     // The removals which have a place, with all on which they build.
     let mut placed = BTreeSet::new();
-    let path = |to: RevisionId| chain.lineage(to).take_while(|id| all.contains_key(id));
+    let path = |to: RevisionId| chain.ancestors(to, |id| !all.contains_key(id));
     for (_, _, removal, gone) in &removals {
         let is_first = before.contains(removal) && settled.insert(*gone);
         if !is_first || !is_on(Rule::OneForEach) {
@@ -337,7 +335,7 @@ pub(super) fn keep(
         }
         in_rooms.extend(&room.0);
         changes.sort_by_key(|id| {
-            let follows_head = chain.parent(*id) == Some(head);
+            let follows_head = chain.parents(*id).contains(&head);
             let change = &all[id];
             (!change.is_own_word, !follows_head, change.steps, *id)
         });
@@ -373,10 +371,11 @@ pub(super) fn keep(
             continue;
         };
         *most -= needed;
-        for id in path(last.id) {
-            if !placed.insert(id) {
-                break;
-            }
+        // Very many can name the same line, so none goes behind what has a place. All before that has one as well.
+        let new = chain.ancestors(last.id, |id| !all.contains_key(id) || placed.contains(id));
+        let new: Vec<RevisionId> = new.collect();
+        for id in new {
+            placed.insert(id);
             if let Some(heads) = waiting.remove(&id) {
                 ready.extend(heads);
             }
@@ -388,8 +387,7 @@ pub(super) fn keep(
     // stands then.
     let mut needed: BTreeSet<RevisionId> = BTreeSet::new();
     for removal in before.iter().filter(|_| is_on(Rule::BeforeAccepted)) {
-        let path = chain.lineage(*removal);
-        let path = path.take_while(|id| all.contains_key(id) && !needed.contains(id));
+        let path = chain.ancestors(*removal, |id| !all.contains_key(id) || needed.contains(id));
         let path: Vec<RevisionId> = path.collect();
         needed.extend(path);
     }

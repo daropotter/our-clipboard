@@ -387,8 +387,8 @@ type Successors = BTreeMap<RevisionId, Vec<RevisionId>>;
 fn successors(chain: &Chain<'_>, ids: impl Iterator<Item = RevisionId>) -> Successors {
     let mut successors = Successors::new();
     for id in ids {
-        if let Some(parent) = chain.parent(id) {
-            successors.entry(parent).or_default().push(id);
+        for parent in chain.parents(id) {
+            successors.entry(*parent).or_default().push(id);
         }
     }
     successors
@@ -414,9 +414,12 @@ fn following(
     revoked: &Revoked,
 ) -> Vec<RevisionId> {
     let mut follows = ways_on(chain, successors, from, revoked);
+    // A change can follow several others.
+    let mut seen: BTreeSet<RevisionId> = follows.iter().copied().collect();
     let mut at = 0;
     while let Some(from) = follows.get(at) {
-        follows.extend(ways_on(chain, successors, *from, revoked));
+        let next = ways_on(chain, successors, *from, revoked).into_iter();
+        follows.extend(next.filter(|next| seen.insert(*next)));
         at += 1;
     }
     follows
@@ -490,8 +493,9 @@ fn settle(
         Some(told) => {
             let mut revoked = chain.revoke_of(head, to, first, |id| told.in_force.contains(id));
             revoked.left = ends_of(notices, chain);
-            // As far as this device follows the history of the peer, that comes first as well.
-            let mut way = chain.lineage(to);
+            // As far as this device follows the history of the peer, that comes first as well. What does not follow its
+            // own head is not on its way.
+            let mut way = chain.ancestors(to, |id| !chain.is_ancestor(head, *id));
             let start = way.find(|id| *id == first_stop || told.in_force.contains(id));
             chain.revoke(start.unwrap_or(first_stop), to, &revoked)
         }
@@ -620,7 +624,7 @@ fn lets_back_in(
     }
     let successors = successors(chain, place.kept.iter().copied());
     let mut ways = following(chain, &successors, head, now);
-    ways.extend(chain.lineage(head).take_while(|id| *id != from));
+    ways.extend(chain.ancestors(head, |id| chain.is_ancestor(*id, from)));
     (ways.iter()).any(|id| !before.contains(id) && chain.is_by_revoked(*id, lost))
 }
 
@@ -1733,7 +1737,7 @@ impl MembershipStore {
         let sizes: BTreeMap<RevisionId, usize> = (self.revisions.iter())
             .map(|known| (id_of(known), known.to_wire().len()))
             .collect();
-        let to = |id| chain.lineage(id).take_while(|id| !history.contains(id));
+        let to = |id| chain.ancestors(id, |id| history.contains(id));
         let removals = self.revoked.removals.iter().copied();
         let is_own = |id| chain.approver(id).is_some_and(|(by, _)| by == self.owner);
         let mut removals: Vec<(bool, usize, RevisionId)> = removals
@@ -1747,7 +1751,8 @@ impl MembershipStore {
         let mut shown: BTreeSet<RevisionId> = BTreeSet::new();
         let mut size = 0;
         for change in in_force.iter().copied().chain(follows) {
-            let new: Vec<RevisionId> = to(change).take_while(|id| !shown.contains(id)).collect();
+            let new = chain.ancestors(change, |id| history.contains(id) || shown.contains(id));
+            let new: Vec<RevisionId> = new.collect();
             let needed: usize = new.iter().map(|id| sizes[id]).sum();
             if shown.len() + new.len() <= most
                 && size + needed <= MAX_BESIDE_HISTORIES * MAX_CHAIN_BYTES

@@ -158,7 +158,7 @@ impl World {
             .filter(|id| is_honest(&whole, whole.approver(*id).unwrap().0))
             .collect();
         let others = &ids[self.start - 1..];
-        let is_last = |id: &&RevisionId| !ids.iter().any(|next| whole.parent(*next) == Some(**id));
+        let is_last = |id: &&RevisionId| !ids.iter().any(|next| whole.parents(*next).contains(*id));
         let last: Vec<RevisionId> = others.iter().filter(is_last).copied().collect();
         for device in 0..40 {
             let mut place = Place {
@@ -247,9 +247,7 @@ impl World {
                 };
                 // It needs the most room if the device stops where it was.
                 let history: BTreeSet<RevisionId> = whole.lineage(old.head).collect();
-                let way = whole
-                    .lineage(*removal)
-                    .take_while(|id| !history.contains(id));
+                let way = whole.ancestors(*removal, |id| history.contains(id));
                 if is_same(old, &by)
                     && is_same(new, &by)
                     && is_same(new, &gone)
