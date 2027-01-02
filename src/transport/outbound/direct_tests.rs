@@ -132,6 +132,42 @@ fn a_wrong_key_or_protocol_is_refused_as_over_the_relay() {
     }
 }
 
+/// Over TCP the whole flight of a server can arrive in one read, which the messages of a relay
+/// never do. The client's alert is then behind its ChangeCipherSpec.
+#[test]
+fn a_client_sends_its_alert_when_the_server_flight_arrives_at_once() {
+    let ours = devices();
+    let stranger = devices().0.public_key();
+    let a = ApprovedPair::new(ours.0.clone(), stranger).unwrap();
+    let (mut a, b) = (a, approved(&ours).1);
+    // Keep A the client, whatever the order of the keys.
+    if a.side() != Side::A {
+        a = std::iter::repeat_with(|| devices().0.public_key())
+            .map(|key| ApprovedPair::new(ours.0.clone(), key).unwrap())
+            .find(|end| end.side() == Side::A)
+            .unwrap();
+    }
+    let ((x, mut from_a), (mut from_b, y)) = (tcp(), tcp());
+    let (mut to_a, mut to_b) = (from_a.try_clone().unwrap(), from_b.try_clone().unwrap());
+    thread::spawn(move || {
+        let _ = io::copy(&mut from_a, &mut to_b);
+        let _ = to_b.shutdown(Shutdown::Write);
+    });
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        let mut flight = [0; 16 * 1024];
+        let n = from_b.read(&mut flight).unwrap();
+        to_a.write_all(&flight[..n]).unwrap();
+        let _ = io::copy(&mut from_b, &mut to_a);
+    });
+    let (a, b) = both(
+        || connect_pair_direct(&a, x, None),
+        || connect_pair_direct(&b, y, None),
+    );
+    assert_eq!(a.err(), Some(RelayError::PeerAuthentication));
+    assert_eq!(b.err(), Some(RelayError::PeerAuthentication));
+}
+
 /// Only the room keeps two groups apart in the handshake, and a direct connection has none.
 /// The membership exchange, which comes next, refuses the other group.
 #[cfg(feature = "clipboard")]
@@ -178,14 +214,36 @@ fn some_megabytes_in_both_directions_at_once_arrive_unchanged() {
 
 #[test]
 fn a_write_to_a_peer_which_reads_nothing_gives_up() {
-    let ((_ar, mut aw, _ag), _b) = connected();
+    let ((_ar, mut aw, ag), _b) = connected();
+    let (done, ended) = mpsc::sync_channel(1);
     let started = Instant::now();
-    let error = aw.write_all(&vec![0; 32 << 20]).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(started.elapsed() >= WRITE_STALL);
-    // Nothing may follow what has not got through.
-    let error = aw.write(b"more").unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    thread::spawn(move || {
+        let first = aw.write_all(&vec![0; 32 << 20]).map_err(|e| e.kind());
+        // Nothing may follow what has not got through.
+        let next = aw.write(b"more").map_err(|e| e.kind());
+        done.send((first, next))
+    });
+    let ended = ended.recv_timeout(SOON);
+    let took = started.elapsed();
+    drop(ag); // Also unblock a regressed implementation before failing.
+    let expected = (Err(io::ErrorKind::TimedOut), Err(io::ErrorKind::BrokenPipe));
+    assert_eq!(ended.unwrap(), expected);
+    assert!(took >= WRITE_STALL);
+}
+
+#[test]
+fn a_write_goes_out_without_a_flush() {
+    let ((_ar, mut aw, _ag), (br, _bw, _bg)) = connected();
+    // More than the socket takes while nobody reads.
+    let sent = vec![7; 4 << 20];
+    let (all, length) = (sent.clone(), sent.len());
+    let writer = thread::spawn(move || {
+        aw.write_all(&all).unwrap();
+        aw
+    });
+    thread::sleep(Duration::from_millis(100));
+    assert!(reading(br, length).recv_timeout(SOON).unwrap().1 == sent);
+    writer.join().unwrap();
 }
 
 #[test]
