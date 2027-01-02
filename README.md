@@ -34,7 +34,7 @@ session observation is opt-in: `--logind-idle` on Linux and
 and physical-validation requirements in the guide. Both relay pilots can opt into
 `--reconnect` to recover the same live session without renewing text TTL.
 Optional `--identity-profile PROFILE` signs fresh offers with an explicitly initialized
-system-store identity, giving the device a stable fingerprint; both sides must use
+device identity, giving the device a stable fingerprint; both sides must use
 signed mode and independently confirm that fingerprint on every run.
 
 For repeated supervised runs, [local launch settings](docs/PILOT-CONFIG.md) provide

@@ -51,7 +51,7 @@ cancel-join  Forget a join which was approved here but never completed.
 NAME is the group's name and LABEL this device's name in the member list. Other members see
 both. DEVICE is a fingerprint or a label, as 'group show' prints it. --relay needs
 OUR_CLIPBOARD_RELAY_TOKEN. Add devices with 'our-clipboard pair --help'. Requires an existing
-system-store identity.
+device identity.
 The experimental 'our-clipboard client run --group' synchronizes the clipboards of a group; approved
 peers keep working without one. While it runs, these commands find the membership in use:
 stop it first with 'our-clipboard client stop'.";
