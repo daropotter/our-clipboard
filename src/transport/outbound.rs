@@ -1231,4 +1231,6 @@ fn serve_listener(
     Ok(())
 }
 #[cfg(test)]
+mod direct_tests;
+#[cfg(test)]
 pub(super) mod tests;

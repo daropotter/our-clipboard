@@ -597,10 +597,10 @@ fn controlled_outer_tls_deadline_is_a_timeout_not_an_auth_or_transport_failure()
 }
 
 /// Longer than any test here may take, so that nothing passes because a reader looked again.
-const NEVER: Duration = Duration::from_secs(60);
-const SOON: Duration = Duration::from_secs(20);
+pub(super) const NEVER: Duration = Duration::from_secs(60);
+pub(super) const SOON: Duration = Duration::from_secs(20);
 /// The same ends, whose reader only the socket can wake.
-fn patient((reader, writer, lifetime): RelayParts) -> RelayParts {
+pub(super) fn patient((reader, writer, lifetime): RelayParts) -> RelayParts {
     drop(writer);
     let mut shared = Arc::into_inner(reader.0).unwrap();
     shared.rest = NEVER;
@@ -612,7 +612,10 @@ fn patient_pair(h: &Harness) -> (RelayParts, RelayParts) {
     (patient(a.unwrap()), patient(b.unwrap()))
 }
 /// Reads this many bytes on another thread, a few at a time.
-fn reading(mut reader: RelayReader, length: usize) -> mpsc::Receiver<(RelayReader, Vec<u8>)> {
+pub(super) fn reading(
+    mut reader: RelayReader,
+    length: usize,
+) -> mpsc::Receiver<(RelayReader, Vec<u8>)> {
     let (done, read) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut all = Vec::with_capacity(length);
@@ -626,7 +629,7 @@ fn reading(mut reader: RelayReader, length: usize) -> mpsc::Receiver<(RelayReade
     });
     read
 }
-fn send(writer: &mut RelayWriter, bytes: &[u8]) {
+pub(super) fn send(writer: &mut RelayWriter, bytes: &[u8]) {
     writer.write_all(bytes).unwrap();
     writer.flush().unwrap();
 }
